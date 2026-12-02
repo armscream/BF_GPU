@@ -1,0 +1,76 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/IndirectCommand.glsl"
+
+// Draw compaction (Stage 4).
+//
+// The loader emits one candidate VkDrawIndexedIndirectCommand per
+// (model, mesh, LOD). The GPU culling chain writes the visible instance
+// count into those sparse slots. This pass walks the host-built draw group
+// table in stable order, copies every non-empty command into a dense
+// compact command buffer, and writes the matching draw-descriptor index.
+// The opaque / shadow passes then issue a single
+// vkCmdDrawIndexedIndirectCount over the dense list; the vertex shader
+// resolves its descriptor through compactDescriptorIndex[gl_DrawID].
+//
+// The count is reset by the host with vkCmdFillBuffer before the dispatch
+// (no intra-dispatch reset race).
+
+// Wavefront-sized via specialization constant (constant_id = 0).
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint64_t indirectCommandBufferAddr;
+    uint64_t compactCommandBufferAddr;
+    uint64_t compactDescriptorBufferAddr;
+    uint64_t compactCountBufferAddr;
+    uint64_t drawGroupBufferAddr;
+    uint groupCount;
+    uint compactClassCapacity;
+} pc;
+
+// Opaque and transparent share the compact buffers through two regions of
+// compactClassCapacity commands each (see COMPACT_DRAW_CLASS_COUNT in
+// Gpu_Types.odin).
+#define COMPACT_DRAW_CLASS_COUNT 2u
+
+struct DrawGroup {
+    uint commandIndex;
+    uint instanceOffset;
+    uint instanceCapacity;
+    uint descriptorIndex;
+    uint materialClass;
+};
+
+layout(buffer_reference, std430) readonly restrict buffer DrawGroupBuffer { DrawGroup data[]; };
+layout(buffer_reference, std430) restrict buffer CompactDescriptorBuffer { uint data[]; };
+
+void main() {
+    uint group = gl_GlobalInvocationID.x;
+    if (group >= pc.groupCount) return;
+
+    DrawGroup drawGroup = DrawGroupBuffer(pc.drawGroupBufferAddr).data[group];
+    if (drawGroup.descriptorIndex == INVALID_INDEX) return;
+
+    VkDrawIndexedIndirectCommand command =
+        GET_VK_DRAW_INDEXED_CMD(pc.indirectCommandBufferAddr, drawGroup.commandIndex);
+    if (command.instanceCount == 0u) return;
+
+    // Split the dense list by material class. Each class has its own counter
+    // in the count buffer (opaque at +0, transparent at +4) and its own region
+    // of compactClassCapacity commands, so the opaque and transparent passes
+    // each draw only their own geometry.
+    uint materialClass = min(drawGroup.materialClass, COMPACT_DRAW_CLASS_COUNT - 1u);
+    uint base = materialClass * pc.compactClassCapacity;
+    uint slot = atomicAdd(
+        GET_DISPATCH_DRAW_COUNT(pc.compactCountBufferAddr + uint64_t(4u) * uint64_t(materialClass)),
+        1u
+    );
+    if (slot >= pc.compactClassCapacity) return;
+    GET_VK_DRAW_INDEXED_CMD(pc.compactCommandBufferAddr, base + slot) = command;
+    CompactDescriptorBuffer(pc.compactDescriptorBufferAddr).data[base + slot] = drawGroup.descriptorIndex;
+}

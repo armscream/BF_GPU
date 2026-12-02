@@ -1,4 +1,3 @@
-//BF_Renderer/types.odin
 package BF_GPU
 
 import "../../Core"
@@ -6,10 +5,9 @@ import mth "../../Core/BF_Math"
 import ECS "../BF_ECS"
 import "base:runtime"
 
-// Culling ordering
-// ModelCull -> MeshCull -> MeshletCull
-// Chunk(spatial)(CPU) -> Frustum -> Zero-Pixel -> Hi-Z -> Cone (meshlet)
-// LOD is selected per Simple Large bound box and screen space % then indexed.
+// GPU culling runs GPU_Model -> GPU_Mesh -> meshlet after the CPU chunk filter
+// (Chunk -> Frustum -> Zero-Pixel -> Hi-Z -> Cone). LOD is selected per mesh
+// bound from screen-space coverage.
 
 Asset_ID :: Core.Asset_ID
 Asset_Ref :: Core.Asset_Ref
@@ -35,8 +33,8 @@ GPU_Model :: struct {
 	flags:         u32,
 }
 GPU_Mesh :: struct {
-	vertex_buffer:  u32, //	vertex_buffer: GPU_Buffer_ID,
-	index_buffer:   u32, //	index_buffer: GPU_Buffer_ID,
+	vertex_buffer:  u32,
+	index_buffer:   u32,
 	vertex_offset:  u32,
 	index_offset:   u32,
 	index_count:    u32,
@@ -47,6 +45,12 @@ GPU_Mesh :: struct {
 }
 GPU_Material :: struct {
 	shader_id:           u32,
+	base_colour:         mth.Vec4,
+	emissive_colour:     mth.Vec3,
+	emissive_intensity:  f32,
+	metalness:           f32,
+	roughness:           f32,
+	ao_strength:         f32,
 	texture_base_colour: GPU_Texture_ID,
 	texture_normal:      GPU_Texture_ID,
 	texture_orm:         GPU_Texture_ID,
@@ -56,19 +60,18 @@ GPU_Material :: struct {
 GPU_Texture :: struct {
 	image_id:   u32,
 	sampler_id: u32,
+	bindless_index: u32,
 	width:      u32,
 	height:     u32,
 	mip_count:  u32,
 	flags:      u32,
 }
 
-//* Renderer resource tables
 // Asset identity (Asset_ID / Asset_Ref) is owned by Core/ECS; the GPU_*_ID
-// values below are renderer-owned and never travel back into the ECS. This
-// store is the single translation point between the two.
+// values are renderer-owned and never travel back into the ECS. This store is
+// the only translation point between the two.
 //
-// Slot 0 of every dense array is a reserved sentinel so that GPU_*_ID(0)
-// keeps meaning "invalid".
+// Slot 0 of every dense array is a reserved sentinel so GPU_*_ID(0) is invalid.
 GPU_Resource_Store :: struct {
 	allocator:         runtime.Allocator,
 	models:            [dynamic]GPU_Model,
@@ -78,19 +81,20 @@ GPU_Resource_Store :: struct {
 	model_by_asset:    map[ECS.Asset_ID]GPU_Model_ID,
 	mesh_by_asset:     map[ECS.Asset_ID]GPU_Mesh_ID,
 	material_by_asset: map[ECS.Asset_ID]GPU_Material_ID,
+	// A shared .bmat holds many materials; the slot/name lookups sit beside the
+	// asset-level map (see Resources.odin).
+	material_by_slot:  map[Material_Slot_Key]GPU_Material_ID,
+	material_by_name:  map[u64]GPU_Material_ID,
 	texture_by_asset:  map[ECS.Asset_ID]GPU_Texture_ID,
 	initialized:       bool,
-	// Bumped whenever an asset -> GPU id mapping changes, so extraction can
-	// cheaply detect that pending assets are worth re-resolving.
+	// Bumped when an asset -> GPU id mapping changes so extraction can cheaply
+	// detect that pending assets are worth re-resolving.
 	revision:          u64,
 }
 
-//* Render_Scene
-// The renderer-owned CPU representation of the ECS state it cares about.
-// It is NOT another ECS and never owns gameplay data: every entry is a
-// projection of BF_ECS components produced by Extraction.odin, keyed by a
-// renderer-local dense slot that stays stable while the entity keeps
-// contributing to the scene.
+// Renderer-owned CPU projection of the ECS state it cares about. Every entry is
+// produced by Extraction.odin and keyed by a dense slot that stays stable while
+// the entity keeps contributing.
 Render_Instance_ID :: distinct u32
 RENDER_INSTANCE_INVALID :: Render_Instance_ID(0)
 
@@ -104,11 +108,10 @@ render_instance_index :: #force_inline proc(id: Render_Instance_ID) -> u32 {
 
 Render_Instance :: struct {
 	entity:                  Entity,
-	// Source asset identity. Stays Asset_Ref/Asset_ID; the renderer never
-	// writes it back into the ECS.
+	// Source asset identity; never written back into the ECS.
 	model:                   Asset_Ref,
 	material_override:       Asset_Ref,
-	// Renderer-owned GPU resource identities resolved from the asset ids.
+	// Renderer-owned GPU identities resolved from the asset ids.
 	gpu_model:               GPU_Model_ID,
 	gpu_material_override:   GPU_Material_ID,
 	transform_index:         u32,
@@ -122,31 +125,26 @@ Render_Instance :: struct {
 }
 Render_Instance_Flags :: bit_set[Render_Instance_Flag]
 Render_Instance_Flag :: enum u8 {
-	// Slot is occupied by a live entity.
 	Live,
 	Cast_Shadow,
 	Receive_Shadow,
 	Static,
 	Dynamic,
-	// Asset_ID has no GPU resource yet; the instance is extracted but
-	// contributes no draws until the asset upload resolves.
+	// Asset_ID has no GPU resource yet: extracted but contributes no draws.
 	Pending_Asset,
-	// The world matrix changed in the frame this flag was written.
 	Transform_Dirty,
-	// The Asset_Ref changed in the frame this flag was written.
 	Asset_Dirty,
 }
 
-// Retired slot, reported for one frame so the GPU representation can clear
-// the matching sparse-map entries.
+// Reported for one frame so the GPU representation can clear matching sparse
+// map entries.
 Render_Removal :: struct {
 	instance: Render_Instance_ID,
 	entity:   Entity,
 }
 
-// One entry per world chunk that contributed to this frame's extraction.
-// The instance range indexes Render_Scene.chunk_instances (a flat list of
-// GPU slot indices).
+// Instances live in Render_Scene.chunk_instances as a flat list of GPU slot
+// indices; [first_instance, first_instance + instance_count) is this chunk's run.
 Render_Chunk :: struct {
 	id:             Chunk_ID,
 	bounds:         mth.AABB,
@@ -154,48 +152,35 @@ Render_Chunk :: struct {
 	instance_count: u32,
 }
 
-// Render_Transform is the per-slot world matrix the renderer mirrors into
-// Gpu_Transform_Component. The previous-frame and inverse-transpose fields
-// that used to live here were dropped in prompt 01:
-//   - previous_world was never read by any CPU path; motion vectors are
-//     derived from the GPU's previous-frame transform buffer.
-//   - normal was an inverse-transpose cached at extraction time but the
-//     GPU side re-derives it from `world` at write time, so the cache was
-//     dead weight.
-//
-// One Mat4 (64 B) per slot.
+// One Mat4 (64 B) per slot, mirrored into Gpu_Transform_Component.
 Render_Transform :: struct {
 	world: [16]f32,
 }
 
-// Render_Spatial_Metadata is the per-slot spatial data the culling pipeline
-// consumes. Prompt 01 collapsed it to just the data the GPU side actually
-// reads: the world AABB and a per-instance LOD slot. The chunk, distance
-// and spatial flags that used to live here all duplicated fields already
-// kept on Render_Instance, so removing them is a pure CPU/GPU memory win.
+// Per-slot spatial data the culling pipeline consumes.
 Render_Spatial_Metadata :: struct {
 	bounds: mth.AABB,
 	lod:    u16,
 }
-// CPU Render_Scene
 Render_Scene :: struct {
 	allocator:            runtime.Allocator,
-	// Dense, slot-indexed state. instances / transforms / spatial are
-	// parallel arrays: slot i describes the same instance in all three.
+	// instances / transforms / spatial are parallel: slot i describes the same
+	// instance in all three.
 	instances:            [dynamic]Render_Instance,
 	transforms:           [dynamic]Render_Transform,
 	spatial:              [dynamic]Render_Spatial_Metadata,
-	// Rebuilt every frame.
 	lights:               [dynamic]Render_Light,
 	cameras:              [dynamic]Render_Camera,
 	particles:            [dynamic]Render_Particle,
 	chunks:               [dynamic]Render_Chunk,
-	// Flat list of GPU slot indices (NOT Render_Instance_ID) for every
-	// contributing instance, in chunk-walk order. The matching
-	// Render_Chunk describes [first_instance, first_instance + count).
-	// Storing raw u32 here keeps the GPU upload path a single append per
-	// entry instead of a render_instance_index(id) decode per entry.
+	// Flat list of GPU slot indices (NOT Render_Instance_ID) in chunk-walk order;
+	// each Render_Chunk describes its run.
 	chunk_instances:      [dynamic]u32,
+	// Previous frame's chunk table and instance list, rotated in
+	// `extraction_begin`. An unchanged chunk replays its previous list instead of
+	// re-reading every entity.
+	prev_chunks:          [dynamic]Render_Chunk,
+	prev_chunk_instances: [dynamic]u32,
 	// Stable entity -> slot mapping plus the retired-slot free list.
 	entity_to_instance:   map[ECS.Entity]Render_Instance_ID,
 	free_slots:           [dynamic]u32,
@@ -206,8 +191,7 @@ Render_Scene :: struct {
 	live_count:           u32,
 	static_count:         u32,
 	pending_asset_count:  u32,
-	// Explicit camera selection; INVALID_INDEX when unresolved. Dense
-	// indices into `cameras`.
+	// Dense indices into `cameras`; INVALID_INDEX when unresolved.
 	main_camera:          u32,
 	active_camera:        u32,
 	main_camera_entity:   Entity,
@@ -215,7 +199,6 @@ Render_Scene :: struct {
 	frame_index:          u64,
 }
 
-//* Render Objects
 Render_Light :: struct {
 	entity:           Entity,
 	transform_index:  u32,
@@ -226,6 +209,11 @@ Render_Light :: struct {
 	inner_cone:       f32,
 	outer_cone:       f32,
 	shadow_map_index: u32,
+	// Derived at extraction time. Direction is the entity's forward axis (-Z);
+	// point lights only use the position.
+	world_position:   mth.Vec3,
+	world_direction:  mth.Vec3,
+	casts_shadow:     bool,
 }
 Render_Camera :: struct {
 	entity:                 Entity,
@@ -247,23 +235,9 @@ Render_Particle :: struct {
 	flags:           u32,
 }
 
-//* RENDER PIPELINE SETTINGS
-// Pipelines: GEOMETRY_BUCKET_COUNT :: 8 -- This is if we dont seperate btw
-// Mesh shader mode and traditional, then you divide by 2. We dont need to support both
-// At the same time really.
-// Traditional * Opaque * Back
-// Traditional * Opaque * None
-// Traditional * Transparent * Back
-// Traditional * Transparent * None
-// Mesh * Opaque * Back
-// Mesh * Opaque * None
-// Mesh * Transparent * Back
-// Mesh * Transparent * None
-//
-// The eight geometry buckets are the *default configuration* of the general
-// Render_Bucket_Key, not a renderer-wide limitation: every other domain
-// (shadow, particle, terrain, ...) gets its own bucket set keyed by the same
-// four dimensions.
+// GEOMETRY_BUCKET_COUNT is the default bucket set for Render_Bucket_Key, not a
+// renderer-wide limit: every domain (shadow, particle, terrain, ...) has its own
+// bucket set keyed by the same four dimensions.
 GEOMETRY_BUCKET_COUNT :: 8
 
 Render_Bucket_Key :: struct {
@@ -283,7 +257,6 @@ Render_Domain :: enum u8 {
 	Custom,
 }
 
-
 Render_Pipeline :: enum u8 {
 	Traditional,
 	Mesh,
@@ -299,9 +272,8 @@ Render_Cull_Mode :: enum u8 {
 	None,
 }
 
-// render_bucket_index maps the (pipeline, material class, cull mode) triple
-// into the domain-local bucket slot. The domain selects *which* bucket set is
-// indexed, so it deliberately does not participate in the index.
+// render_bucket_index maps (pipeline, material class, cull mode) into a
+// domain-local bucket slot; the domain selects which set is indexed.
 render_bucket_index :: #force_inline proc(key: Render_Bucket_Key) -> u32 {
 	return u32(key.pipeline) * 4 + u32(key.material_class) * 2 + u32(key.cull_mode)
 }
@@ -315,20 +287,9 @@ Render_Bucket :: struct {
 Render_Bucket_Set :: struct {
 	buckets: [dynamic]Render_Bucket,
 }
-// GEOMETRY -> 8 default buckets (all instances organized into their buckets - one draw call per bucket)
-// PARTICLE -> particle-specific buckets, and same for shadow/terrain/water etc.
 
-//* GPU SCENE
-// GPU_Scene itself lives in Scene.odin next to the dense pools it owns; it is
-// a derived representation of Render_Scene and never a second source of truth.
-//
-// (GPU_Instance was removed in prompt 01: it duplicated fields already kept in
-//  Gpu_Model_Component + the sparse maps and was never read by any other
-//  module. The renderer speaks to instances through the model / transform
-//  pools and the entity->dense sparse maps directly.)
-
-// Packed instance flag bits shared with the GLSL side (tag data buffer and
-// the ModelComponent flags field).
+// Packed instance flag bits shared with the GLSL side (tag data buffer and the
+// ModelComponent flags field).
 GPU_INSTANCE_FLAG_LIVE :: u32(1 << 0)
 GPU_INSTANCE_FLAG_CAST_SHADOW :: u32(1 << 1)
 GPU_INSTANCE_FLAG_RECEIVE_SHADOW :: u32(1 << 2)
@@ -336,7 +297,6 @@ GPU_INSTANCE_FLAG_STATIC :: u32(1 << 3)
 GPU_INSTANCE_FLAG_DYNAMIC :: u32(1 << 4)
 GPU_INSTANCE_FLAG_PENDING_ASSET :: u32(1 << 5)
 
-// Later the mesh-shader path gets a seperate command representation.
 GPU_Indirect_Command :: struct {
 	index_count:    u32,
 	instance_count: u32,
@@ -345,7 +305,6 @@ GPU_Indirect_Command :: struct {
 	first_instance: u32,
 }
 
-//* CULLING DATA
 Culling_Bounds :: struct {
 	centre: mth.Vec3,
 	radius: f32,
@@ -368,7 +327,6 @@ GPU_Culling_Instance :: struct {
 	flags:    u32,
 }
 
-//* LOD
 LOD_Level :: struct {
 	screen_size:     f32,
 	mesh:            Asset_Ref,

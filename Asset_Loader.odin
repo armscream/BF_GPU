@@ -1,0 +1,1377 @@
+// BF_GPU/Asset_Loader.odin
+//
+// Runtime asset loader. Walks the Core asset database's queued records,
+// decodes the cooked files (.btex / .bmat / .bmodel + referenced .bmesh) and
+// builds the GPU tables the culling / shading pipelines consume. Model geometry
+// is packed into arena-backed vertex / index / descriptor payloads whose device
+// addresses Gpu_Model_Addresses points at, so the VkBuffer count stays constant
+// as models stream in. Loading is budgeted per step (bytes + ms), dependencies
+// first (textures -> materials -> models). A failed asset is not retried until
+// its Core record generation changes.
+
+package BF_GPU
+
+import "base:runtime"
+import "core:fmt"
+import "core:log"
+import "core:math"
+import "core:mem"
+import "core:os"
+import "core:path/filepath"
+import "core:time"
+import "../../Core"
+import mth "../../Core/BF_Math"
+import formats "../../Shared/Asset_Formats"
+
+// Streaming budget per submit step (fallback only; project settings override).
+// Texture uploads are blocking staging copies, so a tiny budget admits one
+// texture per frame and stretches a stalled map load into minutes.
+DEFAULT_ASSET_BUDGET_BYTES :: u64(32 * 1024 * 1024)
+DEFAULT_ASSET_BUDGET_MS    :: f64(4.0)
+
+// One Gpu_Mesh_Allocation per supported LOD per (model, mesh).
+ASSET_LOD_SLOTS :: 4
+
+// Conservative per-command instance capacity (a floor, not a cap: the loader
+// raises it to the scene's actual use, rounded up to a power of two).
+ASSET_INSTANCE_CAPACITY :: 32
+
+// Hard ceiling for a single command's instance range; larger scenes split
+// across chunks.
+ASSET_INSTANCE_CAPACITY_MAX :: 65536
+
+Asset_Loader :: struct {
+	db:               ^Core.Asset_DB,
+	allocator:        runtime.Allocator,
+	root:             string, // borrowed from Project_Settings.asset_root_absolute
+	budget_bytes:     u64,
+	budget_ms:        f64,
+	// failed_generation records, per asset, the record generation seen when the
+	// asset failed. The DATABASE generation is deliberately not used: it moves
+	// whenever ANY record changes, which would retry every failed asset forever.
+	failed_generation: map[Core.Asset_ID]u32,
+	node_buffer:      Gpu_Buffer_Handle,
+	node_address:     u64, // identity Gpu_Node_Transform slab
+	node_ready:       bool,
+	// arena_stats_reported records that the one-shot arena usage summary was
+	// written after the first streaming batch settled.
+	arena_stats_reported: bool,
+	instance_cursor:  u32, // next free instance-index slot for indirect draws
+	initialized:      bool,
+}
+
+asset_loader_init :: proc(
+	loader: ^Asset_Loader,
+	db: ^Core.Asset_DB,
+	root: string,
+	budget_bytes: u64 = 0,
+	budget_ms: f64 = 0,
+	allocator := context.allocator,
+) -> bool {
+	if loader == nil do return false
+	if loader.initialized do return true
+	loader.allocator = allocator
+	loader.db = db
+	loader.root = root
+	loader.budget_bytes = budget_bytes > 0 ? budget_bytes : DEFAULT_ASSET_BUDGET_BYTES
+	loader.budget_ms = budget_ms > 0 ? budget_ms : DEFAULT_ASSET_BUDGET_MS
+	loader.failed_generation = make(map[Core.Asset_ID]u32, allocator)
+	loader.initialized = true
+	return true
+}
+
+asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
+	if loader == nil || !loader.initialized do return
+	if loader.node_buffer != Gpu_Buffer_Handle(0) && backend != nil && backend.destroy_buffer != nil {
+		backend.destroy_buffer(loader.node_buffer)
+	}
+	delete(loader.failed_generation)
+	loader^ = {}
+}
+
+// asset_loader_reset is called when the project / asset database is replaced;
+// it drops the failed-retry memo so every asset is eligible again.
+asset_loader_reset :: proc(loader: ^Asset_Loader) {
+	if loader == nil do return
+	clear(&loader.failed_generation)
+	loader.arena_stats_reported = false
+}
+
+// -------------------------------
+// Step.
+// -------------------------------
+
+@(private)
+Loader_Result :: enum {
+	Ready,
+	// Pending means a dependency (texture / material / file budget) is
+	// not resolved yet. The record stays queued and is retried next step
+	// without being memoized as a failure.
+	Pending,
+	Failed,
+}
+
+@(private)
+Loader_Budget :: struct {
+	bytes: u64,
+	start: time.Tick,
+}
+
+@(private)
+budget_exhausted :: proc(b: ^Loader_Budget, limit_bytes: u64, limit_ms: f64) -> bool {
+	if b.bytes >= limit_bytes do return true
+	if limit_ms > 0 && time.duration_milliseconds(time.tick_since(b.start)) >= limit_ms do return true
+	return false
+}
+
+// asset_loader_step processes queued assets in dependency order. Returns the
+// number of assets that reached Ready this step.
+asset_loader_step :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	backend: ^GPU_Backend,
+	gpu: ^GPU_Scene,
+	settings: ^GPU_Runtime_Settings,
+) -> int {
+	if loader == nil || !loader.initialized do return 0
+	if !Core.asset_db_is_valid(loader.db) do return 0
+
+
+	if backend == nil || backend.create_asset_buffer == nil do return 0
+	if !gpu_store_is_valid(store) do return 0
+
+	budget := Loader_Budget{bytes = 0, start = time.tick_now()}
+	loaded := 0
+
+	// One submission for every upload this step performs, so a scene load does not
+	// flood the validation submission count with one submit per texture.
+	upload_batch := backend.begin_upload_batch != nil && backend.begin_upload_batch()
+
+	// Pass 1: textures (leaf assets).
+	loaded += loader_pass(loader, store, backend, gpu, settings, .Texture, &budget)
+	// Pass 2: materials (texture deps are now registered).
+	loaded += loader_pass(loader, store, backend, gpu, settings, .Material, &budget)
+	// Pass 3: models (packed geometry).
+	loaded += loader_pass(loader, store, backend, gpu, settings, .Model, &budget)
+
+	if upload_batch && backend.flush_upload_batch != nil {
+		_ = backend.flush_upload_batch()
+	}
+
+	if loaded > 0 {
+		fmt.printfln("[BF_GPU] asset loader: %d asset(s) ready (%d bytes)", loaded, budget.bytes)
+	}
+	loader_report_arena_stats_if_settled(loader)
+	return loaded
+}
+
+@(private)
+loader_pass :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	backend: ^GPU_Backend,
+	gpu: ^GPU_Scene,
+	settings: ^GPU_Runtime_Settings,
+	type: Core.Asset_Type,
+	budget: ^Loader_Budget,
+) -> int {
+	db := loader.db
+	loaded := 0
+	count := len(db.records)
+	for index in 0 ..< count {
+		if budget_exhausted(budget, loader.budget_bytes, loader.budget_ms) do break
+		record := &db.records[index]
+		if record.type != type do continue
+		if record.state != .Queued do continue
+		if record.id == Core.ASSET_INVALID do continue
+
+		// Snapshot identity before any loader call: loading internes sources, which
+		// appends to db.records and can reallocate it, dangling `record`.
+		record_id := record.id
+		record_generation := record.generation
+
+		// Do not retry a known failure until the record itself changes (the record
+		// generation, not the database generation).
+		if last, failed := loader.failed_generation[record_id]; failed {
+			if last == record_generation do continue
+			delete_key(&loader.failed_generation, record_id)
+		}
+
+		result := Loader_Result.Pending
+		size := u64(0)
+		#partial switch type {
+		case .Texture:
+			result, size = loader_load_texture(loader, store, backend, record)
+		case .Material:
+			result, size = loader_load_material(loader, store, gpu, record)
+		case .Model:
+			result, size = loader_load_model(loader, store, backend, gpu, settings, record)
+		case .Mesh:
+			// Mesh GPU payloads are owned by the model block.
+			result = .Ready
+		case:
+			// Not streamed by the renderer yet; do not spin on it.
+			continue
+		}
+
+		switch result {
+		case .Ready:
+			// Only committed payloads count against the byte budget; a Pending
+			// retry re-reads its file but must not starve the queue.
+			budget.bytes += size
+			Core.asset_mark_ready(db, record_id)
+			loaded += 1
+		case .Pending:
+			// Leave the record Queued so the next step retries it. Do not
+			// memoize: the dependency may land on the very next pass.
+		case .Failed:
+			// loader_fail memoized the record generation; nothing else
+			// to do here.
+		}
+	}
+	return loaded
+}
+
+// queue_asset_upload hands a finished payload to the next frame's upload pass.
+// The loader runs after the current frame's copy commands are recorded, so
+// copying here would touch an in-flight command buffer; deferring one frame is
+// invisible because the upload pass runs before any culling / shading dispatch.
+queue_asset_upload :: proc(gpu: ^GPU_Scene, buffer: Gpu_Buffer_Handle, data: []u8) -> bool {
+	if gpu == nil || buffer == Gpu_Buffer_Handle(0) || len(data) == 0 do return false
+	owned := make([]u8, len(data), gpu.allocator)
+	copy(owned, data)
+	append(&gpu.pending_asset_uploads, Pending_Asset_Upload {
+		buffer = buffer,
+		data   = owned,
+	})
+	return true
+}
+
+@(private)
+loader_fail :: proc(loader: ^Asset_Loader, id: Core.Asset_ID, source: string, message: string) {
+	fmt.printfln("[BF_GPU] asset FAILED %q: %s", source, message)
+	Core.asset_mark_failed(loader.db, id, message)
+	// Memoize the record generation the asset failed with; it is not retried until
+	// something explicitly touches the record again.
+	if refreshed := Core.asset_get(loader.db, id); refreshed != nil {
+		loader.failed_generation[id] = refreshed.generation
+	}
+}
+
+// -------------------------------
+// File helpers.
+// -------------------------------
+
+@(private)
+asset_root_path :: proc(loader: ^Asset_Loader, source: string) -> (path: string, ok: bool) {
+	if len(source) == 0 do return "", false
+	if !Core.asset_source_is_safe(source) do return "", false
+	if len(loader.root) == 0 do return source, true
+	joined, err := filepath.join({loader.root, source}, loader.allocator)
+	if err != nil do return "", false
+	return joined, true
+}
+
+@(private)
+read_asset_file :: proc(loader: ^Asset_Loader, source: string) -> (out_data: []u8, out_path: string, ok: bool) {
+	resolved, path_ok := asset_root_path(loader, source)
+	if !path_ok do return nil, "", false
+	file_data, err := os.read_entire_file(resolved, loader.allocator)
+	if err != nil {
+		if len(resolved) > 0 do delete(resolved, loader.allocator)
+		return nil, "", false
+	}
+	return file_data, resolved, true
+}
+
+// -------------------------------
+// Textures.
+// -------------------------------
+
+@(private)
+loader_load_texture :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	backend: ^GPU_Backend,
+	record: ^Core.Asset_Record,
+) -> (result: Loader_Result, bytes: u64) {
+	// Snapshot identity: the upload path may intern, reallocating db.records.
+	record_id := record.id
+	record_source := record.source
+
+	if gpu_texture_find(store, record_id) != GPU_TEXTURE_INVALID {
+		return .Ready, 0
+	}
+
+	data, path, read_ok := read_asset_file(loader, record_source)
+	if !read_ok {
+		loader_fail(loader, record_id, record_source, "could not read texture file")
+		return .Failed, 0
+	}
+	defer delete(data, loader.allocator)
+	defer delete(path, loader.allocator)
+
+	view, parsed := formats.btex_view_parse(data, loader.allocator)
+	if !parsed {
+		loader_fail(loader, record_id, record_source, "invalid .btex payload")
+		return .Failed, u64(len(data))
+	}
+	defer formats.btex_view_destroy(&view)
+
+	// Validate the mip table before the GPU sees it so a malformed table fails
+	// with a message that names the level and expected byte count.
+	if msg := validate_btex_mip_table(&view); len(msg) > 0 {
+		loader_fail(loader, record_id, record_source, msg)
+		return .Failed, u64(len(data))
+	}
+
+	format := btex_image_format(view.header.format, view.flags)
+	if format == nil {
+		loader_fail(loader, record_id, record_source, fmt.tprintf(
+			"unsupported .btex format %d", view.header.format,
+		))
+		return .Failed, u64(len(data))
+	}
+
+	cooked := Cooked_Texture_Asset {
+		width     = view.header.width,
+		height    = view.header.height,
+		mip_count = view.header.mip_count,
+		format    = format.?,
+		data      = view.mip_chain,
+		sampler   = btex_sampler(view.sampler),
+		usage     = {.Sampled, .Transfer_Dst},
+	}
+	id, error_message := gpu_asset_sync_texture_report(store, backend, record_id, &cooked, 0, nil)
+	if id == GPU_TEXTURE_INVALID {
+		loader_fail(loader, record_id, record_source, fmt.tprintf("texture upload failed: %s", error_message))
+		return .Failed, u64(len(data))
+	}
+	fmt.printfln(
+		"[BF_GPU] texture %q ready: %dx%d, %d mip(s), format=%d, %d bytes",
+		record_source,
+		view.header.width, view.header.height, view.header.mip_count,
+		view.header.format, len(data),
+	)
+	return .Ready, u64(len(data))
+}
+
+// validate_btex_mip_table checks the .btex mip table against the payload and
+// the format's block size; empty string when consistent.
+@(private)
+validate_btex_mip_table :: proc(view: ^formats.Btex_View) -> string {
+	if view == nil do return "missing .btex view"
+	mip_count := int(view.header.mip_count)
+	if mip_count <= 0 do return ".btex has no mip levels"
+	// Vulkan guarantees at least 16 mip levels for a 2D image.
+	if mip_count > 16 {
+		return fmt.tprintf(".btex declares %d mip levels; the GPU supports at most 16", mip_count)
+	}
+	if len(view.mips) != mip_count {
+		return fmt.tprintf(
+			".btex header declares %d mip levels but the table holds %d entries",
+			mip_count, len(view.mips),
+		)
+	}
+
+	chain_len := u32(len(view.mip_chain))
+	for level in 0..<mip_count {
+		entry := view.mips[level]
+
+		expected_w := max(view.header.width >> u32(level), 1)
+		expected_h := max(view.header.height >> u32(level), 1)
+		if entry.width != expected_w || entry.height != expected_h {
+			return fmt.tprintf(
+				".btex mip %d is %dx%d; expected %dx%d",
+				level, entry.width, entry.height, expected_w, expected_h,
+			)
+		}
+
+		expected_size := formats.btex_mip_storage_size(entry.width, entry.height, view.header.format)
+		if entry.size != expected_size {
+			return fmt.tprintf(
+				".btex mip %d declares %d bytes; expected %d (%dx%d, format %d)",
+				level, entry.size, expected_size,
+				entry.width, entry.height, view.header.format,
+			)
+		}
+
+		// The levels are tightly packed in the chain.
+		expected_offset: u32 = 0
+		for i in 0..<level {
+			expected_offset += view.mips[i].size
+		}
+		if entry.offset != expected_offset {
+			return fmt.tprintf(
+				".btex mip %d starts at byte %d; expected %d",
+				level, entry.offset, expected_offset,
+			)
+		}
+		if entry.offset + entry.size > chain_len {
+			return fmt.tprintf(
+				".btex mip %d ends at byte %d but the mip chain is only %d bytes",
+				level, entry.offset + entry.size, chain_len,
+			)
+		}
+	}
+	return ""
+}
+
+@(private)
+btex_image_format :: proc(format: u32, flags: u32) -> (out: Maybe(Image_Format)) {
+	srgb := flags & formats.BTEX_FLAG_SRGB != 0
+	switch format {
+	case formats.BTEX_FORMAT_RGBA8:
+		return srgb ? Image_Format.R8G8B8A8_Srgb : Image_Format.R8G8B8A8_Unorm
+	case formats.BTEX_FORMAT_BC7:
+		return srgb ? Image_Format.BC7_Srgb : Image_Format.BC7_Unorm
+	case formats.BTEX_FORMAT_BC5:
+		return Image_Format.BC5_Unorm
+	}
+	return nil
+}
+
+@(private)
+btex_sampler :: proc(s: formats.BTEX_Sampler) -> Sampler_Description {
+	out := Sampler_Description {
+		min_filter     = .Linear,
+		mag_filter     = .Linear,
+		mipmap_mode    = .Linear,
+		address_u      = .Repeat,
+		address_v      = .Repeat,
+		address_w      = .Repeat,
+		max_anisotropy = 1.0,
+		min_lod        = 0.0,
+		max_lod        = 0.0,
+	}
+	switch s.min_filter {
+	case 0: out.min_filter = .Nearest
+	case 1: out.min_filter = .Linear
+	}
+	switch s.mag_filter {
+	case 0: out.mag_filter = .Nearest
+	case 1: out.mag_filter = .Linear
+	}
+	switch s.mipmap_mode {
+	case 0: out.mipmap_mode = .Nearest
+	case 1: out.mipmap_mode = .Linear
+	}
+	out.address_u = btex_address_mode(s.address_u)
+	out.address_v = btex_address_mode(s.address_v)
+	out.address_w = btex_address_mode(s.address_w)
+	if s.max_anisotropy > 0 do out.max_anisotropy = s.max_anisotropy
+	out.min_lod = s.min_lod
+	out.max_lod = s.max_lod
+	return out
+}
+
+@(private)
+btex_address_mode :: proc(mode: u32) -> Sampler_Address_Mode {
+	switch mode {
+	case 1: return .Mirrored_Repeat
+	case 2: return .Clamp_To_Edge
+	case 3: return .Clamp_To_Border
+	}
+	return .Repeat
+}
+
+// -------------------------------
+// Materials.
+// -------------------------------
+
+@(private)
+loader_load_material :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	gpu: ^GPU_Scene,
+	record: ^Core.Asset_Record,
+) -> (result: Loader_Result, bytes: u64) {
+	// Snapshot identity up front: interning the referenced textures appends to
+	// db.records, which can reallocate / dangle `record`.
+	record_id := record.id
+	record_source := record.source
+
+	if gpu_material_find(store, record_id) != GPU_MATERIAL_INVALID {
+		return .Ready, 0
+	}
+
+	data, path, read_ok := read_asset_file(loader, record_source)
+	if !read_ok {
+		loader_fail(loader, record_id, record_source, "could not read material file")
+		return .Failed, 0
+	}
+	defer delete(data, loader.allocator)
+	defer delete(path, loader.allocator)
+
+	view, parsed := formats.bmat_view_parse(data, loader.allocator)
+	if !parsed || len(view.materials) == 0 {
+		loader_fail(loader, record_id, record_source, "invalid .bmat payload")
+		return .Failed, u64(len(data))
+	}
+	defer formats.bmat_view_destroy(&view)
+
+	// Intern and request every texture referenced by every material in the
+	// container: a .bmat is shared by all primitives of the cooked map.
+	texture_refs := make(
+		[][formats.BMAT_SLOT_COUNT]Core.Asset_Ref,
+		len(view.materials),
+		loader.allocator,
+	)
+	defer delete(texture_refs, loader.allocator)
+
+	pending := false
+	for &material, material_index in view.materials {
+		for slot in 0 ..< formats.BMAT_SLOT_COUNT {
+			source := formats.bmat_texture_source(&view, &material, slot)
+			if len(source) == 0 do continue
+			id := Core.asset_intern(loader.db, .Texture, source)
+			if id == Core.ASSET_INVALID do continue
+			texture_refs[material_index][slot] = Core.Asset_Ref{id = id}
+			if gpu_texture_find(store, id) != GPU_TEXTURE_INVALID do continue
+			// A texture that failed is treated as absent: the material registers
+			// with that slot unbound rather than blocking the whole .bmat.
+			if ref := Core.asset_get(loader.db, id); ref != nil && ref.state == .Failed do continue
+			pending = true
+			Core.asset_request(loader.db, id)
+		}
+	}
+	if pending {
+		// Defer the whole container until its resolvable textures land.
+		return .Pending, u64(len(data))
+	}
+
+	registered := 0
+	for &material, material_index in view.materials {
+		name := formats.bmat_material_name(&view, &material)
+		cooked := Cooked_Material_Asset {
+			base_colour         = mth.Vec4 {
+				material.base_color_factor[0],
+				material.base_color_factor[1],
+				material.base_color_factor[2],
+				material.base_color_factor[3],
+			},
+			emissive_colour     = mth.Vec3 {
+				material.emissive_factor[0],
+				material.emissive_factor[1],
+				material.emissive_factor[2],
+			},
+			emissive_intensity  = material.emissive_strength,
+			metalness           = material.metallic_factor,
+			roughness           = material.roughness_factor,
+			ao_strength         = material.occlusion_strength,
+			double_sided        = material.double_sided != 0,
+			transparent         = material.transparent != 0,
+			alpha_tested        = material.alpha_tested != 0,
+			base_colour_texture = texture_refs[material_index][formats.BMAT_SLOT_BASE_COLOR],
+			normal_texture      = texture_refs[material_index][formats.BMAT_SLOT_NORMAL],
+			orm_texture         = texture_refs[material_index][formats.BMAT_SLOT_METALLIC_ROUGHNESS],
+			emissive_texture    = texture_refs[material_index][formats.BMAT_SLOT_EMISSIVE],
+			async_load          = material.async_load != 0,
+		}
+		id := gpu_asset_sync_material_slot(
+			store, record_id, u32(material_index), name, &cooked,
+		)
+		if id == GPU_MATERIAL_INVALID do continue
+		_ = gpu_scene_register_material(gpu, store, id)
+		registered += 1
+	}
+	if registered == 0 {
+		loader_fail(loader, record_id, record_source, "material registration failed")
+		return .Failed, u64(len(data))
+	}
+	return .Ready, u64(len(data))
+}
+
+// -------------------------------
+// Models.
+// -------------------------------
+
+// MATERIAL_INDEX_INVALID marks a mesh whose material could not be located in the
+// shared .bmat container; the loader then resolves by name.
+MATERIAL_INDEX_INVALID :: u32(0xFFFFFFFF)
+
+@(private)
+Model_Slot :: struct {
+	mesh_asset:     Core.Asset_ID,
+	material_asset: Core.Asset_ID,
+	// Name baked into the .bmesh submesh; resolves the material in the shared
+	// .bmat container.
+	material_name:  string,
+	// Material index inside the shared .bmat container (primary key; name is
+	// the fallback).
+	material_index: u32,
+	slot:           u32,
+	lod_count:      u32,
+	bytes:          []u8,
+	view:           formats.Bmesh_View,
+	vertex_base:    u32,
+	index_base:     u32, // in u32 index units
+	bounds_min:     mth.Vec3,
+	bounds_max:     mth.Vec3,
+}
+
+@(private)
+loader_load_model :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	backend: ^GPU_Backend,
+	gpu: ^GPU_Scene,
+	settings: ^GPU_Runtime_Settings,
+	record: ^Core.Asset_Record,
+) -> (result: Loader_Result, bytes: u64) {
+	// Snapshot identity up front: interning each mesh / material source appends to
+	// db.records, which can reallocate / dangle `record`.
+	record_id := record.id
+	record_source := record.source
+
+	if gpu_model_find(store, record_id) != GPU_MODEL_INVALID {
+		return .Ready, 0
+	}
+
+	model_bytes, model_path, read_ok := read_asset_file(loader, record_source)
+	if !read_ok {
+		loader_fail(loader, record_id, record_source, "could not read model file")
+		return .Failed, 0
+	}
+	defer delete(model_bytes, loader.allocator)
+	defer delete(model_path, loader.allocator)
+
+	slots := make([dynamic]Model_Slot, 0, 8, loader.allocator)
+	defer {
+		for &slot in slots do formats.bmesh_view_destroy(&slot.view)
+		delete(slots)
+	}
+
+	model_min := mth.Vec3{1e30, 1e30, 1e30}
+	model_max := mth.Vec3{-1e30, -1e30, -1e30}
+	model_flags: u32 = 0
+	total_bytes := u64(len(model_bytes))
+
+	view, bmodel_parsed := formats.bmodel_view_parse(model_bytes, loader.allocator)
+	if bmodel_parsed {
+		defer formats.bmodel_view_destroy(&view)
+		if len(view.models) == 0 {
+			loader_fail(loader, record_id, record_source, "empty .bmodel")
+			return .Failed, total_bytes
+		}
+		model := view.models[0]
+		model_flags = model.flags
+		model_min = mth.Vec3{model.bounds_min[0], model.bounds_min[1], model.bounds_min[2]}
+		model_max = mth.Vec3{model.bounds_max[0], model.bounds_max[1], model.bounds_max[2]}
+
+		for entry in view.meshes[model.mesh_offset:][:model.mesh_count] {
+			source := formats.bmodel_mesh_source(&view, entry)
+			mesh_bytes, mesh_path, mesh_ok := read_asset_file(loader, source)
+			if !mesh_ok {
+				loader_fail(loader, record_id, record_source, "could not read a referenced .bmesh")
+				return .Failed, total_bytes
+			}
+			delete(mesh_path, loader.allocator)
+			total_bytes += u64(len(mesh_bytes))
+
+			slot := Model_Slot {
+				slot      = entry.slot,
+				lod_count = entry.lod_count,
+				bytes     = mesh_bytes,
+				material_index = entry.material_index,
+				bounds_min = mth.Vec3{entry.bounds_min[0], entry.bounds_min[1], entry.bounds_min[2]},
+				bounds_max = mth.Vec3{entry.bounds_max[0], entry.bounds_max[1], entry.bounds_max[2]},
+			}
+			slot.mesh_asset = Core.asset_intern(loader.db, .Mesh, source)
+			if material_source := formats.bmodel_material_source(&view, entry);
+			   len(material_source) > 0 {
+				slot.material_asset = Core.asset_intern(loader.db, .Material, material_source)
+				_ = Core.asset_request(loader.db, slot.material_asset)
+			}
+			mesh_view, mesh_parsed := formats.bmesh_view_parse(mesh_bytes, loader.allocator)
+			if !mesh_parsed {
+				loader_fail(loader, record_id, record_source, "invalid .bmesh payload in model")
+				return .Failed, total_bytes
+			}
+			slot.view = mesh_view
+			if len(mesh_view.submeshes) > 0 {
+				sub := mesh_view.submeshes[0]
+				slot.material_name = formats.bmesh_string(&mesh_view, sub.material_name_offset)
+			}
+			append(&slots, slot)
+		}
+	} else {
+		// Legacy single-mesh model: a .bmesh source referenced directly, so an
+		// un-recooked map still renders something.
+		mesh_view, mesh_parsed := formats.bmesh_view_parse(model_bytes, loader.allocator)
+		if !mesh_parsed {
+			loader_fail(loader, record_id, record_source, "invalid model payload (expected .bmodel or .bmesh)")
+			return .Failed, total_bytes
+		}
+		slot := Model_Slot {
+			bytes      = nil, // owned by model_bytes; freed by this proc
+			view       = mesh_view,
+			slot       = 0,
+			lod_count  = u32(max(len(mesh_view.lods), 1)),
+			mesh_asset = Core.asset_intern(loader.db, .Mesh, record_source),
+		}
+		if collider_bytes := mesh_view.mesh_collider; len(collider_bytes) >= size_of(Gpu_Mesh_Collider) {
+			collider: Gpu_Mesh_Collider
+			runtime.mem_copy(&collider, raw_data(collider_bytes), size_of(Gpu_Mesh_Collider))
+			slot.bounds_min = collider.aabb_min
+			slot.bounds_max = collider.aabb_max
+			model_min = slot.bounds_min
+			model_max = slot.bounds_max
+		}
+		fmt.printfln("[BF_GPU] model %q has no .bmodel; using legacy single-mesh layout", record_source)
+		append(&slots, slot)
+	}
+
+	if len(slots) == 0 {
+		loader_fail(loader, record_id, record_source, "model has no mesh slots")
+		return .Failed, total_bytes
+	}
+
+	// A model cannot resolve its material lookups until the shared .bmat
+	// container registered; defer instead of baking an INVALID index.
+	for &slot in slots {
+		if slot.material_asset == Core.ASSET_INVALID do continue
+		if gpu_material_find_name(store, slot.material_asset, slot.material_name) != GPU_MATERIAL_INVALID do continue
+		if gpu_material_find_slot(store, slot.material_asset, 0) != GPU_MATERIAL_INVALID do continue
+		if rec := Core.asset_get(loader.db, slot.material_asset); rec != nil &&
+		   (rec.state == .Ready || rec.state == .Failed) {
+			continue
+		}
+		return .Pending, total_bytes
+	}
+
+	if settings.mesh_shaders {
+		// Meshlet payloads are not cooked yet; force the traditional path so
+		// the model stays renderable.
+		log.warnf("[BF_GPU] mesh shaders enabled but no meshlet payload for %q; using traditional", record_source)
+	}
+
+	// -- single node transform slab (identity) shared by all static models --
+	if !loader_ensure_node_buffer(loader, backend, gpu) {
+		loader_fail(loader, record_id, record_source, "node transform buffer creation failed")
+		return .Failed, total_bytes
+	}
+
+	// -- compute the packed layout --
+	total_vertices: u32 = 0
+	total_indices: u32 = 0
+	for &slot in slots {
+		slot.vertex_base = total_vertices
+		slot.index_base = total_indices
+		total_vertices += slot.view.info.vertex_count
+		// The GPU index buffer is 32-bit; 16-bit cooked indices are expanded
+		// while packing, so the disk format stays compact.
+		total_indices += u32(len(slot.view.indices) / int(formats.bmesh_index_stride(&slot.view)))
+		slot.lod_count = min(slot.lod_count, ASSET_LOD_SLOTS)
+	}
+	for &slot in slots {
+		if !slot_is_ready(&slot) {
+			if !slot.view.has_dequant {
+				loader_fail(loader, record_id, record_source, "referenced .bmesh uses the legacy vertex layout; re-cook it with the current converter")
+			} else {
+				loader_fail(loader, record_id, record_source, "referenced .bmesh is missing GPU sections")
+			}
+			return .Failed, total_bytes
+		}
+	}
+
+	pos_bytes := int(total_vertices) * size_of(Gpu_Vertex_Position)
+	attr_bytes := int(total_vertices) * size_of(Gpu_Vertex_Attributes)
+	index_bytes := int(total_indices) * 4
+	collider_bytes_size := len(slots) * size_of(Gpu_Mesh_Collider)
+	lod_bytes := len(slots) * ASSET_LOD_SLOTS * size_of(Gpu_LOD_Descriptor)
+	dequant_bytes := len(slots) * size_of(Gpu_Mesh_Dequant)
+
+	// Metadata is one model-owned block: colliders, LOD descriptors and the
+	// dequant table share an allocation, so the address fields are base + offset.
+	off_collider := 0
+	off_lod := align_up(off_collider + collider_bytes_size, 16)
+	off_dequant := align_up(off_lod + lod_bytes, 16)
+	meta_size := align_up(off_dequant + dequant_bytes, 16)
+
+	// Vertex / index payloads come from the persistent geometry arenas and the
+	// metadata block from the descriptor arena, so the VkBuffer count stays
+	// constant as models stream in. Shaders read each section by device address.
+	pos_blob := make([]u8, pos_bytes, loader.allocator)
+	defer delete(pos_blob, loader.allocator)
+	attr_blob := make([]u8, attr_bytes, loader.allocator)
+	defer delete(attr_blob, loader.allocator)
+	index_blob := make([]u8, index_bytes, loader.allocator)
+	defer delete(index_blob, loader.allocator)
+	meta_blob := make([]u8, meta_size, loader.allocator)
+	defer delete(meta_blob, loader.allocator)
+
+	global_min := mth.Vec3{1e30, 1e30, 1e30}
+	global_max := mth.Vec3{-1e30, -1e30, -1e30}
+
+	// positions + attributes + indices + colliders + lod descriptors
+	for &slot, slot_i in slots {
+		view := &slot.view
+		vertex_dst_pos := int(slot.vertex_base) * size_of(Gpu_Vertex_Position)
+		vertex_dst_attr := int(slot.vertex_base) * size_of(Gpu_Vertex_Attributes)
+		runtime.mem_copy(
+			raw_data(pos_blob[vertex_dst_pos:]),
+			raw_data(view.gpu_positions),
+			len(view.gpu_positions),
+		)
+		runtime.mem_copy(
+			raw_data(attr_blob[vertex_dst_attr:]),
+			raw_data(view.gpu_attributes),
+			len(view.gpu_attributes),
+		)
+
+		// Rewrite the packed mesh slot. The compact layout stores it in
+		// the low 16 bits of the second packed word.
+		positions := cast([^]Gpu_Vertex_Position)raw_data(pos_blob[vertex_dst_pos:])
+		for v in 0 ..< int(view.info.vertex_count) {
+			positions[v].packed[1] = (positions[v].packed[1] & 0xFFFF0000) | (slot.slot & 0xFFFF)
+		}
+
+		// Copy indices, rebased to model-global vertex indices and expanded to
+		// 32 bits (the GPU index buffer is uint[]; 16-bit storage is optional).
+		index_stride := int(formats.bmesh_index_stride(view))
+		count := len(view.indices) / index_stride
+		if count > 0 {
+			dst := cast([^]u32)raw_data(index_blob[int(slot.index_base) * 4:])
+			if index_stride == 2 {
+				src := cast([^]u16)raw_data(view.indices)
+				for i in 0 ..< count do dst[i] = u32(src[i]) + slot.vertex_base
+			} else {
+				src := cast([^]u32)raw_data(view.indices)
+				for i in 0 ..< count do dst[i] = src[i] + slot.vertex_base
+			}
+		}
+
+		// Collider row.
+		if len(view.mesh_collider) >= size_of(Gpu_Mesh_Collider) {
+			runtime.mem_copy(
+				raw_data(meta_blob[off_collider + slot_i * size_of(Gpu_Mesh_Collider):]),
+				raw_data(view.mesh_collider),
+				size_of(Gpu_Mesh_Collider),
+			)
+		}
+
+		// Per-mesh dequantization metadata; the shader scales quantized position
+		// / UV fields with it.
+		if view.has_dequant {
+			dequant_view := mem.ptr_to_bytes(&view.dequant)
+			runtime.mem_copy(
+				raw_data(meta_blob[off_dequant + slot_i * size_of(Gpu_Mesh_Dequant):]),
+				raw_data(dequant_view),
+				size_of(Gpu_Mesh_Dequant),
+			)
+		}
+
+		for axis in 0 ..< 3 {
+			if slot.bounds_min[axis] < global_min[axis] do global_min[axis] = slot.bounds_min[axis]
+			if slot.bounds_max[axis] > global_max[axis] do global_max[axis] = slot.bounds_max[axis]
+		}
+		if model_min[0] > model_max[0] {
+			model_min = slot.bounds_min
+			model_max = slot.bounds_max
+		}
+	}
+
+	// LOD descriptors, laid out per mesh in shader-friendly order.
+	{
+		descriptors := cast([^]Gpu_LOD_Descriptor)raw_data(meta_blob[off_lod:])
+		write := 0
+		for &slot in slots {
+			view := &slot.view
+			// The LOD chain records byte offsets; convert to index units for the
+			// 32-bit GPU index buffer.
+			index_stride := formats.bmesh_index_stride(view)
+			for lod_index in 0 ..< int(slot.lod_count) {
+				if lod_index < len(view.lods) {
+					entry := view.lods[lod_index]
+					descriptors[write] = Gpu_LOD_Descriptor {
+						index_offset  = slot.index_base + entry.index_offset / index_stride,
+						index_count   = entry.index_count,
+						vertex_offset = i32(slot.vertex_base),
+						target_error  = entry.target_error,
+					}
+				} else {
+					descriptors[write] = {}
+				}
+				write += 1
+			}
+			for _ in int(slot.lod_count) ..< ASSET_LOD_SLOTS {
+				descriptors[write] = {}
+				write += 1
+			}
+		}
+	}
+
+	// Allocate the arena-backed payloads: positions / attributes -> Vertex arena,
+	// indices -> Index arena, metadata -> Mesh_Descriptor arena. Each handle's
+	// device address resolves to arena_base + suballocation offset.
+	pos_buffer, pos_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Vertex_Buffer, .Storage_Buffer, .Shader_Device_Address},
+		pos_bytes,
+		"vertex position buffer creation failed",
+	)
+	if !pos_ok do return .Failed, total_bytes
+
+	attr_buffer, attr_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Vertex_Buffer, .Storage_Buffer, .Shader_Device_Address},
+		attr_bytes,
+		"vertex attribute buffer creation failed",
+	)
+	if !attr_ok {
+		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
+		return .Failed, total_bytes
+	}
+
+	index_buffer, index_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Index_Buffer, .Storage_Buffer, .Shader_Device_Address},
+		index_bytes,
+		"index buffer creation failed",
+	)
+	if !index_ok {
+		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
+		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
+		return .Failed, total_bytes
+	}
+
+	meta_buffer, meta_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Mesh_Descriptor_Data, .Storage_Buffer, .Shader_Device_Address},
+		meta_size,
+		"model metadata buffer creation failed",
+	)
+	if !meta_ok {
+		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
+		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
+		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
+		return .Failed, total_bytes
+	}
+
+	// -- upload the payloads --
+	upload_ok := true
+	if pos_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, pos_buffer, pos_blob)
+	if attr_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, attr_buffer, attr_blob)
+	if index_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, index_buffer, index_blob)
+	upload_ok &= queue_asset_upload(gpu, meta_buffer, meta_blob)
+	if !upload_ok {
+		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
+		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
+		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
+		backend.destroy_buffer(meta_buffer)
+		loader_fail(loader, record_id, record_source, "model block queue failed")
+		return .Failed, total_bytes
+	}
+
+	pos_address := pos_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(pos_buffer) : u64(0)
+	attr_address := attr_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(attr_buffer) : u64(0)
+	index_address := index_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(index_buffer) : u64(0)
+	meta_address := backend.get_device_address(meta_buffer)
+	payload_bytes := u64(pos_bytes + attr_bytes + index_bytes + meta_size)
+
+	// GPU_Mesh entries (one per model slot).
+	first_mesh := GPU_MESH_INVALID
+	slot_materials := make([]GPU_Material_ID, len(slots), loader.allocator)
+	defer delete(slot_materials, loader.allocator)
+	fallback_reported := false
+	for &slot, i in slots {
+		// Material resolution: prefer the converter-recorded .bmat slot index, but
+		// only when it agrees with the name; otherwise the name wins. A mismatch
+		// is reported so no mesh silently binds material slot 0.
+		name_id: GPU_Material_ID = GPU_MATERIAL_INVALID
+		if len(slot.material_name) > 0 {
+			name_id = gpu_material_find_name(store, slot.material_asset, slot.material_name)
+		}
+		index_id: GPU_Material_ID = GPU_MATERIAL_INVALID
+		if slot.material_index != MATERIAL_INDEX_INVALID {
+			index_id = gpu_material_find_slot(store, slot.material_asset, slot.material_index)
+		}
+
+		material_id: GPU_Material_ID = GPU_MATERIAL_INVALID
+		resolved_by := "none"
+		switch {
+		case index_id != GPU_MATERIAL_INVALID && index_id == name_id:
+			material_id, resolved_by = index_id, "index"
+		case name_id != GPU_MATERIAL_INVALID:
+			material_id, resolved_by = name_id, "name"
+		case index_id != GPU_MATERIAL_INVALID:
+			material_id, resolved_by = index_id, "index-only"
+		}
+
+		if material_id == GPU_MATERIAL_INVALID {
+			material_id = gpu_material_find_slot(store, slot.material_asset, 0)
+			resolved_by = "slot0"
+			if !fallback_reported {
+				fmt.printfln(
+					"[BF_GPU] WARNING model %q: material %q (index %d) did not resolve; falling back to material slot 0",
+					record_source, slot.material_name, slot.material_index,
+				)
+				fallback_reported = true
+			}
+		}
+		slot_materials[i] = material_id
+
+		// Audit line: what the slot resolved to and which textures it points at.
+		if material_id != GPU_MATERIAL_INVALID && int(u32(material_id)) < len(store.materials) {
+			mat := &store.materials[u32(material_id)]
+			fmt.printfln(
+				"[BF_GPU] audit: model=%q mesh=%q slot=%d material=%q index=%d resolved=%s(%d) textures[base=%d normal=%d orm=%d emissive=%d] metal=%.2f rough=%.2f flags=0x%X",
+				record_source,
+				slot.material_name,
+				slot.slot,
+				slot.material_name,
+				slot.material_index,
+				resolved_by,
+				u32(material_id),
+				u32(mat.texture_base_colour),
+				u32(mat.texture_normal),
+				u32(mat.texture_orm),
+				u32(mat.texture_emissive),
+				mat.metalness,
+				mat.roughness,
+				mat.flags,
+			)
+		} else {
+			fmt.printfln(
+				"[BF_GPU] audit: model=%q mesh=%q slot=%d material=%q resolved=NONE",
+				record_source, slot.material_name, slot.slot,
+			)
+		}
+
+		gpu_mesh := GPU_Mesh {
+			vertex_buffer  = 0,
+			index_buffer   = 0,
+			vertex_offset  = slot.vertex_base,
+			index_offset   = slot.index_base,
+			index_count    = u32(len(slot.view.indices) / int(formats.bmesh_index_stride(&slot.view))),
+			meshlet_offset = 0,
+			meshlet_count  = 0,
+			bounds = mth.AABB{min = slot.bounds_min, max = slot.bounds_max},
+			material       = material_id,
+		}
+		id := gpu_mesh_register(store, slot.mesh_asset, gpu_mesh)
+		if id == GPU_MESH_INVALID {
+			loader_fail(loader, record_id, record_source, "mesh registration failed")
+			return .Failed, total_bytes
+		}
+		if first_mesh == GPU_MESH_INVALID do first_mesh = id
+		if u32(id) != u32(first_mesh) + u32(i) {
+			loader_fail(loader, record_id, record_source, "mesh registration was not contiguous")
+			return .Failed, total_bytes
+		}
+	}
+	if first_mesh == GPU_MESH_INVALID do first_mesh = 0
+
+	model := GPU_Model {
+		meshes_offset = u32(first_mesh),
+		meshes_count  = u32(len(slots)),
+		bounds        = mth.AABB{min = global_min, max = global_max},
+		flags         = model_flags,
+	}
+	model_id := gpu_model_register(store, record_id, model)
+	if model_id == GPU_MODEL_INVALID {
+		loader_fail(loader, record_id, record_source, "model registration failed")
+		return .Failed, total_bytes
+	}
+
+	// GPU_Model_Addresses
+	addresses := register_gpu_model_addresses(gpu, model_id)
+	if addresses == nil {
+		loader_fail(loader, record_id, record_source, "model address pool unavailable")
+		return .Failed, total_bytes
+	}
+	center := mth.Vec3 {
+		(global_min[0] + global_max[0]) * 0.5,
+		(global_min[1] + global_max[1]) * 0.5,
+		(global_min[2] + global_max[2]) * 0.5,
+	}
+	half := mth.Vec3 {
+		(global_max[0] - global_min[0]) * 0.5,
+		(global_max[1] - global_min[1]) * 0.5,
+		(global_max[2] - global_min[2]) * 0.5,
+	}
+	addresses^ = Gpu_Model_Addresses {
+		vertex_positions       = pos_address,
+		vertex_attributes      = attr_address,
+		indices                = index_address,
+		mesh_colliders         = meta_address + u64(off_collider),
+		lod_descriptors        = meta_address + u64(off_lod),
+		mesh_dequant           = meta_address + u64(off_dequant),
+		node_transforms        = loader.node_address,
+		is_ready               = 1,
+		vertex_count           = total_vertices,
+		index_count            = total_indices,
+		average_lod_idx_count  = total_indices / max(u32(len(slots)), 1),
+		mesh_count             = u32(len(slots)),
+		mesh_dequant_count     = u32(len(slots)),
+		global_collider = Gpu_Mesh_Collider {
+			center   = center,
+			radius   = math.sqrt(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]),
+			aabb_min = global_min,
+			aabb_max = global_max,
+		},
+	}
+
+	// Model / mesh allocation tables + indirect commands.
+	loader_build_allocations(loader, store, gpu, model_id, first_mesh, slots[:], slot_materials[:])
+	fmt.printfln("[BF_GPU] model %q registered modelId=%d meshes=%d commands=%d", record_source, model_id, len(slots), len(gpu.indirect_commands))
+
+	Core.asset_set_refs(loader.db, record_id, nil)
+	return .Ready, total_bytes + payload_bytes
+}
+
+@(private)
+slot_is_ready :: proc(slot: ^Model_Slot) -> bool {
+	view := &slot.view
+	// The DEQUANT section marks the compact vertex layout; without it the file
+	// carries the legacy full-float records the current shader cannot decode.
+	if !view.has_dequant do return false
+	return len(view.gpu_positions) >= int(view.info.vertex_count) * size_of(Gpu_Vertex_Position) &&
+	       len(view.gpu_attributes) >= int(view.info.vertex_count) * size_of(Gpu_Vertex_Attributes)
+}
+
+// loader_alloc_payload creates one arena-routed model payload. A zero size
+// returns an invalid handle with success; any other failure is reported.
+@(private)
+loader_alloc_payload :: proc(
+	loader: ^Asset_Loader,
+	backend: ^GPU_Backend,
+	id: Core.Asset_ID,
+	source: string,
+	usage: Gpu_Buffer_Usage,
+	size: int,
+	failure: string,
+) -> (Gpu_Buffer_Handle, bool) {
+	if size <= 0 do return Gpu_Buffer_Handle(0), true
+	handle := backend.create_asset_buffer(usage, u64(size), 16)
+	if handle == Gpu_Buffer_Handle(0) {
+		loader_fail(loader, id, source, failure)
+		return Gpu_Buffer_Handle(0), false
+	}
+	return handle, true
+}
+
+// loader_report_arena_stats_if_settled writes one line per geometry / metadata
+// arena once every model has finished streaming (peak usage and fragmentation
+// explain an arena fallback).
+@(private)
+loader_report_arena_stats_if_settled :: proc(loader: ^Asset_Loader) {
+	if loader.arena_stats_reported do return
+	if loader_models_pending(loader) do return
+
+	classes := [?]GPU_Resource_Class{.Vertex, .Index, .Mesh_Descriptor, .Node_Transform}
+	used_any := false
+	for class in classes {
+		if gpu_arena_stats(gpu_arena_for_class(class)).used > 0 {
+			used_any = true
+			break
+		}
+	}
+	if !used_any do return
+
+	loader.arena_stats_reported = true
+	for class in classes {
+		stats := gpu_arena_stats(gpu_arena_for_class(class))
+		if stats.capacity == 0 do continue
+		fmt.printfln(
+			"[BF_GPU/Arena] %v used=%d/%d peak=%d free=%d frag=%.3f suballocs=%d grows=%d",
+			class,
+			stats.used,
+			stats.capacity,
+			stats.peak_used,
+			stats.free,
+			stats.fragmentation,
+			stats.live_suballocs,
+			stats.grow_count,
+		)
+	}
+}
+
+// loader_models_pending reports whether a model record is still queued. Mesh
+// records are ignored: their payload is owned by the parent model.
+@(private)
+loader_models_pending :: proc(loader: ^Asset_Loader) -> bool {
+	if loader == nil || loader.db == nil do return false
+	for &record in loader.db.records {
+		if record.type != .Model do continue
+		if record.state == .Queued || record.state == .Loading do return true
+	}
+	return false
+}
+
+@(private)
+align_up :: proc(value: int, alignment: int) -> int {
+	if alignment <= 0 do return value
+	return (value + alignment - 1) / alignment * alignment
+}
+
+@(private)
+loader_ensure_node_buffer :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend, gpu: ^GPU_Scene) -> bool {
+	if loader.node_ready do return true
+	node := Gpu_Node_Transform {
+		global_transform = mth.Mat4 {
+			1, 0, 0, 0,
+			0, 1, 0, 0,
+			0, 0, 1, 0,
+			0, 0, 0, 1,
+		},
+		global_transform_it = mth.Mat4 {
+			1, 0, 0, 0,
+			0, 1, 0, 0,
+			0, 0, 1, 0,
+			0, 0, 0, 1,
+		},
+	}
+	handle := backend.create_asset_buffer(
+		Gpu_Buffer_Usage{.Node_Transform_Data, .Storage_Buffer, .Shader_Device_Address},
+		u64(size_of(Gpu_Node_Transform)),
+		16,
+	)
+	if handle == Gpu_Buffer_Handle(0) do return false
+	node_bytes := mem.ptr_to_bytes(&node)
+	if !queue_asset_upload(gpu, handle, node_bytes) {
+		backend.destroy_buffer(handle)
+		return false
+	}
+	loader.node_buffer = handle
+	loader.node_address = backend.get_device_address(handle)
+	loader.node_ready = true
+	return true
+}
+
+// -------------------------------
+// Allocation tables.
+// -------------------------------
+
+// Seed size of the global instance index buffer; grows by powers of two.
+INSTANCE_INDEX_INITIAL_CAPACITY :: 4096
+
+// loader_build_allocations appends one model allocation, four mesh-allocation
+// slots per mesh, and one traditional indirect command per active (mesh, lod).
+// `first_mesh` is the model's first GPU_Mesh_ID; meshes are contiguous.
+@(private)
+loader_build_allocations :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	gpu: ^GPU_Scene,
+	model_id: GPU_Model_ID,
+	first_mesh: GPU_Mesh_ID,
+	slots: []Model_Slot,
+	materials: []GPU_Material_ID,
+) {
+	// Highest LOD count across the model's meshes: the GPU selector must not pick
+	// a level past this, or the inactive slot silently drops the draw.
+	baked_lods: u32 = 1
+	for &slot in slots {
+		// The converter can report four LOD slots while only LOD 0 is populated;
+		// derive the bound from the LODs that actually carry indices.
+		count: u32 = 0
+		for lod_entry, lod in slot.view.lods {
+			if lod >= int(ASSET_LOD_SLOTS) do break
+			if lod_entry.index_count > 0 do count = u32(lod + 1)
+		}
+		if count == 0 do count = 1
+		baked_lods = max(baked_lods, count)
+	}
+
+	model_alloc := Gpu_Model_Allocation {
+		max_instances     = ASSET_INSTANCE_CAPACITY,
+		mesh_alloc_offset = u32(len(gpu.mesh_allocations.data)),
+		mesh_alloc_count  = u32(len(slots)) * ASSET_LOD_SLOTS,
+		lod_count         = baked_lods,
+	}
+	append(&gpu.model_allocations.data, model_alloc)
+	gpu.model_allocations.dense_used = u32(len(gpu.model_allocations.data))
+	gpu_scene_mark_asset_dirty(gpu, .Global_Model_Allocation)
+
+	for &slot, mesh_i in slots {
+		global_mesh_id := u32(first_mesh) + u32(mesh_i)
+		register_pipeline_lookup(gpu, global_mesh_id, 0)
+		material_id := GPU_MATERIAL_INVALID
+		if mesh_i < len(materials) do material_id = materials[mesh_i]
+		material_dense := gpu_material_dense_index(gpu, material_id)
+		register_material_lookup(gpu, global_mesh_id, material_dense)
+
+		// The culling chain picks the command through the material render type, so
+		// the whole allocation belongs to one class (compaction splits on it).
+		material_class: u32 = 0
+		if material := gpu_material_get(store, material_id); material != nil {
+			if material.flags & MATERIAL_FLAG_TRANSPARENT != 0 do material_class = 1
+		}
+
+		// Host-only mirror of the cook data the CPU bridge needs to repeat the GPU
+		// LOD selection: one collider per mesh, four target errors per slot.
+		collider := Gpu_Mesh_Collider{}
+		if len(slot.view.mesh_collider) >= size_of(Gpu_Mesh_Collider) {
+			runtime.mem_copy(&collider, raw_data(slot.view.mesh_collider), size_of(Gpu_Mesh_Collider))
+		}
+		append(&gpu.mesh_colliders, collider)
+		lod_errors: [ASSET_LOD_SLOTS]f32
+		for l in 0 ..< ASSET_LOD_SLOTS {
+			if l < int(slot.lod_count) && l < len(slot.view.lods) {
+				lod_errors[l] = slot.view.lods[l].target_error
+			}
+		}
+
+		for lod in 0 ..< ASSET_LOD_SLOTS {
+			alloc := Gpu_Mesh_Allocation {
+				material_class = material_class,
+			}
+			active := lod < int(slot.lod_count)
+			if active {
+				entry := Gpu_LOD_Descriptor{}
+				if lod < len(slot.view.lods) {
+					entry = Gpu_LOD_Descriptor {
+						index_offset = slot.index_base + slot.view.lods[lod].index_offset / formats.bmesh_index_stride(&slot.view),
+						index_count  = slot.view.lods[lod].index_count,
+					}
+				}
+				if entry.index_count > 0 {
+					indirect_index := u32(len(gpu.indirect_commands))
+					append(&gpu.indirect_commands, GPU_Indirect_Command {
+						index_count    = entry.index_count,
+						instance_count = 0, // the culling reset / atomicAdd owns this
+						first_index    = entry.index_offset,
+						vertex_offset  = 0,
+						first_instance = 0,
+					})
+					gpu_scene_mark_asset_dirty(gpu, .Global_Indirect_Command)
+					alloc.indirect_indices[0][0] = indirect_index
+					alloc.active_types[0][0] = 1
+					for mat_type in 1 ..< MATERIAL_RENDER_COUNT {
+						alloc.indirect_indices[0][mat_type] = indirect_index
+						alloc.active_types[0][mat_type] = 1
+					}
+					alloc.descriptor_index = register_draw_descriptor(gpu, Gpu_Mesh_Draw_Descriptor {
+						model_index      = u32(model_id),
+						mesh_index       = u32(mesh_i),
+						lod_index        = u32(lod),
+						indirect_index   = indirect_index,
+						is_meshlet_pipe  = 0,
+					})
+				}
+			}
+			append(&gpu.mesh_allocations.data, alloc)
+			gpu.mesh_allocations.dense_used = u32(len(gpu.mesh_allocations.data))
+			append(&gpu.mesh_lod_errors, lod_errors)
+		}
+	}
+
+	// Assign the instance ranges through the shared helper so the loader and the
+	// growth path never disagree about which slots a command owns.
+	capacities := make([dynamic]u32, 0, len(gpu.model_allocations.data), context.temp_allocator)
+	defer delete(capacities)
+	for &alloc in gpu.model_allocations.data do append(&capacities, alloc.max_instances)
+	loader.instance_cursor = gpu_scene_assign_instance_ranges(gpu, capacities[:])
+}
+
+// asset_loader_has_pending reports whether any asset is still queued / loading.
+// Failed records are excluded (already given up for this generation).
+asset_loader_has_pending :: proc(loader: ^Asset_Loader) -> bool {
+	if loader == nil || loader.db == nil do return false
+	for &record in loader.db.records {
+		if record.state == .Queued || record.state == .Loading do return true
+	}
+	return false
+}

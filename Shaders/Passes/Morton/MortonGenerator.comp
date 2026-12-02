@@ -9,12 +9,16 @@
 #include "../../Includes/Common/Model.glsl"
 #include "../../Includes/Common/Mesh.glsl"
 #include "../../Includes/Common/StaticChunk.glsl"
+#include "../../Includes/Common/MortonPacked.glsl"
 #include "../../Includes/Utils/CullingMath.glsl"
 #include "../../Includes/Utils/AtomicFloatUtils.glsl"
 #include "../../Includes/Utils/MortonUtils.glsl"
 #include "../../Includes/Common/Animation.glsl"
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// Workgroup size is a specialization constant (local_size_x_id = 1) so the
+// host can align the dispatch to the device wavefront (32 on NVIDIA, 64 on
+// AMD) from the GPU profile.
+layout(local_size_x_id = 1, local_size_y = 1, local_size_z = 1) in;
 
 #include "../../Includes/PushConstants/ChunkBuilderPC.glsl"
 
@@ -22,12 +26,15 @@ layout(push_constant) uniform PushConstants {
     ChunkBuilderPC pc;
 };
 
+// The host pre-fills [0, MORTON_MAX_TRANSFORMS) with the maximum key/value
+// sentinel and zeroes the compaction counter before this dispatch. Every
+// clustered transform claims a slot with an atomicAdd and writes its key /
+// value there, so the live entries form a dense prefix and the untouched
+// sentinels sort to the end.
 void main() {
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
     uint transformDenseIndex = gl_GlobalInvocationID.x;
-    
-    //Todo: Ne csak static
-    if (transformDenseIndex >= ctx.staticTransformCount) return;
+    if (transformDenseIndex >= ctx.allTransformCount) return;
 
     TransformModelLink link = GET_TRANSFORM_MODEL_LINK(ctx.transformModelLinkBufferAddr, transformDenseIndex);
     TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformDenseIndex);
@@ -37,9 +44,11 @@ void main() {
         
     vec3 center = translation;
     float radius = length(scale);
+    bool staticInstance = false;
 
     if (link.modelDenseIndex != INVALID_INDEX) {
          ModelComponent modelComp = GET_MODEL_COMP(ctx.modelBufferAddr, link.modelDenseIndex);
+         staticInstance = (modelComp.flags & GPU_INSTANCE_FLAG_STATIC) != 0;
             
         if (modelComp.modelIndex != INVALID_INDEX) {
             GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
@@ -65,6 +74,11 @@ void main() {
         }
     }
 
+    // Static instances keep using BF_ECS chunk membership; only the dynamic
+    // set is clustered when the split is active. They claim no slot, so the
+    // sort array covers the dynamic prefix only.
+    if (pc.dynamicOnly != 0 && staticInstance) return;
+
     SceneAABB scene = GET_SCENE_AABB(ctx.sceneAabbBufferAddr);
     vec3 sceneMin = vec3(sortableUintToFloat(scene.minX), sortableUintToFloat(scene.minY), sortableUintToFloat(scene.minZ));
     vec3 sceneMax = vec3(sortableUintToFloat(scene.maxX), sortableUintToFloat(scene.maxY), sortableUintToFloat(scene.maxZ));
@@ -74,8 +88,15 @@ void main() {
 
     uint mortonCode = CalculateMortonCode27(normalizedPos);
     uint sizeBin = CalculateSizeBin(radius);
-    
     uint key = PackMorton32(sizeBin, mortonCode);
-    GET_MORTON_KEY(ctx.mortonKeysBufferAddr, transformDenseIndex) = key;
-    GET_MORTON_VALUE(ctx.mortonValuesBufferAddr, transformDenseIndex) = transformDenseIndex;
+
+    // The host derives clusterCount from the same static flag, so slot is
+    // always < clusterCount. Clamp defensively: a mismatch drops the entry
+    // rather than writing outside the sorted range.
+    // The counter lives in the values buffer (u32) so compaction needs no
+    // 64-bit atomics; the sorted payload is one packed u64 per slot.
+    uint slot = atomicAdd(GET_MORTON_VALUE(ctx.mortonValuesBufferAddr, MORTON_COUNTER_INDEX), 1u);
+    if (slot < pc.clusterCount) {
+        GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, slot) = MORTON_PACK(key, transformDenseIndex);
+    }
 }

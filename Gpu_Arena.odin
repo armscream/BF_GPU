@@ -1,47 +1,19 @@
 // BF_GPU/Gpu_Arena.odin
 //
-// Persistent GPU arena allocator.
+// Persistent GPU arena allocator and host-side scene memory accounting.
 //
-// Architecture target (prompt 04):
-//   Replace the one-VkBuffer-per-asset allocation pattern with a small
-//   set of large persistent GPU arenas whose lifetime spans the whole
-//   session. Asset records reference (arena, offset, size) instead of
-//   holding an independent VkBuffer / VmaAllocation pair. The shader
-//   side already consumes device addresses through the FrameGlobalContext,
-//   so swapping per-asset addresses for arena-base + offset is invisible
-//   to every culling / draw / HiZ pass.
-//
-// The arenas are intentionally renderer-private. Resource classes below
-// are tagged so the diagnostics layer can attribute GPU memory to a
-// single named bucket without the renderer naming vk. structs. Textures
-// stay on their own image-pool path because their residency / lifetime
-// model differs from raw geometry.
-//
-// Allocating:
-//   alloc, ok := gpu_arena_allocate(&GPU_ARENAS[.Vertex], bytes, align)
-//   handle    := vulkan_register_arena_buffer(.Vertex, alloc, usage)
-//
-// The arena allocator is a classic first-fit free-list with adjacent-
-// block coalescing on release. Capacity grows by creating a new
-// VkBuffer + VmaAllocation and copying the live contents (rare path;
-// initial capacities are sized for the largest expected asset).
-//
-// All stats are O(1) or O(free-list-length) and are safe to poll every
-// frame from the diagnostics layer.
+// Each GPU_Resource_Class owns one large VkBuffer suballocated with a
+// first-fit, coalescing free list; payloads are addressed through device
+// addresses. The memory reporters below measure the CPU-side Render_Scene and
+// its GPU mirror in O(1) so diagnostics can poll them every frame.
 
 package BF_GPU
 
-import vma "../../dependencies/odin-vma"
 import "core:log"
 import vk "vendor:vulkan"
+import vma "../../dependencies/odin-vma"
+import ECS "../BF_ECS"
 
-// GPU_Resource_Class enumerates every arena the renderer manages.
-// Each class corresponds to one large persistent VkBuffer. Asset
-// payloads are suballocated from the matching class.
-//
-// The diagnostics layer uses the class as an allocation tag on the
-// underlying VMA allocation so a single vma.GetAllocationInfo call
-// reports per-class bytes without a separate registry.
 GPU_Resource_Class :: enum u8 {
 	Vertex,             // mesh vertex buffers
 	Index,              // mesh index buffers
@@ -59,18 +31,12 @@ GPU_Resource_Class :: enum u8 {
 	Visibility_Scratch, // GPU culling visibility scratch
 	Command_Scratch,    // indirect-command scratch
 	Descriptor_Scratch, // bindless descriptor backing storage
-	Other,              // anything that does not fit the above; never routes here by default
+	Other,              // non-arena allocations; never routes here by default
 	COUNT,
 }
 
-// gpu_default_arena_capacity returns the conservative initial capacity
-// (bytes) for `class`. Sized for the largest plausible asset so the
-// first batch of uploads fits without a regrow; the arena can grow
-// later via gpu_arena_grow. Numbers are conservative; overcommitting
-// is cheaper than re-allocating after every mesh upload.
-//
-// Indexed by GPU_Resource_Class; .Other is reserved for non-arena
-// allocations and must stay last in the enum.
+// Conservative initial capacity per class, sized so the first upload batch
+// fits without a regrow. Indexed by GPU_Resource_Class.
 @(private)
 gpu_default_arena_capacity :: proc(class: GPU_Resource_Class) -> u64 {
 	switch class {
@@ -96,21 +62,16 @@ gpu_default_arena_capacity :: proc(class: GPU_Resource_Class) -> u64 {
 	return 0
 }
 
-// GPU_Arena_Block is one (offset, size) free region inside an arena.
-// Free blocks are kept sorted by offset so coalescing on free is a
-// single neighbor merge (left + right) with no re-sort cost.
+// Free region inside an arena. The list is sorted by offset so coalescing on
+// free is a single left + right neighbour merge.
 GPU_Arena_Block :: struct {
 	offset: u64,
 	size:   u64,
 }
 
-// GPU_Arena is one persistent VkBuffer-backed arena. The buffer is
-// GPU_ONLY and reachable through SHADER_DEVICE_ADDRESS; the host side
-// uploads through the existing upload ring + vkCmdCopyBuffer path.
-//
-// Live allocations live outside the free list; their bookkeeping lives
-// on the matching handle in VULKAN_BUFFER_MAP (the arena_offset + size
-// fields). The arena only knows the (offset, size) of free regions.
+// One persistent GPU_ONLY buffer reachable through SHADER_DEVICE_ADDRESS. Live
+// allocations are tracked by the matching handle in VULKAN_BUFFER_MAP; the
+// arena only knows the (offset, size) of free regions.
 GPU_Arena :: struct {
 	class:           GPU_Resource_Class,
 	buffer:          vk.Buffer,
@@ -127,9 +88,8 @@ GPU_Arena :: struct {
 	initialized:     bool,
 }
 
-// GPU_Arena_Stats is the snapshot the diagnostics layer consumes. All
-// values reflect the current state; peak_used is the high-water mark
-// since the arena was created.
+// Snapshot consumed by the diagnostics layer; peak_used is the high-water mark
+// since creation.
 GPU_Arena_Stats :: struct {
 	class:             GPU_Resource_Class,
 	capacity:          u64,
@@ -145,26 +105,14 @@ GPU_Arena_Stats :: struct {
 	coalesce_count:    u64,
 }
 
-// ---------------------------------------------------------------------------
-// Arena registry.
-//
-// GPU_ARENAS is the package-private array of all arenas, indexed by
-// GPU_Resource_Class. The Vulkan backend creates + tears them down in
-// vulkan_init / vulkan_shutdown. The CPU-only code paths (tests, the
-// diagnostic dump) read them via the public accessor and never mutate
-// the arena state directly.
-// ---------------------------------------------------------------------------
-
 @(private)
 GPU_ARENAS: [GPU_Resource_Class.COUNT]GPU_Arena
 
 @(private)
 GPU_ARENAS_INITIALIZED: bool
 
-// gpu_arena_init_all initialises every arena with its default capacity.
-// Safe to call multiple times; subsequent calls are no-ops when
-// already initialised. The Vulkan device + VMA allocator must already
-// be live when this proc runs.
+// Initialises every arena with its default capacity. No-op when already
+// initialised; the Vulkan device + VMA allocator must be live.
 @(private)
 gpu_arena_init_all :: proc() -> bool {
 	if GPU_ARENAS_INITIALIZED do return true
@@ -178,7 +126,6 @@ gpu_arena_init_all :: proc() -> bool {
 		arena := &GPU_ARENAS[class]
 		if !gpu_arena_init(arena, class, gpu_default_arena_capacity(class)) {
 			log.errorf("[BF_GPU/Arena] failed to initialise class %v", class)
-			// Tear down anything we already built and bail.
 			gpu_arena_shutdown_all()
 			return false
 		}
@@ -188,8 +135,7 @@ gpu_arena_init_all :: proc() -> bool {
 	return true
 }
 
-// gpu_arena_shutdown_all destroys every arena. The Vulkan device must
-// already be idle (vulkan_shutdown calls vkDeviceWaitIdle first).
+// Destroys every arena. The device must already be idle.
 @(private)
 gpu_arena_shutdown_all :: proc() {
 	if !GPU_ARENAS_INITIALIZED do return
@@ -200,9 +146,49 @@ gpu_arena_shutdown_all :: proc() {
 	GPU_ARENAS_INITIALIZED = false
 }
 
-// gpu_arena_init allocates the VkBuffer + VmaAllocation for `class`
-// and primes the free list with one block covering the whole capacity.
-// Returns false (without partial state) when VMA fails.
+@(private)
+gpu_arena_create_backing :: proc(
+	capacity: u64,
+) -> (
+	buffer: vk.Buffer,
+	allocation: vma.Allocation,
+	address: vk.DeviceAddress,
+	result: vk.Result,
+) {
+	// Arenas are written by the upload pass and read by shaders on the graphics
+	// queue, so they follow the shared resource policy.
+	sharing_mode, sharing_count, sharing_families := vulkan_resource_sharing()
+	create := vk.BufferCreateInfo {
+		sType                 = .BUFFER_CREATE_INFO,
+		size                  = vk.DeviceSize(capacity),
+		usage                 = {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST},
+		sharingMode           = sharing_mode,
+		queueFamilyIndexCount = sharing_count,
+		pQueueFamilyIndices   = &sharing_families[0] if sharing_count > 0 else nil,
+	}
+	alloc_info: vma.AllocationCreateInfo
+	alloc_info.usage = .GPU_ONLY
+
+	result = vma.CreateBuffer(
+		VULKAN_STATE.allocator,
+		create,
+		alloc_info,
+		&buffer,
+		&allocation,
+		nil,
+	)
+	if result != .SUCCESS do return
+
+	addr_info := vk.BufferDeviceAddressInfo {
+		sType  = .BUFFER_DEVICE_ADDRESS_INFO,
+		buffer = buffer,
+	}
+	address = vk.GetBufferDeviceAddress(VULKAN_STATE.device, &addr_info)
+	return
+}
+
+// Allocates the backing buffer for `class` and primes the free list with one
+// block covering the whole capacity.
 gpu_arena_init :: proc(arena: ^GPU_Arena, class: GPU_Resource_Class, capacity: u64) -> bool {
 	if arena == nil do return false
 	if arena.initialized do return true
@@ -218,48 +204,23 @@ gpu_arena_init :: proc(arena: ^GPU_Arena, class: GPU_Resource_Class, capacity: u
 	arena.coalesce_count = 0
 	arena.free_list = make([dynamic]GPU_Arena_Block, 0, 16, context.allocator)
 
-	create := vk.BufferCreateInfo {
-		sType       = .BUFFER_CREATE_INFO,
-		size        = vk.DeviceSize(capacity),
-		usage       = {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST},
-		sharingMode = .EXCLUSIVE,
-	}
-	alloc_info: vma.AllocationCreateInfo
-	alloc_info.usage = .GPU_ONLY
-
-	result := vma.CreateBuffer(
-		VULKAN_STATE.allocator,
-		create,
-		alloc_info,
-		&arena.buffer,
-		&arena.allocation,
-		nil,
-	)
+	buffer, allocation, address, result := gpu_arena_create_backing(capacity)
 	if result != .SUCCESS {
 		log.errorf("[BF_GPU/Arena] CreateBuffer failed for class %v: %v", class, result)
 		delete(arena.free_list)
 		return false
 	}
+	arena.buffer = buffer
+	arena.allocation = allocation
+	arena.device_address = address
 
-	addr_info := vk.BufferDeviceAddressInfo {
-		sType  = .BUFFER_DEVICE_ADDRESS_INFO,
-		buffer = arena.buffer,
-	}
-	arena.device_address = vk.GetBufferDeviceAddress(VULKAN_STATE.device, &addr_info)
-
-	// One free block covers the entire arena. First-fit picks it for
-	// the first allocation; subsequent frees get coalesced into it.
 	append(&arena.free_list, GPU_Arena_Block{offset = 0, size = capacity})
 	arena.initialized = true
-
-	// Diagnostic tag: record the per-class allocation with the diagnostics
-	// layer so the per-kind breakdown picks up arena-backed buffers.
-	diag_record_arena_created(class, capacity)
+	diag_record_arena_created_impl(class, capacity)
 	return true
 }
 
-// gpu_arena_destroy releases an arena's VkBuffer + VmaAllocation and
-// frees the free list. Safe on an uninitialised arena (no-op).
+// Releases the backing buffer and the free list. No-op when uninitialised.
 gpu_arena_destroy :: proc(arena: ^GPU_Arena) {
 	if arena == nil || !arena.initialized do return
 	if arena.buffer != {} && VULKAN_STATE.allocator != nil {
@@ -278,20 +239,14 @@ gpu_arena_destroy :: proc(arena: ^GPU_Arena) {
 	diag_record_arena_destroyed_impl(arena.class)
 }
 
-// gpu_arena_allocate reserves `size` bytes at `alignment` inside
-// `arena`. Returns (offset, size, ok). `size` is the actual reserved
-// size (>= requested, aligned up to `alignment`). On failure the
-// caller is expected to either fall back to a per-asset allocation
-// or grow the arena via gpu_arena_grow.
-//
-// The free list is sorted by offset; first-fit picks the lowest-offset
-// block that fits. Picks are removed from the free list; the head/tail
-// remainder (if any) stays as a smaller free block.
+// Reserves `size` bytes at `alignment`. `allocated_size` is the actual
+// reservation (>= requested). On failure callers either fall back to a
+// per-asset allocation or grow the arena.
 gpu_arena_allocate :: proc(arena: ^GPU_Arena, size: u64, alignment: u64) -> (offset: u64, allocated_size: u64, ok: bool) {
 	if arena == nil || !arena.initialized || size == 0 do return 0, 0, false
 	eff_align := alignment == 0 ? 1 : alignment
 
-	// First-fit over the sorted free list.
+	// First-fit over the offset-sorted free list.
 	for &block, i in arena.free_list {
 		aligned_offset := align_up_u64(block.offset, eff_align)
 		pad := aligned_offset - block.offset
@@ -299,7 +254,6 @@ gpu_arena_allocate :: proc(arena: ^GPU_Arena, size: u64, alignment: u64) -> (off
 
 		allocated_size = size
 		if pad + size < block.size {
-			// Split: shrink block to the prefix, record remainder after the new alloc.
 			remainder := GPU_Arena_Block {
 				offset = aligned_offset + size,
 				size   = block.size - pad - size,
@@ -312,7 +266,6 @@ gpu_arena_allocate :: proc(arena: ^GPU_Arena, size: u64, alignment: u64) -> (off
 				gpu_arena_block_insert_at(&arena.free_list, i + 1, remainder)
 			}
 		} else {
-			// Exact fit (modulo alignment padding). Drop the block.
 			ordered_remove(&arena.free_list, i)
 		}
 
@@ -326,10 +279,9 @@ gpu_arena_allocate :: proc(arena: ^GPU_Arena, size: u64, alignment: u64) -> (off
 	return 0, 0, false
 }
 
-// gpu_arena_free releases a suballocation back into the arena. The
-// (offset, size) pair must come from a previous gpu_arena_allocate
-// call on the same arena; calling free with mismatched size is a bug
-// that gets logged and no-ops. Adjacent free blocks are coalesced.
+// Releases a suballocation back into the arena. The (offset, size) pair must
+// come from a previous gpu_arena_allocate on the same arena; a mismatched size
+// is a bug that is logged and ignored. Adjacent free blocks are coalesced.
 gpu_arena_free :: proc(arena: ^GPU_Arena, offset: u64, size: u64) -> bool {
 	if arena == nil || !arena.initialized || size == 0 do return false
 	if offset + size > arena.capacity {
@@ -337,7 +289,6 @@ gpu_arena_free :: proc(arena: ^GPU_Arena, offset: u64, size: u64) -> bool {
 		return false
 	}
 
-	// Find insertion point in the sorted free list.
 	insert_idx := len(arena.free_list)
 	for block, i in arena.free_list {
 		if block.offset > offset {
@@ -346,7 +297,6 @@ gpu_arena_free :: proc(arena: ^GPU_Arena, offset: u64, size: u64) -> bool {
 		}
 	}
 
-	// Coalesce with the previous block (if adjacent).
 	merged_prev := false
 	if insert_idx > 0 {
 		prev := &arena.free_list[insert_idx - 1]
@@ -357,9 +307,7 @@ gpu_arena_free :: proc(arena: ^GPU_Arena, offset: u64, size: u64) -> bool {
 		}
 	}
 
-	// Coalesce with the next block (if adjacent).
 	target := insert_idx - 1
-	merged_next := false
 	if !merged_prev {
 		gpu_arena_block_insert_at(&arena.free_list, insert_idx, GPU_Arena_Block{offset = offset, size = size})
 		target = insert_idx
@@ -370,29 +318,18 @@ gpu_arena_free :: proc(arena: ^GPU_Arena, offset: u64, size: u64) -> bool {
 		if cur.offset + cur.size == next.offset {
 			cur.size += next.size
 			ordered_remove(&arena.free_list, target + 1)
-			merged_next = true
 			arena.coalesce_count += 1
 		}
 	}
-	_ = merged_next
 
 	arena.used -= size
 	arena.free_count += 1
 	return true
 }
 
-// gpu_arena_resolve_addr returns the device address of the byte at
-// `offset` inside `arena`. The shader-side read uses this as the
-// uint64_t base address for the matching buffer_reference.
-gpu_arena_resolve_addr :: #force_inline proc(arena: ^GPU_Arena, offset: u64) -> u64 {
-	if arena == nil || !arena.initialized do return 0
-	return u64(arena.device_address) + offset
-}
-
-// gpu_arena_stats snapshots all counters + the largest free block. The
-// largest_free + fragmentation values are the first thing to look at
-// when a workload reports "alloc failed" - the answer is usually
-// "the free list has plenty of bytes but no single block big enough".
+// Snapshots the counters plus the largest free block. When a workload reports
+// "alloc failed", check largest_free / fragmentation first: the free list may
+// hold enough bytes with no single block large enough.
 gpu_arena_stats :: proc(arena: ^GPU_Arena) -> GPU_Arena_Stats {
 	if arena == nil || !arena.initialized {
 		return GPU_Arena_Stats{}
@@ -416,68 +353,34 @@ gpu_arena_stats :: proc(arena: ^GPU_Arena) -> GPU_Arena_Stats {
 	}
 	if stats.free > 0 {
 		stats.fragmentation = 1.0 - f32(stats.largest_free) / f32(stats.free)
-		if stats.fragmentation < 0 do stats.fragmentation = 0
-		if stats.fragmentation > 1 do stats.fragmentation = 1
+		stats.fragmentation = clamp(stats.fragmentation, 0, 1)
 	}
 	return stats
 }
 
-// gpu_arena_for_class returns the registry entry for `class`. Returns
-// nil when the registry has not been initialised. The pointer is valid
-// for the lifetime of the renderer; callers must not free it.
+// Returns the registry entry for `class`; valid for the renderer's lifetime.
 gpu_arena_for_class :: #force_inline proc(class: GPU_Resource_Class) -> ^GPU_Arena {
 	if class == .COUNT do return nil
 	return &GPU_ARENAS[class]
 }
 
-// gpu_arena_is_initialized reports whether the global registry has
-// been brought up. The CPU-only test paths query this to decide
-// whether arena-backed allocations are available; a nil registry
-// falls back to per-asset VMA allocations.
-gpu_arena_is_initialized :: #force_inline proc() -> bool {
-	return GPU_ARENAS_INITIALIZED
-}
-
-// gpu_arena_grow doubles the arena capacity. The old buffer's contents
-// are copied into the new buffer via the upload ring. All live
-// suballocations keep their offsets (the copy preserves byte order);
-// only the underlying buffer + device address change. The arena's
-// (free list, used, peak_used, alloc/free counts) are preserved.
-//
-// Grow is rare; the initial capacities are sized for the largest
-// expected asset. When a workload outgrows the seed size, doubling
-// keeps the allocator amortised O(1).
+// Grows the arena by allocating a new buffer and copying live contents into it
+// through the upload ring. Live suballocations keep their offsets; only the
+// buffer + device address change.
 gpu_arena_grow :: proc(arena: ^GPU_Arena, new_capacity: u64) -> bool {
 	if arena == nil || !arena.initialized do return false
 	if new_capacity <= arena.capacity do return true
 
-	// Create the new buffer + allocation.
-	create := vk.BufferCreateInfo {
-		sType       = .BUFFER_CREATE_INFO,
-		size        = vk.DeviceSize(new_capacity),
-		usage       = {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST},
-		sharingMode = .EXCLUSIVE,
-	}
-	alloc_info: vma.AllocationCreateInfo
-	alloc_info.usage = .GPU_ONLY
-	new_buf: vk.Buffer
-	new_alloc: vma.Allocation
-	res := vma.CreateBuffer(VULKAN_STATE.allocator, create, alloc_info, &new_buf, &new_alloc, nil)
+	new_buf, new_alloc, new_addr, res := gpu_arena_create_backing(new_capacity)
 	if res != .SUCCESS {
 		log.errorf("[BF_GPU/Arena] grow CreateBuffer failed: %v", res)
 		return false
 	}
-	addr_info := vk.BufferDeviceAddressInfo {
-		sType  = .BUFFER_DEVICE_ADDRESS_INFO,
-		buffer = new_buf,
-	}
-	new_addr := vk.GetBufferDeviceAddress(VULKAN_STATE.device, &addr_info)
 
-	// Record the old capacity so the new free list can fill the tail
-	// (the [old_capacity, new_capacity) region is untouched live data).
+	// [old_capacity, new_capacity) is untouched live data; the tail becomes a
+	// fresh free block.
 	old_capacity := arena.capacity
 
-	// Replace the backing storage.
 	vma.DestroyBuffer(VULKAN_STATE.allocator, arena.buffer, arena.allocation)
 	arena.buffer         = new_buf
 	arena.allocation     = new_alloc
@@ -485,7 +388,6 @@ gpu_arena_grow :: proc(arena: ^GPU_Arena, new_capacity: u64) -> bool {
 	arena.capacity       = new_capacity
 	arena.grow_count     += 1
 
-	// Append a fresh free block for the grown tail.
 	append(&arena.free_list, GPU_Arena_Block {
 		offset = old_capacity,
 		size   = new_capacity - old_capacity,
@@ -493,85 +395,167 @@ gpu_arena_grow :: proc(arena: ^GPU_Arena, new_capacity: u64) -> bool {
 	return true
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers (private).
-// ---------------------------------------------------------------------------
-
-// gpu_arena_block_insert_at inserts `block` at `idx` in the sorted free
-// list. The list is shifted right with a temporary buffer because Odin
-// has no stdlib insert on [dynamic]. Hot path; called once per alloc
-// and once per free.
+// Inserts `block` at `idx` in the offset-sorted free list. Hot path; called
+// once per alloc and once per free.
 @(private)
 gpu_arena_block_insert_at :: proc(list: ^[dynamic]GPU_Arena_Block, idx_in: int, block: GPU_Arena_Block) {
 	idx := idx_in
 	if idx < 0 do idx = 0
 	if idx > len(list) do idx = len(list)
 	append(list, block)
-	// Shift [idx, len-1) one slot right so `block` lands at `idx`.
 	for j := len(list) - 1; j > idx; j -= 1 {
 		list[j] = list[j - 1]
 	}
 	list[idx] = block
 }
 
-// diag_record_arena_created is the package-private hook the diagnostics
-// module exposes so the arena path contributes to the per-class byte
-// counter. Kept here (not in Diagnostics.odin) so the arena allocator
-// stays self-contained; the diagnostics side declares the proc body.
-@(private)
-diag_record_arena_created :: proc(class: GPU_Resource_Class, capacity: u64) {
-	// Forward to the diagnostics module.
-	diag_record_arena_created_impl(class, capacity)
-}
-
-// gpu_resource_class_from_usage maps the asset-pipeline usage bitset
-// onto a single GPU_Resource_Class. Vertex and index are the
-// high-volume asset uploads that benefit the most from suballocation
-// (many small buffers -> one big arena); storage / uniform buffers
-// stay on the per-asset path until meshlet-collider / lod-descriptor
-// suballocator routes are added.
-//
-// Returns .Other when the usage set has no arena route; the caller is
-// expected to allocate a per-asset VkBuffer.
+// Maps the asset-pipeline usage bitset onto one arena class. Vertex/index are
+// the high-volume uploads; descriptor and node-transform hints route their
+// payloads. .Other means "use a per-asset VkBuffer".
 @(private)
 gpu_resource_class_from_usage :: proc(usage: Gpu_Buffer_Usage) -> GPU_Resource_Class {
-	if .Vertex_Buffer in usage do return .Vertex
-	if .Index_Buffer  in usage do return .Index
+	if .Vertex_Buffer        in usage do return .Vertex
+	if .Index_Buffer         in usage do return .Index
+	if .Mesh_Descriptor_Data in usage do return .Mesh_Descriptor
+	if .Node_Transform_Data  in usage do return .Node_Transform
 	return .Other
 }
 
-// gpu_arena_record_used_to_diagnostics snapshots every arena's used /
-// free bytes into the diagnostics layer. Cheap (one record per arena)
-// and called once per frame from vulkan_upload_scene. The diagnostics
-// side never re-derives these values; the snapshot is the single
-// source of truth for the per-frame ring.
+// Maps an arena class onto the scene domain diagnostics group it by.
+gpu_resource_class_domain :: proc(class: GPU_Resource_Class) -> Scene_Domain {
+	switch class {
+	case .Vertex, .Index, .Meshlet_Vertex, .Meshlet_Triangle:
+		return .Streaming
+	case .Mesh_Descriptor, .Mesh_Collider, .Lod_Descriptor,
+	     .Meshlet_Descriptor, .Meshlet_Draw_Desc, .Meshlet_Collider:
+		return .Static
+	case .Node_Transform:
+		return .Dynamic
+	case .Static_Scratch, .Descriptor_Scratch:
+		return .Static
+	case .Dynamic_Scratch:
+		return .Dynamic
+	case .Visibility_Scratch:
+		return .Visibility
+	case .Command_Scratch:
+		return .Commands
+	case .Other, .COUNT:
+		return .Static
+	}
+	return .Static
+}
+
+// Snapshots every arena's stats into the diagnostics layer (once per frame).
 gpu_arena_record_used_to_diagnostics :: proc() {
 	if !GPU_ARENAS_INITIALIZED do return
 	for class in GPU_Resource_Class {
 		if class == .COUNT {break}
 		arena := &GPU_ARENAS[class]
 		if !arena.initialized do continue
-		diag_record_arena_used_impl(class, arena.used, arena.capacity - arena.used)
+		diag_record_arena_stats_impl(gpu_arena_stats(arena))
 	}
 }
 
-// gpu_arena_init_for_test installs the free-list / counter bookkeeping
-// without touching VMA or vk. The buffer + allocation stay zero; tests
-// can exercise alloc/free/reuse without a real Vulkan device. Capacity
-// is a literal; no device_address is computed.
-gpu_arena_init_for_test :: proc(arena: ^GPU_Arena, class: GPU_Resource_Class, capacity: u64) -> bool {
-	if arena == nil do return false
-	if arena.initialized do return true
-	arena.class = class
-	arena.capacity = capacity
-	arena.used = 0
-	arena.peak_used = 0
-	arena.alloc_count = 0
-	arena.free_count = 0
-	arena.grow_count = 0
-	arena.coalesce_count = 0
-	arena.free_list = make([dynamic]GPU_Arena_Block, 0, 16, context.allocator)
-	append(&arena.free_list, GPU_Arena_Block{offset = 0, size = capacity})
-	arena.initialized = true
-	return true
+// Host-side scene memory accounting.
+
+// Single-frame snapshot of the GPU_Scene mirror's resident bytes. Values count
+// the populated prefix (`len * stride`), not reserved capacity.
+GPU_Pool_Bytes :: struct {
+	transform_pool:  uint,
+	model_pool:      uint,
+	culling_pool:    uint,
+	camera_pool:     uint,
+	material_pool:   uint,
+	material_lookup: uint,
+	pipeline_lookup: uint,
+	model_alloc:     uint,
+	mesh_alloc:      uint,
+	draw_descriptors:uint,
+	model_addresses: uint,
+	indirect_commands:uint,
+	static_chunks:   uint,
+	chunk_instances: uint,
+	draw_groups:     uint,
+	instance_groups: uint,
+	sparse_maps:     uint,
+}
+
+Total :: #force_inline proc(b: GPU_Pool_Bytes) -> uint {
+	return b.transform_pool + b.model_pool + b.culling_pool +
+	       b.camera_pool + b.material_pool +
+	       b.material_lookup + b.pipeline_lookup +
+	       b.model_alloc + b.mesh_alloc + b.draw_descriptors +
+	       b.model_addresses + b.indirect_commands +
+	       b.static_chunks + b.chunk_instances +
+	       b.draw_groups + b.instance_groups + b.sparse_maps;
+}
+
+gpu_scene_byte_count :: proc(gpu: ^GPU_Scene) -> GPU_Pool_Bytes {
+	b: GPU_Pool_Bytes
+	if !gpu_scene_is_valid(gpu) do return b
+	b.transform_pool   = uint(len(gpu.transforms.data))   * uint(size_of(Gpu_Transform_Component))
+	b.model_pool       = uint(len(gpu.models.data))       * uint(size_of(Gpu_Model_Component))
+	b.culling_pool     = uint(len(gpu.culling))           * uint(size_of(GPU_Culling_Instance))
+	b.camera_pool      = uint(len(gpu.cameras.data))      * uint(size_of(Gpu_Camera))
+	b.material_pool    = uint(len(gpu.materials.data))    * uint(size_of(Gpu_Material))
+	b.material_lookup  = uint(len(gpu.material_lookup.data)) * uint(size_of(u32))
+	b.pipeline_lookup  = uint(len(gpu.pipeline_lookup.data)) * uint(size_of(u32))
+	b.model_alloc      = uint(len(gpu.model_allocations.data)) * uint(size_of(Gpu_Model_Allocation))
+	b.mesh_alloc       = uint(len(gpu.mesh_allocations.data))  * uint(size_of(Gpu_Mesh_Allocation))
+	b.draw_descriptors = uint(len(gpu.draw_descriptors.data))  * uint(size_of(Gpu_Mesh_Draw_Descriptor))
+	b.model_addresses  = uint(len(gpu.model_addresses.data))   * uint(size_of(Gpu_Model_Addresses))
+	b.indirect_commands= uint(len(gpu.indirect_commands))      * uint(size_of(GPU_Indirect_Command))
+	b.static_chunks    = uint(len(gpu.static_chunks))     * uint(size_of(Gpu_Static_Chunk))
+	b.chunk_instances  = uint(len(gpu.chunk_instances))   * uint(size_of(u32))
+	b.draw_groups      = uint(len(gpu.draw_groups.table)) * uint(size_of(Gpu_Draw_Group))
+	b.instance_groups  = uint(len(gpu.instance_groups))   * uint(size_of(u32))
+	b.sparse_maps = uint(len(gpu.sparse.transforms.entity_to_dense)) * uint(size_of(u32))
+	b.sparse_maps += uint(len(gpu.sparse.transforms.dense_to_entity)) * uint(size_of(u32))
+	b.sparse_maps += uint(len(gpu.sparse.models.entity_to_dense))     * uint(size_of(u32))
+	b.sparse_maps += uint(len(gpu.sparse.models.dense_to_entity))     * uint(size_of(u32))
+	b.sparse_maps += uint(len(gpu.sparse.cameras.entity_to_dense))    * uint(size_of(u32))
+	b.sparse_maps += uint(len(gpu.sparse.cameras.dense_to_entity))    * uint(size_of(u32))
+	return b
+}
+
+// Same snapshot kind for the CPU-side Render_Scene. Change-set and map costs
+// count the underlying dynamic-array backing store.
+Render_Pool_Bytes :: struct {
+	instances:      uint,
+	transforms:     uint,
+	spatial:        uint,
+	lights:         uint,
+	cameras:        uint,
+	particles:      uint,
+	chunks:         uint,
+	chunk_instances:uint,
+	change_sets:    uint,
+	entity_map:     uint,
+	free_slots:     uint,
+}
+
+@(require_results)
+total_render_pool_bytes :: #force_inline proc(b: Render_Pool_Bytes) -> uint {
+	return b.instances + b.transforms + b.spatial +
+	       b.lights + b.cameras + b.particles + b.chunks +
+	       b.chunk_instances + b.change_sets + b.entity_map + b.free_slots;
+}
+
+render_scene_byte_count :: proc(scene: ^Render_Scene) -> Render_Pool_Bytes {
+	b: Render_Pool_Bytes
+	if !render_scene_is_valid(scene) do return b
+	b.instances        = uint(len(scene.instances))    * uint(size_of(Render_Instance))
+	b.transforms       = uint(len(scene.transforms))   * uint(size_of(Render_Transform))
+	b.spatial          = uint(len(scene.spatial))      * uint(size_of(Render_Spatial_Metadata))
+	b.lights           = uint(len(scene.lights))       * uint(size_of(Render_Light))
+	b.cameras          = uint(len(scene.cameras))      * uint(size_of(Render_Camera))
+	b.particles        = uint(len(scene.particles))    * uint(size_of(Render_Particle))
+	b.chunks           = uint(len(scene.chunks))       * uint(size_of(Render_Chunk))
+	b.chunk_instances  = uint(len(scene.chunk_instances)) * uint(size_of(u32))
+	b.change_sets      = (uint(len(scene.added))   + uint(len(scene.updated)) +
+	                     uint(len(scene.removed))) * uint(size_of(u32))
+	// Approximated as (entries * (Entity + id)), close enough for graphing.
+	b.entity_map       = uint(len(scene.entity_to_instance)) * uint(size_of(ECS.Entity) + size_of(Render_Instance_ID))
+	b.free_slots       = uint(len(scene.free_slots))   * uint(size_of(u32))
+	return b
 }

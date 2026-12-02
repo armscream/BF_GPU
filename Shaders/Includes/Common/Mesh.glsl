@@ -3,24 +3,49 @@
 
 #include "../Core.glsl"
 
+// COMPACT VERTEX LAYOUT
+//
+// The cooked vertex data is quantized. Positions and UVs are 16-bit
+// unorm values, normals and tangents are octahedral encoded into bytes.
+// Everything is packed into 32-bit words because 16-bit and 8-bit
+// storage buffers are optional Vulkan features that the renderer does
+// not enable.
+//
+//   GpuVertexPosition (8 bytes)
+//     packed.x = (x_u16 << 16) | y_u16
+//     packed.y = (z_u16 << 16) | packed_index_u16
+//
+//   GpuVertexAttributes (8 bytes)
+//     packed.x = normal_oct_x | normal_oct_y << 8
+//              | tangent_oct_x << 16 | tangent_oct_y << 24
+//     packed.y = uv_x_u16 | uv_y_u16 << 16
+//
+// The tangent octahedral Y byte carries the handedness in bit 0.
+
 struct GpuVertexPosition {
-    vec3 position;
-    uint packedIndex;
+    uvec2 packed;
 };
 
 struct GpuVertexAttributes {
-    vec3 normal;
-    float uv_x;
-    vec3 tangent;
-    float uv_y;
+    uvec2 packed;
 };
 
-struct GpuMeshCollider { 
+// GpuMeshDequant turns the quantized fields back into model space.
+struct GpuMeshDequant {
+    vec4 positionScale; // xyz = per-unit scale
+    vec4 positionBias;  // xyz = minimum
+    vec4 uvScale;       // xy  = per-unit scale
+    vec4 uvBias;        // xy  = minimum
+};
+
+#define BF_UNORM16_SCALE (1.0 / 65535.0)
+
+struct GpuMeshCollider {
     vec3 center;
-    float radius; 
-    vec3 aabbMin; 
-    float padding0; 
-    vec3 aabbMax; 
+    float radius;
+    vec3 aabbMin;
+    float padding0;
+    vec3 aabbMax;
     float padding1;
 };
 
@@ -51,13 +76,14 @@ struct GpuModelAddresses {
     uint64_t meshletDrawDescriptors;
     uint64_t meshletColliders;
     uint64_t nodeTransforms;
+    uint64_t meshDequant;
 
     uint isReady;
     uint vertexCount;
     uint indexCount;
     uint averageLodIndexCount;
     uint meshCount;
-    uint padding;
+    uint meshDequantCount;
 
     GpuMeshCollider globalCollider;
 };
@@ -87,6 +113,17 @@ struct GpuMeshletDescriptor {
     uint triangleCount;
 };
 
+// Mirrors Gpu_LOD_Descriptor in BF_GPU/Gpu_Types.odin. Four descriptors
+// are laid out per mesh (one per LOD bucket) starting at
+// GpuModelAddresses::lodDescriptors. targetError is the cooked geometric
+// error of that LOD relative to the base mesh.
+struct GpuLodDescriptor {
+    uint indexOffset;
+    uint indexCount;
+    int vertexOffset;
+    float targetError;
+};
+
 struct DebugMeshletInstance {
     uint entityId;
     uint globalMeshletIdx;
@@ -101,6 +138,8 @@ layout(buffer_reference, std430) readonly restrict buffer MeshletDrawDescBuffer 
 layout(buffer_reference, std430) readonly restrict buffer MeshletDescBuffer      { GpuMeshletDescriptor data[]; };
 layout(buffer_reference, std430) readonly restrict buffer MeshColliderBuffer     { GpuMeshCollider data[]; };
 layout(buffer_reference, std430) readonly restrict buffer MeshletColliderBuffer  { GpuMeshletCollider data[]; };
+layout(buffer_reference, std430) readonly restrict buffer MeshDequantBuffer      { GpuMeshDequant data[]; };
+layout(buffer_reference, std430) readonly restrict buffer LodDescriptorBuffer    { GpuLodDescriptor data[]; };
 layout(buffer_reference, std430) readonly restrict buffer VertexIndicesBuffer    { uint data[]; };
 layout(buffer_reference, std430) readonly restrict buffer TriangleIndicesBuffer  { uint8_t data[]; };
 layout(buffer_reference, std430) readonly restrict buffer DebugMeshletInstanceBuffer    { DebugMeshletInstance data[]; };
@@ -118,8 +157,58 @@ layout(buffer_reference, std430) readonly restrict buffer PipelineIndices { uint
 #define GET_MESHLET_DESC(addr, idx)           MeshletDescBuffer(addr).data[idx]
 #define GET_MESH_COLLIDER(addr, idx)          MeshColliderBuffer(addr).data[idx]
 #define GET_MESHLET_COLLIDER(addr, idx)       MeshletColliderBuffer(addr).data[idx]
+#define GET_MESH_DEQUANT(addr, idx)           MeshDequantBuffer(addr).data[idx]
+#define GET_LOD_DESCRIPTOR(addr, idx)         LodDescriptorBuffer(addr).data[idx]
 #define GET_MESHLET_VERTEX_INDEX(addr, idx)   VertexIndicesBuffer(addr).data[idx]
 #define GET_MESHLET_TRIANGLE_INDEX(addr, idx) TriangleIndicesBuffer(addr).data[idx]
 #define GET_DEBUG_MESHLET_INSTANCE_BUFFER(addr, idx)  DebugMeshletInstanceBuffer(addr).data[idx]
+
+// ---------------------------------------------------------------------------
+// Compact vertex decoding
+// ---------------------------------------------------------------------------
+
+// Decode the packed position into model space.
+vec3 decodeGpuPosition(GpuVertexPosition v, GpuMeshDequant dq) {
+    float x = float(v.packed.x >> 16);
+    float y = float(v.packed.x & 0xFFFFu);
+    float z = float(v.packed.y >> 16);
+    return vec3(x, y, z) * BF_UNORM16_SCALE * dq.positionScale.xyz + dq.positionBias.xyz;
+}
+
+// Decode the packed mesh slot out of the position record.
+uint decodeGpuMeshIndex(GpuVertexPosition v) {
+    return v.packed.y & 0xFFFFu;
+}
+
+// Octahedral decode for a byte-encoded normal (full 8-bit precision).
+vec3 decodeGpuNormal(GpuVertexAttributes a) {
+    float nx = (float(a.packed.x & 0xFFu) / 255.0) * 2.0 - 1.0;
+    float ny = (float((a.packed.x >> 8) & 0xFFu) / 255.0) * 2.0 - 1.0;
+    vec3 n = vec3(nx, ny, 1.0 - abs(nx) - abs(ny));
+    float len = length(n);
+    return len > 1e-6 ? n / len : vec3(0.0, 0.0, 1.0);
+}
+
+// Octahedral decode for the tangent. The Y byte carries the handedness
+// in bit 0, so the octahedral value only uses the upper 7 bits.
+vec3 decodeGpuTangent(GpuVertexAttributes a) {
+    float tx = (float((a.packed.x >> 16) & 0xFFu) / 255.0) * 2.0 - 1.0;
+    float ty = (float((a.packed.x >> 24) & 0xFEu) / 254.0) * 2.0 - 1.0;
+    vec3 t = vec3(tx, ty, 1.0 - abs(tx) - abs(ty));
+    float len = length(t);
+    return len > 1e-6 ? t / len : vec3(1.0, 0.0, 0.0);
+}
+
+// The tangent handedness: +1 when bit 0 is set, -1 otherwise.
+float decodeGpuHandedness(GpuVertexAttributes a) {
+    return ((a.packed.x >> 24) & 1u) != 0u ? 1.0 : -1.0;
+}
+
+// Decode the packed UV into texture space.
+vec2 decodeGpuUV(GpuVertexAttributes a, GpuMeshDequant dq) {
+    float u = float(a.packed.y & 0xFFFFu);
+    float v = float((a.packed.y >> 16) & 0xFFFFu);
+    return vec2(u, v) * BF_UNORM16_SCALE * dq.uvScale.xy + dq.uvBias.xy;
+}
 
 #endif

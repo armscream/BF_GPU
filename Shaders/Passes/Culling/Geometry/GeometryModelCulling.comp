@@ -25,7 +25,8 @@
 #include "../../../Includes/Payload/WorkGraphCullingPayload.glsl"
 #endif
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// Wavefront-sized via specialization constant (constant_id = 0).
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 #include "../../../Includes/PushConstants/ModelMeshCullingPC.glsl"
 
@@ -61,7 +62,11 @@ void main()
     ModelComponent modelComp = GET_MODEL_COMP(ctx.modelBufferAddr, link.modelDenseIndex);
     bool isActive = (modelComp.flags & (1u << 0)) != 0;
     if (!isActive) return;
-    if (modelComp.modelIndex == INVALID_INDEX) return;
+    // 0 is the reserved invalid GPU_Model_ID; only INVALID_INDEX slots are
+    // pre-reserved, so a live instance with an unresolved model can still be 0.
+    if (modelComp.modelIndex == INVALID_INDEX || modelComp.modelIndex == 0u) return;
+
+    CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_CANDIDATES);
 
     // 3. Resolve Transform and Main Camera data
     TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformDenseIndex);
@@ -69,7 +74,7 @@ void main()
     CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
 
     // 4. Resolve Model metadata and addresses
-    ModelAllocationInfo mAlloc = GET_MODEL_ALLOC(ctx.globalModelAllocationBufferAddr, modelComp.modelIndex);
+    ModelAllocationInfo mAlloc = GET_MODEL_ALLOC_BY_ID(ctx.globalModelAllocationBufferAddr, modelComp.modelIndex);
     GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
     GpuMeshCollider localGlobalCollider = addrs.globalCollider;
     
@@ -95,7 +100,10 @@ void main()
     if(ctx.enableModelFrustumCulling == 1)
     {
         visibility = TestFrustum(worldCollider, camera);
-        if (visibility == INTERSECTION_OUTSIDE) return;
+        if (visibility == INTERSECTION_OUTSIDE) {
+            CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_FRUSTUM_CULLED);
+            return;
+        }
     }
 
     // 6. Occlusion Culling Test
@@ -104,17 +112,30 @@ void main()
     bool enableDepthOcclusion = (ctx.enableModelOcclusionCulling == 1);
 
     if (IsSphereOccludedPerspective(worldCollider.center, worldCollider.radius, camera.view, camera.projVulkan, camera.params.x, camera.params.y, depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_OCCLUSION_CULLED);
         return;
     }
+
+    CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_VISIBLE);
 
     // 7. Fast-path: Process simple/small models directly
     uint safeMeshCount = mAlloc.meshAllocationCount / 4;
     if (IsModelSimpleEnoughForFastPath(safeMeshCount, addrs.vertexCount))
     {
-        // Calculate LOD
-        uint lod = CalculateLodFromScreenSize(screenSizePixels, pc.lodBias, pc.lodCount);
-        
+        uint lodCount = min(pc.lodCount, mAlloc.lodCount);
+
         for(uint m = 0; m < safeMeshCount; ++m) {
+            uint lod = CalculateLodFromScreenError(
+                addrs.lodDescriptors,
+                m,
+                screenSizePixels,
+                worldCollider.radius,
+                pc.lodBias,
+                lodCount
+            );
+
+            CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_CANDIDATES);
+
             uint matIdx = GET_MATERIAL_INDEX(ctx.materialLookupBufferAddr, modelComp.materialOffset + m);
             Material mat = GET_MATERIAL(ctx.materialBufferAddr, matIdx);
 
@@ -125,12 +146,16 @@ void main()
             uint pipeIdx = GET_PIPELINE_INDEX(ctx.pipelineLookupBufferAddr, modelComp.pipelineOffset + m);
 
             if (meshAlloc.activeTypes[pipeIdx][matType] == 1) {
+                CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_VISIBLE);
                 uint slotIndex = 0;
                 uint indirectIdx = meshAlloc.indirectIndices[pipeIdx][matType];
 
                 // Append instance to the appropriate indirect draw command using atomic additions
                 if (pipeIdx == PIPELINE_MESHLET) {
-                    uint64_t meshletBaseAddr = ctx.globalIndirectCommandBufferAddr + (ctx.globalTraditionalCommandsCount * 16ul);
+                    uint64_t meshletBaseAddr = meshlet_indirect_base(
+                        ctx.globalIndirectCommandBufferAddr,
+                        ctx.globalTraditionalCommandsCount
+                    );
                     slotIndex = atomicAdd(GET_MESHLET_CMD(meshletBaseAddr, indirectIdx).groupCountX, 1);
                 } else {
                     slotIndex = atomicAdd(GET_TRADITIONAL_CMD(ctx.globalIndirectCommandBufferAddr, indirectIdx).instanceCount, 1);
@@ -139,6 +164,14 @@ void main()
                 // Write Instance ID (and encode full visibility flag in the MSB)
                 uint payload = SET_BIT_TO(entityId, 31, visibility == INTERSECTION_INSIDE);
                 GET_INSTANCE(ctx.globalInstanceIndexBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) = payload;
+
+                // The fast path bypasses the mesh-culling pass, so it must
+                // publish the draw itself: the first instance to land in a
+                // bucket increments the GPU-resident draw count, otherwise
+                // vkCmdDrawIndexedIndirectCount executes zero draws.
+                if (pipeIdx != PIPELINE_MESHLET && slotIndex == 0u && ctx.globalDrawCountBufferAddr != 0u) {
+                    atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr), 1u);
+                }
             }
         }
         return;

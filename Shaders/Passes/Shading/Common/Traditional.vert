@@ -11,11 +11,14 @@
 #include "../../../Includes/Common/Transform.glsl"
 #include "../../../Includes/Common/Animation.glsl"
 #include "../../../Includes/Common/Material.glsl"
+#include "../../../Includes/Common/IndirectCommand.glsl"
+#include "../../../Includes/Common/ShadowCascade.glsl"
 
 layout(location = 0) out vec3 outNormal;
 layout(location = 1) out vec4 outTangent;
 layout(location = 2) out vec2 outUV;
 layout(location = 3) out flat uvec3 outId; // (PackedEntity, Material, PartialPayload)
+layout(location = 4) out vec3 outWorldPos;
 
 #include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
 
@@ -27,11 +30,35 @@ void main() {
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
 
     // 1. Fetch Draw Descriptor
-    MeshDrawDescriptor desc = GET_DRAW_DESCRIPTOR(ctx.globalIndirectCommandDescriptorBufferAddr, pc.baseDescriptorOffset + gl_DrawIDARB);
+    //    Direct draws (sorted transparent) name the descriptor explicitly.
+    //    Indirect draws resolve it through the compact descriptor index the
+    //    compaction pass wrote for gl_DrawID; when compaction is unavailable
+    //    the address is 0 and the sparse candidate order is still used.
+    uint descriptorIndex = pc.baseDescriptorOffset;
+    if (pc.renderMode == 0u || pc.renderMode == 1u) {
+        if (pc.compactDescriptorBufferAddr != 0u) {
+            // The compact descriptor list is split by material class, the same
+            // as the command list, so the class region base is added here.
+            descriptorIndex = GET_COMPACT_DESCRIPTOR_INDEX(
+                pc.compactDescriptorBufferAddr,
+                pc.baseDescriptorOffset + gl_DrawIDARB
+            );
+        } else {
+            descriptorIndex += gl_DrawIDARB;
+        }
+    }
+    MeshDrawDescriptor desc = GET_DRAW_DESCRIPTOR(ctx.globalIndirectCommandDescriptorBufferAddr, descriptorIndex);
 
     // 2. Fetch Instance and Entity ID
-    uint rawEntityData = GET_INSTANCE(ctx.globalInstanceIndexBufferAddr, desc.instanceOffset + gl_InstanceIndex);
-    uint entityId = rawEntityData & ~(1u << 31); // Clear the culling bit mask
+    uint entityId;
+    if (pc.overrideEntity != INVALID_INDEX) {
+        // Sorted transparent pass: the draw names the instance directly, so
+        // the culled instance range is not consulted.
+        entityId = pc.overrideEntity;
+    } else {
+        uint rawEntityData = GET_INSTANCE(ctx.globalInstanceIndexBufferAddr, desc.instanceOffset + gl_InstanceIndex);
+        entityId = rawEntityData & ~(1u << 31); // Clear the culling bit mask
+    }
 
     // 3. Fetch Model Component & Material Lookup
     uint modelDenseIndex = GET_SPARSE_INDEX(ctx.modelSparseMapBufferAddr, entityId);
@@ -48,10 +75,25 @@ void main() {
     
     // 4. Fetch Model Addresses & Raw Vertex Data
     GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, desc.modelIndex);
-    
+
     uint realVertexIndex = GET_INDEX(addrs.indices, gl_VertexIndex);
     GpuVertexPosition v = GET_VERTEX_POS(addrs.vertexPositions, realVertexIndex);
     GpuVertexAttributes attr = GET_VERTEX_ATTR(addrs.vertexAttributes, realVertexIndex);
+
+    // The packed index carries the mesh slot in its low 16 bits.
+    uint meshIndex = decodeGpuMeshIndex(v);
+
+    // Per-mesh dequantization metadata (scale / bias).
+    GpuMeshDequant dequant = GpuMeshDequant(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+    if (addrs.meshDequant != 0u && meshIndex < addrs.meshDequantCount) {
+        dequant = GET_MESH_DEQUANT(addrs.meshDequant, meshIndex);
+    }
+
+    vec3 localPosition = decodeGpuPosition(v, dequant);
+    vec3 localNormal = decodeGpuNormal(attr);
+    vec3 localTangent = decodeGpuTangent(attr);
+    float tangentHandedness = decodeGpuHandedness(attr);
+    vec2 localUV = decodeGpuUV(attr, dequant);
 
     // 5. Fetch Transform and Camera
     TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformDenseIndex);
@@ -60,12 +102,11 @@ void main() {
     CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraDenseIndex);
 
     // 6. Evaluate Static Hierarchy (Default pose)
-    uint nodeIndex = UNPACK_UINT16_X(v.packedIndex);
-    uint meshIndex = UNPACK_UINT16_Y(v.packedIndex);
-    
-    GpuNodeTransform staticNodeTransform = GET_NODE_TRANSFORM(addrs.nodeTransforms, nodeIndex);
-    mat4 finalModelMat = staticNodeTransform.globalTransform;
-    mat4 finalModelMatIT = staticNodeTransform.globalTransformIT;
+    //
+    // Static map nodes are baked into the entity world transform, so the
+    // per-vertex node matrix starts at identity.
+    mat4 finalModelMat = mat4(1.0);
+    mat4 finalModelMatIT = mat4(1.0);
 
     // 7. Evaluate Animation & Skinning
     if (ctx.animationSparseMapBufferAddr != 0) {
@@ -113,11 +154,30 @@ void main() {
     uint resolvedMaterialId = GET_MATERIAL_INDEX(ctx.materialLookupBufferAddr, flatMaterialIndex);
 
     // 9. Calculate Final World Position and Outputs
-    gl_Position = camera.viewProjVulkan * transform.transform * finalModelMat * vec4(v.position, 1.0);
+    vec4 worldPos = transform.transform * finalModelMat * vec4(localPosition, 1.0);
+    // The shadow pass reuses this shader with the cascade's light view-projection.
+    mat4 viewProj = camera.viewProjVulkan;
+    if (pc.renderMode == 1u) {
+        viewProj = GET_SHADOW_CASCADE(pc.shadowCascadeBufferAddr).viewProj[pc.shadowCascadeIndex];
+    }
+    gl_Position = viewProj * worldPos;
 
-    outNormal = (transform.transformIT * finalModelMatIT * vec4(attr.normal, 0.0)).xyz;
-    outTangent = vec4((transform.transform * finalModelMat * vec4(attr.tangent, 0.0)).xyz, 1.0);
-    outUV = vec2(attr.uv_x, 1.0 - attr.uv_y);
+    outWorldPos = worldPos.xyz;
+    outNormal = (transform.transformIT * finalModelMatIT * vec4(localNormal, 0.0)).xyz;
+    outTangent = vec4((transform.transform * finalModelMat * vec4(localTangent, 0.0)).xyz, tangentHandedness);
+    outUV = localUV;
+
+    // Selection-outline mark pass: grow the silhouette a few screen pixels along
+    // the projected normal so the stencil ring shows around the object.
+    if (pc.renderMode == 3u && ctx.screenWidth > 0.0 && ctx.screenHeight > 0.0) {
+        vec4 clipNormal = viewProj * vec4(normalize(outNormal), 0.0);
+        float len = length(clipNormal.xy);
+        if (len > 1e-5) {
+            vec2 dir = clipNormal.xy / len;
+            vec2 ndcPerPixel = 2.0 / vec2(ctx.screenWidth, ctx.screenHeight);
+            			gl_Position.xy += dir * ndcPerPixel * 4.0 * gl_Position.w;
+        }
+    }
 
     uint packedEntity = PACK_VISIBILITY_ENTITY(entityId, VIS_PIPELINE_TRADITIONAL);
     uint partialPayload = PACK_PARTIAL_TRADITIONAL(desc.lodIndex, meshIndex);

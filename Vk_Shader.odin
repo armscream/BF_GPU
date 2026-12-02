@@ -1,25 +1,12 @@
 // BF_GPU/Vk_Shader.odin
 //
-// Shader compilation, SPIR-V caching, and VkShaderModule lifecycle for
-// the BF_GPU Vulkan backend.
-//
-// The backend exposes the same compile_shader / destroy_shader surface
-// it advertises through GPU_Backend (Renderer.odin), but the real work
-// happens here: GLSL source is hashed, looked up in an in-memory cache,
-// or compiled by shelling out to glslangValidator, then wrapped in a
-// VkShaderModule that the pipeline layer can bind.
-//
-// The on-disk SPIR-V cache lives under <project_root>/bin/shader_cache/.
-// Each entry is named after the FNV-1a hash of (canonicalized path +
-// define string); a session reuses them so a warm start can skip the
-// glslangValidator invocation entirely. A separate VkPipelineCache
-// (also persisted in that directory) carries the driver-side pipeline
-// blob between sessions.
-//
-// Extension shaders (e.g. BF_GPU_Mesh's task+mesh pair) live outside
-// the BF_GPU/Shaders root. The path resolver walks a known list of
-// shader roots so extensions can hand the renderer a relative path
-// without baking the BF_GPU_Mesh directory into the renderer.
+// Shader compilation, SPIR-V caching, and VkShaderModule lifecycle. GLSL source
+// is hashed, looked up in an in-memory cache, or compiled via glslangValidator.
+// The on-disk SPIR-V cache lives under <project_root>/bin/shader_cache/, named by
+// the FNV-1a hash of (canonical path + defines). A persisted VkPipelineCache in
+// the same directory carries the driver-side pipeline blob between sessions.
+// Extension shaders live outside the BF_GPU/Shaders root, so the resolver walks
+// a known list of shader roots.
 
 package BF_GPU
 
@@ -78,67 +65,30 @@ VULKAN_PIPELINE_CACHE: vk.PipelineCache
 @(private)
 VULKAN_PIPELINE_CACHE_FILE: string = "bin/shader_cache/pipeline.cache"
 
-// Shader_Root_Paths is the lookup order used by vulkan_resolve_shader_path
-// when a caller hands in a non-absolute path. The BF_GPU root is the
-// primary location for every renderer-owned shader; the extension root
-// is consulted so BF_GPU_Mesh can hand its shaders to the renderer as
-// relative paths.
+// Lookup order for a caller-supplied non-absolute path. The BF_GPU root holds
+// renderer-owned shaders; the extension root lets BF_GPU_Mesh hand its shaders
+// over as relative paths.
 @(private)
 SHADER_ROOT_PATHS := []string {
 	"Engine/src/Modules/BF_GPU/Shaders/",
 	"Engine/src/Extensions/BF_GPU_Mesh/Shaders/",
 }
 
-// Precompiled_Root_Paths is the lookup order for SPIR-V files produced
-// by `rune build` (see Project/rbs/shader_build.odin). The offline
-// shader compile step writes `<profile.output>/shaders/<source-relative>.spv`
-// preserving the source tree under the BF_GPU and BF_GPU_Mesh roots.
-// At runtime, the renderer consults these paths first; only on miss
-// does it fall back to SHADER_ROOT_PATHS + glslangValidator. This keeps
-// cold-start startup fast (no glslang fork per shader) and matches the
-// behaviour the project describes in README.md.
-//
-// These paths are joined with the executable directory at lookup time
-// (vulkan_resolve_shader_path), not with the process working
-// directory. The two typically differ: `rune build` writes shaders
-// next to the executable (bin/Debug/shaders/), but the process CWD
-// during a `rune run` invocation is the project root.
+// Lookup order for SPIR-V produced by `rune build`, joined with the executable
+// directory at lookup time (not the process CWD).
 @(private)
 PRECOMPILED_ROOT_PATHS := []string {
 	"shaders/Engine/src/Modules/BF_GPU/Shaders/",
 	"shaders/Engine/src/Extensions/BF_GPU_Mesh/Shaders/",
 }
 
-// Extension_To_Stage is a deferred map; populated by
-// vulkan_init_shader_stage_map() the first time vulkan_resolve_shader_path
-// runs, since dynamic-literal map initialisers are not allowed by
-// default.
-@(private)
-EXTENSION_TO_STAGE: map[string]Shader_Stage
-
-// vulkan_init_shader_stage_map populates EXTENSION_TO_STAGE. Idempotent
-// so it is safe to call from both the init path and the test path.
-vulkan_init_shader_stage_map :: proc() {
-	if len(EXTENSION_TO_STAGE) > 0 do return
-	EXTENSION_TO_STAGE["vert"] = .Vertex
-	EXTENSION_TO_STAGE["frag"] = .Fragment
-	EXTENSION_TO_STAGE["comp"] = .Compute
-	EXTENSION_TO_STAGE["task"] = .Task
-	EXTENSION_TO_STAGE["mesh"] = .Mesh
-}
-
-// ---------------------------------------------------------------------------
-//* Initialisation / shutdown.
-
-// vulkan_shader_cache_init / vulkan_shader_cache_shutdown manage the
-// in-memory cache. The on-disk pipeline cache is created lazily on the
-// first pipeline build; destroying it happens on shutdown after the
-// device is idle.
+// Manages the in-memory shader cache. The on-disk pipeline cache is created
+// lazily on the first pipeline build and destroyed on shutdown after the device
+// is idle.
 vulkan_shader_cache_init :: proc() -> bool {
 	if VULKAN_SHADER_MAP == nil {
 		VULKAN_SHADER_MAP = make(Vulkan_Shader_Map, 32)
 	}
-	vulkan_init_shader_stage_map()
 	return true
 }
 
@@ -157,9 +107,8 @@ vulkan_shader_cache_shutdown :: proc() {
 	VULKAN_SHADER_NEXT_ID = 1
 }
 
-// vulkan_pipeline_cache_init creates a fresh VkPipelineCache. If the
-// cache file from a previous run exists, its contents are loaded into
-// the cache object so a warm start can skip re-compiling pipelines.
+// Creates a fresh VkPipelineCache, seeding it with the persisted cache file
+// from a previous run when present.
 vulkan_pipeline_cache_init :: proc() -> bool {
 	if VULKAN_STATE.device == nil {
 		log.error("[BF_GPU/Vulkan] pipeline_cache_init before device creation")
@@ -192,9 +141,7 @@ vulkan_pipeline_cache_init :: proc() -> bool {
 	return true
 }
 
-// vulkan_pipeline_cache_shutdown destroys the VkPipelineCache. When
-// supported, the cache's serialised data is written to disk first so
-// the next session can preload it via vulkan_pipeline_cache_init.
+// Destroys the pipeline cache, serialising it to disk first when supported.
 vulkan_pipeline_cache_shutdown :: proc() {
 	if VULKAN_STATE.device == nil || VULKAN_PIPELINE_CACHE == {} do return
 
@@ -244,38 +191,13 @@ vulkan_write_pipeline_cache_file :: proc(data: []byte) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-//* Path resolution.
 
-// vulkan_resolve_shader_path turns a renderer-supplied path into an
-// absolute, canonical path the compiler can read. Absolute paths are
-// returned unchanged. Relative paths are looked up under each entry of
-// SHADER_ROOT_PATHS until one matches. The returned string is a heap
-// copy the caller owns.
-//
-// BF_GPU_Mesh's task/mesh pair (and any future extension shader) can
-// be referenced by their relative-to-extension path; this is how the
-// extension registers its shaders with the renderer without leaking
-// its absolute on-disk location into Renderer.odin or the GLSL
-// includes.
-//
-// Returns ("", false) when no root contains the path; the caller is
-// expected to log and abort the compile.
-//
-// The resolver synthesises a canonical path even when the source file
-// is not on disk. That allows the runtime to load a pre-compiled
-// SPIR-V produced by `rune build` (under PRECOMPILED_ROOT_PATHS)
-// without requiring the original GLSL source to be present. The
-// canonical key must remain stable across runs so the in-memory
-// shader cache survives a re-execute of the engine.
-//
-// Order of preference for the synthesised path:
-//   1. The first SHADER_ROOT_PATHS entry that contains the requested
-//      file on disk (preserves the on-repo dev workflow).
-//   2. The first SHADER_ROOT_PATHS entry paired with a pre-compiled
-//      .spv under PRECOMPILED_ROOT_PATHS (cold-start from
-//      bin/Debug/shaders/ when the source was never copied).
-//   3. Hard failure.
+// Turns a renderer-supplied path into an absolute, canonical path the compiler
+// can read. Absolute paths pass through. Relative paths are looked up under
+// SHADER_ROOT_PATHS (CWD first, then next to the executable), then a matching
+// pre-compiled .spv under PRECOMPILED_ROOT_PATHS is accepted so the runtime can
+// run without the GLSL source present. The canonical key must stay stable
+// across runs; returns ("", false) on miss.
 vulkan_resolve_shader_path :: proc(requested: string) -> (string, bool) {
 	if requested == "" do return "", false
 
@@ -287,61 +209,67 @@ vulkan_resolve_shader_path :: proc(requested: string) -> (string, bool) {
 		return canonical, true
 	}
 
+	exe_dir, exe_err := os.get_executable_directory(context.temp_allocator)
+
+	// Source lookup: CWD-relative first (in-repo dev), then executable-relative
+	// (the normal run-from-Project case).
 	for i in 0 ..< len(SHADER_ROOT_PATHS) {
-		joined, _ := os.join_path({SHADER_ROOT_PATHS[i], requested}, context.temp_allocator)
-		if _, stat_err := os.stat(joined, context.temp_allocator); stat_err == nil {
-			canonical, err := filepath_to_canonical(joined)
-			if err != nil {
-				continue
-			}
+		cwd_candidate, _ := os.join_path({SHADER_ROOT_PATHS[i], requested}, context.temp_allocator)
+		if _, stat_err := os.stat(cwd_candidate, context.temp_allocator); stat_err == nil {
+			canonical, err := filepath_to_canonical(cwd_candidate)
+			if err != nil do continue
+			return canonical, true
+		}
+		if exe_err != nil do continue
+		exe_candidate, _ := os.join_path(
+			{exe_dir, SHADER_ROOT_PATHS[i], requested},
+			context.temp_allocator,
+		)
+		if _, stat_err := os.stat(exe_candidate, context.temp_allocator); stat_err == nil {
+			canonical, err := filepath_to_canonical(exe_candidate)
+			if err != nil do continue
 			return canonical, true
 		}
 	}
 
-	// No source file matched; try the pre-compiled tree. If a
-	// corresponding .spv exists under any PRECOMPILED_ROOT_PATHS
-	// entry, synthesise the canonical path that the runtime cache
-	// would have used for the source. The first matching root wins,
-	// matching the SHADER_ROOT_PATHS / PRECOMPILED_ROOT_PATHS index
-	// pairing.
+	// No source matched; try the pre-compiled tree. Return the canonical *source*
+	// path the runtime cache expects; vulkan_load_precompiled_spirv locates the
+	// .spv and vulkan_read_shader_bytes checks the executable directory too.
 	for i in 0 ..< len(PRECOMPILED_ROOT_PATHS) {
 		if i >= len(SHADER_ROOT_PATHS) do break
 		precompiled, _ := os.join_path(
 			{PRECOMPILED_ROOT_PATHS[i], strings.concatenate({requested, ".spv"}, context.temp_allocator)},
 			context.temp_allocator,
 		)
-		// Resolve against the executable directory first; the
-		// offline `rune build` shader step writes next to the
-		// exe, not next to the process CWD. Fall back to the
-		// process CWD for in-repo dev where the layout matches.
-		_, stat_err := os.stat(precompiled, context.temp_allocator)
-		if stat_err != nil {
-			exe_dir, exe_err := os.get_executable_directory(context.temp_allocator)
-			if exe_err == nil {
-				exe_candidate, _ := os.join_path(
-					{exe_dir, precompiled},
-					context.temp_allocator,
-				)
-				if _, exe_stat_err := os.stat(exe_candidate, context.temp_allocator); exe_stat_err == nil {
-					precompiled = exe_candidate
-					stat_err = nil
+		source_candidate, _ := os.join_path({SHADER_ROOT_PATHS[i], requested}, context.temp_allocator)
+		if exe_err == nil {
+			if _, stat_err := os.stat(precompiled, context.temp_allocator); stat_err != nil {
+				exe_precompiled, _ := os.join_path({exe_dir, precompiled}, context.temp_allocator)
+				if _, exe_stat_err := os.stat(exe_precompiled, context.temp_allocator); exe_stat_err == nil {
+					// Keep the canonical source rooted at the exe so the
+					// SHADER_ROOT_PATHS suffix match in
+					// vulkan_load_precompiled_spirv still works.
+					source_candidate, _ = os.join_path(
+						{exe_dir, SHADER_ROOT_PATHS[i], requested},
+						context.temp_allocator,
+					)
+				} else {
+					continue
 				}
 			}
+		} else if _, stat_err := os.stat(precompiled, context.temp_allocator); stat_err != nil {
+			continue
 		}
-		if stat_err == nil {
-			synth, _ := os.join_path({SHADER_ROOT_PATHS[i], requested}, context.temp_allocator)
-			canonical, err := filepath_to_canonical(synth)
-			if err != nil do continue
-			return canonical, true
-		}
+		canonical, err := filepath_to_canonical(source_candidate)
+		if err != nil do continue
+		return canonical, true
 	}
 	return "", false
 }
 
-// filepath_to_canonical returns the lowercase, normalised absolute path
-// suitable as a stable hash input. The lowercasing matters because
-// Windows file APIs treat casing as significant even though the
-// underlying filesystem is case-insensitive.
+// Returns the lowercase, normalised absolute path used as a stable hash input.
+// Lowercasing matters because Windows file APIs treat casing as significant
+// even though the filesystem is case-insensitive.
 filepath_to_canonical :: proc(p: string) -> (string, os.Error) {
 	abs, abs_err := filepath_absolute(p)
 	if abs_err != nil {
@@ -360,26 +288,9 @@ filepath_absolute :: proc(p: string) -> (string, os.Error) {
 	return joined, nil
 }
 
-// vulkan_stage_from_extension returns the matching Shader_Stage for a
-// shader file's extension. Unknown extensions return false and force
-// the caller to supply the stage explicitly (so the test fixtures can
-// stage override without renaming the file).
-vulkan_stage_from_extension :: proc(p: string) -> (Shader_Stage, bool) {
-	ext := os.ext(p)
-	if len(ext) > 0 && ext[0] == '.' {
-		ext = ext[1:]
-	}
-	if ext == "" do return .Vertex, false
-	vulkan_init_shader_stage_map()
-	stage, found := EXTENSION_TO_STAGE[strings.to_lower(ext, context.temp_allocator)]
-	return stage, found
-}
+// Hashing.
 
-// ---------------------------------------------------------------------------
-//* Hashing.
-
-// FNV-1a 64-bit. Stable across processes; matches the spirit of the
-// glslang fingerprint without needing its internal hashing.
+// FNV-1a 64-bit; stable across processes.
 @(private)
 FNV1A_OFFSET: u64 : 0xcbf29ce484222325
 
@@ -388,12 +299,6 @@ FNV1A_PRIME: u64 : 0x100000001b3
 
 fnv1a_init :: proc() -> u64 {
 	return FNV1A_OFFSET
-}
-
-fnv1a_update :: proc(h: ^u64, data: []byte) {
-	for b in data {
-		h^ = (h^ ~ u64(b)) * FNV1A_PRIME
-	}
 }
 
 fnv1a_string :: proc(s: string) -> u64 {
@@ -405,9 +310,8 @@ fnv1a_string :: proc(s: string) -> u64 {
 	return h
 }
 
-// shader_key builds the lookup key for a shader source. path is the
-// canonicalized on-disk path; defines is the renderer-supplied
-// preprocessor define string (free-form, hashed as-is).
+// Builds the lookup key for a shader source: canonical path + preprocessor
+// define string (hashed as-is).
 shader_key :: proc(path, defines: string) -> Shader_Key {
 	return Shader_Key {
 		path_hash   = fnv1a_string(path),
@@ -415,24 +319,11 @@ shader_key :: proc(path, defines: string) -> Shader_Key {
 	}
 }
 
-// hash_combine_u64 lives in Vk_Pipeline.odin so the pipeline-key
-// builder can fold several u64 fields together without duplication.
+// hash_combine_u64 lives in Vk_Pipeline.odin so the pipeline-key builder can
+// fold several u64 fields together without duplication.
 
-// ---------------------------------------------------------------------------
-//* GLSL -> SPIR-V.
-
-// vulkan_compile_glsl_to_spirv runs glslangValidator and returns the
-// compiled SPIR-V as a []u32 (SPIR-V is little-endian 32-bit words).
-// The output is allocated with the caller's allocator.
-//
-// The function shells out to glslangValidator because the alternative
-// (linking SPIRV-Tools / glslang as an Odin foreign library) costs
-// build time and only matters for offline baking. At runtime the
-// renderer's shader compilation is rare and dominated by glslang's
-// own startup cost.
-//
-// Errors from glslang are captured and logged with the offending path
-// and stage so debugging a broken shader points at the exact line.
+// Runs glslangValidator and returns the SPIR-V as little-endian 32-bit words,
+// allocated with the caller's allocator. Errors are logged with path and stage.
 vulkan_compile_glsl_to_spirv :: proc(
 	path: string,
 	stage: Shader_Stage,
@@ -451,10 +342,8 @@ vulkan_compile_glsl_to_spirv :: proc(
 
 	stage_ext := Shader_Stage_To_Extension_Map[stage]
 
-	// Compose a unique output filename in the project's shader_cache
-	// directory. The shader key's hash means two processes racing on
-	// the same shader land in the same file; the in-memory cache
-	// prevents duplicate compilation regardless.
+	// Unique output filename keyed by (path, defines); the in-memory cache
+	// prevents duplicate compilation regardless of a race on the file.
 	key := shader_key(path, defines)
 	cwd, cwd_err := os.get_working_directory(context.temp_allocator)
 	if cwd_err != nil {
@@ -524,10 +413,7 @@ vulkan_compile_glsl_to_spirv :: proc(
 	return spirv, true
 }
 
-// vulkan_locate_glslang resolves the glslangValidator executable. The
-// order is: $VK_SDK_PATH/Bin, $VULKAN_SDK/Bin, then whatever is on PATH.
-// Returns a string with no allocator so the caller can use it as a
-// short-lived cstring argument to process_exec.
+// Resolves glslangValidator: $VK_SDK_PATH/Bin, $VULKAN_SDK/Bin, then PATH.
 vulkan_locate_glslang :: proc() -> string {
 	env_vk_sdk, found_vk := os.lookup_env_alloc("VK_SDK_PATH", context.temp_allocator)
 	if found_vk && env_vk_sdk != "" {
@@ -543,9 +429,7 @@ vulkan_locate_glslang :: proc() -> string {
 			return candidate
 		}
 	}
-	// Fall back to PATH lookup. Odin doesn't expose a portable
-	// `which`; we trust PATH on Windows because glslangValidator.exe
-	// is the only common glslang binary.
+	// Fall back to PATH; glslangValidator.exe is the only common binary name.
 	return "glslangValidator.exe"
 }
 
@@ -563,8 +447,7 @@ mem_byte_slice_to_u32 :: proc(b: []byte) -> []u32 {
 	return out
 }
 
-// u64_to_hex renders a u64 as a 16-character lowercase hex string.
-// Used in temp-file naming so the filename is stable and short.
+// Renders a u64 as 16 lowercase hex characters for temp-file naming.
 u64_to_hex :: proc(v: u64) -> string {
 	hex := "0123456789abcdef"
 	out := make([]byte, 16)
@@ -576,12 +459,10 @@ u64_to_hex :: proc(v: u64) -> string {
 	return string(out)
 }
 
-// ---------------------------------------------------------------------------
-//* SPIR-V -> VkShaderModule.
+// SPIR-V -> VkShaderModule.
 
-// vulkan_load_spirv_module creates a VkShaderModule from a SPIR-V
-// word slice. The slice is freed by the caller (the cache owns the
-// resulting module separately).
+// Creates a VkShaderModule from a SPIR-V word slice; the caller frees the
+// slice (the cache owns the module).
 vulkan_load_spirv_module :: proc(spirv: []u32, stage: Shader_Stage) -> (vk.ShaderModule, bool) {
 	if VULKAN_STATE.device == nil {
 		log.error("[BF_GPU/Vulkan] create_shader_module before device init")
@@ -610,25 +491,12 @@ vulkan_load_spirv_module :: proc(spirv: []u32, stage: Shader_Stage) -> (vk.Shade
 	return module, true
 }
 
-// ---------------------------------------------------------------------------
-//* Public GPU_Backend hook surface.
+// Public GPU_Backend hook surface.
 
-// vulkan_backend_compile_shader_impl is the GPU_Backend.compile_shader
-// implementation. It hashes the (path, defines) pair, returns the
-// cached entry if one exists, otherwise compiles + caches a fresh
-// module. The returned rawptr points at the heap-allocated
-// Vulkan_Shader; vulkan_backend_destroy_shader_impl decrements the
-// refcount and frees the entry + VkShaderModule when no pipeline
-// still holds it.
-//
-// When `rune build` has produced a pre-compiled SPIR-V under
-// bin/Debug/shaders/ the source file does NOT have to exist on disk;
-// the cache lookup is keyed off the source path's stem and the
-// relative-to-PRECOMPILED_ROOT_PATH location is consulted directly.
-// This keeps cold-start fast on machines that only fetched the build
-// artefacts and lets developers skip glslangValidator entirely when
-// the build step already produced SPIR-V.
-vulkan_backend_compile_shader_impl :: proc(path, stage: cstring) -> rawptr {
+// Shared implementation of the GPU_Backend compile_shader hooks. Returns a
+// refcounted heap Vulkan_Shader; vulkan_backend_destroy_shader_impl releases it.
+@(private)
+vulkan_compile_shader_common :: proc(path, stage, defines: cstring) -> rawptr {
 	if path == nil || stage == nil do return nil
 	if VULKAN_STATE.device == nil {
 		log.error("[BF_GPU/Vulkan] compile_shader before Vulkan device creation")
@@ -647,112 +515,23 @@ vulkan_backend_compile_shader_impl :: proc(path, stage: cstring) -> rawptr {
 		return nil
 	}
 
-	entry := vulkan_shader_get_or_create(canonical, "", stage_enum)
+	entry := vulkan_shader_get_or_create(canonical, string(defines) if defines != nil else "", stage_enum)
 	if entry == nil do return nil
 	return rawptr(entry)
 }
 
-// vulkan_backend_compile_shader_precompiled_only is a fast path for
-// the case where the renderer knows the source is unavailable on
-// disk (only the pre-compiled SPIR-V exists under bin/Debug/shaders/).
-// It walks PRECOMPILED_ROOT_PATHS for the matching <remainder>.spv
-// without consulting SHADER_ROOT_PATHS at all. Returns the cached
-// entry on hit, nil on miss.
-vulkan_backend_compile_shader_precompiled_only :: proc(
-	path, stage: cstring,
-) -> rawptr {
-	if path == nil || stage == nil do return nil
-	if VULKAN_STATE.device == nil {
-		log.error("[BF_GPU/Vulkan] compile_shader before Vulkan device creation")
-		return nil
-	}
-	stage_enum, stage_ok := vulkan_stage_from_cstring(stage)
-	if !stage_ok {
-		log.errorf("[BF_GPU/Vulkan] compile_shader: unknown stage %s", stage)
-		return nil
-	}
-	requested := string(path)
-	if requested == "" do return nil
-	// Synthesize a canonical key from the requested relative path so
-	// the in-memory cache keys match the source-keyed path even when
-	// the source file is absent.
-	cwd, cwd_err := os.get_working_directory(context.temp_allocator)
-	if cwd_err != nil do return nil
-	canonical := strings.to_lower(
-		strings.concatenate({cwd, os.Path_Separator_String, requested}, context.temp_allocator),
-		context.temp_allocator,
-	)
-
-	key := shader_key(canonical, "")
-	if entry, found := VULKAN_SHADER_MAP[key]; found && entry != nil {
-		entry.refcount += 1
-		return rawptr(entry)
-	}
-	spirv, spirv_ok := vulkan_load_precompiled_spirv_by_relative(requested)
-	if !spirv_ok do return nil
-	module, module_ok := vulkan_load_spirv_module(spirv, stage_enum)
-	delete(spirv)
-	if !module_ok do return nil
-	entry := vulkan_register_shader(module, key, canonical, "", stage_enum)
-	if entry == nil do return nil
-	return rawptr(entry)
+vulkan_backend_compile_shader_impl :: proc(path, stage: cstring) -> rawptr {
+	return vulkan_compile_shader_common(path, stage, nil)
 }
 
-// vulkan_load_precompiled_spirv_by_relative looks up a relative
-// shader path (e.g. "Passes/Culling/Geometry/GeometryModelCulling.comp")
-// directly under PRECOMPILED_ROOT_PATHS with a `.spv` suffix. Returns
-// the file's contents as []u32 or (nil, false).
-vulkan_load_precompiled_spirv_by_relative :: proc(requested: string) -> ([]u32, bool) {
-	if requested == "" do return nil, false
-	lower := strings.to_lower(requested, context.temp_allocator)
-	for root in PRECOMPILED_ROOT_PATHS {
-		joined, _ := os.join_path(
-			{root, strings.concatenate({lower, ".spv"}, context.temp_allocator)},
-			context.temp_allocator,
-		)
-		data, err := os.read_entire_file_from_path(joined, context.temp_allocator)
-		if err != nil || len(data) == 0 || len(data) % 4 != 0 do continue
-		spirv := make([]u32, len(data) / 4)
-		mem.copy_non_overlapping(raw_data(spirv), raw_data(data), len(data))
-		return spirv, true
-	}
-	return nil, false
-}
-
-// vulkan_backend_compile_shader_with_defines_impl is the defines-aware
-// overload used by BF_GPU_Mesh (and any future extension) when its
-// shaders need a feature-gate preprocessor define. The renderer-side
-// GPU_Backend interface exposes the defines-less form because every
-// traditional shader compiles cleanly without defines; the
-// defines-aware form is wired directly into the pipeline-creation
-// path so extensions can opt in.
+// Defines-aware form used by BF_GPU_Mesh and other extensions for feature-gate
+// preprocessor defines; wired directly into the pipeline-creation path.
 vulkan_backend_compile_shader_with_defines_impl :: proc(
 	path: cstring,
 	stage: cstring,
 	defines: cstring,
 ) -> rawptr {
-	if path == nil || stage == nil do return nil
-	if VULKAN_STATE.device == nil {
-		log.error("[BF_GPU/Vulkan] compile_shader (defines) before Vulkan device creation")
-		return nil
-	}
-
-	stage_enum, stage_ok := vulkan_stage_from_cstring(stage)
-	if !stage_ok {
-		log.errorf("[BF_GPU/Vulkan] compile_shader: unknown stage %s", stage)
-		return nil
-	}
-
-	canonical, path_ok := vulkan_resolve_shader_path(string(path))
-	if !path_ok {
-		log.errorf("[BF_GPU/Vulkan] compile_shader: cannot resolve %s", string(path))
-		return nil
-	}
-
-	define_str := string(defines) if defines != nil else ""
-	entry := vulkan_shader_get_or_create(canonical, define_str, stage_enum)
-	if entry == nil do return nil
-	return rawptr(entry)
+	return vulkan_compile_shader_common(path, stage, defines)
 }
 
 // vulkan_backend_destroy_shader_impl is the GPU_Backend.destroy_shader
@@ -764,18 +543,9 @@ vulkan_backend_destroy_shader_impl :: proc(s: rawptr) {
 	vulkan_shader_release(entry)
 }
 
-// vulkan_shader_get_or_create returns a refcounted cache entry for the
-// (canonical_path, defines) pair. The first call pays the full cost of
-// glslangValidator; subsequent calls hit the in-memory cache.
-//
-// Lookup order on cold start:
-//   1. In-memory shader cache (refcounted)
-//   2. Pre-compiled SPIR-V under PRECOMPILED_ROOT_PATHS (the
-//      `rune build` shader step writes here; cold start prefers this
-//      because glslangValidator startup is expensive).
-//   3. GLSL source under SHADER_ROOT_PATHS, compiled via
-//      vulkan_compile_glsl_to_spirv (fallback for machines without a
-//      prebuilt shader cache).
+// Returns a refcounted cache entry for the (canonical path, defines) pair. Cold
+// start prefers pre-compiled SPIR-V over glslangValidator, then falls back to
+// compiling the GLSL source.
 vulkan_shader_get_or_create :: proc(
 	canonical: string,
 	defines: string,
@@ -787,12 +557,8 @@ vulkan_shader_get_or_create :: proc(
 		return entry
 	}
 
-	// Try the pre-compiled SPIR-V path first. The relative path
-	// passed to vulkan_backend_compile_shader_impl is preserved as
-	// the suffix under PRECOMPILED_ROOT_PATHS; the .comp source
-	// extension is replaced with .spv because the offline step
-	// writes `<source-name>.<stage-ext>.spv` (e.g.
-	// GeometryModelCulling.comp.spv).
+	// Pre-compiled path: the offline step writes
+	// `<source-name>.<stage-ext>.spv` under PRECOMPILED_ROOT_PATHS.
 	precompiled_spirv, precompiled_ok := vulkan_load_precompiled_spirv(canonical, defines)
 	if precompiled_ok {
 		module, module_ok := vulkan_load_spirv_module(precompiled_spirv, stage)
@@ -811,26 +577,11 @@ vulkan_shader_get_or_create :: proc(
 	return vulkan_register_shader(module, key, canonical, defines, stage)
 }
 
-// vulkan_load_precompiled_spirv searches PRECOMPILED_ROOT_PATHS for a
-// SPIR-V file matching the canonical source path. Returns the file's
-// contents as a []u32 SPIR-V word slice, or (nil, false) on miss.
-//
-// The `rune build` shader step writes files with the suffix `.spv`
-// appended to the source name (e.g. GeometryModelCulling.comp
-// becomes GeometryModelCulling.comp.spv) under
-// `<profile.output>/shaders/`. The pre-compiled tree preserves the
-// source tree under that prefix.
-//
-// canonical is the absolute, lower-cased source path that
-// vulkan_resolve_shader_path returned. It lives under one of the
-// SHADER_ROOT_PATHS entries (lowercased). To find the matching
-// pre-compiled SPIR-V, we strip the lower-cased SHADER_ROOT_PATHS
-// prefix and append the remainder (with `.spv` suffix) under the
-// matching PRECOMPILED_ROOT_PATHS entry.
-//
-// Search is rooted at the executable directory (bin/Debug/) plus
-// fallback to the process CWD, mirroring the resolution policy in
-// vulkan_resolve_shader_path.
+// Locates the .spv matching a canonical source path under
+// PRECOMPILED_ROOT_PATHS. The canonical path is absolute and lower-cased; strip
+// the matching SHADER_ROOT_PATHS prefix and append the remainder (plus `.spv`)
+// under the twin pre-compiled root. Search roots at the executable directory,
+// then the CWD.
 vulkan_load_precompiled_spirv :: proc(
 	canonical: string,
 	defines: string,
@@ -841,16 +592,10 @@ vulkan_load_precompiled_spirv :: proc(
 	_ = defines
 	if canonical == "" do return nil, false
 
-	// Iterate SHADER_ROOT_PATHS / PRECOMPILED_ROOT_PATHS in matching
-	// pairs so each source-root maps to its pre-compiled twin. The
-	// canonical path is absolute and lower-cased; the SHADER_ROOT_PATHS
-	// literals are relative and may use `/` or `\`. We look for the
-	// source-root substring anywhere in canonical (the typical
-	// match is at offset `len("c:/.../<project_root>/")`).
-	lower_canonical := strings.to_lower(canonical, context.temp_allocator)
-	// Normalise separators so case-folded Windows absolute paths
-	// (which use `\`) match the SHADER_ROOT_PATHS literals (which use
+	// Each source root maps to its pre-compiled twin. Normalise separators so
+	// case-folded Windows absolute paths (using `\`) match the literals (using
 	// `/`).
+	lower_canonical := strings.to_lower(canonical, context.temp_allocator)
 	lower_canonical, _ = strings.replace_all(lower_canonical, "\\", "/", context.temp_allocator)
 	for i in 0 ..< len(SHADER_ROOT_PATHS) {
 		if i >= len(PRECOMPILED_ROOT_PATHS) do break
@@ -872,12 +617,8 @@ vulkan_load_precompiled_spirv :: proc(
 	return nil, false
 }
 
-// vulkan_read_shader_bytes looks for a shader file first next to the
-// executable (where `rune build` writes the pre-compiled output) and
-// then in the process CWD. Returns the raw bytes on hit, an error on
-// miss. The exe-directory lookup is mandatory because the offline
-// build writes shaders to bin/Debug/shaders/, while the process CWD
-// is the project root during a `rune run` invocation.
+// Looks for a shader file next to the executable (where `rune build` writes
+// pre-compiled output) then in the process CWD.
 vulkan_read_shader_bytes :: proc(rel_path: string) -> ([]byte, os.Error) {
 	if data, err := os.read_entire_file_from_path(rel_path, context.temp_allocator); err == nil {
 		return data, nil
@@ -888,10 +629,8 @@ vulkan_read_shader_bytes :: proc(rel_path: string) -> ([]byte, os.Error) {
 	return os.read_entire_file_from_path(abs, context.temp_allocator)
 }
 
-// vulkan_register_shader creates a Vulkan_Shader entry, wraps the
-// already-built VkShaderModule, and stores it in the cache. Pulled
-// out of vulkan_shader_get_or_create so both the pre-compiled and
-// runtime-compiled paths can share the cache registration.
+// Creates a cache entry wrapping an already-built VkShaderModule and stores it
+// under `key`. Shared by the pre-compiled and runtime-compiled paths.
 vulkan_register_shader :: proc(
 	module: vk.ShaderModule,
 	key: Shader_Key,
@@ -922,16 +661,8 @@ vulkan_register_shader :: proc(
 	return entry
 }
 
-// vulkan_shader_acquire increments the refcount of an existing shader
-// entry without compiling. Used by the pipeline layer when the same
-// shader is bound to multiple stages.
-vulkan_shader_acquire :: proc(entry: ^Vulkan_Shader) {
-	if entry == nil do return
-	entry.refcount += 1
-}
-
-// vulkan_shader_release decrements the refcount; when it hits zero the
-// entry + VkShaderModule are released and the cache slot is freed.
+// Decrements the refcount; at zero the entry + VkShaderModule are released and
+// the cache slot is freed.
 vulkan_shader_release :: proc(entry: ^Vulkan_Shader) {
 	if entry == nil do return
 	entry.refcount -= 1
@@ -946,9 +677,8 @@ vulkan_shader_release :: proc(entry: ^Vulkan_Shader) {
 	free(entry)
 }
 
-// vulkan_shader_stage returns the Shader_Stage of an entry. The
-// pipeline builder uses this to assemble VkPipelineShaderStageCreateInfo
-// lists from the opaque rawptr handle the GPU_Backend returns.
+// Returns the stage of an entry; the pipeline builder uses this to assemble
+// VkPipelineShaderStageCreateInfo lists from the opaque backend handle.
 vulkan_shader_stage :: proc(s: rawptr) -> Shader_Stage {
 	if s == nil do return .Vertex
 	entry := cast(^Vulkan_Shader)s
@@ -967,9 +697,8 @@ vulkan_shader_handle :: proc(s: rawptr) -> Shader_Handle {
 	return entry.handle
 }
 
-// vulkan_stage_from_cstring maps the legacy cstring stage names
-// ("vertex" / "compute" / ...) the renderer's GPU_Backend interface
-// accepts onto the Shader_Stage enum.
+// Maps the legacy cstring stage names ("vertex" / "compute" / ...) accepted
+// by the GPU_Backend interface onto Shader_Stage.
 vulkan_stage_from_cstring :: proc(s: cstring) -> (Shader_Stage, bool) {
 	switch strings.to_lower(string(s), context.temp_allocator) {
 	case "vertex":
@@ -984,23 +713,4 @@ vulkan_stage_from_cstring :: proc(s: cstring) -> (Shader_Stage, bool) {
 		return .Mesh, true
 	}
 	return .Vertex, false
-}
-
-// ---------------------------------------------------------------------------
-//* Cache observation helpers (tests + diagnostics).
-
-vulkan_shader_cache_len :: proc() -> int {
-	if VULKAN_SHADER_MAP == nil do return 0
-	return len(VULKAN_SHADER_MAP)
-}
-
-vulkan_shader_cache_contains :: proc(canonical, defines: string) -> bool {
-	if VULKAN_SHADER_MAP == nil do return false
-	key := shader_key(canonical, defines)
-	_, found := VULKAN_SHADER_MAP[key]
-	return found
-}
-
-vulkan_shader_cache_clear :: proc() {
-	vulkan_shader_cache_shutdown()
 }

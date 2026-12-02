@@ -1,48 +1,21 @@
-// Engine/src/Modules/Bifrost_Renderer/mod.odin
+// Engine/src/Modules/BF_GPU/Mod.odin
 //
-// PBR forward+ renderer module. This module OWNS its types and the
-// Renderer.ExtensionPoint ABI; extensions targeting us import this
-// package (or, more accurately, the Bifrost_Renderer package symbol set
-// they need). See the ABI section below.
-//
-// The bifrost_lib_get_api entry point is gated on BUILDING_BF_GPU_DLL
-// so that an extension DLL building against this package does NOT pull a
-// duplicate `@(export) bifrost_lib_get_api` into its own DLL. rbs
-// automatically passes that flag when building THIS DLL and omits it
-// when building other DLLs (see Project/rbs/rbs.odin::component_build_flag).
+// PBR forward+ renderer module. `bifrost_lib_get_api` is gated on
+// BUILDING_BF_GPU_DLL so extension DLLs importing this package do not export a
+// duplicate entry point (rbs passes the flag only when building this DLL).
 package BF_GPU
 
 import "core:log"
+import "core:os"
 import "../../Core"
 
-// TODO: Pull from persistent settings file that is game-facing and not project settings.
-WINDOW_WIDTH := Core.GLOBAL_PROJECT_SETTINGS.renderer_settings.Window_Width
-WINDOW_HEIGHT := Core.GLOBAL_PROJECT_SETTINGS.renderer_settings.Window_Height
+// Window dimensions come from the engine-owned Project_Settings through
+// lib_context_query; Core globals are per-DLL zero copies.
 
-// ============================================================================
-//* RENDERER EXTENSION POINT (public ABI)
-// ============================================================================
-//
-// Renderer_Extension_Point is the struct extensions receive when they
-// call service_find("Renderer.ExtensionPoint"). Bifrost_Renderer owns
-// this type; extensions that want to attach import this package so both
-// sides agree on the layout.
-//
-// Extensions can register four kinds of contributions:
-//   - compute_pass     (HiZ downsample, culling, Morton sort, ...)
-//   - graphics_pass    (visibility buffer read, deferred material, ...)
-//   - meshlet_pipeline (task + mesh shader pair for one meshlet slot)
-//   - material         (PBR, NPR, stylized, ...; consumed by materials the
-//                       material_instance registrations reference)
-//
-// Layout note: every method takes ^Renderer_Extension_Point as the
-// first argument so the renderer can store per-instance state later
-// (Vulkan device, descriptor sets, etc.) without breaking ABI.
-//
-// The renderer-owned `tracker` slot holds the attached-extension
-// bookkeeping list. Extensions never read this field - it is only
-// touched by the renderer-side attach/detach implementations - so
-// adding it does not break the public ABI.
+// Renderer_Extension_Point is the struct extensions receive from
+// service_find("Renderer.ExtensionPoint"). Every method takes the extension
+// point as its first argument so per-instance state can be added without
+// breaking ABI. `tracker` is renderer-private bookkeeping.
 Renderer_Extension_Point :: struct {
 	attach:                proc(ep: ^Renderer_Extension_Point, extension_name: cstring),
 	detach:                proc(ep: ^Renderer_Extension_Point, extension_name: cstring),
@@ -76,11 +49,9 @@ Renderer_Extension_Point :: struct {
 	tracker:               ^Attached_Extension_Tracker,
 }
 
-// The single, engine-wide name of the service that exposes
-// Renderer_Extension_Point. Extensions look this up via the SDK.
+// The engine-wide name of the service exposing Renderer_Extension_Point.
 RENDERER_EXTENSION_POINT_SERVICE_NAME :: "Renderer.ExtensionPoint"
 
-//* STATIC IMPLEMENTATIONS (stubs in v1)
 @(private)
 renderer_ep_attach :: proc(ep: ^Renderer_Extension_Point, extension_name: cstring) {
 	tracker := attached_extension_tracker(ep)
@@ -127,10 +98,8 @@ renderer_ep_register_meshlet_pipeline :: proc(
 ) -> bool {
 	_ = ep
 	if pipeline_name == nil do return false
-	// The renderer keeps the most recently registered descriptor so
-	// the BF_GPU_Mesh pipeline lookup at init time has something to
-	// resolve. BF_GPU_Mesh registers a single descriptor at
-	// module_register; a second register call simply overwrites.
+	// Keep the most recently registered descriptor so the BF_GPU_Mesh pipeline
+	// lookup has something to resolve; a second register call overwrites it.
 	MESHLET_PIPELINE_DESCRIPTOR_PTR = pipeline_descriptor
 	log.infof("[Renderer] Meshlet pipeline registered: %s", pipeline_name)
 	return true
@@ -161,10 +130,8 @@ renderer_ep_register_material_instance :: proc(
 	return true
 }
 
-// new_renderer_extension_point allocates a Renderer_Extension_Point
-// instance from the given allocator with the static stub
-// implementations. The caller registers the pointer as a Core service
-// in the renderer's register() callback.
+// Allocates a Renderer_Extension_Point with the static stub implementations.
+// The caller registers it as a Core service in the renderer's register().
 new_renderer_extension_point :: proc(allocator := context.allocator) -> ^Renderer_Extension_Point {
 	ep := new(Renderer_Extension_Point, allocator)
 	ep.attach                    = renderer_ep_attach
@@ -185,34 +152,16 @@ destroy_renderer_extension_point :: proc(instance: rawptr) {
 }
 
 
-// ---------------------------------------------------------------------------
-// Attached extension tracking.
-//
-// `Renderer_Extension_Point` is the public ABI the renderer hands to
-// extensions; extensions call attach(ep, name) / detach(ep, name) to
-// declare themselves. The renderer needs to know which extensions are
-// attached so it can decide whether to build the optional meshlet
-// pipeline and so `detect_mesh_shaders_extension()` can return the
-// real answer instead of a stub.
-//
-// The tracker lives on a small heap-allocated struct reachable through
-// the user_data slot on the extension point. Attach adds the name to a
-// dynamic list (idempotent: duplicate attaches are no-ops); detach
-// removes the entry. Both list the names so other consumers can walk
-// the attached set without poking at the extension point ABI.
-//
-// The extension point itself keeps the same five-proc surface it has
-// always had; the tracker is an internal detail only the renderer
-// reads.
-// ---------------------------------------------------------------------------
+// Attached extension tracking. The tracker lives behind the extension point's
+// `tracker` slot: attach adds a name (idempotently), detach removes it.
 
 @(private)
 Attached_Extension_Tracker :: struct {
 	names: [dynamic]string,
 }
 
-// MESHLET_PIPELINE_DESCRIPTOR_PTR holds the most recently registered
-// Meshlet_Pipeline_Descriptor. Cleared in destroy_attached_extension_tracker.
+// Most recently registered Meshlet_Pipeline_Descriptor. Cleared when the
+// tracker is destroyed.
 @(private)
 MESHLET_PIPELINE_DESCRIPTOR_PTR: rawptr
 
@@ -257,12 +206,9 @@ attached_extension_remove :: proc(tracker: ^Attached_Extension_Tracker, name: cs
 		}
 	}
 }
-// tracker the renderer allocates the first time an extension calls
-// ep.attach(). Called from destroy_renderer_extension_point so the
-// tracker goes away when the renderer extension point service is torn
-// down. The tracker lives on the extension point itself so it goes
-// away with the extension point and tests can construct + destroy
-// independent extension points without state leaking across them.
+
+// Frees the tracker allocated on first attach; called when the extension point
+// service is torn down.
 @(private)
 destroy_attached_extension_tracker :: proc(ep: ^Renderer_Extension_Point) {
 	if ep == nil || ep.tracker == nil do return
@@ -323,7 +269,7 @@ MODULE_API := Core.LIB_API {
 }
 
 
-// `#config(NAME, default)` is the canonical Odin way to query a build-time define
+// `#config(NAME, default)` is the canonical Odin way to query a build-time define.
 when #config(BUILDING_BF_GPU_DLL, false) {
 	@(export)
 	bifrost_lib_get_api :: proc() -> ^Core.LIB_API {
@@ -333,20 +279,16 @@ when #config(BUILDING_BF_GPU_DLL, false) {
 
 module_load :: proc(ctx: ^Core.Lib_Context) -> bool {
 	_ = ctx
-	// Each DLL has its own copy of `context.logger` (Odin duplicates
-	// package globals per DLL). Create one so BF_GPU's log calls
-	// write to the engine's stdout console alongside every other
-	// module.
+	// Odin duplicates package globals per DLL; create a logger so BF_GPU's log
+	// calls reach the engine console.
 	context.logger = log.create_console_logger()
 	log.info("[Renderer] loaded")
 	return true
 }
 
 module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
-	// Service registry handle for downstream lookups (BF_ECS.World,
-	// future Vulkan backend service, etc.). Stashed on Renderer.odin
-	// state so renderer_init and the per-frame systems can resolve it
-	// without taking an import dependency on Core package globals.
+	// Stash the service registry so renderer_init and the per-frame systems can
+	// resolve it without depending on Core package globals.
 	reg_query := Core.lib_context_query(
 		ctx,
 		Core.CORE_LIB_INTERFACE_SERVICE_REGISTRY,
@@ -356,10 +298,20 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 	renderer_set_lib_context(reg, ctx)
 	window_set_lib_context(reg, ctx)
 
-	// Allocate the Renderer_Extension_Point service instance and hand it
-	// to the Core service registry under
-	// "Renderer.ExtensionPoint". Extensions targeting Bifrost_Renderer
-	// look this service up and call attach() to wire themselves in.
+	// Cache the engine-owned asset database + resolved asset root (Core globals
+	// are zero copies inside the DLL).
+	if raw := Core.lib_context_query(
+		ctx,
+		Core.CORE_LIB_INTERFACE_ASSET_DB,
+		Core.ASSET_DB_API_VERSION,
+	); raw != nil {
+		MODULE_STATE_VALUE.asset_db = cast(^Core.Asset_DB)raw
+	}
+	if settings := Core.project_settings_from_lib(ctx); settings != nil {
+		MODULE_STATE_VALUE.asset_root = settings.asset_root_absolute
+	}
+
+	// Register the extension point service extensions attach to.
 	ep := new_renderer_extension_point()
 	if ep == nil {
 		log.error("[Renderer] Failed to allocate extension point.")
@@ -389,61 +341,155 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		return false
 	}
 
-	// Create the SDL3 window + register the Input_Backend service.
-	// The actual SDL_CreateWindow call is wired in Window.odin; this
-	// registers a service so BF_Input can find it.
+	rsvc := new_renderer_service()
+	if rsvc == nil {
+		log.error("[Renderer] Failed to allocate renderer service.")
+		destroy_renderer_extension_point(cast(rawptr)ep)
+		return false
+	}
+	if !api.add_service(ctx, Core.Service_Registration {
+		name     = Core.RENDERER_SERVICE_NAME,
+		instance = cast(rawptr)rsvc,
+		destroy  = destroy_renderer_service,
+	}) {
+		log.error("[Renderer] Failed to register renderer service.")
+		destroy_renderer_service(cast(rawptr)rsvc)
+		destroy_renderer_extension_point(cast(rawptr)ep)
+		return false
+	}
+
+	// UI overlay hand-off: BF_UI copies its CalcUI draw list into the Core/ui_draw
+	// ABI structs and calls this service at the .PreRender DAG stage.
+	ui := gpu_ui_service_new(context.allocator)
+	if ui == nil {
+		log.error("[Renderer] Failed to allocate UI draw service.")
+	} else if !api.add_service(ctx, Core.Service_Registration {
+		name     = Core.UI_DRAW_SERVICE_NAME,
+		instance = cast(rawptr)&ui.vtable,
+		destroy  = gpu_ui_service_destroy,
+	}) {
+		log.error("[Renderer] Failed to register UI draw service.")
+		gpu_ui_service_destroy(cast(rawptr)&ui.vtable)
+	} else {
+		GPU_UI_BLOCK = ui
+		log.info("[Renderer] UI draw service registered (BF_GPU.UI)")
+	}
+
+	// Create the SDL3 window and register the Input_Backend service so BF_Input
+	// can find it. Size comes from the engine-owned Project_Settings.
+	window_w: u32 = 1280
+	window_h: u32 = 720
+	if settings := Core.project_settings_from_lib(ctx); settings != nil {
+		if settings.renderer_settings.Window_Width > 0 {
+			window_w = settings.renderer_settings.Window_Width
+		}
+		if settings.renderer_settings.Window_Height > 0 {
+			window_h = settings.renderer_settings.Window_Height
+		}
+	}
 	win_init := window_init(
 		&WINDOW_STATE_VALUE,
 		title = "Bifrost Engine",
-		w     = WINDOW_WIDTH,
-		h     = WINDOW_HEIGHT,
+		w     = window_w,
+		h     = window_h,
 	)
 	if !win_init {
 		log.warn("[Renderer] window_init failed; running headless")
 	}
 
-	// Register the three DAG systems (SceneExtract, FrameRecord,
-	// FramePresent). engine_register_system lives on the SDK; the
-	// engine merges game-side and module-side registrations during
-	// scheduler_build.
-	renderer_register_systems()
+	// Register the DAG systems; the engine scheduler merges them from
+	// registration.systems.
+	if !renderer_register_systems(ctx) {
+		log.warn("[Renderer] one or more DAG systems failed to register")
+	}
 
-	log.info("[Renderer] Extension point service + Input_Backend + 4 DAG systems registered.")
+	log.info("[Renderer] Extension point service + Input_Backend + extraction (Plan/Stripe/Merge) + render systems registered.")
 	return true
 }
 
 module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
-	// IMPORTANT: must go through lib_context_query. Core's package globals
-	// are duplicated into every DLL that imports Core; reading them
-	// directly (`Core.renderer_settings_get()`) would return the DLL's
-	// own zero copy. `renderer_settings_from_lib` walks the engine-owned
-	// user_data pointer the engine passes to each DLL.
+	// Must go through lib_context_query: Core globals are duplicated into every
+	// DLL importing Core, so reading them directly would return the DLL's zero
+	// copy. `renderer_settings_from_lib` walks the engine-owned user_data.
 	settings := Core.renderer_settings_from_lib(ctx)
 	if settings == nil {
 		log.warn("[Renderer] project_settings interface unavailable; using safe defaults.")
 		fallback := Core.Renderer_Settings{
-			texture_compression = .BC,
-			max_texture_size    = 4096,
-			lod_count           = 4,
-			lod_simplification  = 0.5,
-			index_buffer_format = .U32,
+			Window_Width  = 1280,
+			Window_Height = 720,
+			render_scale = 1.0,
+			shadow_pcf_taps = 9,
+			shadow_max_distance = 200.0,
+			shadow_light_angular_deg = 0.53,
+			shadow_softness = 4.0,
+			shadow_blend_band = 0.10,
+			asset_upload_budget_bytes = 33554432,
+			asset_upload_budget_ms    = 4.0,
+			async_compute_cull = false,
+			static_shadow_cache = true,
+			depth_prepass = true,
+			specular_antialiasing = true,
+			exposure_mode  = .Environment,
+			exposure_ev    = DEFAULT_EXPOSURE_EV100,
+			tonemap        = .Aces,
+			bloom          = true,
+			bloom_strength = BLOOM_STRENGTH_DEFAULT,
+			aa             = .Off,
 		}
 		settings = &fallback
 	}
 
-	// Translate the engine's Renderer_Settings into the GPU-side
-	// GPU_Runtime_Settings. Mesh-shader support is NOT a project
-	// setting; it is auto-detected from whether the BF_GPU_Mesh
-	// extension has attached (see detect_mesh_shaders_extension).
+	// The environment bake reads the project's HDR override at creation; it is
+	// borrowed from the engine-owned settings.
+	gpu_environment_set_source(settings.environment_hdr)
+
+	// Translate Renderer_Settings into GPU_Runtime_Settings. Mesh-shader support
+	// is auto-detected from the BF_GPU_Mesh extension, not a project setting.
+	// Morton clustering is the default dynamic path; BF_GPU_MORTON=0 keeps the
+	// direct transform->model path as an A/B escape hatch.
+	morton_env := os.get_env_alloc("BF_GPU_MORTON", context.temp_allocator)
+	morton_enabled := !(morton_env == "0" || morton_env == "off" || morton_env == "false")
+
 	gpu_settings := GPU_Runtime_Settings {
 		mesh_shaders       = detect_mesh_shaders_extension(ctx),
-		hiz_occlusion      = true,
+		hiz_occlusion      = false,
 		frustum_culling    = true,
 		cone_culling       = true,
-		async_compute_cull = false,
+		// Async compute culling comes from the project's renderer settings. It is
+		// off by default because the queue hand-off costs ~8-10% on small scenes
+		// with no culling work to overlap; BF_GPU_ASYNC_COMPUTE overrides for A/B.
+		async_compute_cull = settings.async_compute_cull,
 		gpu_sort_extension = .None,
-		lod_count          = max(settings.lod_count, 1),
-		lod_bias           = 0.0,
+		morton_clustering  = morton_enabled,
+		lod_count          = DEFAULT_GPU_LOD_COUNT,
+		lod_bias           = settings.lod_bias,
+		render_scale       = settings.render_scale,
+		shadow_pcf_taps    = settings.shadow_pcf_taps,
+		static_shadow_cache = settings.static_shadow_cache,
+		shadow_max_distance = settings.shadow_max_distance,
+		shadow_light_angular_deg = settings.shadow_light_angular_deg,
+		shadow_softness    = settings.shadow_softness,
+		shadow_blend_band  = settings.shadow_blend_band,
+		depth_prepass      = settings.depth_prepass,
+		specular_antialiasing = settings.specular_antialiasing,
+		vsync              = Vsync_Mode(settings.vsync),
+		frame_rate_limit   = settings.frame_rate_limit,
+		asset_upload_budget_bytes = u64(settings.asset_upload_budget_bytes),
+		asset_upload_budget_ms    = f64(settings.asset_upload_budget_ms),
+		post = post_settings_sanitize(Post_Settings {
+			exposure_mode  = Exposure_Mode(settings.exposure_mode),
+			exposure_ev    = settings.exposure_ev,
+			tonemap        = Tonemap_Mode(settings.tonemap),
+			bloom          = settings.bloom,
+			bloom_strength = settings.bloom_strength,
+			ao_mode        = Ambient_Occlusion_Mode(settings.ao_mode),
+			ao_radius      = settings.ao_radius,
+			ao_intensity   = settings.ao_intensity,
+			ao_power       = settings.ao_power,
+			gtao_slices    = settings.gtao_slices,
+			gtao_steps     = settings.gtao_steps,
+			aa             = Anti_Aliasing_Mode(settings.aa),
+		}),
 	}
 	renderer_apply_settings(gpu_settings)
 
@@ -453,19 +499,17 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	}
 
 	log.infof(
-		"[Renderer] activating — tex=%v mips=%v maxTex=%d colour=%v LODs=%d (simpl=%.2f) idxFmt=%v octN=%v anim[rot=%v,tra=%v,scl=%v] meshShaders=%v",
-		settings.texture_compression,
-		settings.generate_mips,
-		settings.max_texture_size,
-		settings.colour_space,
-		settings.lod_count,
-		settings.lod_simplification,
-		settings.index_buffer_format,
-		settings.oct_encoded_normals,
-		settings.animation_quantization.rotation,
-		settings.animation_quantization.translation,
-		settings.animation_quantization.scale,
+		"[Renderer] activating — lodBias=%.3f lodCount=%d renderScale=%.2f shadowPcfTaps=%d uploadBudget=%d bytes / %.2f ms meshShaders=%v asyncComputeCull=%v depthPrepass=%v shadowCache=%v",
+		settings.lod_bias,
+		gpu_settings.lod_count,
+		renderer_get_settings().render_scale,
+		renderer_get_settings().shadow_pcf_taps,
+		settings.asset_upload_budget_bytes,
+		settings.asset_upload_budget_ms,
 		gpu_settings.mesh_shaders,
+		renderer_get_settings().async_compute_cull,
+		renderer_get_settings().depth_prepass,
+		renderer_get_settings().static_shadow_cache,
 	)
 	return true
 }
@@ -477,14 +521,14 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 
 module_unload :: proc(ctx: ^Core.Lib_Context) {
 	_ = ctx
+	GPU_UI_BLOCK = nil
 	window_destroy(&WINDOW_STATE_VALUE)
 	unregister_gpu_backend()
 	log.info("[Renderer] unloaded")
 }
 
-// detect_mesh_shaders_extension returns true if the BF_GPU_Mesh
-// extension has attached to the extension point at startup time. The
-// renderer queries its own extension registry, not a project setting.
+// Returns true if the BF_GPU_Mesh extension attached to the extension point at
+// startup. Queried from the renderer's own registry, not a project setting.
 detect_mesh_shaders_extension :: proc(ctx: ^Core.Lib_Context) -> bool {
 	if ctx == nil do return false
 	raw := Core.lib_context_query(
@@ -495,30 +539,17 @@ detect_mesh_shaders_extension :: proc(ctx: ^Core.Lib_Context) -> bool {
 	if raw == nil do return false
 	reg := cast(^Core.Service_Registry)raw
 
-	// The extension point service exists; presence of BF_GPU_Mesh
-	// in [[extensions]] is reflected by an attached entry on the
-	// extension point. For now we check via a separate flag the
-	// extension writes when it calls ep.attach().
 	handle, found := Core.service_find(reg, RENDERER_EXTENSION_POINT_SERVICE_NAME)
 	if !found do return false
 	ep_raw := Core.service_get(reg, handle)
 	if ep_raw == nil do return false
 	ep := cast(^Renderer_Extension_Point)ep_raw
 
-	// Look up the meshlet pipeline in the extension's registry.
-	// The extension writes its name into the extension point's
-	// attached_extensions list when attach() is called; the renderer
-	// reads that list. Until the extension point tracks attached
-	// extensions by name, the lookup is a single service query.
 	return meshlet_extension_attached(ep)
 }
 
-// meshlet_extension_attached walks the extension point's attached
-// extension list and returns true if BF_GPU_Mesh is currently
-// attached. The renderer uses this to decide whether to build the
-// meshlet (task + mesh) graphics pipeline; the answer is purely
-// based on which extensions are currently attached, regardless of
-// whether the physical device actually supports mesh shaders.
+// Returns true if BF_GPU_Mesh is currently attached; the renderer uses this to
+// decide whether to build the meshlet (task + mesh) graphics pipeline.
 @(private)
 meshlet_extension_attached :: proc(ep: ^Renderer_Extension_Point) -> bool {
 	if ep == nil do return false
@@ -526,12 +557,8 @@ meshlet_extension_attached :: proc(ep: ^Renderer_Extension_Point) -> bool {
 	return attached_extension_has(tracker, "BF_GPU_Mesh")
 }
 
-// meshlet_pipeline_descriptor_get returns the most recently registered
-// Meshlet_Pipeline_Descriptor pointer. Returns nil when BF_GPU_Mesh is
-// not attached or has not registered a pipeline. The renderer does not
-// own the descriptor's lifetime; the extension owns it (it typically
-// points into a static descriptor literal that lives for the module's
-// entire lifetime).
+// Returns the most recently registered Meshlet_Pipeline_Descriptor pointer, or
+// nil. The extension owns the descriptor's lifetime.
 meshlet_pipeline_descriptor_get :: proc() -> rawptr {
 	return MESHLET_PIPELINE_DESCRIPTOR_PTR
 }

@@ -1,52 +1,26 @@
 // BF_GPU/Math.odin
 //
-// Renderer-local matrix helpers.
-//
-//   * Mat4 is [16]f32, column-major: element (row r, column c) is m[c * 4 + r].
-//   * Mat3 is [9]f32, column-major: element (row r, column c) is n[c * 3 + r].
-//   * Projections are right-handed, looking down -Z, with clip depth in [0, 1]
-//     (Vulkan convention). The `_y_flip` variant additionally negates Y so the
-//     result matches Vulkan's framebuffer orientation.
+// Renderer-local matrix helpers. Mat4 / Mat3 are column-major; projections are
+// right-handed, looking down -Z, clip depth [0, 1] (Vulkan convention).
 
 package BF_GPU
 
 import mth "../../Core/BF_Math"
 import "core:math"
-//import "core:math/linalg"
 
-MAT4_IDENTITY :: mth.Mat4{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}
+MAT4_IDENTITY :: mth.MAT4_IDENTITY
 MAT3_IDENTITY :: [9]f32{1, 0, 0, 0, 1, 0, 0, 0, 1}
 
-// mat4_mul returns a * b (apply b first, then a).
-mat4_mul :: proc(a, b: mth.Mat4) -> mth.Mat4 {
-	out: mth.Mat4
-	for c in 0 ..< 4 {
-		for r in 0 ..< 4 {
-			sum: f32 = 0
-			for k in 0 ..< 4 {
-				sum += a[k * 4 + r] * b[c * 4 + k]
-			}
-			out[c * 4 + r] = sum
-		}
-	}
-	return out
-}
+// Shared implementations live in Core/BF_Math; aliases keep call sites unchanged.
+mat4_mul :: mth.mat4_mul
+mat4_transform_point :: mth.mat4_transform_point
+mat4_from_trs :: mth.mat4_from_trs
+mat4_inverse :: mth.mat4_inverse
 
-// mat4_transform_point applies the full affine transform to a point.
-mat4_transform_point :: proc(m: mth.Mat4, p: mth.Vec3) -> mth.Vec3 {
-	return mth.Vec3 {
-		m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
-		m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
-		m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
-	}
-}
-
-// mat3_from_mat4 extracts the upper-left 3x3 block.
 mat3_from_mat4 :: proc(m: mth.Mat4) -> [9]f32 {
 	return [9]f32{m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]}
 }
 
-// mat4_from_mat3 widens a 3x3 into an affine 4x4 with no translation.
 mat4_from_mat3 :: proc(n: [9]f32) -> mth.Mat4 {
 	return mth.Mat4 {
 		n[0], n[1], n[2], 0,
@@ -56,8 +30,7 @@ mat4_from_mat3 :: proc(n: [9]f32) -> mth.Mat4 {
 	}
 }
 
-// mat3_inverse inverts the 3x3 block. Returns ok=false (and the identity)
-// when the matrix is singular, which happens for zero-scaled transforms.
+// Returns ok=false (and the identity) for singular (zero-scaled) bases.
 mat3_inverse :: proc(n: [9]f32) -> (out: [9]f32, ok: bool) {
 	a, b, c := n[0], n[3], n[6] // row 0
 	d, e, f := n[1], n[4], n[7] // row 1
@@ -89,16 +62,14 @@ mat3_inverse :: proc(n: [9]f32) -> (out: [9]f32, ok: bool) {
 	return out, true
 }
 
-// mat3_normal_from_mat4 produces the inverse-transpose of the upper-left 3x3,
-// i.e. the matrix that transforms normals correctly under non-uniform scale.
-// Falls back to the plain 3x3 block when the transform is singular.
+// Inverse-transpose of the upper-left 3x3 (correct normal transform under
+// non-uniform scale); falls back to the plain block when singular.
 mat3_normal_from_mat4 :: proc(m: mth.Mat4) -> [9]f32 {
 	basis := mat3_from_mat4(m)
 	inv, ok := mat3_inverse(basis)
 	if !ok {
 		return basis
 	}
-	// transpose(inverse)
 	out: [9]f32
 	for col in 0 ..< 3 {
 		for row in 0 ..< 3 {
@@ -108,8 +79,7 @@ mat3_normal_from_mat4 :: proc(m: mth.Mat4) -> [9]f32 {
 	return out
 }
 
-// mat4_affine_inverse inverts a transform matrix whose last row is (0,0,0,1).
-// Handles rotation, scale and shear; returns ok=false for singular bases.
+// Inverts a transform whose last row is (0,0,0,1) (rotation, scale, shear).
 mat4_affine_inverse :: proc(m: mth.Mat4) -> (out: mth.Mat4, ok: bool) {
 	basis := mat3_from_mat4(m)
 	inv3, inv_ok := mat3_inverse(basis)
@@ -123,7 +93,6 @@ mat4_affine_inverse :: proc(m: mth.Mat4) -> (out: mth.Mat4, ok: bool) {
 	out[3], out[7], out[11] = 0, 0, 0
 
 	tx, ty, tz := m[12], m[13], m[14]
-	// -inv3 * t
 	out[12] = -(inv3[0] * tx + inv3[3] * ty + inv3[6] * tz)
 	out[13] = -(inv3[1] * tx + inv3[4] * ty + inv3[7] * tz)
 	out[14] = -(inv3[2] * tx + inv3[5] * ty + inv3[8] * tz)
@@ -131,8 +100,7 @@ mat4_affine_inverse :: proc(m: mth.Mat4) -> (out: mth.Mat4, ok: bool) {
 	return out, true
 }
 
-// mat4_perspective builds a right-handed perspective projection with clip
-// depth in [0, 1]. fov_y is in radians.
+// fov_y is in radians.
 mat4_perspective :: proc(fov_y, aspect, near, far: f32) -> mth.Mat4 {
 	out: mth.Mat4
 	if fov_y <= 0 || aspect <= 0 || near <= 0 || far <= near {
@@ -147,8 +115,7 @@ mat4_perspective :: proc(fov_y, aspect, near, far: f32) -> mth.Mat4 {
 	return out
 }
 
-// mat4_orthographic builds a right-handed orthographic projection with clip
-// depth in [0, 1]. `height` is the full vertical extent in world units.
+// `height` is the full vertical extent in world units.
 mat4_orthographic :: proc(height, aspect, near, far: f32) -> mth.Mat4 {
 	out: mth.Mat4
 	if height <= 0 || aspect <= 0 || far <= near {
@@ -162,8 +129,7 @@ mat4_orthographic :: proc(height, aspect, near, far: f32) -> mth.Mat4 {
 	return out
 }
 
-// mat4_y_flip negates the Y row, converting a Y-up projection into Vulkan's
-// framebuffer orientation.
+// Negates the Y row, converting a Y-up projection into Vulkan orientation.
 mat4_y_flip :: proc(m: mth.Mat4) -> mth.Mat4 {
 	out := m
 	out[1] = -out[1]
@@ -173,9 +139,9 @@ mat4_y_flip :: proc(m: mth.Mat4) -> mth.Mat4 {
 	return out
 }
 
-// frustum_planes_from_view_proj extracts the six clip planes in world space,
-// ordered left, right, bottom, top, near, far. Each plane is (nx, ny, nz, d)
-// normalised so that dot(plane.xyz, p) + plane.w > 0 means "inside".
+// Extracts the six world-space clip planes (left, right, bottom, top, near,
+// far) as normalised (nx, ny, nz, w) with dot(n, p) - w > 0 meaning "inside",
+// matching sphere_outside_frustum and CullingMath.glsl::TestSphereFrustum.
 frustum_planes_from_view_proj :: proc(vp: mth.Mat4) -> [6]mth.Vec4 {
 	row :: #force_inline proc(m: mth.Mat4, r: int) -> mth.Vec4 {
 		return mth.Vec4{m[r], m[4 + r], m[8 + r], m[12 + r]}
@@ -198,12 +164,14 @@ frustum_planes_from_view_proj :: proc(vp: mth.Mat4) -> [6]mth.Vec4 {
 		if len > 1e-12 {
 			p /= len
 		}
+		// Gribb-Hartmann stores dot(n, p) + d >= 0; consumers evaluate
+		// dot(n, p) - w, so negate d into w.
+		p.w = -p.w
 	}
 	return planes
 }
 
-// aabb_to_culling_bounds converts a world-space AABB into the sphere + box
-// pair the culling pipeline consumes.
+// Converts a world-space AABB into the sphere + box pair culling consumes.
 aabb_to_culling_bounds :: proc(box: mth.AABB) -> Culling_Bounds {
 	centre := mth.Vec3 {
 		(box.min.x + box.max.x) * 0.5,
@@ -221,8 +189,7 @@ aabb_to_culling_bounds :: proc(box: mth.AABB) -> Culling_Bounds {
 	}
 }
 
-// aabb_transform returns the world-space AABB of `box` after `m`, using the
-// standard "transform the 8 corners" expansion.
+// World-space AABB of `box` after `m` (transform-the-8-corners expansion).
 aabb_transform :: proc(box: mth.AABB, m: mth.Mat4) -> mth.AABB {
 	corners := [8]mth.Vec3 {
 		{box.min.x, box.min.y, box.min.z},

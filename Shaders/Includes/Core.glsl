@@ -29,6 +29,13 @@
 
     #define NDC_TO_UV(ndc) ((ndc) * 0.5 + 0.5)
 
+    // Set 1: bindless resource arrays. textures are texture2D; cubes are
+    // textureCube (the descriptor view must be a cube view). The sampler
+    // array is the last binding so it can carry a variable descriptor count.
+    layout(set = 1, binding = 3) uniform texture2D bfTextures[];
+    layout(set = 1, binding = 4) uniform textureCube bfCubeTextures[];
+    layout(set = 1, binding = 5) uniform sampler bfSamplers[];
+
     layout(buffer_reference, std430) readonly buffer SparseMapBuffer { 
         uint data[]; 
     };

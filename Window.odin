@@ -1,81 +1,182 @@
 // BF_GPU/Window.odin
 //
-// SDL3 window + Vulkan surface ownership, plus the Input_Backend
-// service that pumps SDL events for BF_Input to consume.
-//
-// BF_GPU is the only module that creates an SDL3 window by default.
-// The window lifetime is owned here: created during module_register
-// (before the Vulkan device is queried for surface support), resized
-// via SDL events that the renderer listens for, destroyed during
-// module_unload. Alternative renderers (BF_SDL3_GPU) own their own
-// windows; BF_Input is renderer-agnostic and binds to whichever
-// Input_Backend the loaded renderer registers.
+// SDL3 window + Vulkan surface ownership, plus the Input_Backend service that
+// pumps SDL events for BF_Input to consume. BF_GPU owns the window lifetime:
+// created during module_register (before the surface is queried), resized via
+// SDL events, destroyed during module_unload.
 
 package BF_GPU
 
 import "core:c"
+import "core:fmt"
 import "core:log"
+import "core:strings"
+import "core:time"
 import "base:runtime"
 import sdl "vendor:sdl3"
 import "../../Core"
 import INPUT "../BF_Input"
 
-// ===========================================================================
-// Window state + handle. The internal pointer is typed as ^sdl.Window
-// inside this file because it owns the SDL lifecycle; the public
-// Window_Handle wraps it as rawptr so the rest of the renderer never
-// imports SDL.
-// ===========================================================================
+// Window state + handle. The internal pointer is ^sdl.Window because this file
+// owns the SDL lifecycle; the public Window_Handle wraps it as rawptr so the
+// rest of the renderer never imports SDL.
+
+// Rolling frame statistics for the title. The SDL pump runs once per engine
+// run-loop iteration, so the gap between pump calls is the full frame time;
+// samples older than TITLE_WINDOW are dropped for a true 3 second average.
+@(private)
+TITLE_WINDOW :: 3 * time.Second
+
+// SDL_SetWindowTitle is an OS call; a few updates per second is plenty.
+@(private)
+TITLE_UPDATE_INTERVAL :: 250 * time.Millisecond
+
+@(private)
+TITLE_SAMPLE_CAP :: 2048
+
+// WIN_INPUT_EVENT_CAPACITY bounds the SDL -> BF_Input event ring; the spare
+// room absorbs bursts without allocating.
+WIN_INPUT_EVENT_CAPACITY :: 1024
+// UI events carry pointer, wheel, text and resize data in addition to keys.
+// The pump produces on the engine main thread and BF_UI consumes from its
+// .PreUpdate system: the same SPSC discipline as the input ring above.
+WIN_UI_EVENT_CAPACITY :: 4096
+
+@(private)
+Frame_Samples :: struct {
+	ns:              [TITLE_SAMPLE_CAP]u64,
+	tick:            [TITLE_SAMPLE_CAP]time.Tick,
+	head:            int, // next write slot
+	tail:            int, // oldest live slot
+	count:           int,
+	last_tick:       time.Tick,
+	last_title_tick: time.Tick,
+	has_last:        bool,
+	has_title:       bool,
+}
+
+// Window_Popup is one torn-out UI panel. BF_UI owns the float rect; this
+// module owns the OS window and remembers the panel's client-space position so
+// popup mouse events can be translated into the main window's client space
+// (where CalcUI hit-tests floats).
+//
+// The record is the opaque handle BF_UI holds, heap-allocated so its address
+// stays valid while `popups` grows. `window` is nil until the pump creates the
+// SDL window: BF_UI calls in from a DAG worker, and SDL/DWM must only be
+// touched on the engine main thread, so creation, placement and destruction
+// are deferred to win_popup_sync_pending.
+Window_Popup :: struct {
+	window:    ^sdl.Window, // nil until win_popup_sync_pending creates it
+	window_id: u64,         // SDL window id, 0 until the window exists
+	title:     string,      // owned; used by the pump when it creates the window
+
+	logical_x, logical_y, logical_w, logical_h: f32,
+	// placed is false until the first rect is applied, so a float at (0, 0)
+	// is moved off the window manager's default position.
+	placed: bool,
+
+	// applied_x/applied_y is the rect the SDL window actually had when the
+	// queued mouse events were generated; it can trail logical_x/logical_y by
+	// one frame because placement is deferred to the pump. Event translation
+	// must use it, not the desired rect.
+	applied_x, applied_y: f32,
+
+	// Work queued by the UI worker and applied by the platform pump.
+	pending_create:  bool,
+	pending_rect:    bool,
+	pending_raise:   bool,
+	pending_destroy: bool,
+
+	// density is refreshed by the pump; the UI worker reads only this cached
+	// value instead of calling SDL off the main thread.
+	density: f32,
+}
 
 @(private)
 Window_State :: struct {
 	allocator:      runtime.Allocator,
 	window:         ^sdl.Window, // SDL3 window; nil when headless
+	window_id:      u64,          // SDL window id, for UI event routing
+	base_title:     string, // owned; prefix for the stats title
 	surface:        u64, // VkSurfaceKHR (opaque; backend fills)
 	width:          u32,
 	height:         u32,
 	resize_pending: bool,
-	// Pointer to the engine's shared Engine_State (exposed via
-	// lib_context_query). BF_GPU is the OS-window owner, so it owns
-	// the close-button translation: a registered platform pump
-	// polls SDL each frame and sets engine_state.quit_requested when
-	// it sees SDL_EVENT_QUIT. The engine run loop checks that flag
-	// at the top of every frame.
-	//
-	// BF_Input's DAG system may also see the same event via
-	// sdl3_input_poll_event; that's fine. The two paths are
-	// idempotent — whichever runs first sets the flag.
+	stats:          Frame_Samples,
+	// Engine_State (via lib_context_query); BF_GPU owns the close-button
+	// translation and sets engine_state.quit_requested from the pump.
+	// BF_Input's DAG system may also see the same event; both paths are
+	// idempotent.
 	engine_state:   ^Core.Engine_State,
 	input_backend:  ^INPUT.Input_Backend,
 	lib_ctx:        ^Core.Lib_Context,
+
+	// SDL keyboard / quit events translated by the pump into a fixed SPSC ring
+	// that BF_Input pops. events_drained guards the fallback where no platform
+	// pump is registered.
+	input_events:      [WIN_INPUT_EVENT_CAPACITY]INPUT.Raw_Input_Event,
+	input_event_read:  int,
+	input_event_write: int,
+	events_drained:    bool,
+
+	// UI-specific event ring consumed by BF_UI through BF_GPU.UIInput.
+	ui_events:         [WIN_UI_EVENT_CAPACITY]Core.UI_Input_Event,
+	ui_event_read:     int,
+	ui_event_write:    int,
+
+	// Published by BF_UI through the UIInput service: the UI is using the
+	// pointer / keyboard, so the game should not receive those events.
+	ui_capture_pointer:  bool,
+	ui_capture_keyboard: bool,
+
+	// Cursors created lazily from the CalcUI Cursor enum.
+	cursors:      [17]^sdl.Cursor,
+	cursor_index: int,
+	cursor_set:   bool,
+
+	// Torn-out panel windows created through the UIInput service; entries are
+	// heap-allocated so the opaque handle is stable across appends.
+	popups:       [dynamic]^Window_Popup,
+
+	// Native file-dialog queue; the lock covers worker requests and the SDL
+	// completion callback (see File_Dialog.odin).
+	file_dialogs: File_Dialog_State,
+
 	initialized:    bool,
 }
 
 @(private)
 WINDOW_STATE_VALUE: Window_State = {}
 
-// Window_Handle is the public type used by everything in BF_GPU that
-// needs the SDL window (swapchain, surface creation). It wraps the
-// raw pointer so the rest of the renderer never sees SDL types.
+// Window_Handle is the public type for anything in BF_GPU that needs the SDL
+// window (swapchain, surface creation); rawptr keeps SDL types out of the
+// rest of the renderer.
 Window_Handle :: struct {
 	handle:    rawptr, // ^sdl.Window (opaque outside Window.odin)
 	width:     u32,
 	height:    u32,
 }
 
-// Public service name. Other modules (BF_SDL3_GPU in the alternative
-// renderer, the editor) can register their own window under this name
-// if they want to override BF_GPU's.
+// Public service name; another renderer or the editor may register its own
+// window under this name to override BF_GPU's.
 WINDOW_SERVICE_NAME :: "BF_GPU.Window"
 
 //* Lifecycle
 window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := context.allocator) -> bool {
 	st.allocator = allocator
+	st.base_title = strings.clone(string(title), allocator)
 	st.width  = w
 	st.height = h
+	st.input_event_read  = 0
+	st.input_event_write = 0
+	st.events_drained    = false
+	st.ui_event_read     = 0
+	st.ui_event_write    = 0
+	st.stats.last_tick = time.tick_now()
+	st.stats.has_last  = true
+	st.popups = make([dynamic]^Window_Popup, 0, 4, allocator)
 
-	// Project.toml may omit Window_Width/Height (e.g. when the user
-	// didn't author that section). Fall back to a sane default.
+	// Project.toml may omit the window size; fall back to a sane default.
 	if st.width == 0 {
 		st.width = 800
 		log.info("Project settings does not list Window_State.width: ")
@@ -85,23 +186,31 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 		log.info("Project settings does not list Window_State.height: ")
 	}
 
-	// SDL_Init is idempotent across repeated calls; video + events +
-	// gamepad covers everything the renderer + input backend need.
+	// SDL_Init is idempotent across repeated calls.
 	if !sdl.Init({.VIDEO, .EVENTS, .GAMEPAD}) {
 		log.errorf("[BF_GPU] SDL_Init failed: %s", sdl.GetError())
 		return false
 	}
 
-	st.window = sdl.CreateWindow(title, c.int(st.width), c.int(st.height), sdl.WINDOW_VULKAN | sdl.WINDOW_RESIZABLE)
+	window_flags := sdl.WindowFlags(sdl.WINDOW_VULKAN | sdl.WINDOW_RESIZABLE)
+	when #config(BF_GPU_WINDOW_ON_TOP, false) {
+		window_flags |= sdl.WINDOW_ALWAYS_ON_TOP
+	}
+	st.window = sdl.CreateWindow(title, c.int(st.width), c.int(st.height), window_flags)
 	if st.window == nil {
 		log.errorf("[BF_GPU] SDL_CreateWindow failed: %s", sdl.GetError())
 		sdl.QuitSubSystem({.VIDEO, .EVENTS, .GAMEPAD})
 		return false
 	}
+	st.window_id = u64(sdl.GetWindowID(st.window))
 
-	// Surface creation is deferred until the Vulkan device exists
-	// (VkSurfaceKHR needs an instance handle). The renderer fills
-	// window_create_surface() during the device-creation step.
+	// Make sure the window is mapped and in front of the editor / terminal
+	// that launched the engine; an unmapped or occluded surface cannot hand
+	// out swapchain images.
+	_ = sdl.ShowWindow(st.window)
+	_ = sdl.RaiseWindow(st.window)
+
+	// Surface creation is deferred until the Vulkan instance exists.
 	st.surface = 0
 
 	// Register the Input_Backend service so BF_Input can find it.
@@ -111,12 +220,14 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 	st.input_backend.query       = sdl3_input_query
 	st.input_backend.connected   = sdl3_input_connected
 	st.input_backend.shutdown    = sdl3_input_shutdown
+	st.input_backend.set_relative_mouse = sdl3_input_set_relative_mouse
+	st.input_backend.relative_mouse     = sdl3_input_relative_mouse
 
 	if ctx := st.lib_ctx; ctx != nil {
 		register_input_backend_service(ctx, st.input_backend)
-		// Fetch the engine's shared Engine_State once and cache it.
-		// The platform pump (registered below) uses it to set
-		// quit_requested when the user clicks the close button.
+		register_ui_input_service(ctx)
+		register_file_dialog_service(ctx)
+		// Cache the engine's shared Engine_State for the close-button pump.
 		if raw := Core.lib_context_query(ctx, Core.CORE_LIB_INTERFACE_ENGINE_STATE, Core.ENGINE_STATE_API_VERSION); raw != nil {
 			st.engine_state = cast(^Core.Engine_State)raw
 		}
@@ -124,15 +235,19 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 
 	st.initialized = true
 
-	// Register the close-button pump. Runs once per frame on the
-	// engine main thread, BEFORE the DAG dispatches, so the quit
-	// flag is visible to engine_poll_quit on the same frame.
-	//
-	// IMPORTANT: route via engine_state.register_pump, not the SDK
-	// helper Core.engine_register_platform_pump. The SDK helper
-	// writes to the DLL's own (nil) GLOBAL_ENGINE_STATE; this
-	// indirection lands the registration in the engine executable's
-	// GLOBAL_ENGINE_STATE where engine.run reads it.
+	// Seed the UI input ring with the initial drawable size; BF_UI contexts
+	// created during activation otherwise keep their default until a resize.
+	win_ui_event_enqueue(Core.UI_Input_Event {
+		kind   = .Resized,
+		width  = f32(st.width),
+		height = f32(st.height),
+	})
+
+	// Close-button pump: runs once per frame on the engine main thread before
+	// the DAG dispatches, so the quit flag is visible to engine_poll_quit on
+	// the same frame. Route via engine_state.register_pump, NOT the SDK helper
+	// Core.engine_register_platform_pump: the SDK helper writes to the DLL's
+	// own (nil) GLOBAL_ENGINE_STATE, which engine.run never reads.
 	if st.engine_state != nil && st.engine_state.register_pump != nil {
 		if st.engine_state.register_pump("BF_GPU.SDLClose", sdl3_pump_sdl_events) {
 			log.info("[BF_GPU] platform pump registered")
@@ -143,63 +258,110 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 	return true
 }
 
-// sdl3_pump_sdl_events is the engine platform pump. Runs once per
-// frame on the engine main thread; drains SDL's event queue and
-// translates window-level signals into BF_GPU/Engine_State flags.
-//
-// The run loop calls this before the DAG dispatches, so a close
-// detected here exits the loop on the SAME frame (engine_poll_quit
-// sees engine_state.quit_requested at the top of the next frame).
-//
-// Idempotent: any other path that also drains SDL events (BF_Input's
-// DAG system via sdl3_input_poll_event) will simply see no events
-// left.
+// sdl3_pump_sdl_events is the engine platform pump: drains SDL once per frame
+// on the engine main thread and translates window-level signals. Idempotent,
+// so BF_Input's fallback drain simply sees an empty queue.
 @(private = "file")
 sdl3_pump_sdl_events :: proc() {
-	if !WINDOW_STATE_VALUE.initialized do return
+	st := &WINDOW_STATE_VALUE
+	if !st.initialized do return
 
-	ev: sdl.Event
-	for sdl.PollEvent(&ev) {
-		#partial switch ev.type {
-		case .QUIT:
-			// User clicked the close button (or OS asked the
-			// window to close for any other reason: shutdown,
-			// taskkill, ...). Latch the engine's shared quit
-			// flag and stop polling — SDL's queue is now empty
-			// for this event.
-			if WINDOW_STATE_VALUE.engine_state != nil {
-				WINDOW_STATE_VALUE.engine_state.quit_requested = true
-			}
-			log.info("[BF_GPU] SDL_EVENT_QUIT -> engine_state.quit_requested = true")
-		case .WINDOW_RESIZED:
-			// Latched so the renderer's swapchain rebuild sees
-			// the new size next frame.
-			WINDOW_STATE_VALUE.resize_pending = true
-		}
+	// Draining SDL here (before the DAG) keeps every SDL call on the main
+	// thread; BF_Input consumes the translated ring from its PollEvents step.
+	st.events_drained = true
+	win_drain_sdl_events()
+
+	// BF_UI queues popup-window work from the .PreRender worker; apply it here,
+	// on the main thread, before the DAG runs.
+	win_popup_sync_pending()
+
+	// Dialogs are queued from editor workers and must be started here too.
+	file_dialog_sync_pending()
+
+	// Frame stats in the title are a debug-build aid only.
+	when ODIN_DEBUG {
+		window_record_frame(st)
+		window_update_title(st)
 	}
 }
 
+// window_record_frame appends the current frame's wall time to the
+// rolling sample ring and drops samples that left the 3 second window.
+@(private = "file")
+window_record_frame :: proc(st: ^Window_State) {
+	s := &st.stats
+	now := time.tick_now()
+	if s.has_last {
+		dt := time.tick_diff(s.last_tick, now)
+		if dt > 0 {
+			s.ns[s.head]   = u64(dt)
+			s.tick[s.head] = now
+			s.head = (s.head + 1) % TITLE_SAMPLE_CAP
+			if s.count == TITLE_SAMPLE_CAP {
+				s.tail = (s.tail + 1) % TITLE_SAMPLE_CAP
+			} else {
+				s.count += 1
+			}
+		}
+	}
+	s.last_tick = now
+	s.has_last  = true
+
+	for s.count > 0 && time.tick_since(s.tick[s.tail]) > TITLE_WINDOW {
+		s.tail = (s.tail + 1) % TITLE_SAMPLE_CAP
+		s.count -= 1
+	}
+}
+
+// window_update_title averages the rolling window and rewrites the
+// window title (throttled; SDL_SetWindowTitle hits the OS).
+@(private = "file")
+window_update_title :: proc(st: ^Window_State) {
+	if st.window == nil do return
+	s := &st.stats
+	if s.count == 0 do return
+	if s.has_title && time.tick_since(s.last_title_tick) < TITLE_UPDATE_INTERVAL do return
+	s.last_title_tick = time.tick_now()
+	s.has_title       = true
+
+	sum: u64
+	for i in 0 ..< s.count {
+		sum += s.ns[(s.tail + i) % TITLE_SAMPLE_CAP]
+	}
+	avg_ms := f64(sum) / f64(s.count) / 1e6
+	fps := f64(0)
+	if avg_ms > 0 do fps = 1000.0 / avg_ms
+
+	buf: [192]u8
+	title := fmt.bprintf(buf[:len(buf) - 1], "%s - %.1f FPS | %.2f ms | %d draws",
+		st.base_title, fps, avg_ms, MODULE_STATE_VALUE.gpu.frame_indirect_cmd_count)
+	buf[len(title)] = 0
+	_ = sdl.SetWindowTitle(st.window, cstring(&buf[0]))
+}
+
+// window_destroy is called by module_unload after the run loop exits; the loop
+// exits because BF_Input's quit provider reported a close-window or
+// engine-shutdown event. BF_GPU never destroys the window in response to an
+// SDL event itself.
 window_destroy :: proc(st: ^Window_State) {
-	// Called by module_unload, which only runs after the engine has
-	// exited the run loop. The run loop exits because BF_Input's quit
-	// provider reported a close-window or engine-shutdown event.
-	// BF_GPU never destroys the window in response to observing an
-	// SDL event itself; close-window flow is:
-	//
-	//   SDL user clicks X
-	//     -> sdl3_input_poll_event translates SDL_EVENT_QUIT to .Quit
-	//     -> BF_Input.poll_events_step latches close_window = true
-	//     -> engine.run loop polls engine_poll_quit() -> true
-	//     -> engine_quit() sets ENGINE_RUNNING = false
-	//     -> run() returns, engine.destroy() runs
-	//     -> module_unload -> window_destroy (here)
 	if !st.initialized do return
+
+	// Popups sit on Vulkan surfaces this module created; drop them before the
+	// SDL video subsystem goes away.
+	for p in st.popups {
+		if p == nil do continue
+		win_popup_destroy_and_free(st, p)
+	}
+	delete(st.popups)
+	st.popups = nil
 
 	if st.window != nil {
 		sdl.DestroyWindow(st.window)
 		st.window = nil
 	}
 	st.surface = 0
+	delete(st.base_title, st.allocator)
+	st.base_title = ""
 
 	if st.input_backend != nil {
 		if st.input_backend.shutdown != nil do st.input_backend.shutdown(st.input_backend)
@@ -207,28 +369,15 @@ window_destroy :: proc(st: ^Window_State) {
 		st.input_backend = nil
 	}
 
-	// Release the SDL3 subsystems. We don't call SDL_Quit() here in
-	// case other modules still reference SDL; the OS reclaims at
-	// process exit. QuitSubSystem lets the same process re-init later.
+	// Release the subsystems but not SDL_Quit: other modules may still use SDL,
+	// and QuitSubSystem lets the process re-init later.
 	sdl.QuitSubSystem({.VIDEO, .EVENTS, .GAMEPAD})
 
 	st.initialized = false
 	log.info("[BF_GPU] window destroyed")
 }
 
-// window_pump_events drains the SDL event queue once per frame. Called
-// from BF_GPU.FrameRecord before frame_record_step runs. Resize events
-// set st.resize_pending; the swapchain + HiZ image rebuilds when the
-// flag is observed.
-window_pump_events :: proc(st: ^Window_State) {
-	if !st.initialized do return
-	pump_sdl_events_into_backend(st.input_backend)
-}
-
-// ===========================================================================
 //* Accessors
-// ===========================================================================
-
 window_get_handle :: proc() -> Window_Handle {
 	return Window_Handle{
 		handle = WINDOW_STATE_VALUE.window,
@@ -246,48 +395,679 @@ window_set_surface :: proc(surface: u64) {
 window_resize_pending :: proc() -> bool { return WINDOW_STATE_VALUE.resize_pending }
 window_clear_resize :: proc() { WINDOW_STATE_VALUE.resize_pending = false }
 
-// ===========================================================================
-// Internal: SDL3 -> Raw_Input_Event translation. Pumps keyboard, mouse,
-// gamepad, and window events into the Input_Backend's poll_event queue.
+// window_is_occluded is true when the compositor has no visible surface for the
+// window; presenting/acquiring then wedges Windows WSI for seconds, so the
+// renderer skips the frame and keeps streaming assets instead.
+window_is_occluded :: proc() -> bool {
+	window := WINDOW_STATE_VALUE.window
+	if window == nil do return false
+	flags := sdl.GetWindowFlags(window)
+	return .OCCLUDED in flags || .MINIMIZED in flags || .HIDDEN in flags
+}
+
+// Internal: SDL3 -> Raw_Input_Event translation.
 //
-// The outer caller (BF_Input.poll_events_step) calls poll_event in a
-// loop until it returns false. We drain SDL's internal queue on every
-// call so events don't pile up between frames. We only RETURN true for
-// kinds the input runtime currently understands; everything else is
-// drained but discarded for now (per-frame motion deltas are tracked
-// by SDL3 internally and queried via `query`; we don't need them on
-// the event stream for v1).
-// ===========================================================================
+// win_drain_sdl_events is the single SDL drain point: the platform pump calls
+// it on the engine main thread before the DAG, and BF_Input's PollEvents step
+// calls it only when no pump is registered.
+
+@(private = "file")
+win_input_enqueue :: proc(ev: INPUT.Raw_Input_Event) {
+	st := &WINDOW_STATE_VALUE
+	next := (st.input_event_write + 1) % WIN_INPUT_EVENT_CAPACITY
+	if next == st.input_event_read do return
+	st.input_events[st.input_event_write] = ev
+	st.input_event_write = next
+}
+
+@(private = "file")
+win_input_pop :: proc(out: ^INPUT.Raw_Input_Event) -> bool {
+	st := &WINDOW_STATE_VALUE
+	if st.input_event_read == st.input_event_write do return false
+	out^ = st.input_events[st.input_event_read]
+	st.input_event_read = (st.input_event_read + 1) % WIN_INPUT_EVENT_CAPACITY
+	return true
+}
+
+@(private = "file")
+win_ui_event_enqueue :: proc(ev: Core.UI_Input_Event) {
+	st := &WINDOW_STATE_VALUE
+	e := ev
+	// Stamp the main window id so BF_UI can route the event to the contexts
+	// that belong to it. A caller that knows a different window may set it.
+	if e.window_id == 0 do e.window_id = st.window_id
+	next := (st.ui_event_write + 1) % WIN_UI_EVENT_CAPACITY
+	if next == st.ui_event_read do return
+	st.ui_events[st.ui_event_write] = e
+	st.ui_event_write = next
+}
+
+// gpu_ui_input_poll_event is the BF_GPU.UIInput service entry point. BF_UI
+// drains it at .PreUpdate and forwards each event to its CalcUI contexts.
+gpu_ui_input_poll_event :: proc(instance: rawptr, out: ^Core.UI_Input_Event) -> bool {
+	st := cast(^Window_State)instance
+	if st == nil || !st.initialized || out == nil do return false
+	if st.ui_event_read == st.ui_event_write do return false
+	out^ = st.ui_events[st.ui_event_read]
+	st.ui_event_read = (st.ui_event_read + 1) % WIN_UI_EVENT_CAPACITY
+	return true
+}
+
+// gpu_ui_input_set_capture stores the UI's capture state. The key pump reads
+// it to withhold game keyboard input while the UI is using it.
+gpu_ui_input_set_capture :: proc(instance: rawptr, wants_pointer, wants_keyboard: bool) {
+	st := cast(^Window_State)instance
+	if st == nil do return
+	st.ui_capture_pointer  = wants_pointer
+	st.ui_capture_keyboard = wants_keyboard
+}
+
+// gpu_ui_input_display_scale is the drawable pixels per logical point.
+gpu_ui_input_display_scale :: proc(instance: rawptr) -> f32 {
+	st := cast(^Window_State)instance
+	if st == nil || st.window == nil do return 1
+	scale := sdl.GetWindowPixelDensity(st.window)
+	if !(scale > 0) do return 1
+	return scale
+}
+
+// gpu_ui_input_window_size is the logical client size in points.
+gpu_ui_input_window_size :: proc(instance: rawptr, width, height: ^i32) -> bool {
+	st := cast(^Window_State)instance
+	if st == nil || st.window == nil || width == nil || height == nil do return false
+	w, h: c.int
+	if !sdl.GetWindowSize(st.window, &w, &h) do return false
+	width^  = i32(w)
+	height^ = i32(h)
+	return true
+}
+
+// The SDL system cursor for each CalcUI Cursor, in the same order.
+@(private)
+GPU_SYSTEM_CURSORS := [?]sdl.SystemCursor {
+	.DEFAULT, .POINTER, .TEXT, .CROSSHAIR, .WAIT, .NOT_ALLOWED, .MOVE, .MOVE,
+	.NS_RESIZE, .W_RESIZE, .E_RESIZE, .N_RESIZE, .S_RESIZE,
+	.NW_RESIZE, .NE_RESIZE, .SW_RESIZE, .SE_RESIZE,
+}
+
+gpu_ui_input_set_cursor :: proc(instance: rawptr, cursor: u32) {
+	st := cast(^Window_State)instance
+	if st == nil || st.window == nil do return
+
+	index := int(cursor)
+	if index < 0 || index >= len(GPU_SYSTEM_CURSORS) do index = 0
+	if st.cursor_set && st.cursor_index == index do return
+
+	st.cursor_index = index
+	st.cursor_set   = true
+	if st.cursors[index] == nil {
+		st.cursors[index] = sdl.CreateSystemCursor(GPU_SYSTEM_CURSORS[index])
+	}
+	if st.cursors[index] != nil {
+		_ = sdl.SetCursor(st.cursors[index])
+	}
+}
+
+// gpu_ui_input_get_clipboard copies the system clipboard into `out` and
+// returns the full byte length (which may exceed `capacity` when truncated).
+gpu_ui_input_get_clipboard :: proc(instance: rawptr, out: [^]u8, capacity: u32) -> u32 {
+	_ = instance
+	if !sdl.HasClipboardText() do return 0
+
+	data := sdl.GetClipboardText()
+	if data == nil do return 0
+	defer sdl.free(cast(rawptr)data)
+
+	text := string(cast(cstring)data)
+	length := u32(len(text))
+	if out != nil && capacity > 0 {
+		n := min(length, capacity)
+		copy(out[:n], data[:n])
+	}
+	return length
+}
+
+gpu_ui_input_set_clipboard :: proc(instance: rawptr, text: [^]u8, length: u32) {
+	_ = instance
+	if text == nil || length == 0 {
+		_ = sdl.SetClipboardText("")
+		return
+	}
+	cstring_text := strings.clone_to_cstring(string(text[:length]), context.temp_allocator)
+	_ = sdl.SetClipboardText(cstring_text)
+}
+
+// gpu_ui_input_window_handle exposes the SDL window for CalcUI's native
+// accessibility bridge.
+gpu_ui_input_window_handle :: proc(instance: rawptr) -> rawptr {
+	st := cast(^Window_State)instance
+	if st == nil || st.window == nil do return nil
+	return cast(rawptr)st.window
+}
+
+// gpu_ui_input_set_text_input_area positions the IME candidate window. A
+// disabled area clears the previous rect.
+gpu_ui_input_set_text_input_area :: proc(instance: rawptr, x, y, w, h: f32, enabled: bool) {
+	st := cast(^Window_State)instance
+	if st == nil || st.window == nil do return
+	if !enabled {
+		_ = sdl.SetTextInputArea(st.window, nil, 0)
+		return
+	}
+	rect := sdl.Rect{x = c.int(x), y = c.int(y), w = c.int(w), h = c.int(h)}
+	_ = sdl.SetTextInputArea(st.window, &rect, 0)
+}
+
+// gpu_ui_input_open_url hands a link to the OS default browser.
+gpu_ui_input_open_url :: proc(instance: rawptr, text: [^]u8, length: u32) {
+	_ = instance
+	if text == nil || length == 0 do return
+	url := strings.clone_to_cstring(string(text[:length]), context.temp_allocator)
+	_ = sdl.OpenURL(url)
+}
+
+// gpu_ui_input_window_id is the main window id used for event routing.
+gpu_ui_input_window_id :: proc(instance: rawptr) -> u64 {
+	st := cast(^Window_State)instance
+	if st == nil do return 0
+	return st.window_id
+}
+
+// ---------------------------------------------------------------------------
+//* Torn-out panel windows
+
+// win_client_origin is the main window's client-area origin in screen
+// coordinates; SDL3's GetWindowPosition already excludes the frame borders on
+// Windows.
+@(private = "file")
+win_client_origin :: proc(st: ^Window_State) -> (x, y: f32) {
+	if st == nil || st.window == nil do return 0, 0
+	px, py: c.int
+	if !sdl.GetWindowPosition(st.window, &px, &py) do return 0, 0
+	return f32(px), f32(py)
+}
+
+@(private = "file")
+win_popup_from_handle :: proc(st: ^Window_State, window: rawptr) -> ^Window_Popup {
+	if st == nil || window == nil do return nil
+	token := cast(^Window_Popup)window
+	for p in st.popups {
+		if p == token do return p
+	}
+	return nil
+}
+
+// win_popup_destroy_and_free releases a popup's Vulkan target, then its SDL
+// window, then the record. Surface/swapchain must die before the window.
+@(private = "file")
+win_popup_destroy_and_free :: proc(st: ^Window_State, p: ^Window_Popup) {
+	gpu_ui_target_destroy_window(cast(rawptr)p)
+	if p.window != nil do sdl.DestroyWindow(p.window)
+	delete(p.title, st.allocator)
+	free(p, st.allocator)
+}
+
+// win_popup_sdl_window resolves the opaque popup handle to the SDL window the
+// pump created for it (nil until then).
+@(private)
+win_popup_sdl_window :: proc(window: rawptr) -> ^sdl.Window {
+	p := win_popup_from_handle(&WINDOW_STATE_VALUE, window)
+	return p == nil ? nil : p.window
+}
+
+@(private = "file")
+win_popup_from_window_id :: proc(st: ^Window_State, id: u64) -> ^Window_Popup {
+	if st == nil || id == 0 do return nil
+	for p in st.popups {
+		if p != nil && p.window_id == id do return p
+	}
+	return nil
+}
+
+// win_popup_sync_pending applies queued popup work on the engine main thread,
+// before the DAG, so every SDL/DWM call happens on the owning thread.
+@(private = "file")
+win_popup_sync_pending :: proc() {
+	st := &WINDOW_STATE_VALUE
+	if !st.initialized || st.popups == nil do return
+
+	i := 0
+	for i < len(st.popups) {
+		p := st.popups[i]
+		if p == nil {
+			ordered_remove(&st.popups, i)
+			continue
+		}
+
+		if p.pending_destroy {
+			win_popup_destroy_and_free(st, p)
+			ordered_remove(&st.popups, i)
+			continue
+		}
+
+		if p.window == nil && p.pending_create {
+			name: cstring = "Panel"
+			if len(p.title) > 0 {
+				name = strings.clone_to_cstring(p.title, context.temp_allocator)
+			}
+			w := c.int(max(p.logical_w, 1))
+			h := c.int(max(p.logical_h, 1))
+			window := sdl.CreateWindow(
+				name,
+				w,
+				h,
+				sdl.WindowFlags{.VULKAN, .BORDERLESS, .HIDDEN},
+			)
+			if window == nil {
+				log.warnf("[BF_GPU] could not create a window for '%s': %s", name, sdl.GetError())
+				// Keep the record so a later pump can retry.
+				i += 1
+				continue
+			}
+			if !sdl.SetWindowParent(window, st.window) {
+				log.warnf("[BF_GPU] could not parent the window for '%s': %s", name, sdl.GetError())
+			}
+			win_popup_enable_blur(window)
+
+			p.window         = window
+			p.window_id      = u64(sdl.GetWindowID(window))
+			p.pending_create = false
+			p.pending_rect   = true
+		}
+
+		if p.window != nil && p.pending_rect {
+			ox, oy := win_client_origin(st)
+			_ = sdl.SetWindowPosition(p.window, c.int(ox + p.logical_x), c.int(oy + p.logical_y))
+			_ = sdl.SetWindowSize(p.window, c.int(max(p.logical_w, 1)), c.int(max(p.logical_h, 1)))
+			_ = sdl.ShowWindow(p.window)
+			p.applied_x    = p.logical_x
+			p.applied_y    = p.logical_y
+			p.pending_rect = false
+			gpu_ui_target_mark_dirty(cast(rawptr)p)
+		}
+
+		if p.window != nil && p.pending_raise {
+			_ = sdl.RaiseWindow(p.window)
+			p.pending_raise = false
+		}
+
+		if p.window != nil {
+			density := sdl.GetWindowPixelDensity(p.window)
+			if density > 0 && density != p.density {
+				p.density = density
+				// Re-pack the float at the new density and repaint its window.
+				gpu_ui_target_mark_dirty(cast(rawptr)p)
+				win_ui_event_enqueue(Core.UI_Input_Event {
+					kind      = .Exposed,
+					window_id = p.window_id,
+				})
+			}
+		}
+
+		i += 1
+	}
+}
+
+// gpu_ui_input_window_create queues one borderless, Vulkan-capable popup window
+// owned by the editor window (not OS-global always-on-top). Runs on the
+// .PreRender worker, so it must not touch SDL; the pump creates the window.
+gpu_ui_input_window_create :: proc(
+	instance: rawptr,
+	title: [^]u8,
+	title_len: u32,
+	x, y, w, h: f32,
+) -> rawptr {
+	st := cast(^Window_State)instance
+	if st == nil || !st.initialized || st.window == nil do return nil
+
+	p := new(Window_Popup, st.allocator)
+	if p == nil do return nil
+	p^ = Window_Popup {
+		logical_x      = x,
+		logical_y      = y,
+		logical_w      = w,
+		logical_h      = h,
+		density        = 1,
+		pending_create = true,
+		pending_rect   = true,
+		pending_raise  = true,
+	}
+	if title != nil && title_len > 0 {
+		p.title = strings.clone(string(title[:title_len]), st.allocator)
+	}
+	append(&st.popups, p)
+	return cast(rawptr)p
+}
+
+// gpu_ui_input_window_destroy queues a popup for teardown. The pump destroys
+// the Vulkan target, the SDL window and the record on the main thread.
+gpu_ui_input_window_destroy :: proc(instance: rawptr, window: rawptr) {
+	st := cast(^Window_State)instance
+	p := win_popup_from_handle(st, window)
+	if p == nil do return
+	p.pending_destroy = true
+	p.pending_create  = false
+}
+
+// gpu_ui_input_window_set_rect records a new client-space rect for a popup.
+// The pump applies it to the SDL window; an unchanged rect queues no work.
+gpu_ui_input_window_set_rect :: proc(
+	instance: rawptr,
+	window: rawptr,
+	x, y, w, h: f32,
+	do_raise: bool,
+) {
+	st := cast(^Window_State)instance
+	p := win_popup_from_handle(st, window)
+	if p == nil || p.pending_destroy do return
+
+	if !p.placed || x != p.logical_x || y != p.logical_y || w != p.logical_w || h != p.logical_h {
+		p.logical_x    = x
+		p.logical_y    = y
+		p.logical_w    = w
+		p.logical_h    = h
+		p.pending_rect = true
+	}
+	if do_raise do p.pending_raise = true
+	p.placed = true
+}
+
+// gpu_ui_input_window_pixel_density is a popup's cached density (refreshed by
+// the pump, so this is safe on the UI worker).
+gpu_ui_input_window_pixel_density :: proc(instance: rawptr, window: rawptr) -> f32 {
+	st := cast(^Window_State)instance
+	p := win_popup_from_handle(st, window)
+	if p == nil || !(p.density > 0) do return 1
+	return p.density
+}
+
+gpu_ui_input_window_id_of :: proc(instance: rawptr, window: rawptr) -> u64 {
+	st := cast(^Window_State)instance
+	p := win_popup_from_handle(st, window)
+	if p == nil do return 0
+	return p.window_id
+}
+
+// win_source_window resolves the window an SDL event came from. A popup is
+// returned as its record; the main window (and unknown ids) return nil so the
+// caller keeps the historical main-window behaviour.
+@(private = "file")
+win_source_window :: proc(st: ^Window_State, id: sdl.WindowID) -> (popup: ^Window_Popup, window_id: u64) {
+	if id == 0 do return nil, st.window_id
+	value := u64(id)
+	if value == st.window_id do return nil, st.window_id
+	if p := win_popup_from_window_id(st, value); p != nil do return p, value
+	return nil, value
+}
+
+// win_event_pos converts a popup-local pointer position into the main window's
+// client space (where CalcUI hit-tests), using the rect its window actually had
+// when the event was generated (applied_*, not the queued rect).
+@(private = "file")
+win_event_pos :: proc(popup: ^Window_Popup, x, y: f32) -> (gx, gy: f32) {
+	if popup == nil do return x, y
+	return popup.applied_x + x, popup.applied_y + y
+}
+
+// win_focus_is_ours is true while the keyboard focus is on the editor or one of
+// its popups. Focus leaving both (alt-tab, another application) must end a
+// pointer drag even if the matching button-up never arrives.
+@(private = "file")
+win_focus_is_ours :: proc(st: ^Window_State) -> bool {
+	if st == nil do return false
+	focus := sdl.GetKeyboardFocus()
+	if focus == nil do return false
+	id := u64(sdl.GetWindowID(focus))
+	if id == st.window_id do return true
+	return win_popup_from_window_id(st, id) != nil
+}
+
+@(private)
+GPU_UI_INPUT_SERVICE: Core.UI_Input_Source_ABI
+
+@(private = "file")
+register_ui_input_service :: proc(ctx: ^Core.Lib_Context) {
+	api_raw := Core.lib_context_query(
+		ctx,
+		Core.CORE_LIB_INTERFACE_COMPONENT_REGISTRATION,
+		Core.COMPONENT_REGISTRATION_API_VERSION,
+	)
+	if api_raw == nil {
+		log.warn("[BF_GPU] component_registration unavailable; UI input source not registered")
+		return
+	}
+	api := cast(^Core.Component_Registration_API)api_raw
+
+	GPU_UI_INPUT_SERVICE = Core.UI_Input_Source_ABI {
+		instance      = cast(rawptr)&WINDOW_STATE_VALUE,
+		destroy       = nil,
+		poll_event    = gpu_ui_input_poll_event,
+		set_capture   = gpu_ui_input_set_capture,
+		display_scale = gpu_ui_input_display_scale,
+		window_size   = gpu_ui_input_window_size,
+		set_cursor    = gpu_ui_input_set_cursor,
+		get_clipboard = gpu_ui_input_get_clipboard,
+		set_clipboard = gpu_ui_input_set_clipboard,
+		window_handle = gpu_ui_input_window_handle,
+		window_id     = gpu_ui_input_window_id,
+		set_text_input_area = gpu_ui_input_set_text_input_area,
+		open_url      = gpu_ui_input_open_url,
+		window_create   = gpu_ui_input_window_create,
+		window_destroy  = gpu_ui_input_window_destroy,
+		window_set_rect = gpu_ui_input_window_set_rect,
+		window_id_of    = gpu_ui_input_window_id_of,
+		window_pixel_density = gpu_ui_input_window_pixel_density,
+		api_version   = Core.UI_INPUT_SOURCE_SERVICE_VERSION,
+	}
+	if !api.add_service(ctx, Core.Service_Registration {
+		name     = Core.UI_INPUT_SOURCE_SERVICE_NAME,
+		instance = cast(rawptr)&GPU_UI_INPUT_SERVICE,
+		destroy  = nil,
+	}) {
+		log.warn("[BF_GPU] failed to register UI input source service")
+	}
+}
+
+@(private = "file")
+win_drain_sdl_events :: proc() {
+	st := &WINDOW_STATE_VALUE
+	if !st.initialized do return
+
+	ev: sdl.Event
+	for sdl.PollEvent(&ev) {
+		#partial switch ev.type {
+		case .QUIT:
+			// Close button or OS shutdown: latch the engine flag and forward a
+			// .Quit so BF_Input can latch its own.
+			if st.engine_state != nil {
+				st.engine_state.quit_requested = true
+			}
+			win_input_enqueue(INPUT.Raw_Input_Event{kind = .Quit})
+			win_ui_event_enqueue(Core.UI_Input_Event{kind = .Quit, window_id = st.window_id})
+			log.info("[BF_GPU] SDL_EVENT_QUIT -> engine_state.quit_requested = true")
+		case .WINDOW_RESIZED, .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_DISPLAY_SCALE_CHANGED:
+			popup, _ := win_source_window(st, ev.window.windowID)
+			if popup != nil {
+				// A float's size follows CalcUI's float rect, so never resize the
+				// main swapchain; a display-scale change does need its swapchain
+				// rescaled, so mark the target dirty and repack at the new density.
+				gpu_ui_target_mark_dirty(cast(rawptr)popup)
+				if ev.type == .WINDOW_DISPLAY_SCALE_CHANGED {
+					win_ui_event_enqueue(Core.UI_Input_Event {
+						kind      = .Exposed,
+						window_id = popup.window_id,
+					})
+				}
+				break
+			}
+			// Latched so the swapchain rebuild sees the new size next frame.
+			st.resize_pending = true
+			w, h: c.int
+			_ = sdl.GetWindowSize(st.window, &w, &h)
+			win_ui_event_enqueue(Core.UI_Input_Event {
+				kind      = .Resized,
+				width     = f32(w),
+				height    = f32(h),
+				window_id = st.window_id,
+			})
+		case .WINDOW_FOCUS_LOST:
+			popup, window_id := win_source_window(st, ev.window.windowID)
+			// Focus moving between our own windows is not a drag end; only focus
+			// that left all of them releases a capture.
+			if win_focus_is_ours(st) do break
+			_ = sdl.CaptureMouse(false)
+			if popup != nil && popup.window != nil {
+				_ = sdl.SetWindowMouseGrab(popup.window, false)
+			} else if st.window != nil {
+				_ = sdl.SetWindowRelativeMouseMode(cast(^sdl.Window)st.window, false)
+			}
+			win_ui_event_enqueue(Core.UI_Input_Event{kind = .Focus_Lost, window_id = window_id})
+			if popup == nil {
+				win_input_enqueue(INPUT.Raw_Input_Event{kind = .Window_Focus_Lost})
+			}
+		case .WINDOW_FOCUS_GAINED:
+			popup, _ := win_source_window(st, ev.window.windowID)
+			if popup == nil {
+				win_input_enqueue(INPUT.Raw_Input_Event{kind = .Window_Focus_Gained})
+			}
+		case .WINDOW_MOUSE_LEAVE:
+			_, window_id := win_source_window(st, ev.window.windowID)
+			win_ui_event_enqueue(Core.UI_Input_Event{kind = .Mouse_Leave, window_id = window_id})
+		case .WINDOW_EXPOSED:
+			popup, window_id := win_source_window(st, ev.window.windowID)
+			if popup != nil do gpu_ui_target_mark_dirty(cast(rawptr)popup)
+			win_ui_event_enqueue(Core.UI_Input_Event{kind = .Exposed, window_id = window_id})
+		case .KEY_DOWN, .KEY_UP:
+			kind := INPUT.Raw_Input_Event_Kind.Key_Up
+			if ev.key.down do kind = .Key_Down
+
+			popup, window_id := win_source_window(st, ev.key.windowID)
+			ui_mods: u32
+			if .LSHIFT in ev.key.mod || .RSHIFT in ev.key.mod do ui_mods |= 1
+			if .LCTRL  in ev.key.mod || .RCTRL  in ev.key.mod do ui_mods |= 2
+			if .LALT   in ev.key.mod || .RALT   in ev.key.mod do ui_mods |= 4
+			ui_kind: Core.UI_Input_Event_Kind = ev.key.down ? .Key_Down : .Key_Up
+			// Repeats go to the UI (text editing needs them) but not to BF_Input,
+			// which latches key levels.
+			win_ui_event_enqueue(Core.UI_Input_Event {
+				kind      = ui_kind,
+				key       = u32(ev.key.scancode),
+				mods      = ui_mods,
+				repeat    = ev.key.repeat,
+				window_id = window_id,
+			})
+			if popup == nil && !ev.key.repeat && !st.ui_capture_keyboard {
+				win_input_enqueue(INPUT.Raw_Input_Event {
+					kind    = kind,
+					binding = INPUT.Raw_Input_Binding {
+						source = .Keyboard_Key,
+						id     = u32(ev.key.scancode),
+					},
+					value     = INPUT.Input_Action_Value{bool_value = ev.key.down},
+					timestamp = f64(ev.key.timestamp),
+				})
+			}
+		case .MOUSE_MOTION:
+			popup, window_id := win_source_window(st, ev.motion.windowID)
+			gx, gy := win_event_pos(popup, ev.motion.x, ev.motion.y)
+			win_ui_event_enqueue(Core.UI_Input_Event {
+				kind      = .Mouse_Move,
+				x         = ev.motion.x,
+				y         = ev.motion.y,
+				global_x  = gx,
+				global_y  = gy,
+				window_id = window_id,
+			})
+			// Relative motion feeds the editor camera; popup motion is UI-only.
+			if popup == nil {
+				win_input_enqueue(INPUT.Raw_Input_Event {
+					kind      = .Mouse_Motion,
+					value     = INPUT.Input_Action_Value{vec2_value = {ev.motion.xrel, ev.motion.yrel}},
+					timestamp = f64(ev.motion.timestamp),
+				})
+			}
+		case .MOUSE_BUTTON_DOWN, .MOUSE_BUTTON_UP:
+			// Capture while a button is held so a drag leaving the window still
+			// receives motion and the button up.
+			_ = sdl.CaptureMouse(ev.button.down)
+			button := u32(ev.button.button)
+			if button > 0 do button -= 1 // SDL buttons start at 1
+			popup, window_id := win_source_window(st, ev.button.windowID)
+			gx, gy := win_event_pos(popup, ev.button.x, ev.button.y)
+			win_ui_event_enqueue(Core.UI_Input_Event {
+				kind      = ev.button.down ? .Mouse_Down : .Mouse_Up,
+				x         = ev.button.x,
+				y         = ev.button.y,
+				global_x  = gx,
+				global_y  = gy,
+				button    = button,
+				clicks    = i32(ev.button.clicks),
+				window_id = window_id,
+			})
+			// Raw state is not gated by ui_capture_pointer: the camera needs RMB
+			// even when the press landed on a UI element. Popup presses are
+			// UI-only.
+			if popup == nil {
+				win_input_enqueue(INPUT.Raw_Input_Event {
+					kind    = ev.button.down ? .Mouse_Button_Down : .Mouse_Button_Up,
+					binding = INPUT.Raw_Input_Binding{source = .Mouse_Button, id = button},
+					value   = INPUT.Input_Action_Value{bool_value = ev.button.down},
+					timestamp = f64(ev.button.timestamp),
+				})
+			}
+		case .MOUSE_WHEEL:
+			popup, window_id := win_source_window(st, ev.wheel.windowID)
+			gx, gy := win_event_pos(popup, ev.wheel.mouse_x, ev.wheel.mouse_y)
+			win_ui_event_enqueue(Core.UI_Input_Event {
+				kind      = .Wheel,
+				x         = ev.wheel.mouse_x,
+				y         = ev.wheel.mouse_y,
+				global_x  = gx,
+				global_y  = gy,
+				wheel     = ev.wheel.y,
+				window_id = window_id,
+			})
+		case .TEXT_INPUT:
+			if ev.text.text == nil do continue
+			_, window_id := win_source_window(st, ev.text.windowID)
+			text := string(ev.text.text)
+			n := min(len(text), Core.UI_INPUT_TEXT_MAX)
+			e := Core.UI_Input_Event {
+				kind      = .Text_Input,
+				text_len  = u32(n),
+				window_id = window_id,
+			}
+			copy(e.text[:n], text[:n])
+			win_ui_event_enqueue(e)
+		case .TEXT_EDITING:
+			if ev.edit.text == nil do continue
+			_, window_id := win_source_window(st, ev.edit.windowID)
+			text := string(ev.edit.text)
+			n := min(len(text), Core.UI_INPUT_TEXT_MAX)
+			e := Core.UI_Input_Event {
+				kind        = .Ime_Editing,
+				text_len    = u32(n),
+				ime_start   = i32(ev.edit.start),
+				ime_length  = i32(ev.edit.length),
+				window_id   = window_id,
+			}
+			copy(e.text[:n], text[:n])
+			win_ui_event_enqueue(e)
+		}
+	}
+}
 
 @(private = "file")
 sdl3_input_poll_event :: proc(backend: ^INPUT.Input_Backend, out: ^INPUT.Raw_Input_Event) -> bool {
 	_ = backend
 	if out == nil do return false
 
-	ev: sdl.Event
-	for sdl.PollEvent(&ev) {
-		if ev.type == .QUIT {
-			// SDL_EVENT_QUIT is the user-requested quit (window
-			// close button, OS terminate, ...). Translate to a
-			// .Quit raw event; BF_Input.poll_events_step latches
-			// the close_window flag on its own state.
-			out^ = INPUT.Raw_Input_Event{
-				kind      = .Quit,
-				binding   = INPUT.Raw_Input_Binding{},
-				value     = INPUT.Input_Action_Value{},
-				timestamp = 0,
-			}
-			return true
-		} else if ev.type == .WINDOW_RESIZED {
-			// Latched on the window state so the renderer's
-			// swapchain rebuild sees the new size next frame.
-			// Not an input action — keep draining.
-			WINDOW_STATE_VALUE.resize_pending = true
-		}
-		// All other SDL3 event kinds are drained and discarded.
-		// TODO: translate KEY/MOUSE/GAMEPAD events when needed.
+	// The platform pump normally drained SDL at the top of the frame; fall back
+	// to draining here when no pump is registered.
+	if !WINDOW_STATE_VALUE.events_drained {
+		win_drain_sdl_events()
 	}
-	return false
+	return win_input_pop(out)
 }
 
 @(private = "file")
@@ -297,6 +1077,29 @@ sdl3_input_query :: proc(backend: ^INPUT.Input_Backend, binding: INPUT.Raw_Input
 	// and translate to Input_Action_Value.
 	_ = binding
 	return INPUT.Input_Action_Value{}
+}
+
+@(private = "file")
+sdl3_input_set_relative_mouse :: proc(backend: ^INPUT.Input_Backend, enabled: bool) -> bool {
+	_ = backend
+	st := &WINDOW_STATE_VALUE
+	if st.window == nil do return false
+	window := cast(^sdl.Window)st.window
+	if !sdl.SetWindowRelativeMouseMode(window, enabled) do return false
+	if enabled {
+		_ = sdl.CaptureMouse(true)
+	} else {
+		_ = sdl.CaptureMouse(false)
+	}
+	return true
+}
+
+@(private = "file")
+sdl3_input_relative_mouse :: proc(backend: ^INPUT.Input_Backend) -> bool {
+	_ = backend
+	st := &WINDOW_STATE_VALUE
+	if st.window == nil do return false
+	return sdl.GetWindowRelativeMouseMode(cast(^sdl.Window)st.window)
 }
 
 @(private = "file")
@@ -310,25 +1113,11 @@ sdl3_input_connected :: proc(backend: ^INPUT.Input_Backend, binding: INPUT.Raw_I
 @(private = "file")
 sdl3_input_shutdown :: proc(backend: ^INPUT.Input_Backend) {
 	_ = backend
-	// window_destroy handles the matching SDL_QuitSubSystem call so
-	// the subsystems stay alive for the lifetime of the window. This
-	// callback fires from window_destroy too, but it's safe to call
-	// QuitSubSystem redundantly — SDL3 makes it a no-op for
-	// subsystems that aren't initialised.
+	// window_destroy owns the QuitSubSystem call so the subsystems outlive the
+	// input backend; SDL3 makes a redundant QuitSubSystem a no-op anyway.
 }
 
-@(private = "file")
-pump_sdl_events_into_backend :: proc(backend: ^INPUT.Input_Backend) {
-	_ = backend
-	// SDL3's SDL_PollEvent pumps events internally; there's no
-	// separate "pump then poll" split as in SDL2. The poll_event
-	// callback above is the single drain point. Kept as a no-op so
-	// legacy callers don't crash if they invoke it.
-}
-
-// ===========================================================================
-//* Internal: lib-context plumbing. Mirror of Renderer.odin's pattern.
-// ===========================================================================
+//* Internal: lib-context plumbing (mirror of Renderer.odin's pattern).
 
 @(private = "file")
 WINDOW_LIB_CTX: struct {
@@ -367,10 +1156,13 @@ register_input_backend_service :: proc(ctx: ^Core.Lib_Context, backend: ^INPUT.I
 
 vulkan_create_surface :: proc() -> bool {
 	window := window_get_handle()
-	if window.handle == nil {log.error("[BF_GPU] window handle is null"); return false}
+	if window.handle == nil {
+		log.error("[BF_GPU] window handle is null")
+		return false
+	}
 
 	sdl_window := cast(^sdl.Window)window.handle
-	if !sdl.Vulkan_CreateSurface(sdl_window, VULKAN_STATE.instance, nil, &VULKAN_STATE.surface){
+	if !sdl.Vulkan_CreateSurface(sdl_window, VULKAN_STATE.instance, nil, &VULKAN_STATE.surface) {
 		log.errorf("[BF_GPU/Vulkan] SDL_Vulkan_CreateSurface failed: %s", sdl.GetError())
 		return false
 	}

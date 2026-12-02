@@ -10,6 +10,7 @@
 #include "../../Includes/Common/Model.glsl"
 #include "../../Includes/Common/Mesh.glsl"
 #include "../../Includes/Common/StaticChunk.glsl"
+#include "../../Includes/Common/MortonPacked.glsl"
 #include "../../Includes/Utils/CullingMath.glsl"
 #include "../../Includes/Common/IndirectCommand.glsl"
 #include "../../Includes/Common/Animation.glsl"
@@ -30,7 +31,9 @@ void main() {
     uint threadId = gl_LocalInvocationID.x;
 
     if (globalId == 0) {
-        uint chunkCount = (ctx.staticTransformCount + CHUNK_SIZE - 1) / CHUNK_SIZE;
+        // clusterCount is the dynamic prefix when the static/dynamic split is
+        // active, and the full transform count in the chunkless case.
+        uint chunkCount = (pc.clusterCount + CHUNK_SIZE - 1) / CHUNK_SIZE;
         GET_VK_DRAW_CMD(ctx.mortonChunkIndirectDrawBufferAddr, 0).instanceCount = chunkCount;
 
         uint dispatchGroupCount = (chunkCount + 31) / 32;
@@ -40,11 +43,13 @@ void main() {
     vec3 localMin = BOUNDS_INIT_MIN;
     vec3 localMax = BOUNDS_INIT_MAX;
 
-    //Todo: Ne csak static
-    if (globalId < ctx.staticTransformCount) {
-        uint transformDenseIndex = GET_MORTON_VALUE(ctx.mortonValuesBufferAddr, globalId);
+    // Chunks are built from the sorted live prefix; padding entries sort last
+    // and are never read here.
+    if (globalId < pc.clusterCount) {
+        uint64_t packed = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, globalId);
+        uint transformDenseIndex = MORTON_PACKED_VALUE(packed);
 
-        if (transformDenseIndex < ctx.staticTransformCount) {
+        if (transformDenseIndex < ctx.allTransformCount) {
             GET_CHUNK_TRANSFORM_IDX(ctx.mortonChunkTransformsIndexBufferAddr, globalId) = transformDenseIndex;
 
             TransformModelLink link = GET_TRANSFORM_MODEL_LINK(ctx.transformModelLinkBufferAddr, transformDenseIndex);
@@ -91,14 +96,17 @@ void main() {
     vec3 macroMax = subgroupMax(localMax);
 
     if (threadId == 0) {
+        // The final chunk may be partially filled. Compute from chunkId so this
+        // does not depend on the workgroup size matching CHUNK_SIZE.
+        uint firstEntity = chunkId * CHUNK_SIZE;
         uint entitiesInThisChunk = CHUNK_SIZE;
-        if (globalId + CHUNK_SIZE > ctx.staticTransformCount) {
-            entitiesInThisChunk = ctx.staticTransformCount - (chunkId * CHUNK_SIZE);
+        if (firstEntity + CHUNK_SIZE > pc.clusterCount) {
+            entitiesInThisChunk = pc.clusterCount - firstEntity;
         }
 
         StaticChunk chunk;
         chunk.minBounds = macroMin;
-        chunk.firstEntityIndex = chunkId * CHUNK_SIZE;
+        chunk.firstEntityIndex = firstEntity;
         chunk.maxBounds = macroMax;
         chunk.entityCount = entitiesInThisChunk;
 

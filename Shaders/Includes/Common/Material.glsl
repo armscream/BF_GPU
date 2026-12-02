@@ -47,6 +47,15 @@ layout(buffer_reference, std430) readonly restrict buffer MaterialLookupBuffer {
 #define UNPACK_TEXTURE_ID(packedVal)  ((packedVal) & 0x00FFFFFF)
 #define UNPACK_SAMPLER_ID(packedVal)  ((packedVal) >> 24)
 
+// Material texture fetch. A traditional indirect command is one (model, mesh,
+// lod) slot, so every fragment in a draw resolves the same material; the index
+// is therefore dynamically uniform. It is still written with `nonuniformEXT`
+// because the qualifier is what the validator can verify, and the driver bills
+// the same either way on the reference iGPU (measured A/B: identical frame
+// time). If a draw ever mixes materials, this must be restructured rather than
+// silently qualified.
+#define SAMPLE_MATERIAL_TEXTURE(packedVal, uv) texture(sampler2D(bfTextures[nonuniformEXT(UNPACK_TEXTURE_ID(packedVal))], bfSamplers[nonuniformEXT(UNPACK_SAMPLER_ID(packedVal))]), uv)
+
 #define IS_DOUBLE_SIDED(mat)    HAS_FLAG((mat).packedFlags, 0)
 #define IS_TRANSPARENT(mat)     HAS_FLAG((mat).packedFlags, 1)
 #define IS_ALPHA_TESTED(mat)    HAS_FLAG((mat).packedFlags, 2)

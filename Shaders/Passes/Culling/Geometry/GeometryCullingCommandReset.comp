@@ -4,9 +4,11 @@
 #extension GL_GOOGLE_include_directive : require
 
 #include "../../../Includes/Common/IndirectCommand.glsl"
+#include "../../../Includes/Common/Culling.glsl"
 #include "../../../Includes/Common/FrameGlobalContext.glsl"
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+// Wavefront-sized via specialization constant (constant_id = 0).
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 #include "../../../Includes/PushConstants/CullingCommandResetPC.glsl"
 
@@ -17,8 +19,45 @@ layout(push_constant) uniform PushConstants {
 void main() {
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
 
-    // 1. Boundary check against total indirect commands
+    // 1. Boundary check against total indirect commands.
     uint id = gl_GlobalInvocationID.x;
+
+    // 1a. Reset the GPU-resident indirect draw count (prompt 05).
+    //     The culling chain then increments this slot from 0 for
+    //     each visible draw, so by draw time it holds the actual
+    //     number of draws the renderer must execute. The single
+    //     thread that owns id == 0 performs the reset; other threads
+    //     are no-ops for this slot.
+    if (id == 0 && ctx.globalDrawCountBufferAddr != 0) {
+        GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr) = 0u;
+    }
+
+    // 1b. Reset the GPU-resident culling dispatch counts. The chunkless
+    //     path skips the chunk pass, so these must start at zero or the
+    //     mesh pass reads garbage as a group count.
+    if (id == 0) {
+        if (ctx.staticChunkCountBufferAddr != 0) {
+            GET_DISPATCH_CMD(ctx.staticChunkCountBufferAddr).groupCountX = 0u;
+        }
+        if (ctx.modelCountBufferAddr != 0) {
+            GET_DISPATCH_CMD(ctx.modelCountBufferAddr).groupCountX = 0u;
+        }
+        // 1d. Reset the Morton path's visible-chunk dispatch count. The
+        //     Morton chunk culler atomically increments it and the Morton
+        //     model culler is dispatched indirectly from it.
+        if (ctx.mortonChunkVisibleIndirectDispatchBufferAddr != 0) {
+            GET_DISPATCH_CMD(ctx.mortonChunkVisibleIndirectDispatchBufferAddr).groupCountX = 0u;
+        }
+        // 1c. Clear this frame's culling counters. Same single-thread owner
+        //     as the dispatch counts; every culling pass then atomically
+        //     bumps the level it processed.
+        if (ctx.cullingStatsBufferAddr != 0) {
+            for (uint s = 0u; s < CULLING_STAT_COUNT; ++s) {
+                CullingStatsBuffer(ctx.cullingStatsBufferAddr).data[s] = 0u;
+            }
+        }
+    }
+
     if (id >= ctx.globalIndirectCommandCount) return;
 
     // 2. Reset Traditional Pipeline Commands.

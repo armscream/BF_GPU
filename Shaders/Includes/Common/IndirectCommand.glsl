@@ -80,4 +80,34 @@ uint64_t meshlet_indirect_base(uint64_t globalAddr, uint traditionalCount) {
     return globalAddr + uint64_t(traditionalCount) * uint64_t(VK_GLOBAL_TRADITIONAL_CMD_STRIDE_BYTES);
 }
 
+// ---------------------------------------------------------------------------
+// Indirect draw count (prompt 05).
+//
+// .Global_Draw_Count is a single u32 holding the GPU-side
+// indirect-count value the indirect-count draw commands
+// (vkCmdDrawIndexedIndirectCount, vkCmdDrawMeshTasksIndirectCountEXT)
+// read. The culling reset pass clears it to 0 at frame start; the
+// culling pass then atomicAdd's into it for every (bucket) draw it
+// writes, so when the draw command runs it observes the actual
+// compacted draw count without CPU readback.
+//
+// GET_DISPATCH_DRAW_COUNT returns a writable scalar reference. The
+// single thread that performs the reset (id == 0) writes 0; the
+// culling chain atomicAdd's from 0. We deliberately allow direct
+// indexing on the slot rather than going through `data[]` to keep
+// the shader code path minimal.
+// ---------------------------------------------------------------------------
+
+layout(buffer_reference, std430) restrict buffer VkDrawCountBuffer { uint count; };
+
+#define GET_DISPATCH_DRAW_COUNT(addr)          VkDrawCountBuffer(addr).count
+
+// Compact draw-descriptor index list (Stage 4). Entry gl_DrawID names the
+// draw-descriptor index the compaction pass emitted for that draw, so the
+// vertex shader can resolve its descriptor after compaction reordered the
+// candidate command list.
+layout(buffer_reference, std430) restrict buffer CompactDescriptorIndexBuffer { uint data[]; };
+
+#define GET_COMPACT_DESCRIPTOR_INDEX(addr, idx) CompactDescriptorIndexBuffer(addr).data[idx]
+
 #endif

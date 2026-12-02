@@ -1,0 +1,42 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/StaticChunk.glsl"
+#include "../../Includes/Common/MortonPacked.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "../../Includes/PushConstants/MortonSortPC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    MortonSortPC pc;
+};
+
+// Bitonic compare-exchange, one stage per dispatch. Each invocation owns the
+// pair (i, i^j) once: the partner with the higher index does the swaps, so
+// every pair is touched by exactly one thread and pairs never alias.
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+
+    uint ij = i ^ pc.stageJ;
+    if (ij <= i) return;
+
+    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+
+    // Packed key/value: a single unsigned compare orders by key then dense
+    // index, preserving the deterministic tie-break.
+    uint64_t a = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, i);
+    uint64_t b = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, ij);
+
+    bool ascending = (i & pc.stageK) == 0u;
+    bool swap = ascending ? (a > b) : (a < b);
+    if (!swap) return;
+
+    GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, i) = b;
+    GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, ij) = a;
+}

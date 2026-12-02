@@ -21,7 +21,8 @@
 #include "../../../Includes/Payload/WorkGraphCullingPayload.glsl"
 #endif
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// Wavefront-sized via specialization constant (constant_id = 0).
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 #include "../../../Includes/PushConstants/ModelMeshCullingPC.glsl"
 
@@ -45,6 +46,8 @@ void main() {
     uint chunkId = gl_GlobalInvocationID.x;
     if (chunkId >= exactChunkCount) return;
 
+    CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_CANDIDATES);
+
     // 1. Fetch Morton Chunk Data and calculate Bounding Sphere
     StaticChunk chunk = GET_STATIC_CHUNK(ctx.mortonChunkDataBufferAddr, chunkId);
 
@@ -56,7 +59,10 @@ void main() {
     uint visibility = INTERSECTION_INTERSECT;
     if(ctx.enableChunkFrustumCulling == 1) {
          visibility = TestAABBFrustum(chunk.minBounds, chunk.maxBounds, camera);
-         if (visibility == INTERSECTION_OUTSIDE) return;
+         if (visibility == INTERSECTION_OUTSIDE) {
+             CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_FRUSTUM_CULLED);
+             return;
+         }
     }
 
     // 4. Occlusion Culling Test
@@ -68,6 +74,7 @@ void main() {
     float sphereRadius = length(chunk.maxBounds - sphereCenter);
 
     if (IsSphereOccludedPerspective(sphereCenter, sphereRadius, camera.view, camera.projVulkan, camera.params.x, camera.params.y, depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_OCCLUSION_CULLED);
         return;
     }
 
@@ -76,7 +83,9 @@ void main() {
         allocateNodeRecordAMDX(GeometryWorkGraphMortonModelCullingNode, 1);
         payloadOut.rawChunkPayload = SET_BIT_TO(chunkId, 31, visibility == INTERSECTION_INSIDE);
         submitNodeRecordAMDX(GeometryWorkGraphMortonModelCullingNode);
+        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_VISIBLE);
     #else
+        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_VISIBLE);
         // 5. Subgroup-optimized writes to the visible Morton chunk list
         uint needsWrite = 1;
         uint subgroupWriteCount = subgroupAdd(needsWrite);

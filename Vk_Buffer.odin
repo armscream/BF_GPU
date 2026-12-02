@@ -1,32 +1,14 @@
 // BF_GPU/Vk_Buffer.odin
 //
-// Persistent GPU buffer lifecycle for the renderer.
+// Persistent GPU buffer lifecycle. Each Gpu_Buffer_Kind maps to a stride and
+// initial element capacity in VULKAN_BUFFER_LAYOUT; the shader side reads the
+// pool through a buffer_reference whose stride must match, so a drift between
+// the Odin struct and the GLSL declaration is a hard error.
 //
-// vulkan_buffer_layout_kind enumerates every Gpu_Buffer_Kind the culling
-// pipeline needs along with the stride (bytes per element) and the
-// initial element capacity. The shader side reads each kind through a
-// buffer_reference whose stride matches these values, so a layout drift
-// between the Odin struct and the GLSL declaration is a hard error.
-//
-// vulkan_init_renderer_buffers iterates every Gpu_Buffer_Kind, creates
-// a STORAGE_BUFFER + SHADER_DEVICE_ADDRESS VMA allocation, stores the
-// handle in VULKAN_BUFFER_MAP (the same map the GPU_Backend vtable
-// reaches through), and copies the device address into the matching
-// Frame_Context_State entry. refresh_frame_addresses() then copies the
-// addresses into the Gpu_Frame_Global_Context mirror that the shaders
-// read every frame.
-//
-// vulkan_upload_scene runs once per frame after gpu_scene_update:
-//   - For each pool (transforms, models, materials, cameras, static
-//     chunks, ...) the host-side slice is copied into a staging buffer
-//     and vkCmdCopyBuffer'd into the persistent buffer. A buffer memory
-//     barrier ensures the GPU-side reads see the new data.
-//   - Capacity grows trigger a resize: the persistent buffer is
-//     destroyed, recreated with the next power-of-two capacity, and the
-//     frame address mirror is refreshed.
-//   - Dirty ranges (added/updated slots from Render_Scene) are honored
-//     where possible; the first upload after a resize copies the full
-//     range.
+// vulkan_upload_scene runs once per frame and copies the live Render_Scene
+// pools according to each kind's Upload_Policy (static revision-gated, dirty
+// ranges, GPU-written, or per-frame). Capacity growth resizes through the
+// deferred-destruction queue and refreshes the frame address mirror.
 
 #+feature dynamic-literals
 package BF_GPU
@@ -37,28 +19,19 @@ import "core:mem"
 import vk "vendor:vulkan"
 
 
-// Vulkan_Buffer is the backend-side buffer handle. The
-// Gpu_Buffer_Handle -> ^Vulkan_Buffer map (VULKAN_BUFFER_MAP in
-// Vulkan.odin) reaches these through the GPU_Backend vtable. Persistent
-// renderer buffers (per-kind) plus arbitrary user buffers both live
-// here.
+// Vulkan_Buffer is the backend-side handle reached through VULKAN_BUFFER_MAP.
 //
-// When `arena != nil` the entry is a suballocation of the named arena:
-// `buffer == arena.buffer`, `allocation == arena.allocation`, and
-// `device_address == arena.device_address + arena_offset`. The upload
-// path issues `vkCmdCopyBuffer(..., arena.buffer, arena_offset, ...)`;
-// destroy calls gpu_arena_free instead of vma.DestroyBuffer.
+// When `arena != nil` the entry is a suballocation: `buffer == arena.buffer`,
+// `allocation == arena.allocation`, and `device_address == arena.device_address
+// + arena_offset`. Uploads copy into `arena.buffer` at `arena_offset`; destroy
+// calls gpu_arena_free instead of vma.DestroyBuffer.
 Vulkan_Buffer :: struct {
 	buffer:         vk.Buffer,
 	allocation:     vma.Allocation,
 	size:           vk.DeviceSize,
 	device_address: vk.DeviceAddress,
-	// Host-side usage flags from the create_asset_buffer call. Stored
-	// so the diagnostics layer can attribute per-buffer uploads to
-	// the right Upload_Kind (vertex / index / other) without forcing
-	// the upload path to plumb the kind through. zero for buffers
-	// created via vulkan_create_buffer directly (no host-side kind
-	// attribution then).
+	// Host-side usage from create_asset_buffer, for upload attribution in
+	// diagnostics. Zero for buffers created without a host-side kind.
 	usage_flags:    Gpu_Buffer_Usage,
 	// Arena backref (nil for buffers with their own VkBuffer).
 	arena:          ^GPU_Arena,
@@ -74,33 +47,9 @@ Gpu_Buffer_Description :: struct {
 	memory_usage: vma.MemoryUsage,
 }
 
-// ---------------------------------------------------------------------------
-// Layout table.
-//
-// vulkan_buffer_layout returns the per-kind stride + initial capacity.
-// The shader side reads each pool as a buffer_reference whose stride
-// matches this value; see tests_scene_upload.odin for layout vs shader
-// parity assertions.
-//
-// Per-pool sources (the `kind` -> "what I upload from" mapping):
-//
-//   Transform_Pool             gpu.transforms.data   (Gpu_Transform_Component)
-//   Transform_Sparse_Map       gpu.sparse.transforms.entity_to_dense  (u32)
-//   Transform_Model_Link       per (entity, model slot) -> Gpu_Transform_Model_Link
-//   Model_Pool                 gpu.models.data
-//   Model_Sparse_Map           gpu.sparse.models.entity_to_dense
-//   Model_Address              gpu.model_addresses.data
-//   Camera_Pool                gpu.cameras.data
-//   Camera_Sparse_Map          gpu.sparse.cameras.entity_to_dense
-//   Material_Pool              gpu.materials.data
-//   Material_Lookup            gpu.material_lookup.data
-//   Pipeline_Lookup            gpu.pipeline_lookup.data
-//   Static_Chunk_Data          gpu.static_chunks
-//
-// Buffers the renderer does not yet populate (visibility, indirect,
-// counts, morton) get a fixed-size scratch allocation sized to the
-// per-frame maxima.
-// ---------------------------------------------------------------------------
+// Layout table: per-kind stride + initial capacity. The shader-side
+// buffer_reference stride must match .stride; see tests_scene_upload.odin for
+// the parity assertions.
 
 @(private)
 VULKAN_BUFFER_LAYOUT: map[Gpu_Buffer_Kind]Gpu_Buffer_Description
@@ -113,11 +62,17 @@ vulkan_buffer_layout_init :: proc() {
 	VULKAN_BUFFER_LAYOUT = {
 		.Global_Instance_Index                  = {capacity = 4096, stride = 4},
 		.Global_Indirect_Command                = {capacity = 1024, stride = size_of(GPU_Indirect_Command)},
-		.Global_Indirect_Command_Descriptor     = {capacity = 1024, stride = 4},
+		.Global_Indirect_Command_Descriptor     = {capacity = 1024, stride = size_of(Gpu_Mesh_Draw_Descriptor)},
 		.Global_Draw_Count                      = {capacity = 1,    stride = 4},
 
 		.Global_Model_Allocation                = {capacity = 1024, stride = size_of(Gpu_Model_Allocation)},
 		.Global_Mesh_Allocation                 = {capacity = 4096, stride = size_of(Gpu_Mesh_Allocation)},
+
+		.Global_Compact_Indirect_Command        = {capacity = 2048, stride = size_of(GPU_Indirect_Command)},
+		.Global_Compact_Indirect_Command_Descriptor = {capacity = 2048, stride = 4},
+		.Global_Compact_Draw_Count              = {capacity = u64(COMPACT_DRAW_CLASS_COUNT), stride = 4},
+		.Global_Draw_Group                      = {capacity = 1024, stride = size_of(Gpu_Draw_Group)},
+		.Global_Instance_Group                  = {capacity = 4096, stride = 4},
 
 		.Camera_Visible_Index                  = {capacity = 64,   stride = 4},
 		.Camera_Pool                            = {capacity = 16,   stride = size_of(Gpu_Camera)},
@@ -145,52 +100,58 @@ vulkan_buffer_layout_init :: proc() {
 		.Material_Lookup                        = {capacity = 4096, stride = 4},
 		.Pipeline_Lookup                        = {capacity = 4096, stride = 4},
 
+		// Forward+ lights (Stage 6). The 64-byte light structs keep the
+		// std430 array stride 16-byte aligned.
+		.Direction_Light_Pool                   = {capacity = 64,   stride = size_of(Gpu_Directional_Light)},
+		.Point_Light_Pool                       = {capacity = 256,  stride = size_of(Gpu_Point_Light)},
+		.Spot_Light_Pool                        = {capacity = 256,  stride = size_of(Gpu_Spot_Light)},
+		.Light_Sparse_Map                       = {capacity = 4096, stride = 4},
+		// Clustered Forward+ (Stage 9b). Range entries are one per
+		// (tile, depth slice); the index pools are sized by the per-cluster
+		// factors so a dense cluster can draw on more than its share of the
+		// global list. The upload pass grows these when the viewport changes.
+		// 8192 tiles x 16 slices covers 1920x1080 (120x68).
+		.Forward_Plus_Cluster_Range           = {capacity = 8192 * 16, stride = size_of(Gpu_Cluster_Light_Range)},
+		.Forward_Plus_Cluster_Point_Indices   = {capacity = 8192 * 16 * u64(FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR), stride = 4},
+		.Forward_Plus_Cluster_Spot_Indices    = {capacity = 8192 * 16 * u64(FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR),  stride = 4},
+		.Forward_Plus_Overflow_Count          = {capacity = 1,    stride = 4},
+		.Forward_Plus_Cluster_Total_Count     = {capacity = 2,    stride = 4},
+
 		.Scene_AABB                             = {capacity = 1,    stride = size_of(Gpu_Scene_AABB)},
 
-		.Morton_Keys                            = {capacity = 4096, stride = 4},
-		.Morton_Values                          = {capacity = 4096, stride = 4},
+		.Morton_Keys                            = {capacity = 4096, stride = 8}, // packed (key << 32 | dense index)
+		.Morton_Values                          = {capacity = 1,    stride = 4}, // compaction counter
 		.Morton_Chunk_Data                      = {capacity = 128,  stride = size_of(Gpu_Static_Chunk)},
 		.Morton_Chunk_Indirect_Dispatch         = {capacity = 1,    stride = 12},
 		.Morton_Chunk_Indirect_Draw             = {capacity = 128,  stride = size_of(GPU_Indirect_Command)},
 		.Morton_Chunk_Visible_Indirect_Dispatch = {capacity = 1,    stride = 12},
 		.Morton_Chunk_Visible_Index             = {capacity = 128,  stride = 4},
-		.Morton_Chunk_Transforms_Index          = {capacity = 1024, stride = 4},
+		.Morton_Chunk_Transforms_Index          = {capacity = 4096, stride = 4},
 
 		.Frame_Global_Context                   = {capacity = 1, stride = size_of(Gpu_Frame_Global_Context)},
+
+		// Stage 7 post chain. The histogram holds 256 luminance bins plus a
+		// sample counter; the state buffer is one Gpu_Exposure_State.
+		.Exposure_Histogram                     = {capacity = 257, stride = 4},
+		.Exposure_State                         = {capacity = 1, stride = 16},
 	}
 }
 
-// gpu_buffer_descriptions now returns the real per-kind layout. The
-// previous stub returned the same value for every kind and made every
-// persistent buffer the wrong size; the renderer could not detect this
-// because no persistent buffers were ever created. The shader-side
-// stride must match .stride; see tests_scene_upload.odin for the parity
-// assertions.
+// gpu_buffer_descriptions returns the real per-kind layout. A missing kind
+// falls back to 4-byte scratch so a new enum entry still yields a usable buffer.
 gpu_buffer_descriptions :: proc(kind: Gpu_Buffer_Kind) -> Gpu_Buffer_Description {
 	desc, ok := VULKAN_BUFFER_LAYOUT[kind]
 	if !ok || desc.stride == 0 {
-		// Defensive: a missing entry defaults to 4-byte scratch so a
-		// future Gpu_Buffer_Kind addition still produces a usable
-		// (if small) buffer instead of silently zeroing size.
 		desc = Gpu_Buffer_Description{capacity = 16, stride = 4}
 	}
 	desc.size = vk.DeviceSize(desc.capacity * u64(desc.stride))
 	return desc
 }
 
-// Resize the persistent buffer for a single Gpu_Buffer_Kind.
-//
-//   vbuf, ok := vulkan_resize_buffer(.Transform_Pool, new_capacity_in_elements)
-//
-// Allocates a new VMA buffer at least new_capacity_in_elements * stride
-// bytes (rounded up to a power of two to keep allocator behaviour
-// predictable), destroys the old buffer in place (the entry's VMA
-// allocation is released synchronously; the caller is responsible for
-// GPU-idle guards), and refreshes the matching Frame_Context_State
-// entry. Returns the new buffer pair; ok=false leaves the existing
-// buffer untouched.
-//
-// Used by vulkan_upload_scene when GPU pool capacity grows.
+// vulkan_resize_buffer allocates a new persistent buffer for `kind` sized to
+// at least new_capacity elements (rounded up to a power of two) and returns it.
+// The caller swaps VULKAN_BUFFER_MAP / frame.buffers and is responsible for
+// retiring the old buffer through the deferred queue.
 vulkan_resize_buffer :: proc(kind: Gpu_Buffer_Kind, new_capacity: u64) -> (Vulkan_Buffer, bool) {
 	if !VULKAN_STATE.initialized || VULKAN_STATE.allocator == nil do return {}, false
 	desc := gpu_buffer_descriptions(kind)
@@ -213,134 +174,183 @@ vulkan_resize_buffer :: proc(kind: Gpu_Buffer_Kind, new_capacity: u64) -> (Vulka
 
 	vbuf, ok := vulkan_create_buffer(
 		new_size,
-		{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+		vulkan_persistent_buffer_usage(kind),
 		.GPU_ONLY,
 	)
 	if !ok do return {}, false
 
-	// Swap: the caller (vulkan_upload_scene) holds the OLD buffer
-	// handle in VULKAN_BUFFER_MAP and updates it after it has flushed
-	// the old contents to the new buffer. We just return the new
-	// allocation; the swap step lives outside this proc.
-	desc.size = new_size
+	// Swap: the caller holds the OLD handle in VULKAN_BUFFER_MAP and updates
+	// it after flushing the old contents into the new buffer.
 	_ = desc
 	return vbuf, true
 }
 
-// ---------------------------------------------------------------------------
-// Lifecycle.
-//
-// vulkan_init_renderer_buffers creates every per-kind buffer described
-// by VULKAN_BUFFER_LAYOUT, populates the matching Frame_Context_State
-// entry, and refreshes the device-address mirror. It is invoked once
-// from vulkan_init after VMA is up.
-//
-// vulkan_destroy_renderer_buffers releases every buffer the function
-// above created. Called from vulkan_shutdown with a vkDeviceWaitIdle
-// already issued.
-// ---------------------------------------------------------------------------
+// Lifecycle. init creates every per-kind buffer and populates the frame address
+// mirror; destroy releases them (with vkDeviceWaitIdle already issued).
 
-// Dirty_Range is a half-open element range [first, last) inside a
-// pool. The upload path records one vkCmdCopyBuffer per range so
-// unchanged elements stay GPU-resident.
+// Dirty_Range is a half-open element range [first, last) inside a pool; the
+// upload path records one vkCmdCopyBuffer per range.
 Dirty_Range :: struct {
 	first: u32, // inclusive element index
 	last:  u32, // exclusive element index
 }
 
-// Per-pool upload cursor. The host-side copy only writes slots
-// [0, dense_used), but the GPU buffer is sized to capacity elements.
-// On the first upload (last_uploaded_to == 0) we copy the full range;
-// subsequent uploads only touch the dirty slots/entities accumulated
-// since the previous frame plus the freshly-grown tail
-// [last_uploaded_to, dense_used) when the pool extended. On a resize
-// the cursor is reset to 0 so the next upload repopulates the new
-// buffer from scratch.
+// Per-pool upload cursor. The host copy writes [0, dense_used); the GPU buffer
+// is sized to capacity elements. First upload (last_uploaded_to == 0) copies
+// the full range; later uploads touch only dirty slots / entities plus the
+// grown tail [last_uploaded_to, dense_used). Resize resets the cursor.
 //
-// dirty_slots is the per-kind source of "this slot was added / updated
-// / removed since the previous upload" markers. Transform_Pool and
-// Model_Pool use it. dirty_entities is the parallel list for
-// entity-indexed pools (Transform_Sparse_Map, Model_Sparse_Map). Each
-// cursor only populates the list that matches its pool kind.
-//
-// ranges is the result of merging / sorting the dirty list plus the
-// tail into minimal disjoint Dirty_Range entries after the last
-// upload. bytes is the corresponding total bytes for diagnostics.
+// dirty_slots is used by Transform_Pool / Model_Pool; dirty_entities by the
+// entity-indexed sparse maps. ranges / bytes / copies are diagnostics from the
+// last upload. last_upload mirrors the GPU contents of a Per_Frame kind.
 @(private)
 Vulkan_Upload_Cursor :: struct {
 	dense_used:      u32, // last GPU-side element count
 	capacity:        u64, // current GPU buffer element capacity (== frame.buffers[kind].capacity)
 	last_uploaded_to: u32, // exclusive end of the last per-frame range
+	// Asset-side revision this pool was last uploaded at. Static / streaming
+	// pools compare it against GPU_Scene.kind_revision[kind] and skip the copy
+	// when nothing changed. ~0 forces the first upload.
+	revision:        u64,
 	dirty_slots:     [dynamic]u32, // slot indices needing upload
 	dirty_entities:  [dynamic]u32, // entity indices needing upload
 	ranges:          [dynamic]Dirty_Range, // last computed ranges (diagnostics)
 	bytes:           u64, // bytes uploaded by the last call (diagnostics)
+	copies:          u32, // vkCmdCopyBuffer calls issued by the last call
+	// Mirror of the last host bytes copied for a Per_Frame kind. An unchanged
+	// pool skips the staging copy + barrier entirely; invalidated on resize
+	// and by vulkan_reset_dirty.
+	last_upload:        [dynamic]u8,
+	last_upload_stride: u32,
 }
 
 @(private)
 VULKAN_UPLOAD_CURSORS: [Gpu_Buffer_Kind.COUNT]Vulkan_Upload_Cursor
 
-// Dirty-range table mirrors the per-frame added/updated/removed sets
-// from Render_Scene. The actual upload loop iterates these ranges so
-// unchanged slots stay GPU-resident. The cursor above keeps the
-// invariant: after each upload last_uploaded_to <= dense_used.
-//
-// Range table is allocated lazily once Render_Scene starts having
-// additions. For the first frame -- when every slot is "added" -- the
-// full range is uploaded in one copy.
+// Second cursor set, swapped with VULKAN_UPLOAD_CURSORS each frame alongside
+// the physical buffers (vulkan_upload_swap_slot_cursors).
+@(private)
+VULKAN_UPLOAD_CURSORS_OTHER: [Gpu_Buffer_Kind.COUNT]Vulkan_Upload_Cursor
+
+// vulkan_upload_swap_slot_cursors exchanges the active and other cursor sets.
+// Must stay in lockstep with frame_context_swap_slot_buffers so each cursor
+// describes the physical buffer it belongs to.
+vulkan_upload_swap_slot_cursors :: proc() {
+	for kind in Gpu_Buffer_Kind {
+		if kind == .COUNT {break}
+		if !gpu_buffer_is_per_slot(kind) do continue
+		VULKAN_UPLOAD_CURSORS[kind], VULKAN_UPLOAD_CURSORS_OTHER[kind] =
+			VULKAN_UPLOAD_CURSORS_OTHER[kind], VULKAN_UPLOAD_CURSORS[kind]
+	}
+}
+
+// Dirty-range table mirrors the per-frame added/updated/removed sets from
+// Render_Scene. Invariant: after each upload last_uploaded_to <= dense_used.
+@(private)
+vulkan_persistent_buffer_usage :: proc(kind: Gpu_Buffer_Kind) -> vk.BufferUsageFlags {
+	usage := vk.BufferUsageFlags{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST, .TRANSFER_SRC}
+	#partial switch kind {
+	case .Global_Indirect_Command,
+	     .Global_Draw_Count,
+	     .Global_Compact_Indirect_Command,
+	     .Global_Compact_Draw_Count,
+	     .Morton_Chunk_Indirect_Dispatch,
+	     .Morton_Chunk_Indirect_Draw,
+	     .Morton_Chunk_Visible_Indirect_Dispatch,
+	     .Static_Chunk_Count,
+	     .Model_Count:
+		usage += {.INDIRECT_BUFFER}
+	case:
+	}
+	return usage
+}
+
 @(private)
 vulkan_init_renderer_buffers :: proc(frame: ^Frame_Context_State) -> bool {
 	if frame == nil do return false
 
 	for kind in Gpu_Buffer_Kind {
 		if kind == .COUNT {break}
-		desc := gpu_buffer_descriptions(kind)
-
-		// Storage + device-address usage. The compute / mesh / vertex
-		// pipelines consume these buffers, so SHADER_DEVICE_ADDRESS
-		// must be in the creation flags or the culling shaders can't
-		// read through buffer_reference.
-		vbuf, ok := vulkan_create_buffer(
-			desc.size,
-			{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
-			.GPU_ONLY,
-		)
-		if !ok {
-			log.errorf("[BF_GPU/Vulkan] failed creating persistent buffer %v", kind)
+		if !vulkan_create_persistent_buffer(kind, &frame.buffers[kind], &VULKAN_UPLOAD_CURSORS[kind]) {
 			return false
 		}
-
-		handle := Gpu_Buffer_Handle(VULKAN_BUFFER_NEXT_ID)
-		VULKAN_BUFFER_NEXT_ID += 1
-		entry := new(Vulkan_Buffer)
-		entry^ = vbuf
-		VULKAN_BUFFER_MAP[handle] = entry
-
-		frame.buffers[kind] = Gpu_Buffer_Entry {
-			handle      = handle,
-			device_addr = u64(vbuf.device_address),
-			size        = u64(desc.size),
-			capacity    = desc.capacity,
-			stride      = desc.stride,
-		}
-		VULKAN_UPLOAD_CURSORS[kind] = Vulkan_Upload_Cursor {
-			dense_used      = 0,
-			capacity        = desc.capacity,
-			last_uploaded_to= 0,
-			dirty_slots     = make([dynamic]u32, 0, 256, context.allocator),
-			dirty_entities  = make([dynamic]u32, 0, 256, context.allocator),
-			ranges          = make([dynamic]Dirty_Range, 0, 64, context.allocator),
-			bytes           = 0,
+		if gpu_buffer_is_per_slot(kind) {
+			if !vulkan_create_persistent_buffer(kind, &frame.buffers_other[kind], &VULKAN_UPLOAD_CURSORS_OTHER[kind]) {
+				return false
+			}
 		}
 	}
 	refresh_frame_addresses(frame)
-	log.infof("[BF_GPU/Vulkan] initialised %d persistent buffers", int(Gpu_Buffer_Kind.COUNT))
+	log.infof(
+		"[BF_GPU/Vulkan] initialised %d persistent buffer kinds (%d physical buffers)",
+		int(Gpu_Buffer_Kind.COUNT),
+		vulkan_persistent_buffer_count(),
+	)
 	return true
 }
 
+// vulkan_create_persistent_buffer creates one physical buffer for `kind`.
+// Called once per kind per frame slot at startup.
+@(private)
+vulkan_create_persistent_buffer :: proc(
+	kind: Gpu_Buffer_Kind,
+	entry_out: ^Gpu_Buffer_Entry,
+	cursor_out: ^Vulkan_Upload_Cursor,
+) -> bool {
+	desc := gpu_buffer_descriptions(kind)
+
+	// Storage + device-address usage: the compute / mesh / vertex pipelines
+	// read these through buffer_reference.
+	vbuf, ok := vulkan_create_buffer(
+		desc.size,
+		vulkan_persistent_buffer_usage(kind),
+		.GPU_ONLY,
+	)
+	if !ok {
+		log.errorf("[BF_GPU/Vulkan] failed creating persistent buffer %v", kind)
+		return false
+	}
+
+	handle := Gpu_Buffer_Handle(VULKAN_BUFFER_NEXT_ID)
+	VULKAN_BUFFER_NEXT_ID += 1
+	entry := new(Vulkan_Buffer)
+	entry^ = vbuf
+	VULKAN_BUFFER_MAP[handle] = entry
+
+	entry_out^ = Gpu_Buffer_Entry {
+		handle      = handle,
+		device_addr = u64(vbuf.device_address),
+		size        = u64(desc.size),
+		capacity    = desc.capacity,
+		stride      = desc.stride,
+	}
+	cursor_out^ = Vulkan_Upload_Cursor {
+		dense_used      = 0,
+		capacity        = desc.capacity,
+		last_uploaded_to= 0,
+		revision        = ~u64(0), // force the first upload
+		dirty_slots     = make([dynamic]u32, 0, 256, context.allocator),
+		dirty_entities  = make([dynamic]u32, 0, 256, context.allocator),
+		ranges          = make([dynamic]Dirty_Range, 0, 64, context.allocator),
+		bytes           = 0,
+		copies          = 0,
+		last_upload     = make([dynamic]u8, 0, 0, context.allocator),
+	}
+	return true
+}
+
+@(private)
+vulkan_persistent_buffer_count :: proc() -> int {
+	count := 0
+	for kind in Gpu_Buffer_Kind {
+		if kind == .COUNT {break}
+		count += gpu_buffer_is_per_slot(kind) ? 2 : 1
+	}
+	return count
+}
+
 vulkan_destroy_renderer_buffers :: proc(frame: ^Frame_Context_State) {
-	// Destroy in reverse order so the upload cursors can be cleared
-	// safely (they reference nothing the buffers own).
+	// Reverse order so the upload cursors can be cleared safely.
 	for i := int(Gpu_Buffer_Kind.COUNT) - 1; i >= 0; i -= 1 {
 		kind := Gpu_Buffer_Kind(i)
 		entry_handle := frame.buffers[kind].handle
@@ -351,39 +361,55 @@ vulkan_destroy_renderer_buffers :: proc(frame: ^Frame_Context_State) {
 		delete(cursor.dirty_slots)
 		delete(cursor.dirty_entities)
 		delete(cursor.ranges)
+		delete(cursor.last_upload)
 		cursor^ = {}
+
+		other_handle := frame.buffers_other[kind].handle
+		if other_handle != Gpu_Buffer_Handle(0) {
+			vulkan_backend_destroy_buffer(other_handle)
+		}
+		frame.buffers_other[kind] = {}
+		other := &VULKAN_UPLOAD_CURSORS_OTHER[kind]
+		delete(other.dirty_slots)
+		delete(other.dirty_entities)
+		delete(other.ranges)
+		delete(other.last_upload)
+		other^ = {}
 	}
 }
 
-// vulkan_mark_slot_dirty records a slot index that needs to be re-uploaded
-// for `kind`. The caller (Scene.odin's gpu_scene_update) feeds this from
-// Render_Scene's added/updated/removed change sets. Use only for kinds
-// whose pool is slot-indexed (Transform_Pool, Model_Pool).
+// vulkan_mark_slot_dirty records a slot index to re-upload for `kind`. Use only
+// for slot-indexed kinds (Transform_Pool, Model_Pool).
 vulkan_mark_slot_dirty :: proc(kind: Gpu_Buffer_Kind, slot: u32) {
-	cursor := &VULKAN_UPLOAD_CURSORS[kind]
 	if int(kind) < 0 || int(kind) >= int(Gpu_Buffer_Kind.COUNT) do return
+	cursor := &VULKAN_UPLOAD_CURSORS[kind]
 	ensure_cursor_dirty_alloc(cursor)
 	append(&cursor.dirty_slots, slot)
+	// Per-slot kinds own two physical buffers, so the mark must reach both.
+	if gpu_buffer_is_per_slot(kind) {
+		other := &VULKAN_UPLOAD_CURSORS_OTHER[kind]
+		ensure_cursor_dirty_alloc(other)
+		append(&other.dirty_slots, slot)
+	}
 }
 
-// vulkan_mark_entity_dirty records an entity index that needs to be
-// re-uploaded for `kind`. Use only for kinds whose pool is
-// entity-indexed (Transform_Sparse_Map, Model_Sparse_Map).
+// vulkan_mark_entity_dirty records an entity index to re-upload for `kind`. Use
+// only for entity-indexed kinds (Transform_Sparse_Map, Model_Sparse_Map).
 vulkan_mark_entity_dirty :: proc(kind: Gpu_Buffer_Kind, entity: u32) {
-	cursor := &VULKAN_UPLOAD_CURSORS[kind]
 	if int(kind) < 0 || int(kind) >= int(Gpu_Buffer_Kind.COUNT) do return
+	cursor := &VULKAN_UPLOAD_CURSORS[kind]
 	ensure_cursor_dirty_alloc(cursor)
 	append(&cursor.dirty_entities, entity)
+	if gpu_buffer_is_per_slot(kind) {
+		other := &VULKAN_UPLOAD_CURSORS_OTHER[kind]
+		ensure_cursor_dirty_alloc(other)
+		append(&other.dirty_entities, entity)
+	}
 }
 
-// ensure_cursor_dirty_alloc installs context.allocator on the cursor's
-// dirty-tracking dynamic arrays when they were never initialised (the
-// test paths and the first-frame-before-vulkan_init path). Odin's
-// zero-value dynamic array defaults to context.allocator for `append`,
-// but the memory tracker treats the resulting allocation as a leak
-// because the underlying call site never recorded a matching free.
-// Initialising the allocator explicitly keeps the tracker happy and
-// keeps the allocators consistent with the rest of the renderer.
+// ensure_cursor_dirty_alloc installs context.allocator on uninitialised dirty
+// arrays (test paths / before vulkan_init) so the memory tracker sees matching
+// allocator use.
 @(private)
 ensure_cursor_dirty_alloc :: proc(cursor: ^Vulkan_Upload_Cursor) {
 	if cursor.dirty_slots.allocator.procedure == nil {
@@ -397,52 +423,112 @@ ensure_cursor_dirty_alloc :: proc(cursor: ^Vulkan_Upload_Cursor) {
 	}
 }
 
+// upload_cache_invalidate drops the content mirror and resets the asset revision
+// so the next upload copies the full range again.
+@(private)
+upload_cache_invalidate :: proc(cursor: ^Vulkan_Upload_Cursor) {
+	clear(&cursor.last_upload)
+	cursor.last_upload_stride = 0
+	cursor.revision = ~u64(0)
+}
+
 // vulkan_reset_dirty clears every dirty mark on a single kind without
-// flushing anything. Used by tests + the asset-upload path when a pool
-// is wholesale-repopulated outside the per-frame change sets.
+// flushing. Used by tests and when a pool is wholesale-repopulated.
 vulkan_reset_dirty :: proc(kind: Gpu_Buffer_Kind) {
+	if int(kind) < 0 || int(kind) >= int(Gpu_Buffer_Kind.COUNT) do return
 	cursor := &VULKAN_UPLOAD_CURSORS[kind]
 	clear(&cursor.dirty_slots)
 	clear(&cursor.dirty_entities)
 	clear(&cursor.ranges)
 	cursor.bytes = 0
+	cursor.copies = 0
+	upload_cache_invalidate(cursor)
+	if gpu_buffer_is_per_slot(kind) {
+		other := &VULKAN_UPLOAD_CURSORS_OTHER[kind]
+		clear(&other.dirty_slots)
+		clear(&other.dirty_entities)
+		clear(&other.ranges)
+		other.bytes = 0
+		other.copies = 0
+		upload_cache_invalidate(other)
+	}
 }
 
-// vulkan_last_upload_ranges returns the most recent ranges[] the upload
-// path emitted for `kind`. Empty when the last upload was a no-op.
+// vulkan_last_upload_ranges returns the ranges[] emitted by the last upload.
 vulkan_last_upload_ranges :: proc(kind: Gpu_Buffer_Kind) -> []Dirty_Range {
 	cursor := &VULKAN_UPLOAD_CURSORS[kind]
 	return cursor.ranges[:]
 }
 
-// vulkan_last_upload_bytes returns the byte count of the most recent
-// upload for `kind`.
+// vulkan_last_upload_bytes returns the byte count of the last upload.
 vulkan_last_upload_bytes :: proc(kind: Gpu_Buffer_Kind) -> u64 {
 	return VULKAN_UPLOAD_CURSORS[kind].bytes
 }
 
-// ---------------------------------------------------------------------------
-// Per-frame scene upload.
-//
-// vulkan_upload_scene runs once per frame after gpu_scene_update. It
-// walks the CPU pools (transforms, models, materials, cameras, ...),
-// records vkCmdCopyBuffer commands into the current frame's command
-// buffer, and inserts a buffer memory barrier so the GPU-side culling
-// shaders see the new data.
-//
-// The command buffer must already be in the recording state; caller
-// (vulkan_frame) is responsible for begin / end / submit.
-//
-// Capacity-grows trigger vulkan_resize_buffer; a resize resets the
-// cursor so the next upload copies the full range.
-// ---------------------------------------------------------------------------
+// Per-frame scene upload. The command buffer must already be recording;
+// vulkan_frame owns begin / end / submit.
 
-// vulkan_record_pool_upload records a copy of `data[0..count)` into
-// the persistent `kind` buffer. Returns false on resize failure (the
-// caller is expected to abort and retry next frame).
+// vulkan_upload_begin_frame zeroes per-kind telemetry so skipped kinds do not
+// report last frame's bytes.
+@(private)
+vulkan_upload_begin_frame :: proc() {
+	for kind in Gpu_Buffer_Kind {
+		if kind == .COUNT do break
+		cursor := &VULKAN_UPLOAD_CURSORS[kind]
+		cursor.bytes = 0
+		cursor.copies = 0
+	}
+}
+
+// VULKAN_UPLOAD_COMPUTE_TARGET is set while vulkan_upload_scene records into
+// the compute queue, whose barriers may not name graphics-only stages. The
+// graphics submit's wait on compute_timeline publishes the writes instead.
+@(private)
+VULKAN_UPLOAD_COMPUTE_TARGET: bool
+
+// vulkan_upload_barrier_stages returns the destination stage mask for an
+// upload availability barrier on the queue currently recording.
+@(private)
+vulkan_upload_barrier_stages :: proc() -> vk.PipelineStageFlags2 {
+	if VULKAN_UPLOAD_COMPUTE_TARGET do return {.COMPUTE_SHADER, .DRAW_INDIRECT}
+	return {.COMPUTE_SHADER, .VERTEX_SHADER, .FRAGMENT_SHADER, .DRAW_INDIRECT}
+}
+
+// record_buffer_upload_barrier publishes transfer writes into a buffer to the
+// shader / indirect stages that read it.
+@(private)
+record_buffer_upload_barrier :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	buffer: vk.Buffer,
+	offset, size: vk.DeviceSize,
+) {
+	barrier := vk.BufferMemoryBarrier2 {
+		sType               = .BUFFER_MEMORY_BARRIER_2,
+		srcStageMask        = {.COPY},
+		srcAccessMask       = {.TRANSFER_WRITE},
+		dstStageMask        = vulkan_upload_barrier_stages(),
+		dstAccessMask       = {.SHADER_READ, .INDIRECT_COMMAND_READ},
+		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+		buffer              = buffer,
+		offset              = offset,
+		size                = size,
+	}
+	dep := vk.DependencyInfo {
+		sType                    = .DEPENDENCY_INFO,
+		bufferMemoryBarrierCount = 1,
+		pBufferMemoryBarriers    = &barrier,
+	}
+	vk.CmdPipelineBarrier2(cmd_buffer, &dep)
+}
+
+// vulkan_record_pool_upload copies `data[0..count)` into the persistent `kind`
+// buffer according to the pool's Upload_Policy (Asset_Revision / Residency,
+// Dirty_Ranges, Gpu_Written, Per_Frame). Returns false on resize failure.
 vulkan_record_pool_upload :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
+	gpu: ^GPU_Scene,
 	kind: Gpu_Buffer_Kind,
 	data: rawptr,
 	count: u32,
@@ -452,25 +538,22 @@ vulkan_record_pool_upload :: proc(
 	if frame == nil do return false
 
 	cursor := &VULKAN_UPLOAD_CURSORS[kind]
+	grew := count > cursor.dense_used
 	cursor.dense_used = max(cursor.dense_used, count)
 
-	// Resize if the persistent buffer no longer fits. The new buffer
-	// is created GPU_ONLY; we copy from a fresh staging buffer so the
-	// old contents aren't required to survive.
+	asset_revision: u64 = 0
+	if gpu != nil do asset_revision = gpu.kind_revision[kind]
+
+	// Resize if the persistent buffer no longer fits.
 	if u64(count) > cursor.capacity {
 		new_capacity := u64(count) * 2
 		vbuf, ok := vulkan_resize_buffer(kind, new_capacity)
 		if !ok do return false
 
-		// Tear down the old buffer through the deferred-destruction
-		// queue so any in-flight GPU work (a frame N-1 still using
-		// the old device address through its frame mirror) is allowed
-		// to retire before VMA releases the underlying VkDeviceMemory.
-		// The previous path synchronously destroyed, which was a
-		// use-after-free hazard on resize-during-render. Tag with the
-		// current graphics_timeline_value: vulkan_collect_garbage()
-		// reaps everything <= the value the GPU has reached, and the
-		// next frame submit signals that value.
+		// Retire the old buffer through the deferred queue so in-flight work
+		// still using its device address can finish before VMA frees the memory.
+		// Tag with graphics_timeline_value; vulkan_collect_garbage reaps it once
+		// the GPU reaches that value.
 		old_handle := frame.buffers[kind].handle
 		old_entry := VULKAN_BUFFER_MAP[old_handle]
 		if old_entry != nil {
@@ -499,47 +582,84 @@ vulkan_record_pool_upload :: proc(
 		// use the correct floor.
 		cursor.capacity = u64(count) * 2
 		cursor.last_uploaded_to = 0 // full-range copy next
+		upload_cache_invalidate(cursor) // new buffer has no contents
 		refresh_frame_addresses(frame)
-		return vulkan_record_pool_upload(cmd_buffer, frame, kind, data, count, stride)
+		return vulkan_record_pool_upload(cmd_buffer, frame, gpu, kind, data, count, stride)
 	}
 
-	// Build the dirty range set. Three sources contribute:
-	//
-	//   1. Dirty slots the host side marked via vulkan_mark_slot_dirty
-	//      (slot-parallel pools: Transform_Pool, Model_Pool).
-	//   2. Dirty entities the host side marked via
-	//      vulkan_mark_entity_dirty (entity-indexed pools:
-	//      Transform_Sparse_Map, Model_Sparse_Map).
-	//   3. The freshly-grown tail [last_uploaded_to, count), so newly
-	//      reserved memory is uploaded with at least its zero state.
-	//
-	// First-frame uploads have last_uploaded_to == 0; the tail covers
-	// the whole pool and the dirty marks contribute zero extra bytes.
+	policy := effective_upload_policy(gpu, kind)
+
+	// GPU-owned pools: the culling reset / shading passes write these every
+	// frame, so the host has nothing to copy once the buffer fits.
+	if policy == .Gpu_Written {
+		clear(&cursor.dirty_slots)
+		clear(&cursor.dirty_entities)
+		clear(&cursor.ranges)
+		cursor.bytes = 0
+		cursor.copies = 0
+		frame.buffers[kind].capacity = cursor.capacity
+		return true
+	}
+
+	// Static / residency pools test the asset revision (bumped by
+	// gpu_scene_mark_asset_dirty); a grown pool also forces the copy.
+	if policy == .Asset_Revision || policy == .Residency {
+		if !grew && cursor.revision == asset_revision {
+			cursor.bytes = 0
+			cursor.copies = 0
+			cursor.last_uploaded_to = max(cursor.last_uploaded_to, count)
+			frame.buffers[kind].capacity = cursor.capacity
+			return true
+		}
+	}
+
+	// Per-frame pools compare the host bytes against the last copy written and
+	// skip the staging copy + barrier when identical (resize invalidated it).
+	if policy == .Per_Frame {
+		byte_count := int(count) * int(stride)
+		src := mem.byte_slice(data, byte_count)
+		if cursor.last_upload_stride == stride &&
+		   len(cursor.last_upload) == byte_count &&
+		   mem.compare(cursor.last_upload[:], src) == 0 {
+			clear(&cursor.dirty_slots)
+			clear(&cursor.dirty_entities)
+			clear(&cursor.ranges)
+			cursor.bytes = 0
+			cursor.copies = 0
+			cursor.last_uploaded_to = max(cursor.last_uploaded_to, count)
+			frame.buffers[kind].capacity = cursor.capacity
+			return true
+		}
+		resize(&cursor.last_upload, byte_count)
+		copy(cursor.last_upload[:], src)
+		cursor.last_upload_stride = stride
+	}
+
+	// Build the dirty range set from dirty slots, dirty entities, and the
+	// grown tail [last_uploaded_to, count). Whole-range policies upload
+	// [0, count) directly.
 	ranges_buf: [dynamic]Dirty_Range
 	ranges_buf.allocator = context.allocator
 	defer delete(ranges_buf)
 
-	if count > cursor.last_uploaded_to {
+	whole := policy == .Per_Frame || policy == .Asset_Revision || policy == .Residency
+	if whole {
+		append(&ranges_buf, Dirty_Range{first = 0, last = count})
+	} else if count > cursor.last_uploaded_to {
 		append(
 			&ranges_buf,
 			Dirty_Range{first = cursor.last_uploaded_to, last = count},
 		)
 	}
 
-	slot_or_entity_dirty := false
 	if len(cursor.dirty_slots) > 0 {
-		slot_or_entity_dirty = true
 		append_ranges_from_dirty_indices(&ranges_buf, cursor.dirty_slots[:])
 	}
 	if len(cursor.dirty_entities) > 0 {
-		slot_or_entity_dirty = true
 		append_ranges_from_dirty_indices(&ranges_buf, cursor.dirty_entities[:])
 	}
-	_ = slot_or_entity_dirty
 
-	// Cap to the live pool so a stale slot index in the dirty list
-	// (e.g. a removal that landed on a slot the cursor has already
-	// forgotten about) cannot push us past the buffer.
+	// Cap to the live pool so a stale dirty index cannot push past the buffer.
 	for &r in ranges_buf {
 		if r.last > count do r.last = count
 	}
@@ -549,13 +669,13 @@ vulkan_record_pool_upload :: proc(
 	}
 
 	if len(ranges_buf) == 0 {
-		// Nothing changed this frame. Clear dirty markers (they may
-		// have been emptied by the cap pass) and exit without a copy
-		// or a barrier.
+		// Nothing changed this frame.
 		clear(&cursor.dirty_slots)
 		clear(&cursor.dirty_entities)
 		clear(&cursor.ranges)
 		cursor.bytes = 0
+		cursor.copies = 0
+		cursor.revision = asset_revision
 		cursor.last_uploaded_to = max(cursor.last_uploaded_to, count)
 		frame.buffers[kind].capacity = cursor.capacity
 		return true
@@ -567,14 +687,15 @@ vulkan_record_pool_upload :: proc(
 		return false
 	}
 
-	// One (buffer, base_offset) pair per range. Each range produces one
-	// vkCmdCopyBuffer so we keep the granularity of "dirty" at the
-	// range level instead of staging the whole pool.
+	// One vkCmdCopyBuffer per range keeps dirty granularity at the range level
+	// instead of staging the whole pool.
 	total_bytes: u64 = 0
+	issued: u32 = 0
 	for r in ranges_buf {
 		bc := u64(r.last - r.first) * u64(stride)
 		if bc == 0 do continue
 		total_bytes += bc
+		issued += 1
 
 		ring_size := align_up_u64(bc, 4)
 		ring_slot := u32(VULKAN_STATE.frame_index)
@@ -587,8 +708,7 @@ vulkan_record_pool_upload :: proc(
 			src_base := rawptr(uintptr(data) + uintptr(r.first) * uintptr(stride))
 			mem.copy(src_ptr, src_base, int(bc))
 		} else {
-			// Cold path: allocate a one-shot staging buffer for this
-			// range only (not the whole pool).
+			// Cold path: one-shot staging buffer for this range only.
 			src_base := rawptr(uintptr(data) + uintptr(r.first) * uintptr(stride))
 			staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(
 				src_base,
@@ -608,40 +728,27 @@ vulkan_record_pool_upload :: proc(
 		vk.CmdCopyBuffer(cmd_buffer, src_buffer, dst_entry.buffer, 1, &copy)
 	}
 
-	// Single combined barrier covering every dirty range. The whole
-	// dirty-set is treated as one dependency edge for the downstream
-	// compute / vertex stages - the barrier cost is paid once per pool
-	// per frame regardless of how many ranges participated.
-	barrier := vk.BufferMemoryBarrier2 {
-		sType               = .BUFFER_MEMORY_BARRIER_2,
-		srcStageMask        = {.COPY},
-		srcAccessMask       = {.TRANSFER_WRITE},
-		dstStageMask        = {.COMPUTE_SHADER, .VERTEX_SHADER, .FRAGMENT_SHADER},
-		dstAccessMask       = {.SHADER_READ},
-		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		buffer              = dst_entry.buffer,
-		offset              = 0,
-		size                = vk.DeviceSize(u64(count) * u64(stride)),
-	}
-	dep := vk.DependencyInfo {
-		sType                    = .DEPENDENCY_INFO,
-		bufferMemoryBarrierCount = 1,
-		pBufferMemoryBarriers    = &barrier,
-	}
-	vk.CmdPipelineBarrier2(cmd_buffer, &dep)
+	// One dependency edge covers every dirty range in this pool.
+	record_buffer_upload_barrier(cmd_buffer, dst_entry.buffer, 0, vk.DeviceSize(u64(count) * u64(stride)))
 
 	// Diagnostics + cursor housekeeping.
 	clear(&cursor.ranges)
 	for r in ranges_buf do append(&cursor.ranges, r)
 	cursor.bytes = total_bytes
+	cursor.copies = issued
+	cursor.revision = asset_revision
 	cursor.last_uploaded_to = max(cursor.last_uploaded_to, count)
 	clear(&cursor.dirty_slots)
 	clear(&cursor.dirty_entities)
 
 	// Update live metric on the entry; reflect the current dense count.
 	frame.buffers[kind].capacity = cursor.capacity
-	_ = slot_or_entity_dirty
+	gpu_scene_record_domain_upload(
+		gpu,
+		gpu_buffer_domain(kind),
+		total_bytes,
+		u64(issued),
+	)
 	diag_record_upload_bandwidth_with_kind(
 		.Frame_Transient,
 		MODULE_STATE_VALUE.frame_ctx.frame_idx,
@@ -650,12 +757,12 @@ vulkan_record_pool_upload :: proc(
 	return true
 }
 
-// vulkan_record_scalar_upload records a copy of a single 32-bit value
-// into a small GPU buffer (count = 1). Used for the *_Count buffers
-// whose capacity is a single slot.
+// vulkan_record_scalar_upload records a single 32-bit value (count = 1) into a
+// *_Count buffer.
 vulkan_record_scalar_upload :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
+	gpu: ^GPU_Scene,
 	kind: Gpu_Buffer_Kind,
 	value: u32,
 ) -> bool {
@@ -663,6 +770,7 @@ vulkan_record_scalar_upload :: proc(
 	return vulkan_record_pool_upload(
 		cmd_buffer,
 		frame,
+		gpu,
 		kind,
 		&local,
 		1,
@@ -670,25 +778,66 @@ vulkan_record_scalar_upload :: proc(
 	)
 }
 
-// vulkan_upload_scene flushes every populated pool from the Render_Scene
-// mirror into the persistent GPU buffers. The command buffer must
-// already be recording; the caller passes the per-frame Frame_Context_State
-// so the upload can refresh the address mirror on resize.
-//
-// Returns false on any allocation failure (caller treats that as a
-// soft error: log + skip this frame).
+// vulkan_pool_reserve grows a GPU-written pool to at least `count` elements
+// without uploading anything. Its marker pointer is never read.
+@(private)
+vulkan_pool_reserve :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	frame: ^Frame_Context_State,
+	gpu: ^GPU_Scene,
+	kind: Gpu_Buffer_Kind,
+	count: u32,
+	stride: u32,
+) -> bool {
+	if count == 0 do return true
+	marker: u32
+	return vulkan_record_pool_upload(cmd_buffer, frame, gpu, kind, &marker, count, stride)
+}
+
+// vulkan_upload_scene flushes every populated pool into the persistent GPU
+// buffers. Returns false on allocation failure (caller logs and skips).
+// sortable_u32_from_f32 mirrors floatToSortableUint in AtomicFloatUtils.glsl:
+// the encoding preserves float ordering under unsigned comparison, which the
+// culling shaders' atomic min/max on the scene AABB rely on.
+@(private)
+sortable_u32_from_f32 :: proc(v: f32) -> u32 {
+	bits := transmute(u32)v
+	mask := u32(0x80000000)
+	if (bits >> 31) != 0 {
+		mask = 0xFFFFFFFF
+	}
+	return bits ~ mask
+}
+
 vulkan_upload_scene :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
 	gpu: ^GPU_Scene,
+	compute_target: bool = false,
 ) -> bool {
 	if cmd_buffer == nil || frame == nil || gpu == nil do return false
 	if !VULKAN_STATE.initialized do return false
 
-	// Snapshot every arena's used / free into the diagnostics layer.
-	// Cheap; one record per arena. Does not change command-buffer
-	// contents.
+	// Record into the compute queue's barrier vocabulary for this call only, so
+	// the flag cannot leak into other upload sites.
+	previous_compute_target := VULKAN_UPLOAD_COMPUTE_TARGET
+	VULKAN_UPLOAD_COMPUTE_TARGET = compute_target
+	defer VULKAN_UPLOAD_COMPUTE_TARGET = previous_compute_target
+
+	// Snapshot arena stats into diagnostics (cheap; no command-buffer effect).
 	gpu_arena_record_used_to_diagnostics()
+
+	// Start this frame's per-domain upload accounting from zero.
+	gpu_scene_begin_domain_frame(gpu)
+	vulkan_upload_begin_frame()
+
+	// Zero this slot's GPU culling counters. The geometry reset shader also
+	// clears them on the GPU culling path, but the CPU visibility bridge skips
+	// that pass, so the Forward+ light slots must start at zero either way.
+	vulkan_culling_stats_clear(int(VULKAN_STATE.frame_index))
+
+	// Point the counters at this frame slot's host-visible array.
+	frame.frame_ctx.culling_stats_buffer_addr = vulkan_culling_stats_addr(int(VULKAN_STATE.frame_index))
 
 	ok := true
 
@@ -697,6 +846,7 @@ vulkan_upload_scene :: proc(
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Transform_Pool,
 			raw_data(gpu.transforms.data),
 			u32(len(gpu.transforms.data)),
@@ -704,12 +854,12 @@ vulkan_upload_scene :: proc(
 		)
 	}
 	if len(gpu.sparse.transforms.entity_to_dense) > 0 {
-		// Sparse maps hold a u32 per entity id, sized to the entity
-		// table. We upload the full slice every frame; the shader
-		// side treats slots >= entity_count as empty.
+		// Sparse maps hold one u32 per entity id; slots >= entity_count read
+		// as INVALID_INDEX on the shader side.
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Transform_Sparse_Map,
 			raw_data(gpu.sparse.transforms.entity_to_dense),
 			u32(len(gpu.sparse.transforms.entity_to_dense)),
@@ -722,6 +872,7 @@ vulkan_upload_scene :: proc(
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Model_Pool,
 			raw_data(gpu.models.data),
 			u32(len(gpu.models.data)),
@@ -732,6 +883,7 @@ vulkan_upload_scene :: proc(
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Model_Sparse_Map,
 			raw_data(gpu.sparse.models.entity_to_dense),
 			u32(len(gpu.sparse.models.entity_to_dense)),
@@ -744,6 +896,7 @@ vulkan_upload_scene :: proc(
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Camera_Pool,
 			raw_data(gpu.cameras.data),
 			u32(len(gpu.cameras.data)),
@@ -754,6 +907,7 @@ vulkan_upload_scene :: proc(
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Camera_Sparse_Map,
 			raw_data(gpu.sparse.cameras.entity_to_dense),
 			u32(len(gpu.sparse.cameras.entity_to_dense)),
@@ -761,12 +915,59 @@ vulkan_upload_scene :: proc(
 		)
 	}
 
-	// Static chunks. Re-uploaded wholesale; chunks are small (<= 256
-	// entries) so the cost is bounded.
+	// Forward+ light pools and the entity lookup. Rebuilt every frame; the
+	// per-frame content comparison skips the copy when the lights are static.
+	if len(gpu.directional_lights) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Direction_Light_Pool,
+			raw_data(gpu.directional_lights),
+			u32(len(gpu.directional_lights)),
+			size_of(Gpu_Directional_Light),
+		)
+	}
+	if len(gpu.point_lights) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Point_Light_Pool,
+			raw_data(gpu.point_lights),
+			u32(len(gpu.point_lights)),
+			size_of(Gpu_Point_Light),
+		)
+	}
+	if len(gpu.spot_lights) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Spot_Light_Pool,
+			raw_data(gpu.spot_lights),
+			u32(len(gpu.spot_lights)),
+			size_of(Gpu_Spot_Light),
+		)
+	}
+	if len(gpu.light_sparse_map) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Light_Sparse_Map,
+			raw_data(gpu.light_sparse_map),
+			u32(len(gpu.light_sparse_map)),
+			4,
+		)
+	}
+
+	// Static chunks. Uploaded wholesale; chunks are small (<= 256 entries).
 	if len(gpu.static_chunks) > 0 {
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Static_Chunk_Data,
 			raw_data(gpu.static_chunks),
 			u32(len(gpu.static_chunks)),
@@ -776,21 +977,53 @@ vulkan_upload_scene :: proc(
 	ok &= vulkan_record_scalar_upload(
 		cmd_buffer,
 		frame,
+		gpu,
 		.Static_Chunk_Count,
 		u32(len(gpu.static_chunks)),
 	)
 	ok &= vulkan_record_scalar_upload(
 		cmd_buffer,
 		frame,
+		gpu,
 		.Model_Count,
 		gpu.frame_model_count,
 	)
+
+	// Indirect-count buffer (prompt 05). .Global_Draw_Count is the
+	// single u32 the indirect-count draw commands read to decide
+	// how many per-bucket draws to issue. The host-side estimate is
+	// the count of non-empty traditional buckets, which is also a
+	// valid maxDrawCount for the meshlet pass (the draw command
+	// itself sizes the per-call region by stride, so a single shared
+	// value is fine).
+	//
+	// We upload the conservative ceiling here so a brand-new frame
+	// (where the culling reset has not yet run) issues the right
+	// number of draws; the reset + culling chain immediately
+	// overwrites the same slot with the true compacted count. The
+	// draw call comes AFTER both writes so the value the GPU reads
+	// is the culling-chain output, not the host-side value.
+	if frame.buffers[Gpu_Buffer_Kind.Global_Draw_Count].handle != 0 {
+		draw_count := max(
+			gpu.frame_traditional_draw_count,
+			gpu.frame_meshlet_draw_count,
+		)
+		draw_count = max(draw_count, 1)
+		ok &= vulkan_record_scalar_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Draw_Count,
+			draw_count,
+		)
+	}
 
 	// Materials / pipeline lookup.
 	if len(gpu.materials.data) > 0 {
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Material_Pool,
 			raw_data(gpu.materials.data),
 			u32(len(gpu.materials.data)),
@@ -801,6 +1034,7 @@ vulkan_upload_scene :: proc(
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Material_Lookup,
 			raw_data(gpu.material_lookup.data),
 			u32(len(gpu.material_lookup.data)),
@@ -811,6 +1045,7 @@ vulkan_upload_scene :: proc(
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Pipeline_Lookup,
 			raw_data(gpu.pipeline_lookup.data),
 			u32(len(gpu.pipeline_lookup.data)),
@@ -825,6 +1060,7 @@ vulkan_upload_scene :: proc(
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Model_Address,
 			raw_data(gpu.model_addresses.data),
 			u32(len(gpu.model_addresses.data)),
@@ -832,21 +1068,320 @@ vulkan_upload_scene :: proc(
 		)
 	}
 
-	// Frame global context. Single-element SSBO the culling / HiZ /
-	// shading shaders read every frame through push constant
-	// (pc.frameGlobalContextBufferAddr). Always uploaded when its
-	// buffer exists so a zero-element frame still gets a valid
-	// (zeroed) GPU-side context, which keeps the address stable.
+	// Model allocation table. The culling shaders read it via
+	// GET_MODEL_ALLOC(globalModelAllocationBufferAddr, modelIndex); without
+	// it the mesh allocation range is garbage.
+	if len(gpu.model_allocations.data) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Model_Allocation,
+			raw_data(gpu.model_allocations.data),
+			u32(len(gpu.model_allocations.data)),
+			size_of(Gpu_Model_Allocation),
+		)
+	}
+
+	// Mesh allocation table: four LOD slots per (model, mesh). The mesh
+	// culling shader both reads it and atomicAdds the per-command instance
+	// counts through it.
+	if len(gpu.mesh_allocations.data) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Mesh_Allocation,
+			raw_data(gpu.mesh_allocations.data),
+			u32(len(gpu.mesh_allocations.data)),
+			size_of(Gpu_Mesh_Allocation),
+		)
+	}
+
+	// Indirect commands. Their indexCount / firstIndex come from the
+	// loader (cooked LOD chain); the culling reset + atomicAdds own
+	// instanceCount. Uploaded whole so a newly loaded model is drawable in
+	// the same frame.
+	if len(gpu.indirect_commands) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Indirect_Command,
+			raw_data(gpu.indirect_commands),
+			u32(len(gpu.indirect_commands)),
+			size_of(GPU_Indirect_Command),
+		)
+
+		// Capacity seed for the GPU-written compaction outputs. The
+		// upload helper grows the backing buffers but the Gpu_Written
+		// policy skips the copy, so the compact list starts each frame
+		// from whatever the compaction pass wrote. The command and
+		// descriptor lists hold one region per material class, so size
+		// them for twice the sparse command count. On the CPU visibility
+		// bridge these pools are host-written instead and never compacted,
+		// so keep the seed equal to the (in-bounds) command count there.
+		command_count := u32(len(gpu.indirect_commands))
+		compact_seed := command_count
+		if !gpu.cpu_visibility do compact_seed = command_count * COMPACT_DRAW_CLASS_COUNT
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Compact_Indirect_Command,
+			raw_data(gpu.indirect_commands),
+			compact_seed,
+			size_of(GPU_Indirect_Command),
+		)
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Compact_Indirect_Command_Descriptor,
+			raw_data(gpu.indirect_commands),
+			compact_seed,
+			4,
+		)
+		count_seed: u32 = 1
+		if !gpu.cpu_visibility do count_seed = COMPACT_DRAW_CLASS_COUNT
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Compact_Draw_Count,
+			raw_data(gpu.indirect_commands),
+			count_seed,
+			4,
+		)
+	}
+
+	// Draw group table + per-slot mapping consumed by the compaction pass.
+	if len(gpu.draw_groups.table) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Draw_Group,
+			raw_data(gpu.draw_groups.table),
+			u32(len(gpu.draw_groups.table)),
+			size_of(Gpu_Draw_Group),
+		)
+	}
+	if len(gpu.instance_groups) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Instance_Group,
+			raw_data(gpu.instance_groups),
+			u32(len(gpu.instance_groups)),
+			4,
+		)
+	}
+
+	// Instance ids for the traditional vertex shader. GPU culling writes
+	// these; the CPU visibility bridge fills the same buffer on devices
+	// without device-scope atomics.
+	if len(gpu.instance_indices) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Instance_Index,
+			raw_data(gpu.instance_indices),
+			u32(len(gpu.instance_indices)),
+			4,
+		)
+	}
+
+	// Draw descriptors. Indexed by gl_DrawID in the traditional shader, so
+	// the append order must match the indirect-command order exactly.
+	if len(gpu.draw_descriptors.data) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Indirect_Command_Descriptor,
+			raw_data(gpu.draw_descriptors.data),
+			u32(len(gpu.draw_descriptors.data)),
+			size_of(Gpu_Mesh_Draw_Descriptor),
+		)
+	}
+
+	// Transform -> model link. Per transform dense slot; the culling
+	// shaders resolve the model component through it.
+	if len(gpu.transform_model_links) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Transform_Model_Link,
+			raw_data(gpu.transform_model_links),
+			u32(len(gpu.transform_model_links)),
+			size_of(Gpu_Transform_Model_Link),
+		)
+	}
+
+	// Asset payloads queued by the loader on the submit worker. They are
+	// copied at the top of the next frame, before any culling / shading
+	// dispatch recorded later in this command buffer. These are the
+	// Streaming domain's uploads: geometry residency arriving from an
+	// asset load, not a persistent scene pool.
+	asset_bytes: u64 = 0
+	asset_copies: u64 = 0
+	if len(gpu.pending_asset_uploads) > 0 {
+		ring_slot := u32(VULKAN_STATE.frame_index)
+		for &pending in gpu.pending_asset_uploads {
+			if pending.data == nil do continue
+			entry, found := VULKAN_BUFFER_MAP[pending.buffer]
+			if !found || entry == nil {
+				delete(pending.data, gpu.allocator)
+				pending.data = nil
+				continue
+			}
+			size := vk.DeviceSize(len(pending.data))
+			dst_offset := entry.arena != nil ? entry.arena_offset : vk.DeviceSize(0)
+
+			src_buffer, src_offset, src_ptr, ring_ok := vulkan_upload_ring_alloc(
+				ring_slot,
+				u64(size),
+				4,
+			)
+			if !ring_ok {
+				// Ring exhausted this frame; keep the payload for the next
+				// upload pass instead of allocating a throwaway staging
+				// buffer whose lifetime we cannot track yet.
+				continue
+			}
+			mem.copy(src_ptr, raw_data(pending.data), int(size))
+
+			copy := vk.BufferCopy {
+				srcOffset = src_offset,
+				dstOffset = dst_offset,
+				size      = size,
+			}
+			vk.CmdCopyBuffer(cmd_buffer, src_buffer, entry.buffer, 1, &copy)
+			asset_bytes += u64(size)
+			asset_copies += 1
+
+			record_buffer_upload_barrier(cmd_buffer, entry.buffer, dst_offset, size)
+
+			delete(pending.data, gpu.allocator)
+			pending.data = nil
+		}
+
+		// Compact: entries that did not fit in the ring stay queued.
+		write: int = 0
+		for pending in gpu.pending_asset_uploads {
+			if pending.data == nil do continue
+			gpu.pending_asset_uploads[write] = pending
+			write += 1
+		}
+		resize(&gpu.pending_asset_uploads, write)
+	}
+
+	// Morton clustering normalizes transform centres into the scene AABB, and
+	// the host already computes it during extraction. Encode min/max in the
+	// sortable-uint form the shaders' atomic min/max use; fall back to a box
+	// around the origin so a first frame cannot divide by a zero extent.
+	scene_aabb := Gpu_Scene_AABB {
+		min_x = sortable_u32_from_f32(-1e4),
+		min_y = sortable_u32_from_f32(-1e4),
+		min_z = sortable_u32_from_f32(-1e4),
+		max_x = sortable_u32_from_f32(1e4),
+		max_y = sortable_u32_from_f32(1e4),
+		max_z = sortable_u32_from_f32(1e4),
+	}
+	if MODULE_STATE_VALUE.scene_bounds_valid {
+		scene_aabb = Gpu_Scene_AABB {
+			min_x = sortable_u32_from_f32(MODULE_STATE_VALUE.scene_bounds_min.x),
+			min_y = sortable_u32_from_f32(MODULE_STATE_VALUE.scene_bounds_min.y),
+			min_z = sortable_u32_from_f32(MODULE_STATE_VALUE.scene_bounds_min.z),
+			max_x = sortable_u32_from_f32(MODULE_STATE_VALUE.scene_bounds_max.x),
+			max_y = sortable_u32_from_f32(MODULE_STATE_VALUE.scene_bounds_max.y),
+			max_z = sortable_u32_from_f32(MODULE_STATE_VALUE.scene_bounds_max.z),
+		}
+	}
+	ok &= vulkan_record_pool_upload(
+		cmd_buffer,
+		frame,
+		gpu,
+		.Scene_AABB,
+		&scene_aabb,
+		1,
+		size_of(Gpu_Scene_AABB),
+	)
+
+	// Forward+ cluster buffers. The light culling pass overwrites every range
+	// entry each frame and atomically allocates into the global index pools, so
+	// the host only sizes them to the current cluster grid and zeroes the two
+	// counters. The counters are GPU-written, so a fill is required: the
+	// per-frame upload cache would otherwise mask the zero after the first frame.
+	cluster_count := forward_plus_cluster_count(
+		frame.frame_ctx.tile_count_x,
+		frame.frame_ctx.tile_count_y,
+		frame.frame_ctx.cluster_slice_count,
+	)
+	if cluster_count > 0 {
+		ok &= vulkan_pool_reserve(
+			cmd_buffer, frame, gpu,
+			.Forward_Plus_Cluster_Range,
+			cluster_count,
+			size_of(Gpu_Cluster_Light_Range),
+		)
+		ok &= vulkan_pool_reserve(
+			cmd_buffer, frame, gpu,
+			.Forward_Plus_Cluster_Point_Indices,
+			cluster_count * FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR,
+			4,
+		)
+		ok &= vulkan_pool_reserve(
+			cmd_buffer, frame, gpu,
+			.Forward_Plus_Cluster_Spot_Indices,
+			cluster_count * FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR,
+			4,
+		)
+	}
+	counter_resets := []struct{ kind: Gpu_Buffer_Kind, size: vk.DeviceSize }{
+		{.Forward_Plus_Overflow_Count, 4},
+		{.Forward_Plus_Cluster_Total_Count, 8},
+	}
+	for reset in counter_resets {
+		if entry, found := VULKAN_BUFFER_MAP[frame.buffers[reset.kind].handle];
+		   found && entry != nil && entry.buffer != {} {
+			vk.CmdFillBuffer(cmd_buffer, entry.buffer, 0, reset.size, 0)
+			frame_recorder_buffer_barrier(
+				cmd_buffer,
+				entry.buffer,
+				0,
+				reset.size,
+				{.COPY},
+				{.TRANSFER_WRITE},
+				{.COMPUTE_SHADER},
+				{.SHADER_READ, .SHADER_WRITE},
+			)
+		}
+	}
+
+	// Single-element SSBO the culling / HiZ / shading shaders read every frame
+	// through the push constant (pc.frameGlobalContextBufferAddr). Uploaded
+	// last so every device address it carries is final for this frame.
 	if frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].handle != 0 {
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
 			frame,
+			gpu,
 			.Frame_Global_Context,
 			&frame.frame_ctx,
 			1,
 			size_of(Gpu_Frame_Global_Context),
 		)
 	}
+
+	// Streaming asset payloads are not persistent pools; they are counted
+	// separately so the Streaming domain still reflects residency traffic.
+	gpu_scene_record_domain_upload(gpu, .Streaming, asset_bytes, asset_copies)
+	diag_record_domain_uploads(gpu.domain_stats[:])
 
 	return ok
 }
@@ -864,14 +1399,19 @@ vulkan_begin_command_buffer :: proc(cmd_buffer: vk.CommandBuffer) -> bool {
 	result := vk.ResetCommandBuffer(cmd_buffer, {})
 	if result != .SUCCESS {
 		log.errorf("[BF_GPU/Vulkan] vkResetCommandBuffer failed: %v", result)
+		VULKAN_STATE.last_record_fail_code = i32(result)
 		return false
 	}
+	// Reset discards the recorded descriptor buffer binding, so drop the
+	// bind-elision cache entry for this command buffer.
+	vulkan_descriptor_buffer_bind_cache_invalidate(cmd_buffer)
 	begin_info := vk.CommandBufferBeginInfo {
 		sType = .COMMAND_BUFFER_BEGIN_INFO,
 	}
 	result = vk.BeginCommandBuffer(cmd_buffer, &begin_info)
 	if result != .SUCCESS {
 		log.errorf("[BF_GPU/Vulkan] vkBeginCommandBuffer failed: %v", result)
+		VULKAN_STATE.last_record_fail_code = i32(result)
 		return false
 	}
 	return true
@@ -881,6 +1421,7 @@ vulkan_end_command_buffer :: proc(cmd_buffer: vk.CommandBuffer) -> bool {
 	result := vk.EndCommandBuffer(cmd_buffer)
 	if result != .SUCCESS {
 		log.errorf("[BF_GPU/Vulkan] vkEndCommandBuffer failed: %v", result)
+		VULKAN_STATE.last_record_fail_code = i32(result)
 		return false
 	}
 	return true
@@ -973,6 +1514,29 @@ sort_dirty_ranges :: proc(ranges: ^[dynamic]Dirty_Range) {
 
 VULKAN_UPLOAD_RING_DEFAULT_SLOT_BYTES :: vk.DeviceSize(16 * 1024 * 1024) // 16 MiB / frame
 
+// Vulkan_Upload_Ring_Stats is the tuning snapshot the diagnostics report:
+// the ring geometry plus the high-water cursor across its slots. A slot that
+// routinely sits near slot_size means the ring is the upload bottleneck.
+Vulkan_Upload_Ring_Stats :: struct {
+	slot_size:    u64,
+	total_size:   u64,
+	slot_count:   u32,
+	max_slot_used: u64,
+}
+
+vulkan_upload_ring_stats :: proc() -> Vulkan_Upload_Ring_Stats {
+	ring := &VULKAN_UPLOAD_RING
+	stats := Vulkan_Upload_Ring_Stats {
+		slot_size   = u64(ring.slot_size),
+		total_size  = u64(ring.total_size),
+		slot_count  = ring.slot_count,
+	}
+	for cursor in ring.cursors {
+		stats.max_slot_used = max(stats.max_slot_used, u64(cursor))
+	}
+	return stats
+}
+
 Vulkan_Upload_Ring :: struct {
 	buffer:     vk.Buffer,
 	allocation: vma.Allocation,
@@ -998,11 +1562,17 @@ vulkan_upload_ring_init :: proc(slot_size: vk.DeviceSize, slot_count: u32) -> bo
 	ring.slot_count = slot_count_eff
 	ring.total_size = slot_size_eff * vk.DeviceSize(slot_count_eff)
 
+	// The ring is a copy source for the upload pass. That pass runs on the
+	// compute queue when async compute is active, so the ring has to be shared
+	// with every family that records the copies (same policy as scene buffers).
+	sharing_mode, sharing_count, sharing_families := vulkan_resource_sharing()
 	create_info := vk.BufferCreateInfo {
-		sType       = .BUFFER_CREATE_INFO,
-		size        = ring.total_size,
-		usage       = {.TRANSFER_SRC},
-		sharingMode = .EXCLUSIVE,
+		sType                 = .BUFFER_CREATE_INFO,
+		size                  = ring.total_size,
+		usage                 = {.TRANSFER_SRC},
+		sharingMode           = sharing_mode,
+		queueFamilyIndexCount = sharing_count,
+		pQueueFamilyIndices   = &sharing_families[0] if sharing_count > 0 else nil,
 	}
 	alloc_info := vma.AllocationCreateInfo {
 		usage         = .CPU_ONLY,
@@ -1112,11 +1682,17 @@ align_up_u64 :: proc(value, alignment: u64) -> u64 {
 // this is the cold path.
 vulkan_create_staging_buffer :: proc(data: rawptr, size: u64) -> (vk.Buffer, vma.Allocation, bool) {
 	if size == 0 || data == nil do return {}, {}, false
+	// Staging copies are recorded on the transfer queue (or on the compute
+	// queue when async compute owns the upload pass), so the buffer is shared
+	// with those families rather than owned by one of them.
+	sharing_mode, sharing_count, sharing_families := vulkan_resource_sharing()
 	create_info := vk.BufferCreateInfo {
-		sType       = .BUFFER_CREATE_INFO,
-		size        = vk.DeviceSize(size),
-		usage       = {.TRANSFER_SRC},
-		sharingMode = .EXCLUSIVE,
+		sType                 = .BUFFER_CREATE_INFO,
+		size                  = vk.DeviceSize(size),
+		usage                 = {.TRANSFER_SRC},
+		sharingMode           = sharing_mode,
+		queueFamilyIndexCount = sharing_count,
+		pQueueFamilyIndices   = &sharing_families[0] if sharing_count > 0 else nil,
 	}
 	alloc_info := vma.AllocationCreateInfo {
 		usage         = .CPU_ONLY,
@@ -1144,6 +1720,40 @@ vulkan_create_staging_buffer :: proc(data: rawptr, size: u64) -> (vk.Buffer, vma
 // vulkan_create_buffer is a thin wrapper over vma.CreateBuffer that
 // captures the device address into the returned Vulkan_Buffer. The
 // validate step is shared with the GPU_Backend vtable.
+// vulkan_resource_sharing returns the sharing mode for VMA buffers/images.
+// When a dedicated transfer family exists, resources are created CONCURRENT
+// over {graphics, transfer} so asset copies can run on the transfer queue
+// without queue-family ownership transfers. When async compute culling is
+// requested, the compute family joins the set for the same reason: the
+// leading compute segment reads and writes the per-frame buffers the culling
+// chain consumes, and an ownership transfer per buffer per frame would cost
+// far more than concurrent sharing. Barriers stay QUEUE_FAMILY_IGNORED in
+// that case, which is exactly what every existing recorded barrier assumes.
+@(private)
+vulkan_resource_sharing :: proc() -> (mode: vk.SharingMode, count: u32, families: [3]u32) {
+	families = {VULKAN_STATE.queues.graphics, VULKAN_STATE.queues.transfer, 0}
+
+	compute_family := VULKAN_STATE.queues.compute
+	include_compute := VULKAN_STATE.async_compute_requested &&
+		VULKAN_STATE.dedicated_compute_queue_available &&
+		compute_family != VULKAN_STATE.queues.graphics &&
+		compute_family != VULKAN_STATE.queues.transfer
+
+	if VULKAN_STATE.dedicated_transfer_queue_available &&
+	   VULKAN_STATE.queues.graphics != VULKAN_STATE.queues.transfer {
+		if include_compute {
+			families[2] = compute_family
+			return .CONCURRENT, 3, families
+		}
+		return .CONCURRENT, 2, families
+	}
+	if include_compute {
+		families[1] = compute_family
+		return .CONCURRENT, 2, families
+	}
+	return .EXCLUSIVE, 0, families
+}
+
 vulkan_create_buffer :: proc(
 	size: vk.DeviceSize,
 	usage: vk.BufferUsageFlags,
@@ -1153,11 +1763,14 @@ vulkan_create_buffer :: proc(
 	bool,
 ) {
 	result := Vulkan_Buffer{}
+	sharing_mode, sharing_count, sharing_families := vulkan_resource_sharing()
 	create_info := vk.BufferCreateInfo {
-		sType       = .BUFFER_CREATE_INFO,
-		size        = size,
-		usage       = usage,
-		sharingMode = .EXCLUSIVE,
+		sType                 = .BUFFER_CREATE_INFO,
+		size                  = size,
+		usage                 = usage,
+		sharingMode           = sharing_mode,
+		queueFamilyIndexCount = sharing_count,
+		pQueueFamilyIndices   = &sharing_families[0] if sharing_count > 0 else nil,
 	}
 	allocation_info := vma.AllocationCreateInfo {usage = memory_usage}
 	allocation_info.requiredFlags = {}
@@ -1170,11 +1783,15 @@ vulkan_create_buffer :: proc(
 
 	result.size = size
 
-	address_info := vk.BufferDeviceAddressInfo {
-		sType = .BUFFER_DEVICE_ADDRESS_INFO,
-		buffer = result.buffer,
+	// Only query the device address when the caller asked for one. Querying a
+	// buffer created without SHADER_DEVICE_ADDRESS is a validation error.
+	if .SHADER_DEVICE_ADDRESS in usage {
+		address_info := vk.BufferDeviceAddressInfo {
+			sType = .BUFFER_DEVICE_ADDRESS_INFO,
+			buffer = result.buffer,
+		}
+		result.device_address = vk.GetBufferDeviceAddress(VULKAN_STATE.device, &address_info)
 	}
-	result.device_address = vk.GetBufferDeviceAddress(VULKAN_STATE.device, &address_info)
 	return result, true
 }
 

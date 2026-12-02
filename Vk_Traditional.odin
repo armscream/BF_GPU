@@ -1,79 +1,102 @@
 // BF_GPU/Vk_Traditional.odin
 //
-// Traditional indirect rendering pass.
+// Traditional indirect rendering pass. Owns the opaque / transparent /
+// prepass / debug graphics pipelines built from Traditional.vert + .frag, the
+// render-extent depth attachment (recreated with the swapchain), the MSAA
+// resolve pass and the selection-outline pipelines.
 //
-// Owns:
-//   - One VkPipeline built from Shaders/Passes/Shading/Traditional/
-//     {Traditional.vert, Traditional.frag}. Vertex stage reads the
-//     GPU-side pool of (transform, model, mesh, instance-index,
-//     indirect-draw) data through buffer_device_address; fragment
-//     stage emits a visibility-friendly RGBA8 colour to the swapchain.
-//   - A swapchain-sized depth image + image view created against
-//     VMA, recreated in lock-step with the swapchain extent.
+// Pipelines consume descriptor sets 0 (frame UBO), 1 (persistent / bindless)
+// and 2 (per-pass Hi-Z) from vulkan_descriptor_pipeline_layouts, and one
+// PC_Traditional_Meshlet_Pass push constant per draw. The vertex stage reads
+// the GPU instance pools through buffer_device_address; the fragment stage
+// writes scene-referred radiance into the Post_Chain HDR target.
 //
-// Pipeline wiring:
-//   - Descriptor sets 0 (frame UBO), 1 (persistent/bindless),
-//     and 2 (per-pass HiZ placeholder). The descriptor layout
-//     pipeline slice exposed by vulkan_descriptor_pipeline_layouts()
-//     is consumed verbatim so the pipeline layout stays in sync
-//     with the bindless model.
-//   - Dynamic rendering info declares the swapchain colour format
-//     + D32_SFLOAT depth format. The pipeline does NOT bake
-//     blend/depth state; everything is set via CmdSet* / push
-//     constants at record time.
-//   - Push constants = PC_Traditional_Meshlet_Pass (frame global
-//     context address + base descriptor offset + material render
-//     type + cone-culling toggle). One push per render call.
-//
-// Frame integration:
-//   - vulkan_frame() calls vulkan_record_traditional_passes after the
-//     culling chain finishes and before the clear pass. The pass
-//     transitions depth+swapchain, opens the dynamic rendering scope,
-//     binds the pipeline + descriptors + push constants, sets
-//     viewport + scissor, and issues vkCmdDrawIndexedIndirect per
-//     traditional bucket. The compute-to-indirect barrier emitted by
-//     vulkan_culling_to_graphics_barrier is the only synchronization
-//     needed: culling writes the indirect commands' instanceCount
-//     fields, the indirect draw reads them.
-//
-// Resource lifecycle:
-//   - Init runs after the swapchain exists (so the depth extent is
-//     known) and after the descriptor model is up (so the pipeline
-//     layout can borrow set 0/1/2 layouts). vulkan_init wires the
-//     call between descriptor_init and culling_init.
-//   - Swapchain recreation funnels through
-//     vulkan_recreate_dependent_resources, which destroys the
-//     depth image + view and rebuilds them at the new extent.
-//   - Shutdown releases both; the renderer_shutdown path tears the
-//     whole module down through vulkan_shutdown which already calls
-//     DeviceWaitIdle.
+// vulkan_record_traditional_passes runs after the culling chain and the shadow
+// pass: it transitions depth + HDR, fills depth (optionally in a prepass),
+// shades opaque + sky + transparent, draws the outline and leaves the targets
+// sampled for the post chain.
 
 package BF_GPU
 
 import vma "../../dependencies/odin-vma"
 import "core:log"
+import "core:slice"
 import "core:strings"
 import vk "vendor:vulkan"
 
-// ---------------------------------------------------------------------------
 // State.
-// ---------------------------------------------------------------------------
 
 Vulkan_Traditional_State :: struct {
-	// Compiled shaders (rawptr handles into VULKAN_SHADER_MAP).
-	vertex_shader: rawptr,
+	// Shader handles (VULKAN_SHADER_MAP) and pipeline handles
+	// (VULKAN_PIPELINE_MAP).
+	vertex_shader:   rawptr,
 	fragment_shader: rawptr,
 
-	// Pipeline object + layout (rawptr handle into VULKAN_PIPELINE_MAP).
-	pipeline: rawptr,
+	// Opaque: depth write on, blending off (opaque + alpha-tested). Transparent:
+	// depth write off, premultiplied blending, drawn after opaque.
+	pipeline_opaque:      rawptr,
+	pipeline_transparent: rawptr,
 
-	// Depth attachment. Lifetime is bound to the swapchain extent;
-	// recreated through vulkan_recreate_dependent_resources.
+	// Depth-only prepass over the opaque bucket. The shading pipelines then test
+	// LESS_OR_EQUAL with depth write off, so each covered pixel runs the full
+	// shader once instead of once per covered fragment.
+	pipeline_depth_prepass: rawptr,
+	depth_prepass_shader:   rawptr,
+	pipeline_opaque_no_depth: rawptr,
+
+	// Debug pipelines (DEBUG builds only): wireframe (fillModeNonSolid) and
+	// overdraw (additive minimal fragment shader into the post chain target).
+	pipeline_wireframe_opaque:      rawptr,
+	pipeline_wireframe_transparent: rawptr,
+	pipeline_overdraw:              rawptr,
+	overdraw_shader:                rawptr,
+
+	// 1x1x6 cube bound to the environment slot when nothing is baked; the shader
+	// then takes its procedural fallback path.
+	fallback_cube_handle: Gpu_Image_Handle,
+	fallback_cube_view:   vk.ImageView,
+
+	// Depth attachment, lifetime bound to the swapchain extent.
 	depth_image:      vk.Image,
 	depth_image_view: vk.ImageView,
 	depth_allocation: vma.Allocation,
 	depth_format:     vk.Format,
 	depth_handle:     Gpu_Image_Handle,
+
+	// Multisampled depth sibling, resolved into depth_image (which every post
+	// effect and Hi-Z consume) at the end of the geometry pass.
+	depth_msaa_image:      vk.Image,
+	depth_msaa_view:       vk.ImageView,
+	depth_msaa_allocation: vma.Allocation,
+	depth_msaa_handle:     Gpu_Image_Handle,
+	depth_msaa_layout:     vk.ImageLayout,
+
+	// Geometry-pass sample count, snapped to 1 when the device or targets cannot
+	// honour the requested Msaa* mode.
+	msaa_samples: u32,
+
+	// MSAA resolve: one fullscreen pass averages the colour samples and writes
+	// the closest depth sample into the single-sample targets.
+	msaa_resolve_pipeline: rawptr,
+	msaa_resolve_vertex:   rawptr,
+	msaa_resolve_fragment: rawptr,
+	msaa_resolve_layout:   vk.DescriptorSetLayout,
+	msaa_resolve_pool:     vk.DescriptorPool,
+	msaa_resolve_set:      vk.DescriptorSet,
+
+	// Selection outline: the depth attachment's stencil aspect carries the marks;
+	// drawing inside the main geometry scope lets the mark pass depth-test.
+	pipeline_outline_mark:      rawptr,
+	pipeline_outline_composite: rawptr,
+	outline_mark_shader:        rawptr,
+	outline_composite_vertex:   rawptr,
+	outline_composite_fragment: rawptr,
+	// Entities drawn with the outline (the selected object's subtree).
+	selection_outline_entities: [TR_OUTLINE_MAX_ENTITIES]u32,
+	selection_outline_count:    u32,
+
+	identity_index_buffer:     vk.Buffer,
+	identity_index_allocation: vma.Allocation,
 
 	initialized: bool,
 }
@@ -81,25 +104,85 @@ Vulkan_Traditional_State :: struct {
 @(private)
 VULKAN_TRADITIONAL_STATE: Vulkan_Traditional_State
 
-// TR_BUCKET_TRADITIONAL_FIRST / _LAST mark the inclusive range of
-// bucket indices the traditional pass dispatches. With the default
-// GEOMETRY_BUCKET_COUNT of 8 and PIPELINE_TRADITIONAL == 0, the four
-// traditional buckets occupy indices 0..3; the four meshlet buckets
-// (4..7) belong to BF_GPU_Mesh.
+// TR_BUCKET_TRADITIONAL_FIRST / _LAST mark the inclusive range of traditional
+// bucket indices (PIPELINE_TRADITIONAL == 0).
 TR_BUCKET_TRADITIONAL_FIRST :: 0
 TR_BUCKET_TRADITIONAL_LAST  :: 3
 
-// TR_PC_BYTE_SIZE is the byte width of the TraditionalMeshletPassPC
-// push-constant block as the shader sees it. The GLSL struct
-// (uint64_t + 3 uint = 20 bytes) does not match size_of on the host
-// side: Odin pads the trailing three u32s to the u64 alignment, so
-// the struct reports size_of = 24. We pass 20 to vkCmdPushConstants
-// so we only write the bytes the shader actually consumes.
-TR_PC_BYTE_SIZE :: u32(20)
+// Byte width of the TraditionalMeshletPassPC push-constant block as the shader
+// sees it.
+TR_PC_BYTE_SIZE :: u32(size_of(PC_Traditional_Meshlet_Pass))
 
-// ---------------------------------------------------------------------------
+// vulkan_traditional_render_extent is the internal render resolution: the
+// swapchain extent scaled by render_scale and rounded to whole pixels. The
+// depth attachment, HDR / bloom targets, Hi-Z pyramid, Forward+ tile grid and
+// geometry viewport all derive from it; only the final composite writes the
+// full-size swapchain image.
+vulkan_traditional_render_extent :: proc() -> vk.Extent2D {
+	extent := VULKAN_STATE.swapchain.extent
+	if extent.width == 0 || extent.height == 0 do return extent
+
+	scale := render_scale_sanitize(MODULE_STATE_VALUE.settings.render_scale)
+	if scale >= 0.999 do return extent
+
+	return vk.Extent2D {
+		width  = max(u32(f32(extent.width) * scale + 0.5), 1),
+		height = max(u32(f32(extent.height) * scale + 0.5), 1),
+	}
+}
+
+// Pass ids written into PC.material_render_type: the fragment shader discards
+// geometry belonging to the other pass.
+TR_PASS_OPAQUE :: u32(1)
+TR_PASS_TRANSPARENT :: u32(2)
+
+// Render modes written into PC.render_mode. Zero is the indirect path, which
+// appends gl_DrawIDARB to the descriptor offset; the shadow and sorted
+// transparent passes name the descriptor directly.
+TR_MODE_INDIRECT :: u32(0)
+TR_MODE_SHADOW :: u32(1)
+TR_MODE_DIRECT :: u32(2)
+// Draws the selected entity expanded in screen space so the silhouette mark
+// covers a few pixels around the object.
+TR_MODE_OUTLINE :: u32(3)
+
+// TR_OUTLINE_MAX_ENTITIES bounds how many entities of a selected object's
+// subtree the outline tracks.
+TR_OUTLINE_MAX_ENTITIES :: 64
+
+// The vertex shader reads indices through a buffer_reference, so the
+// fixed-function index buffer is only the draw-id pump. It must be an identity
+// sequence: gl_VertexIndex then equals the element index the shader fetches.
+TR_IDENTITY_INDEX_COUNT :: 1 << 20
+
+// TR_TRANSPARENT_MAX caps the CPU-sorted transparent pass, which is small by
+// construction (glass, decals, foliage).
+TR_TRANSPARENT_MAX :: 256
+
+// TR_Transparent_Draw snapshots one transparent draw: the CPU mirrors of the
+// asset pools belong to the loader thread and must not be read while recording.
+TR_Transparent_Draw :: struct {
+	// Indirect command / mesh-descriptor index.
+	descriptor:    u32,
+	entity:        u32,
+	index_count:   u32,
+	first_index:   u32,
+	vertex_offset: i32,
+	sort_key:      f32,
+}
+
+@(private)
+TR_TRANSPARENT_DRAWS: [TR_TRANSPARENT_MAX]TR_Transparent_Draw
+
+// TR_TRANSPARENT_COUNT is how many entries of TR_TRANSPARENT_DRAWS are live;
+// TR_TRANSPARENT_VALID records whether that snapshot is usable this frame.
+@(private)
+TR_TRANSPARENT_COUNT: int
+
+@(private)
+TR_TRANSPARENT_VALID: bool
+
 // Lifecycle.
-// ---------------------------------------------------------------------------
 
 // vulkan_traditional_init compiles the traditional shaders, builds the
 // graphics pipeline against the bindless descriptor layouts, and
@@ -128,8 +211,48 @@ vulkan_traditional_init :: proc() -> bool {
 		return false
 	}
 
+	// The AA mode is fixed for the lifetime of the renderer: the geometry
+	// pipelines and the multisampled targets are built once. Switching between
+	// Msaa* and the other modes requires a restart (renderer_apply_settings logs
+	// it).
+	VULKAN_TRADITIONAL_STATE.msaa_samples =
+		anti_aliasing_samples(MODULE_STATE_VALUE.settings.post.aa)
+
 	if !vulkan_traditional_create_depth_attachment() {
 		log.error("[BF_GPU/Vulkan] traditional: depth attachment creation failed")
+		vulkan_traditional_shutdown()
+		return false
+	}
+
+	// Build the resolve pipeline before the post chain (and its sky pipeline)
+	// so the sample count it uses is already final. The descriptor set is
+	// written later, once the post chain has created hdr_msaa.
+	if VULKAN_TRADITIONAL_STATE.msaa_samples > 1 {
+		if !vulkan_traditional_build_msaa_resolve() {
+			log.warn("[BF_GPU/Vulkan] traditional: MSAA resolve unavailable; falling back to single-sample")
+			VULKAN_TRADITIONAL_STATE.msaa_samples = 1
+		}
+	}
+
+	if !vulkan_post_chain_init() {
+		log.error("[BF_GPU/Vulkan] traditional: post chain init failed")
+		vulkan_traditional_shutdown()
+		return false
+	}
+
+	// The post chain embeds the same sample count in the sky pipeline, so if
+	// the MSAA colour target could not be created both sides must drop to 1.
+	if VULKAN_TRADITIONAL_STATE.msaa_samples > 1 && POST_CHAIN_STATE.hdr_msaa.image == {} {
+		VULKAN_TRADITIONAL_STATE.msaa_samples = 1
+	}
+	if VULKAN_TRADITIONAL_STATE.msaa_samples > 1 {
+		vulkan_traditional_write_msaa_resolve_descriptor()
+	}
+
+	// Keeps the forward pass's environment binding well-formed when no HDRI
+	// has been baked.
+	if !vulkan_traditional_create_fallback_cube() {
+		log.error("[BF_GPU/Vulkan] traditional: fallback environment cube failed")
 		vulkan_traditional_shutdown()
 		return false
 	}
@@ -140,70 +263,279 @@ vulkan_traditional_init :: proc() -> bool {
 		return false
 	}
 
+	if !vulkan_traditional_create_identity_indices() {
+		log.error("[BF_GPU/Vulkan] traditional: identity index buffer failed")
+		vulkan_traditional_shutdown()
+		return false
+	}
+
+	// Optional directional shadow map. Failure only loses the shadow term.
+	vulkan_shadow_init()
+
 	VULKAN_TRADITIONAL_STATE.initialized = true
+	VULKAN_TRADITIONAL_STATE.selection_outline_count = 0
 	log.info("[BF_GPU/Vulkan] traditional indirect renderer initialized")
 	return true
 }
 
 vulkan_traditional_shutdown :: proc() {
-	if !VULKAN_TRADITIONAL_STATE.initialized do return
+	// Idempotent: the failure paths in vulkan_traditional_init call this before
+	// `initialized` is set, and the post chain may already be up.
+	vulkan_shadow_shutdown()
+	vulkan_traditional_destroy_pipelines()
 
-	if VULKAN_TRADITIONAL_STATE.pipeline != nil {
-		vulkan_backend_destroy_pipeline_impl(VULKAN_TRADITIONAL_STATE.pipeline)
-	}
-	if VULKAN_TRADITIONAL_STATE.vertex_shader != nil {
-		vulkan_backend_destroy_shader_impl(VULKAN_TRADITIONAL_STATE.vertex_shader)
-	}
-	if VULKAN_TRADITIONAL_STATE.fragment_shader != nil {
-		vulkan_backend_destroy_shader_impl(VULKAN_TRADITIONAL_STATE.fragment_shader)
-	}
+	vulkan_traditional_destroy_msaa_resolve()
 	vulkan_traditional_destroy_depth_attachment()
+	vulkan_post_chain_shutdown()
+	vulkan_traditional_destroy_fallback_cube()
+
+	if VULKAN_TRADITIONAL_STATE.identity_index_buffer != {} {
+		vma.DestroyBuffer(
+			VULKAN_STATE.allocator,
+			VULKAN_TRADITIONAL_STATE.identity_index_buffer,
+			VULKAN_TRADITIONAL_STATE.identity_index_allocation,
+		)
+	}
 
 	VULKAN_TRADITIONAL_STATE = {}
 }
 
-// vulkan_traditional_initialized exposes the state flag for tests and
-// the frame recording path.
+// vulkan_traditional_destroy_pipelines releases the geometry, outline, prepass
+// and debug pipelines plus their shader modules, leaving the depth attachments,
+// resolve pass, post chain, shadow cache and fallback resources alone.
+@(private)
+vulkan_traditional_destroy_pipelines :: proc() {
+	state := &VULKAN_TRADITIONAL_STATE
+	for p in ([]rawptr{
+		state.pipeline_opaque,
+		state.pipeline_transparent,
+		state.pipeline_opaque_no_depth,
+		state.pipeline_depth_prepass,
+		state.pipeline_wireframe_opaque,
+		state.pipeline_wireframe_transparent,
+		state.pipeline_overdraw,
+		state.pipeline_outline_mark,
+		state.pipeline_outline_composite,
+	}) {
+		if p != nil do vulkan_backend_destroy_pipeline_impl(p)
+	}
+	for s in ([]rawptr{
+		state.vertex_shader,
+		state.fragment_shader,
+		state.depth_prepass_shader,
+		state.overdraw_shader,
+		state.outline_mark_shader,
+		state.outline_composite_vertex,
+		state.outline_composite_fragment,
+	}) {
+		if s != nil do vulkan_backend_destroy_shader_impl(s)
+	}
+	state.pipeline_opaque                = nil
+	state.pipeline_transparent           = nil
+	state.pipeline_opaque_no_depth       = nil
+	state.pipeline_depth_prepass         = nil
+	state.pipeline_wireframe_opaque      = nil
+	state.pipeline_wireframe_transparent = nil
+	state.pipeline_overdraw              = nil
+	state.pipeline_outline_mark          = nil
+	state.pipeline_outline_composite     = nil
+	state.vertex_shader                  = nil
+	state.fragment_shader                = nil
+	state.depth_prepass_shader           = nil
+	state.overdraw_shader                = nil
+	state.outline_mark_shader            = nil
+	state.outline_composite_vertex       = nil
+	state.outline_composite_fragment     = nil
+}
+
+// vulkan_traditional_set_msaa_samples switches the geometry sample count at
+// runtime, rebuilding exactly the state that bakes the count: the multisampled
+// depth attachment, the resolve pass, the geometry pipelines, hdr_msaa and the
+// sky pipeline. The single-sample depth, shadow maps, buffers and descriptor
+// sets survive, so Hi-Z and every bindless index stay valid.
+//
+// The caller must have drained the GPU and must not be recording a frame;
+// vulkan_apply_pending_aa_mode does both.
+vulkan_traditional_set_msaa_samples :: proc(samples: u32) -> bool {
+	state := &VULKAN_TRADITIONAL_STATE
+	if !state.initialized do return false
+	if samples != 1 && samples != 2 && samples != 4 {
+		log.warnf("[BF_GPU/Vulkan] traditional: %dx MSAA is not a supported count", samples)
+		return false
+	}
+	if state.msaa_samples == samples &&
+	   (samples == 1 || (state.depth_msaa_image != {} && POST_CHAIN_STATE.hdr_msaa.image != {})) {
+		return true
+	}
+
+	extent := vulkan_traditional_render_extent()
+	if extent.width == 0 || extent.height == 0 do return false
+
+	vulkan_traditional_destroy_pipelines()
+	vulkan_traditional_destroy_msaa_resolve()
+	vulkan_traditional_destroy_msaa_depth_attachment()
+
+	state.msaa_samples = samples
+	if samples > 1 {
+		if !vulkan_traditional_create_msaa_depth_attachment(extent) {
+			log.warn("[BF_GPU/Vulkan] traditional: MSAA depth unavailable; falling back to single-sample")
+			state.msaa_samples = 1
+		}
+	}
+	if state.msaa_samples > 1 && !vulkan_traditional_build_msaa_resolve() {
+		log.warn("[BF_GPU/Vulkan] traditional: MSAA resolve unavailable; falling back to single-sample")
+		vulkan_traditional_destroy_msaa_resolve()
+		vulkan_traditional_destroy_msaa_depth_attachment()
+		state.msaa_samples = 1
+	}
+
+	// hdr_msaa mirrors the count; the sky pipeline is built against it.
+	vulkan_post_chain_rebuild_msaa_target()
+	if state.msaa_samples > 1 && POST_CHAIN_STATE.hdr_msaa.image == {} {
+		log.warn("[BF_GPU/Vulkan] traditional: MSAA colour target unavailable; falling back to single-sample")
+		vulkan_traditional_destroy_msaa_resolve()
+		vulkan_traditional_destroy_msaa_depth_attachment()
+		state.msaa_samples = 1
+	}
+	vulkan_post_chain_rebuild_sky_pipeline()
+
+	if !vulkan_traditional_build_pipeline() && state.msaa_samples > 1 {
+		log.warn("[BF_GPU/Vulkan] traditional: multisampled pipeline rebuild failed; falling back to single-sample")
+		vulkan_traditional_destroy_pipelines()
+		vulkan_traditional_destroy_msaa_resolve()
+		vulkan_traditional_destroy_msaa_depth_attachment()
+		state.msaa_samples = 1
+		vulkan_post_chain_rebuild_msaa_target()
+		vulkan_post_chain_rebuild_sky_pipeline()
+	}
+	if state.pipeline_opaque == nil || state.pipeline_transparent == nil {
+		log.error("[BF_GPU/Vulkan] traditional: pipeline rebuild failed after the AA switch")
+		return false
+	}
+
+	if state.msaa_samples > 1 {
+		vulkan_traditional_write_msaa_resolve_descriptor()
+	}
+
+	log.infof("[BF_GPU/Vulkan] traditional: anti-aliasing switched live to %dx MSAA", state.msaa_samples)
+	return true
+}
+
+// vulkan_apply_pending_aa_mode consumes a pending AA change at the start of a
+// frame. The rebuild destroys images and pipelines that in-flight submissions
+// may still reference, so the GPU is drained first. Run from the upload stage,
+// before any command buffer is recorded.
+vulkan_apply_pending_aa_mode :: proc() {
+	if VULKAN_STATE.device == nil do return
+	if !VULKAN_TRADITIONAL_STATE.initialized do return
+
+	mode := MODULE_STATE_VALUE.settings.post.aa
+	want := anti_aliasing_samples(mode)
+	if want == VULKAN_TRADITIONAL_STATE.msaa_samples do return
+
+	vk.DeviceWaitIdle(VULKAN_STATE.device)
+
+	// The debug line pipeline is drawn inside the geometry scope and bakes the
+	// same sample count.
+	vulkan_debug_shutdown()
+	ok := vulkan_traditional_set_msaa_samples(want)
+	_ = vulkan_debug_init()
+
+	got := vulkan_traditional_msaa_samples()
+	if !ok {
+		log.errorf("[BF_GPU] anti-aliasing switch to %v failed; renderer state is degraded", mode)
+	} else if got != want {
+		log.warnf("[BF_GPU] anti-aliasing: %v wants %dx MSAA; running at %dx", mode, want, got)
+	}
+}
+
+// vulkan_traditional_initialized exposes the state flag for tests and the frame
+// recording path.
 vulkan_traditional_initialized :: proc() -> bool {
 	return VULKAN_TRADITIONAL_STATE.initialized
 }
 
-// vulkan_traditional_depth_view_for_frame returns the depth image view
-// for the current frame slot. The image view is shared across frames
-// (one depth target total), so callers do not need a per-frame index.
-// Returns a zero view when the depth attachment is not initialized.
+// vulkan_traditional_msaa_samples returns the geometry-pass sample count the
+// current pipelines and attachments were built for (1 when MSAA is off or was
+// rejected).
+vulkan_traditional_msaa_samples :: proc() -> u32 {
+	samples := VULKAN_TRADITIONAL_STATE.msaa_samples
+	if samples > 1 do return samples
+	return 1
+}
+
+// vulkan_traditional_msaa_active reports whether the geometry pass renders
+// multisampled this frame: the requested count, both MSAA targets and the
+// resolve pipeline all have to be present.
+vulkan_traditional_msaa_active :: proc() -> bool {
+	st := &VULKAN_TRADITIONAL_STATE
+	return st.msaa_samples > 1 &&
+		st.depth_msaa_image != {} && st.depth_msaa_view != {} &&
+		POST_CHAIN_STATE.hdr_msaa.image != {} && POST_CHAIN_STATE.hdr_msaa.view != {} &&
+		st.msaa_resolve_pipeline != nil
+}
+
+// vulkan_traditional_geometry_ready reports whether the geometry pass has
+// everything it needs to record; the shadow and traditional pass builders gate
+// on it identically.
+vulkan_traditional_geometry_ready :: proc() -> bool {
+	return VULKAN_TRADITIONAL_STATE.initialized &&
+		VULKAN_TRADITIONAL_STATE.pipeline_opaque != nil &&
+		VULKAN_TRADITIONAL_STATE.pipeline_transparent != nil &&
+		VULKAN_TRADITIONAL_STATE.depth_image != {} &&
+		VULKAN_TRADITIONAL_STATE.depth_image_view != {}
+}
+
+@(private)
+vulkan_traditional_create_identity_indices :: proc() -> bool {
+	size := vk.DeviceSize(TR_IDENTITY_INDEX_COUNT * size_of(u32))
+	vbuf, ok := vulkan_create_buffer(
+		size,
+		{.INDEX_BUFFER, .TRANSFER_DST, .SHADER_DEVICE_ADDRESS},
+		.CPU_ONLY,
+	)
+	if !ok do return false
+
+	mapped: rawptr
+	if vma.MapMemory(VULKAN_STATE.allocator, vbuf.allocation, &mapped) != .SUCCESS || mapped == nil {
+		vulkan_destroy_buffer_now(&vbuf)
+		return false
+	}
+	indices := cast([^]u32)mapped
+	for i in 0 ..< TR_IDENTITY_INDEX_COUNT do indices[i] = u32(i)
+	vma.UnmapMemory(VULKAN_STATE.allocator, vbuf.allocation)
+
+	VULKAN_TRADITIONAL_STATE.identity_index_buffer = vbuf.buffer
+	VULKAN_TRADITIONAL_STATE.identity_index_allocation = vbuf.allocation
+	return true
+}
+
+// vulkan_traditional_depth_view_for_frame returns the shared depth image view
+// (zero before the depth attachment is initialized).
 vulkan_traditional_depth_view_for_frame :: proc() -> vk.ImageView {
 	if !VULKAN_TRADITIONAL_STATE.initialized do return {}
 	return VULKAN_TRADITIONAL_STATE.depth_image_view
 }
 
-// ---------------------------------------------------------------------------
 // Depth attachment.
-// ---------------------------------------------------------------------------
 
-// vulkan_traditional_create_depth_attachment creates the D32_SFLOAT
-// depth target sized to the current swapchain extent. The image is
-// created in OPTIMAL tiling with DEPTH_STENCIL_ATTACHMENT usage so the
-// dynamic-rendering scope can bind it directly.
+// vulkan_traditional_create_depth_attachment creates the D32_SFLOAT_S8_UINT
+// depth target sized to the internal render extent.
 vulkan_traditional_create_depth_attachment :: proc() -> bool {
-	extent := VULKAN_STATE.swapchain.extent
+	extent := vulkan_traditional_render_extent()
 	if extent.width == 0 || extent.height == 0 {
 		log.error("[BF_GPU/Vulkan] traditional: cannot create depth at zero extent")
 		return false
 	}
 
 	desc := image_description_default(
-		.D32_Sfloat,
+		.D32_Sfloat_S8_Uint,
 		{width = extent.width, height = extent.height},
-		{.Depth_Stencil_Attachment},
+		{.Depth_Stencil_Attachment, .Sampled},
 	)
-	// Register the depth image in the backend handle map so the
-	// image_view validation can resolve the handle. The previous
-	// code path used vulkan_create_image (low-level, no handle) and
-	// then passed `{}` for the image handle to vulkan_create_image_view_for_image,
-	// which the validator rejected as GPU_IMAGE_INVALID. Using the
-	// backend (handle-returning) path keeps the lifecycle symmetric
-	// with the destruction path in vulkan_traditional_shutdown.
+	// Register the depth image in the backend handle map so the view validation
+	// can resolve the handle; the backend path keeps this symmetric with the
+	// destruction path.
 	img_handle := vulkan_backend_create_image(desc)
 	if img_handle == Gpu_Image_Handle(0) {
 		log.error("[BF_GPU/Vulkan] traditional: depth image creation failed")
@@ -219,7 +551,7 @@ vulkan_traditional_create_depth_attachment :: proc() -> bool {
 	view_desc := image_view_description_default(
 		img_handle,
 		.View_2D,
-		.D32_Sfloat,
+		.D32_Sfloat_S8_Uint,
 	)
 	view_desc.base_mip = 0
 	view_desc.mip_count = 1
@@ -239,18 +571,87 @@ vulkan_traditional_create_depth_attachment :: proc() -> bool {
 	VULKAN_TRADITIONAL_STATE.depth_format      = vimg.format
 	VULKAN_TRADITIONAL_STATE.depth_handle      = img_handle
 
+	if VULKAN_TRADITIONAL_STATE.msaa_samples > 1 {
+		if !vulkan_traditional_create_msaa_depth_attachment(extent) {
+			log.warn("[BF_GPU/Vulkan] traditional: MSAA depth attachment unavailable; falling back to single-sample")
+			VULKAN_TRADITIONAL_STATE.msaa_samples = 1
+		}
+	}
+
 	log.infof(
-		"[BF_GPU/Vulkan] traditional depth attachment: %dx%d, format=%v",
-		extent.width, extent.height, vimg.format,
+		"[BF_GPU/Vulkan] traditional depth attachment: %dx%d, format=%v samples=%d",
+		extent.width, extent.height, vimg.format, vulkan_traditional_msaa_samples(),
 	)
 	return true
 }
 
-// vulkan_traditional_destroy_depth_attachment releases the depth image
-// + view. Safe to call from a partial-init failure path; safe to call
-// multiple times.
+// vulkan_traditional_create_msaa_depth_attachment creates the multisampled
+// depth sibling of depth_image; the post chain creates the matching colour
+// target (hdr_msaa) and the resolve folds both into the single-sample targets.
+@(private)
+vulkan_traditional_create_msaa_depth_attachment :: proc(extent: vk.Extent2D) -> bool {
+	samples := VULKAN_TRADITIONAL_STATE.msaa_samples
+	desc := image_description_default(
+		.D32_Sfloat_S8_Uint,
+		{width = extent.width, height = extent.height},
+		{.Depth_Stencil_Attachment, .Sampled},
+	)
+	desc.samples = samples
+
+	handle := vulkan_backend_create_image(desc)
+	if handle == Gpu_Image_Handle(0) {
+		log.error("[BF_GPU/Vulkan] traditional: MSAA depth image creation failed")
+		return false
+	}
+	entry, ok := VULKAN_IMAGE_MAP[handle]
+	if !ok || entry == nil {
+		log.error("[BF_GPU/Vulkan] traditional: MSAA depth image not registered")
+		vulkan_backend_destroy_image(handle)
+		return false
+	}
+
+	view_desc := image_view_description_default(handle, .View_2D, .D32_Sfloat_S8_Uint)
+	view_desc.base_mip    = 0
+	view_desc.mip_count   = 1
+	view_desc.base_layer  = 0
+	view_desc.layer_count = 1
+	view_desc.samples     = samples
+	view, view_ok := vulkan_create_image_view_for_image(entry, view_desc)
+	if !view_ok || view == {} {
+		log.error("[BF_GPU/Vulkan] traditional: MSAA depth view creation failed")
+		vulkan_backend_destroy_image(handle)
+		return false
+	}
+
+	VULKAN_TRADITIONAL_STATE.depth_msaa_image      = entry.image
+	VULKAN_TRADITIONAL_STATE.depth_msaa_view       = view
+	VULKAN_TRADITIONAL_STATE.depth_msaa_allocation = entry.allocation
+	VULKAN_TRADITIONAL_STATE.depth_msaa_handle     = handle
+	VULKAN_TRADITIONAL_STATE.depth_msaa_layout     = .UNDEFINED
+	return true
+}
+
+@(private)
+vulkan_traditional_destroy_msaa_depth_attachment :: proc() {
+	state := &VULKAN_TRADITIONAL_STATE
+	if state.depth_msaa_view != {} && VULKAN_STATE.device != nil {
+		vk.DestroyImageView(VULKAN_STATE.device, state.depth_msaa_view, nil)
+	}
+	if state.depth_msaa_handle != Gpu_Image_Handle(0) {
+		vulkan_backend_destroy_image(state.depth_msaa_handle)
+	}
+	state.depth_msaa_image      = {}
+	state.depth_msaa_view       = {}
+	state.depth_msaa_allocation = nil
+	state.depth_msaa_handle     = Gpu_Image_Handle(0)
+	state.depth_msaa_layout     = {}
+}
+
+// vulkan_traditional_destroy_depth_attachment releases the depth image + view.
+// Safe from a partial-init failure path; safe to call multiple times.
 vulkan_traditional_destroy_depth_attachment :: proc() {
 	state := &VULKAN_TRADITIONAL_STATE
+	vulkan_traditional_destroy_msaa_depth_attachment()
 	if state.depth_image_view != {} && VULKAN_STATE.device != nil {
 		vk.DestroyImageView(VULKAN_STATE.device, state.depth_image_view, nil)
 	}
@@ -267,25 +668,495 @@ vulkan_traditional_destroy_depth_attachment :: proc() {
 	state.depth_handle = Gpu_Image_Handle(0)
 }
 
-// vulkan_traditional_recreate_depth_attachment is the swapchain
-// recreation hook. Tears down the depth image + view and rebuilds at
-// the new extent. Called from vulkan_recreate_dependent_resources
-// after the new swapchain image views exist.
+// vulkan_traditional_recreate_depth_attachment is the swapchain recreation
+// hook: tears down the depth image + view and rebuilds at the new extent. On
+// failure the state stays half-broken; the frame path checks the view handle
+// and skips the rendering scope.
 vulkan_traditional_recreate_depth_attachment :: proc() {
 	if !VULKAN_TRADITIONAL_STATE.initialized do return
 	vulkan_traditional_destroy_depth_attachment()
 	if !vulkan_traditional_create_depth_attachment() {
 		log.error("[BF_GPU/Vulkan] traditional: failed to recreate depth attachment")
-		// Leave the state half-broken: pipeline still references a
-		// depth view but the view handle is now zero. The frame
-		// recording path checks the view handle and skips the
-		// dynamic rendering scope when the depth attachment is gone.
+	}
+	vulkan_post_chain_recreate()
+	// The post chain recreated hdr_msaa; rebind the resolve descriptor to the
+	// new colour/depth views.
+	if vulkan_traditional_msaa_active() {
+		vulkan_traditional_write_msaa_resolve_descriptor()
 	}
 }
 
-// ---------------------------------------------------------------------------
+// MSAA resolve.
+
+// vulkan_traditional_build_msaa_resolve compiles the resolve shaders and builds
+// the fullscreen pipeline that folds the multisampled colour and depth
+// attachments into hdr and depth_image. Descriptor contents are written later.
+@(private)
+vulkan_traditional_build_msaa_resolve :: proc() -> bool {
+	state := &VULKAN_TRADITIONAL_STATE
+	if VULKAN_STATE.device == nil do return false
+
+	vert := vulkan_backend_compile_shader_impl(
+		strings.clone_to_cstring("Passes/Post/Fullscreen.vert", context.temp_allocator),
+		strings.clone_to_cstring("vertex", context.temp_allocator),
+	)
+	if vert == nil {
+		log.error("[BF_GPU/Vulkan] traditional: MSAA resolve vertex shader failed")
+		return false
+	}
+	frag := vulkan_backend_compile_shader_impl(
+		strings.clone_to_cstring("Passes/Post/MSAAResolve.frag", context.temp_allocator),
+		strings.clone_to_cstring("fragment", context.temp_allocator),
+	)
+	if frag == nil {
+		log.error("[BF_GPU/Vulkan] traditional: MSAA resolve fragment shader failed")
+		vulkan_backend_destroy_shader_impl(vert)
+		return false
+	}
+
+	bindings: [2]vk.DescriptorSetLayoutBinding
+	for i in 0 ..< len(bindings) {
+		bindings[i] = vk.DescriptorSetLayoutBinding {
+			binding         = u32(i),
+			descriptorType  = .COMBINED_IMAGE_SAMPLER,
+			descriptorCount = 1,
+			stageFlags      = {.FRAGMENT},
+		}
+	}
+	layout_info := vk.DescriptorSetLayoutCreateInfo {
+		sType        = .DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		bindingCount = u32(len(bindings)),
+		pBindings    = &bindings[0],
+	}
+	if vk.CreateDescriptorSetLayout(VULKAN_STATE.device, &layout_info, nil, &state.msaa_resolve_layout) != .SUCCESS {
+		log.error("[BF_GPU/Vulkan] traditional: MSAA resolve set layout failed")
+		vulkan_backend_destroy_shader_impl(vert)
+		vulkan_backend_destroy_shader_impl(frag)
+		return false
+	}
+
+	pool_size := [1]vk.DescriptorPoolSize {
+		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = u32(len(bindings))},
+	}
+	pool_info := vk.DescriptorPoolCreateInfo {
+		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
+		maxSets       = 1,
+		poolSizeCount = 1,
+		pPoolSizes    = &pool_size[0],
+	}
+	if vk.CreateDescriptorPool(VULKAN_STATE.device, &pool_info, nil, &state.msaa_resolve_pool) != .SUCCESS {
+		log.error("[BF_GPU/Vulkan] traditional: MSAA resolve pool failed")
+		vulkan_backend_destroy_shader_impl(vert)
+		vulkan_backend_destroy_shader_impl(frag)
+		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, state.msaa_resolve_layout, nil)
+		state.msaa_resolve_layout = {}
+		return false
+	}
+
+	layouts := [1]vk.DescriptorSetLayout{state.msaa_resolve_layout}
+	alloc_info := vk.DescriptorSetAllocateInfo {
+		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
+		descriptorPool     = state.msaa_resolve_pool,
+		descriptorSetCount = 1,
+		pSetLayouts        = &layouts[0],
+	}
+	if vk.AllocateDescriptorSets(VULKAN_STATE.device, &alloc_info, &state.msaa_resolve_set) != .SUCCESS {
+		log.error("[BF_GPU/Vulkan] traditional: MSAA resolve set allocation failed")
+		vulkan_backend_destroy_shader_impl(vert)
+		vulkan_backend_destroy_shader_impl(frag)
+		vk.DestroyDescriptorPool(VULKAN_STATE.device, state.msaa_resolve_pool, nil)
+		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, state.msaa_resolve_layout, nil)
+		state.msaa_resolve_pool = {}
+		state.msaa_resolve_layout = {}
+		return false
+	}
+
+	formats := [1]vk.Format{image_format_to_vk(post_chain_hdr_format())}
+	set_layouts := [1]vk.DescriptorSetLayout{state.msaa_resolve_layout}
+	desc := Graphics_Pipeline_Description {
+		name                   = "BF_GPU.Traditional.MSAAResolve",
+		vertex_shader          = vert,
+		fragment_shader        = frag,
+		push_constant_size     = u32(size_of(u32)),
+		descriptor_set_layouts = set_layouts[:],
+		color_formats          = formats[:],
+		depth_format           = state.depth_format,
+		depth_test             = false,
+		depth_write            = true,
+		cull_mode              = {},
+		front_face             = .CLOCKWISE,
+		samples                = 1,
+		blend_enable           = false,
+		uses_classic_sets      = true,
+	}
+	pipeline := vulkan_create_graphics_pipeline(&desc)
+	if pipeline == nil {
+		log.error("[BF_GPU/Vulkan] traditional: MSAA resolve pipeline failed")
+		vulkan_backend_destroy_shader_impl(vert)
+		vulkan_backend_destroy_shader_impl(frag)
+		vk.DestroyDescriptorPool(VULKAN_STATE.device, state.msaa_resolve_pool, nil)
+		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, state.msaa_resolve_layout, nil)
+		state.msaa_resolve_pool = {}
+		state.msaa_resolve_layout = {}
+		return false
+	}
+
+	state.msaa_resolve_vertex   = vert
+	state.msaa_resolve_fragment = frag
+	state.msaa_resolve_pipeline = pipeline
+	log.info("[BF_GPU/Vulkan] traditional: MSAA resolve pipeline built")
+	return true
+}
+
+@(private)
+vulkan_traditional_destroy_msaa_resolve :: proc() {
+	state := &VULKAN_TRADITIONAL_STATE
+	if state.msaa_resolve_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(state.msaa_resolve_pipeline)
+	}
+	if state.msaa_resolve_vertex != nil do vulkan_backend_destroy_shader_impl(state.msaa_resolve_vertex)
+	if state.msaa_resolve_fragment != nil do vulkan_backend_destroy_shader_impl(state.msaa_resolve_fragment)
+	if state.msaa_resolve_pool != {} && VULKAN_STATE.device != nil {
+		vk.DestroyDescriptorPool(VULKAN_STATE.device, state.msaa_resolve_pool, nil)
+	}
+	if state.msaa_resolve_layout != {} && VULKAN_STATE.device != nil {
+		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, state.msaa_resolve_layout, nil)
+	}
+	state.msaa_resolve_pipeline = nil
+	state.msaa_resolve_vertex   = nil
+	state.msaa_resolve_fragment = nil
+	state.msaa_resolve_pool     = {}
+	state.msaa_resolve_layout   = {}
+	state.msaa_resolve_set      = {}
+}
+
+@(private)
+vulkan_traditional_write_msaa_resolve_descriptor :: proc() {
+	state := &VULKAN_TRADITIONAL_STATE
+	if state.msaa_resolve_set == {} do return
+	if POST_CHAIN_STATE.hdr_msaa.view == {} || state.depth_msaa_view == {} do return
+
+	sampler: vk.Sampler
+	if s, ok := VULKAN_SAMPLER_MAP[POST_CHAIN_STATE.post_depth_sampler]; ok do sampler = s
+
+	infos := [2]vk.DescriptorImageInfo {
+		{sampler = sampler, imageView = POST_CHAIN_STATE.hdr_msaa.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = state.depth_msaa_view, imageLayout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+	}
+	writes: [2]vk.WriteDescriptorSet
+	for i in 0 ..< len(writes) {
+		writes[i] = vk.WriteDescriptorSet {
+			sType           = .WRITE_DESCRIPTOR_SET,
+			dstSet          = state.msaa_resolve_set,
+			dstBinding      = u32(i),
+			descriptorCount = 1,
+			descriptorType  = .COMBINED_IMAGE_SAMPLER,
+			pImageInfo      = &infos[i],
+		}
+	}
+	vk.UpdateDescriptorSets(VULKAN_STATE.device, u32(len(writes)), &writes[0], 0, nil)
+}
+
+// vulkan_traditional_record_msaa_resolve resolves hdr_msaa + depth_msaa into the
+// single-sample hdr + depth_image the post chain and Hi-Z read. It performs the
+// full set of layout transitions around its rendering scope.
+@(private)
+vulkan_traditional_record_msaa_resolve :: proc(cmd: vk.CommandBuffer) -> bool {
+	state := &VULKAN_TRADITIONAL_STATE
+	st := &POST_CHAIN_STATE
+	pipeline, layout := vulkan_pipeline_vk(state.msaa_resolve_pipeline)
+	if pipeline == {} || layout == {} do return false
+
+	// Multisampled sources -> sampled layouts.
+	post_chain_transition_color(cmd, st.hdr_msaa.image, st.hdr_msaa.layout, .SHADER_READ_ONLY_OPTIMAL)
+	st.hdr_msaa.layout = .SHADER_READ_ONLY_OPTIMAL
+	vulkan_traditional_transition_depth_image(cmd, state.depth_msaa_image, state.depth_msaa_layout, .DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+	state.depth_msaa_layout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL
+
+	// Single-sample destinations -> attachment layouts.
+	post_chain_transition_color(cmd, st.hdr.image, st.hdr.layout, .COLOR_ATTACHMENT_OPTIMAL)
+	st.hdr.layout = .COLOR_ATTACHMENT_OPTIMAL
+	vulkan_traditional_transition_depth_image(cmd, state.depth_image, .UNDEFINED, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+
+	extent := st.render_extent
+	color_attachment := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = st.hdr.view,
+		imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
+		loadOp      = .CLEAR,
+		storeOp     = .STORE,
+		clearValue  = vk.ClearValue{color = vk.ClearColorValue{float32 = [4]f32{0, 0, 0, 1}}},
+	}
+	depth_attachment := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = state.depth_image_view,
+		imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		loadOp      = .CLEAR,
+		storeOp     = .STORE,
+		clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
+	}
+	// The depth format is combined, so dynamic rendering expects a stencil
+	// attachment whenever the depth attachment declares one. The resolve never
+	// touches stencil, so both ops are DONT_CARE.
+	stencil_attachment := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = state.depth_image_view,
+		imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		loadOp      = .DONT_CARE,
+		storeOp     = .DONT_CARE,
+	}
+	rendering_info := vk.RenderingInfo {
+		sType = .RENDERING_INFO,
+		renderArea = vk.Rect2D {
+			offset = vk.Offset2D{x = 0, y = 0},
+			extent = extent,
+		},
+		layerCount           = 1,
+		colorAttachmentCount = 1,
+		pColorAttachments    = &color_attachment,
+		pDepthAttachment     = &depth_attachment,
+		pStencilAttachment   = &stencil_attachment,
+	}
+	vk.CmdBeginRendering(cmd, &rendering_info)
+	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+
+	viewport := vk.Viewport {
+		x = 0, y = 0,
+		width    = f32(extent.width),
+		height   = f32(extent.height),
+		minDepth = 0, maxDepth = 1,
+	}
+	scissor := vk.Rect2D{offset = {0, 0}, extent = extent}
+	vk.CmdSetViewport(cmd, 0, 1, &viewport)
+	vk.CmdSetScissor(cmd, 0, 1, &scissor)
+
+	if state.msaa_resolve_set != {} {
+		sets := [1]vk.DescriptorSet{state.msaa_resolve_set}
+		vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
+	}
+	samples := state.msaa_samples
+	vk.CmdPushConstants(cmd, layout, {.FRAGMENT}, 0, u32(size_of(u32)), transmute([^]u8)&samples)
+	vk.CmdDraw(cmd, 3, 1, 0, 0)
+	vk.CmdEndRendering(cmd)
+
+	// Leave the single-sample targets in the layouts the rest of the frame
+	// reads them in (Hi-Z and the post chain).
+	post_chain_transition_color(cmd, st.hdr.image, st.hdr.layout, .SHADER_READ_ONLY_OPTIMAL)
+	st.hdr.layout = .SHADER_READ_ONLY_OPTIMAL
+	vulkan_traditional_transition_depth_image(cmd, state.depth_image, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+	return true
+}
+
+// vulkan_traditional_destroy_fallback_cube releases the placeholder cube.
+@(private)
+vulkan_traditional_destroy_fallback_cube :: proc() {
+	st := &VULKAN_TRADITIONAL_STATE
+	if st.fallback_cube_view != {} && VULKAN_STATE.device != nil {
+		vk.DestroyImageView(VULKAN_STATE.device, st.fallback_cube_view, nil)
+	}
+	if st.fallback_cube_handle != GPU_IMAGE_INVALID && st.fallback_cube_handle != Gpu_Image_Handle(0) {
+		vulkan_backend_destroy_image(st.fallback_cube_handle)
+	}
+	st.fallback_cube_handle = Gpu_Image_Handle(0)
+	st.fallback_cube_view = {}
+}
+
+// vulkan_traditional_create_fallback_cube builds the 1x1x6 cube that keeps the
+// forward pass's environment binding well-formed when nothing is baked.
+@(private)
+vulkan_traditional_create_fallback_cube :: proc() -> bool {
+	st := &VULKAN_TRADITIONAL_STATE
+
+	desc := image_description_default(.R16G16B16A16_Sfloat, {width = 1, height = 1}, {.Sampled})
+	desc.array_layers = 6
+	desc.cube = true
+	handle := vulkan_backend_create_image(desc)
+	if handle == GPU_IMAGE_INVALID {
+		return false
+	}
+	entry, ok := VULKAN_IMAGE_MAP[handle]
+	if !ok || entry == nil {
+		vulkan_backend_destroy_image(handle)
+		return false
+	}
+
+	view_desc := image_view_description_default(handle, .View_Cube, .R16G16B16A16_Sfloat)
+	view_desc.base_layer = 0
+	view_desc.layer_count = 6
+	view_desc.mip_count = 1
+	view, view_ok := vulkan_create_image_view_for_image(entry, view_desc)
+	if !view_ok || view == {} {
+		vulkan_backend_destroy_image(handle)
+		return false
+	}
+
+	st.fallback_cube_handle = handle
+	st.fallback_cube_view = view
+	return true
+}
+
+// traditional_environment_sampled resolves the bound environment cubemaps to
+// the Vulkan views + sampler the static combined samplers need. `ok` is false
+// when no environment has been baked.
+@(private)
+traditional_environment_sampled :: proc() -> (view: vk.ImageView, sampler: vk.Sampler, ok: bool) {
+	env := &MODULE_STATE_VALUE.environment
+	if env.view == Gpu_Image_View_Handle(0) do return {}, {}, false
+	v, v_ok := VULKAN_IMAGE_VIEW_MAP[env.view]
+	s, s_ok := VULKAN_SAMPLER_MAP[env.sampler]
+	if !v_ok || !s_ok do return {}, {}, false
+	return v, s, true
+}
+
+@(private)
+traditional_environment_irradiance :: proc() -> (view: vk.ImageView, sampler: vk.Sampler, ok: bool) {
+	env := &MODULE_STATE_VALUE.environment
+	if env.irradiance_view == Gpu_Image_View_Handle(0) do return {}, {}, false
+	v, v_ok := VULKAN_IMAGE_VIEW_MAP[env.irradiance_view]
+	s, s_ok := VULKAN_SAMPLER_MAP[env.sampler]
+	if !v_ok || !s_ok do return {}, {}, false
+	return v, s, true
+}
+
+@(private)
+traditional_environment_sky :: proc() -> (view: vk.ImageView, sampler: vk.Sampler, ok: bool) {
+	env := &MODULE_STATE_VALUE.environment
+	if env.sky_view == Gpu_Image_View_Handle(0) do return {}, {}, false
+	v, v_ok := VULKAN_IMAGE_VIEW_MAP[env.sky_view]
+	s, s_ok := VULKAN_SAMPLER_MAP[env.sampler]
+	if !v_ok || !s_ok do return {}, {}, false
+	return v, s, true
+}
+
+// vulkan_traditional_write_scene_sets refreshes this frame slot's per-pass
+// shadow-map and environment descriptors for the forward pass. Called during
+// recording, after the slot's previous submission was waited on.
+@(private)
+vulkan_traditional_write_scene_sets :: proc(slot: int) {
+	env_view, env_sampler, _ := traditional_environment_sampled()
+	irr_view, irr_sampler, irr_ok := traditional_environment_irradiance()
+	if env_view == {} {
+		env_view = VULKAN_TRADITIONAL_STATE.fallback_cube_view
+		if s, ok := VULKAN_SAMPLER_MAP[POST_CHAIN_STATE.post_sampler]; ok do env_sampler = s
+		irr_view = env_view
+		irr_sampler = env_sampler
+	}
+	if !irr_ok {
+		irr_view = env_view
+		irr_sampler = env_sampler
+	}
+
+	shadow_view, shadow_sampler, shadow_ok := vulkan_shadow_static()
+	if !shadow_ok {
+		// Nothing rendered yet: point the binding at the environment cube. The
+		// shader checks shadowEnabled before sampling, so the value is unused.
+		shadow_view = env_view
+		shadow_sampler = env_sampler
+	}
+
+	vulkan_descriptor_update_per_pass_scene(slot, shadow_view, shadow_sampler, env_view, env_sampler, irr_view, irr_sampler)
+}
+
+// vulkan_traditional_prepare_frame_sets refreshes this frame slot's per-pass
+// and post descriptor sets. It must run before the slot's command buffer
+// starts recording: updating a descriptor set that a recording command buffer
+// already bound invalidates that buffer (VUID-vkEndCommandBuffer-...).
+vulkan_traditional_prepare_frame_sets :: proc(slot: int) {
+	vulkan_post_chain_prepare_frame_sets(slot)
+	vulkan_traditional_write_scene_sets(slot)
+}
+
 // Pipeline construction.
-// ---------------------------------------------------------------------------
+
+// vulkan_traditional_build_outline_pipelines builds the two pipelines the
+// selection outline needs: a stencil mark pass that re-draws the selected
+// entity (expanded, then normal) without writing colour, and a fullscreen
+// composite that paints the ring where the stencil survived.
+@(private)
+vulkan_traditional_build_outline_pipelines :: proc(base: Graphics_Pipeline_Description) {
+	state := &VULKAN_TRADITIONAL_STATE
+	if state.depth_image_view == {} do return
+
+	mark_path := strings.clone_to_cstring(
+		"Passes/Shading/Traditional/OutlineMark.frag",
+		context.temp_allocator,
+	)
+	state.outline_mark_shader = vulkan_backend_compile_shader_impl(mark_path, "fragment")
+	vert_path := strings.clone_to_cstring(
+		"Passes/Shading/Traditional/OutlineComposite.vert",
+		context.temp_allocator,
+	)
+	state.outline_composite_vertex = vulkan_backend_compile_shader_impl(vert_path, "vertex")
+	frag_path := strings.clone_to_cstring(
+		"Passes/Shading/Traditional/OutlineComposite.frag",
+		context.temp_allocator,
+	)
+	state.outline_composite_fragment = vulkan_backend_compile_shader_impl(frag_path, "fragment")
+	if state.outline_mark_shader == nil ||
+	   state.outline_composite_vertex == nil ||
+	   state.outline_composite_fragment == nil {
+		log.warn("[BF_GPU/Vulkan] traditional: outline shaders unavailable; selection outline disabled")
+		return
+	}
+
+	mark_desc := base
+	mark_desc.name                 = "BF_GPU.Traditional.OutlineMark"
+	mark_desc.fragment_shader      = state.outline_mark_shader
+	mark_desc.depth_format         = state.depth_format
+	// Depth-test against the scene so occluded parts of the silhouette are not
+	// marked; do not write depth.
+	mark_desc.depth_test           = true
+	mark_desc.depth_write          = false
+	mark_desc.no_color_write       = true
+	mark_desc.blend_enable         = false
+	// The outline marks write only stencil; their colour alpha is not a
+	// coverage signal, so keep alpha-to-coverage off.
+	mark_desc.alpha_to_coverage    = false
+	mark_desc.stencil_test         = true
+	mark_desc.stencil_compare      = .ALWAYS
+	mark_desc.stencil_pass_op      = .REPLACE
+	mark_desc.stencil_fail_op      = .KEEP
+	mark_desc.stencil_depth_fail_op = .KEEP
+	mark_desc.stencil_compare_mask = 0xFF
+	mark_desc.stencil_write_mask   = 0xFF
+	mark := vulkan_create_graphics_pipeline(&mark_desc)
+	if mark == nil {
+		log.warn("[BF_GPU/Vulkan] traditional: outline mark pipeline failed")
+		return
+	}
+	state.pipeline_outline_mark = mark
+
+	composite_desc := Graphics_Pipeline_Description {
+		name                   = "BF_GPU.Traditional.OutlineComposite",
+		vertex_shader          = state.outline_composite_vertex,
+		fragment_shader        = state.outline_composite_fragment,
+		push_constant_size     = 0,
+		descriptor_set_layouts = nil,
+		color_formats          = base.color_formats,
+		depth_format           = state.depth_format,
+		depth_test             = false,
+		depth_write            = false,
+		cull_mode              = {},
+		front_face             = .CLOCKWISE,
+		samples                = base.samples,
+		blend_enable           = false,
+		uses_classic_sets      = true,
+		stencil_test           = true,
+		stencil_compare        = .EQUAL,
+		stencil_pass_op        = .KEEP,
+		stencil_fail_op        = .KEEP,
+		stencil_depth_fail_op  = .KEEP,
+		stencil_compare_mask   = 0xFF,
+		stencil_write_mask     = 0,
+	}
+	composite := vulkan_create_graphics_pipeline(&composite_desc)
+	if composite == nil {
+		log.warn("[BF_GPU/Vulkan] traditional: outline composite pipeline failed")
+		return
+	}
+	state.pipeline_outline_composite = composite
+	log.info("[BF_GPU/Vulkan] traditional: selection outline pipelines built")
+}
 
 // vulkan_traditional_build_pipeline compiles the vert + frag shaders
 // and builds the graphics pipeline. The pipeline layout borrows the
@@ -320,74 +1191,186 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 
 	push_constant_size := TR_PC_BYTE_SIZE
 
-	swapchain_format := VULKAN_STATE.swapchain.format
 	depth_format     := VULKAN_TRADITIONAL_STATE.depth_format
 
 	descriptor := Graphics_Pipeline_Description {
-		name                = "BF_GPU.Traditional",
+		name                = "BF_GPU.Traditional.Opaque",
 		vertex_shader       = vert,
 		fragment_shader     = frag,
 		push_constant_size  = push_constant_size,
 		descriptor_set_layouts = set_layouts,
-		color_formats       = []vk.Format{swapchain_format},
+		// The shading pipelines render into the scene-referred HDR target, not
+		// the swapchain; the composite owns the swapchain format.
+		color_formats       = []vk.Format{POST_CHAIN_STATE.hdr.format},
 		depth_format        = depth_format,
-		depth_test          = true,
-		depth_write         = true,
-		cull_mode           = {.BACK},
+		depth_test = true,
+		depth_write = true,
+		cull_mode = {},
 		front_face          = .CLOCKWISE,
-		samples             = 1,
+		samples             = vulkan_traditional_msaa_samples(),
+		alpha_to_coverage   = VULKAN_TRADITIONAL_STATE.msaa_samples > 1,
+		blend_enable        = false,
 	}
 
-	pipeline := vulkan_create_graphics_pipeline(&descriptor)
-	if pipeline == nil {
-		log.error("[BF_GPU/Vulkan] traditional: vkCreateGraphicsPipelines failed")
+	opaque := vulkan_create_graphics_pipeline(&descriptor)
+	if opaque == nil {
+		log.error("[BF_GPU/Vulkan] traditional: opaque vkCreateGraphicsPipelines failed")
 		vulkan_backend_destroy_shader_impl(vert)
 		vulkan_backend_destroy_shader_impl(frag)
 		return false
 	}
 
-	VULKAN_TRADITIONAL_STATE.vertex_shader   = vert
-	VULKAN_TRADITIONAL_STATE.fragment_shader = frag
-	VULKAN_TRADITIONAL_STATE.pipeline        = pipeline
-	log.info("[BF_GPU/Vulkan] traditional graphics pipeline built")
+	transparent_desc := descriptor
+	transparent_desc.name         = "BF_GPU.Traditional.Transparent"
+	transparent_desc.depth_write  = false
+	transparent_desc.blend_enable = true
+	// Blended transparency must not be coverage-masked.
+	transparent_desc.alpha_to_coverage = false
+	transparent := vulkan_create_graphics_pipeline(&transparent_desc)
+	if transparent == nil {
+		log.error("[BF_GPU/Vulkan] traditional: transparent vkCreateGraphicsPipelines failed")
+		vulkan_backend_destroy_pipeline_impl(opaque)
+		vulkan_backend_destroy_shader_impl(vert)
+		vulkan_backend_destroy_shader_impl(frag)
+		return false
+	}
+
+	// Selection outline pipelines. Failure is non-fatal: the scene still renders.
+	vulkan_traditional_build_outline_pipelines(descriptor)
+
+	// Depth prepass. Non-fatal: without it the shading pass keeps writing depth.
+	no_depth_desc := descriptor
+	no_depth_desc.name        = "BF_GPU.Traditional.Opaque.NoDepth"
+	no_depth_desc.depth_write = false
+	opaque_no_depth := vulkan_create_graphics_pipeline(&no_depth_desc)
+	if opaque_no_depth == nil {
+		log.warn("[BF_GPU/Vulkan] traditional: no-depth opaque pipeline failed; prepass reuses the writing one")
+	} else {
+		VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth = opaque_no_depth
+	}
+
+	depth_frag_path := strings.clone_to_cstring(
+		"Passes/Shading/Traditional/TraditionalDepth.frag",
+		context.temp_allocator,
+	)
+	depth_frag := vulkan_backend_compile_shader_impl(depth_frag_path, "fragment")
+	if depth_frag == nil {
+		log.warn("[BF_GPU/Vulkan] traditional: depth prepass shader unavailable; prepass disabled")
+	} else {
+		depth_desc := Graphics_Pipeline_Description {
+			name                   = "BF_GPU.Traditional.DepthPrepass",
+			vertex_shader          = vert,
+			fragment_shader        = depth_frag,
+			push_constant_size     = push_constant_size,
+			descriptor_set_layouts = set_layouts,
+			color_formats          = nil,
+			depth_format           = depth_format,
+			depth_test             = true,
+			depth_write            = true,
+			cull_mode              = {},
+			front_face             = .CLOCKWISE,
+			samples                = vulkan_traditional_msaa_samples(),
+			blend_enable           = false,
+		}
+		depth_prepass := vulkan_create_graphics_pipeline(&depth_desc)
+		if depth_prepass == nil {
+			log.warn("[BF_GPU/Vulkan] traditional: depth prepass pipeline failed; prepass disabled")
+			vulkan_backend_destroy_shader_impl(depth_frag)
+		} else {
+			VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass = depth_prepass
+			VULKAN_TRADITIONAL_STATE.depth_prepass_shader   = depth_frag
+		}
+	}
+
+	// Debug pipelines. Failures are non-fatal: the corresponding view simply
+	// degrades to normal shading.
+	when ODIN_DEBUG {
+		if VULKAN_STATE.fill_mode_non_solid_available {
+			wire_opaque_desc := descriptor
+			wire_opaque_desc.name         = "BF_GPU.Traditional.Opaque.Wireframe"
+			wire_opaque_desc.polygon_mode = .LINE
+			wire_opaque := vulkan_create_graphics_pipeline(&wire_opaque_desc)
+			if wire_opaque == nil {
+				log.warn("[BF_GPU/Vulkan] traditional: wireframe opaque pipeline failed")
+			} else {
+				VULKAN_TRADITIONAL_STATE.pipeline_wireframe_opaque = wire_opaque
+			}
+
+			wire_trans_desc := transparent_desc
+			wire_trans_desc.name         = "BF_GPU.Traditional.Transparent.Wireframe"
+			wire_trans_desc.polygon_mode = .LINE
+			wire_trans := vulkan_create_graphics_pipeline(&wire_trans_desc)
+			if wire_trans == nil {
+				log.warn("[BF_GPU/Vulkan] traditional: wireframe transparent pipeline failed")
+			} else {
+				VULKAN_TRADITIONAL_STATE.pipeline_wireframe_transparent = wire_trans
+			}
+		} else {
+			log.info("[BF_GPU/Vulkan] fillModeNonSolid unavailable; wireframe view disabled")
+		}
+
+		overdraw_format := POST_CHAIN_STATE.overdraw.format
+		if overdraw_format != .UNDEFINED && POST_CHAIN_STATE.overdraw.image != {} {
+			overdraw_path := strings.clone_to_cstring("Passes/Debug/Overdraw.frag", context.temp_allocator)
+			overdraw_frag := vulkan_backend_compile_shader_impl(overdraw_path, "fragment")
+			if overdraw_frag != nil {
+				overdraw_formats := [1]vk.Format{overdraw_format}
+				overdraw_desc := Graphics_Pipeline_Description {
+					name                   = "BF_GPU.Traditional.Overdraw",
+					vertex_shader          = vert,
+					fragment_shader        = overdraw_frag,
+					push_constant_size     = TR_PC_BYTE_SIZE,
+					descriptor_set_layouts = set_layouts,
+					color_formats          = overdraw_formats[:],
+					depth_format           = .UNDEFINED,
+					depth_test             = false,
+					depth_write            = false,
+					cull_mode              = {},
+					front_face             = .CLOCKWISE,
+					samples                = 1,
+					blend_enable           = true,
+					blend_additive         = true,
+				}
+				overdraw_pipeline := vulkan_create_graphics_pipeline(&overdraw_desc)
+				if overdraw_pipeline == nil {
+					log.warn("[BF_GPU/Vulkan] traditional: overdraw pipeline failed")
+					vulkan_backend_destroy_shader_impl(overdraw_frag)
+				} else {
+					VULKAN_TRADITIONAL_STATE.pipeline_overdraw = overdraw_pipeline
+					VULKAN_TRADITIONAL_STATE.overdraw_shader  = overdraw_frag
+				}
+			}
+		}
+	}
+
+	VULKAN_TRADITIONAL_STATE.vertex_shader        = vert
+	VULKAN_TRADITIONAL_STATE.fragment_shader      = frag
+	VULKAN_TRADITIONAL_STATE.pipeline_opaque      = opaque
+	VULKAN_TRADITIONAL_STATE.pipeline_transparent = transparent
+
+	log.info("[BF_GPU/Vulkan] traditional graphics pipelines built (opaque + transparent)")
 	return true
 }
 
-// ---------------------------------------------------------------------------
 // Frame recording.
-// ---------------------------------------------------------------------------
 
-// vulkan_record_traditional_passes emits the depth / swapchain
-// transitions, dynamic rendering scope, descriptor bindings, push
-// constants, dynamic state, and one vkCmdDrawIndexedIndirect per
-// traditional geometry bucket. Called from vulkan_frame() after the
-// culling chain and before the swapchain present.
+// traditional_shading_flags packs the per-frame shading toggles into the push
+// constant's `shading_flags` word (one place so shader and host cannot drift).
+traditional_shading_flags :: proc() -> u32 {
+	flags: u32 = 0
+	if MODULE_STATE_VALUE.settings.specular_antialiasing do flags |= TR_SHADING_SPECULAR_AA
+	if MODULE_STATE_VALUE.bindless_ab_bypass do flags |= TR_SHADING_BINDLESS_BYPASS
+	if vulkan_traditional_msaa_active() do flags |= TR_SHADING_ALPHA_TO_COVERAGE
+	return flags
+}
+
+// vulkan_record_traditional_passes records the geometry half of the frame:
+// optional depth prepass, opaque + depth-tested sky + transparent, then the
+// selection outline. The post chain (AO, bloom, composite, FXAA, present) is
+// recorded in the following Frame_Recorder pass.
 //
-// Frame ordering:
-//
-//   1. Transition depth attachment: UNDEFINED -> DEPTH_ATTACHMENT_OPTIMAL.
-//   2. Transition swapchain image: present/UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL.
-//   3. Begin dynamic rendering (swapchain color + depth).
-//   4. Bind pipeline + push constants.
-//   5. Bind descriptor sets 0, 1, 2 (frame + persistent + per-pass).
-//   6. Set viewport + scissor (dynamic state).
-//   7. For each traditional bucket:
-//        vkCmdDrawIndexedIndirect(buffer, bucket_offset, 1, stride).
-//   8. End dynamic rendering.
-//   9. Transition depth back to DEPTH_READ_ONLY_OPTIMAL so the culling
-//      pipeline (next frame) can sample it as a depth pyramid source.
-//  10. Transition swapchain to PRESENT_SRC_KHR.
-//
-// Steps 1, 2, 9, 10 are barrier insertions; steps 4-7 are the draw
-// work itself. The compute-to-indirect barrier the culling pass
-// inserted earlier is the only synchronization required between the
-// culling chain and this pass -- vkCmdDrawIndexedIndirect reads the
-// instanceCount the culling shaders wrote.
-//
-// Returns true on a successful recording; false aborts the frame so
-// the caller can skip submit/present. The proc never panics on a
-// missing depth view -- the initialization check guarantees it is set
-// when vulkan_traditional_initialized() returns true.
+// The compute-to-indirect barrier the culling pass inserted earlier is the only
+// synchronization needed before the indirect draws.
 vulkan_record_traditional_passes :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Vulkan_Frame,
@@ -396,191 +1379,735 @@ vulkan_record_traditional_passes :: proc(
 ) -> bool {
 	if !VULKAN_TRADITIONAL_STATE.initialized do return true
 	if cmd_buffer == {} || frame == nil || frame_ctx == nil do return false
-	if VULKAN_TRADITIONAL_STATE.pipeline == nil do return true
-	if VULKAN_TRADITIONAL_STATE.depth_image == {} ||
-	   VULKAN_TRADITIONAL_STATE.depth_image_view == {} {
-		return true
+	if !vulkan_traditional_geometry_ready() do return true
+
+	st := &POST_CHAIN_STATE
+	if st.hdr.image == {} do return true
+
+	// With MSAA the geometry pass targets the multisampled colour/depth pair
+	// and the resolve below folds them into the single-sample st.hdr +
+	// depth_image; otherwise it targets st.hdr + depth_image directly.
+	msaa := vulkan_traditional_msaa_active()
+	color_target := &st.hdr
+	if msaa do color_target = &st.hdr_msaa
+	depth_image := VULKAN_TRADITIONAL_STATE.depth_image
+	depth_view := VULKAN_TRADITIONAL_STATE.depth_image_view
+	if msaa {
+		depth_image = VULKAN_TRADITIONAL_STATE.depth_msaa_image
+		depth_view  = VULKAN_TRADITIONAL_STATE.depth_msaa_view
 	}
 
-	// 1. Depth: UNDEFINED -> DEPTH_ATTACHMENT_OPTIMAL.
-	vulkan_traditional_transition_depth(cmd_buffer, .UNDEFINED, .DEPTH_ATTACHMENT_OPTIMAL)
+	// 1. Depth+stencil: UNDEFINED -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL. The prepass
+	// below opens its own depth-only scope when it runs; either way the geometry
+	// scope consumes the same layout and the scene depth carries the stencil the
+	// selection outline marks.
+	vulkan_traditional_transition_depth_image(cmd_buffer, depth_image, .UNDEFINED, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+	if msaa do VULKAN_TRADITIONAL_STATE.depth_msaa_layout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL
 
-	// 2. Swapchain: whatever the previous user left it in ->
-	//    COLOR_ATTACHMENT_OPTIMAL. Existing helper handles the
-	//    presentation / undefined -> color transition.
-	vulkan_transition_swapchain_to_color_attachment(cmd_buffer, image_index)
-
-	// 3. Dynamic rendering scope (swapchain color + depth).
-	swapchain_format := VULKAN_STATE.swapchain.format
-	depth_format := VULKAN_TRADITIONAL_STATE.depth_format
-
-	color_attachment := vk.RenderingAttachmentInfo {
-		sType       = .RENDERING_ATTACHMENT_INFO,
-		imageView   = VULKAN_STATE.swapchain.image_views[image_index],
-		imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
-		loadOp      = .CLEAR,
-		storeOp     = .STORE,
-		clearValue  = vk.ClearValue {
-			color = vk.ClearColorValue{float32 = [4]f32{0.025, 0.025, 0.035, 1.0}},
-		},
+	// Wireframe swaps in the fillModeNonSolid pipelines when the view is
+	// selected; missing pipelines degrade to normal shading.
+	use_wireframe := false
+	when ODIN_DEBUG {
+		use_wireframe = MODULE_STATE_VALUE.debug.view == .Wireframe &&
+			debug_wireframe_pipeline_available()
+	}
+	opaque_raw := VULKAN_TRADITIONAL_STATE.pipeline_opaque
+	transparent_raw := VULKAN_TRADITIONAL_STATE.pipeline_transparent
+	if use_wireframe {
+		opaque_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_opaque
+		transparent_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_transparent
 	}
 
-	depth_attachment := vk.RenderingAttachmentInfo {
-		sType       = .RENDERING_ATTACHMENT_INFO,
-		imageView   = VULKAN_TRADITIONAL_STATE.depth_image_view,
-		imageLayout = .DEPTH_ATTACHMENT_OPTIMAL,
-		loadOp      = .CLEAR,
-		storeOp     = .STORE,
-		clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
+	// Depth prepass over the opaque bucket: it fills depth so the shading pass
+	// can test LESS_OR_EQUAL and skip the depth write. Skipped for the wireframe
+	// view, whose lines are meant to stay visible through nearer surfaces.
+	prepass_pipeline, prepass_layout := vulkan_pipeline_vk(
+		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass,
+	)
+	// The prepass hard-discards alpha-tested fragments (no per-sample coverage:
+	// a depth-only pipeline has no colour attachment to source alpha-to-coverage
+	// from). Under MSAA a hard prepass would occlude background samples the
+	// coverage-masked shading pass leaves uncovered, so the shading pass writes
+	// per-sample depth itself instead.
+	prepass_active := MODULE_STATE_VALUE.settings.depth_prepass &&
+		!msaa &&
+		!use_wireframe &&
+		!render_probe_skip_geometry() &&
+		prepass_pipeline != {} &&
+		prepass_layout != {}
+	if prepass_active && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth != nil {
+		opaque_raw = VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth
 	}
 
-	rendering_info := vk.RenderingInfo {
-		sType                 = .RENDERING_INFO,
-		renderArea = vk.Rect2D {
-			offset = vk.Offset2D{x = 0, y = 0},
-			extent = VULKAN_STATE.swapchain.extent,
-		},
-		layerCount            = 1,
-		colorAttachmentCount  = 1,
-		pColorAttachments     = &color_attachment,
-		pDepthAttachment       = &depth_attachment,
-	}
-
-	vk.CmdBeginRendering(cmd_buffer, &rendering_info)
-
-	// 4. Bind the pipeline + push constants.
-	pipeline, layout := vulkan_pipeline_vk(VULKAN_TRADITIONAL_STATE.pipeline)
-	if pipeline == {} || layout == {} {
-		// Defensive: a zero pipeline handle means the GPU_Backend
-		// build step never produced a pipeline. Close the rendering
-		// scope and return false so the caller skips submit.
-		vk.CmdEndRendering(cmd_buffer)
+	opaque_pipeline, layout := vulkan_pipeline_vk(opaque_raw)
+	transparent_pipeline, _ := vulkan_pipeline_vk(transparent_raw)
+	if opaque_pipeline == {} || transparent_pipeline == {} || layout == {} {
 		log.error("[BF_GPU/Vulkan] traditional: pipeline or layout is nil")
 		return false
 	}
 
-	vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, pipeline)
-
-	pc := PC_Traditional_Meshlet_Pass {
-		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
-		base_descriptor_offset            = 0,
-		material_render_type              = 0,
-		disable_cone_culling              = 1,
+	render_viewport := vk.Viewport {
+		x        = 0.0,
+		y        = 0.0,
+		width    = cast(f32)st.render_extent.width,
+		height   = cast(f32)st.render_extent.height,
+		minDepth = 0.0,
+		maxDepth = 1.0,
 	}
-	pc_bytes := transmute([^]u8)&pc
-	pc_size  := TR_PC_BYTE_SIZE
-	vk.CmdPushConstants(
-		cmd_buffer,
-		layout,
-		{.VERTEX, .FRAGMENT},
-		0,
-		pc_size,
-		pc_bytes,
-	)
+	render_scissor := vk.Rect2D{offset = vk.Offset2D{x = 0, y = 0}, extent = st.render_extent}
+	vk.CmdSetViewport(cmd_buffer, 0, 1, &render_viewport)
+	vk.CmdSetScissor(cmd_buffer, 0, 1, &render_scissor)
 
-	// 5. Bind descriptor sets 0, 1, 2 in one call.
-	sets := vulkan_descriptor_sets_get()
+	if VULKAN_TRADITIONAL_STATE.identity_index_buffer != {} {
+		vk.CmdBindIndexBuffer(cmd_buffer, VULKAN_TRADITIONAL_STATE.identity_index_buffer, 0, .UINT32)
+	}
+
+	base_pc := PC_Traditional_Meshlet_Pass {
+		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+		base_descriptor_offset           = 0,
+		material_render_type             = 0,
+		disable_cone_culling             = 1,
+		shadow_enabled                   = vulkan_shadow_bindless() != INVALID_INDEX ? 1 : 0,
+		shadow_pcf_taps                  = MODULE_STATE_VALUE.settings.shadow_pcf_taps,
+		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(int(VULKAN_STATE.frame_index)),
+		shadow_cascade_index             = 0,
+		override_entity                  = INVALID_INDEX,
+		debug_view                       = debug_view_geometry_code(),
+		shading_flags                    = traditional_shading_flags(),
+	}
+	if indirect_count_compaction_active(frame_ctx) {
+		base_pc.compact_descriptor_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command_Descriptor].device_addr
+	}
+
 	fid := int(VULKAN_STATE.frame_index)
 	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT {
-		vk.CmdEndRendering(cmd_buffer)
 		log.errorf("[BF_GPU/Vulkan] traditional: invalid frame_index %d", fid)
 		return false
 	}
 
-	bound := [3]vk.DescriptorSet {
-		sets.frame[fid],
-		sets.persistent[fid],
-		sets.per_pass[fid],
-	}
-	vk.CmdBindDescriptorSets(
-		cmd_buffer,
-		.GRAPHICS,
-		layout,
-		0,
-		3,
-		&bound[0],
-		0,
-		nil,
-	)
-
-	// 6. Dynamic viewport + scissor match the swapchain extent.
-	viewport := vk.Viewport {
-		x        = 0.0,
-		y        = 0.0,
-		width    = cast(f32)VULKAN_STATE.swapchain.extent.width,
-		height   = cast(f32)VULKAN_STATE.swapchain.extent.height,
-		minDepth = 0.0,
-		maxDepth = 1.0,
-	}
-	scissor := vk.Rect2D {
-		offset = vk.Offset2D{x = 0, y = 0},
-		extent = VULKAN_STATE.swapchain.extent,
-	}
-	vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
-	vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
-
-	// 7. Issue one vkCmdDrawIndexedIndirect per traditional bucket.
-	//    The culling shaders populated the instanceCount fields for
-	//    visible instances; buckets with zero visible instances are
-	//    no-ops at draw time (allowed by the spec).
-	indirect_handle := frame_ctx.buffers[Gpu_Buffer_Kind.Global_Indirect_Command].handle
-	indirect_entry, indirect_ok := VULKAN_BUFFER_MAP[indirect_handle]
-	if !indirect_ok || indirect_entry == nil || indirect_entry.buffer == {} {
-		// No indirect command buffer is acceptable (no geometry in the
-		// scene). Skip the draws; the rest of the frame proceeds with
-		// the clear-only presentation.
-		vk.CmdEndRendering(cmd_buffer)
-		vulkan_traditional_transition_depth(cmd_buffer, .DEPTH_ATTACHMENT_OPTIMAL, .DEPTH_READ_ONLY_OPTIMAL)
-		vulkan_transition_swapchain_to_present(cmd_buffer, image_index)
-		return true
-	}
-
-	stride := u32(size_of(GPU_Indirect_Command))
-	for bucket in TR_BUCKET_TRADITIONAL_FIRST ..= TR_BUCKET_TRADITIONAL_LAST {
-		offset := vk.DeviceSize(u64(bucket) * u64(stride))
-		vk.CmdDrawIndexedIndirect(
+	// 2. Depth-only prepass when it is active (see prepass_active above).
+	depth_load: vk.AttachmentLoadOp = .CLEAR
+	if prepass_active {
+		// The depth+stencil format needs a stencil attachment whenever a depth
+		// attachment is declared; same struct for both since the clear values match.
+		prepass_depth := vk.RenderingAttachmentInfo {
+			sType       = .RENDERING_ATTACHMENT_INFO,
+			imageView   = depth_view,
+			imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+			loadOp      = .CLEAR,
+			storeOp     = .STORE,
+			clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
+		}
+		prepass_info := vk.RenderingInfo {
+			sType = .RENDERING_INFO,
+			renderArea = vk.Rect2D {
+				offset = vk.Offset2D{x = 0, y = 0},
+				extent = st.render_extent,
+			},
+			layerCount           = 1,
+			colorAttachmentCount = 0,
+			pColorAttachments    = nil,
+			pDepthAttachment     = &prepass_depth,
+			pStencilAttachment   = &prepass_depth,
+		}
+		vk.CmdBeginRendering(cmd_buffer, &prepass_info)
+		vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, prepass_layout, 0, 3, fid)
+		if !vulkan_traditional_draw_pass(
 			cmd_buffer,
-			indirect_entry.buffer,
-			offset,
-			1,
-			stride,
-		)
+			frame_ctx,
+			prepass_pipeline,
+			prepass_layout,
+			base_pc,
+			TR_PASS_OPAQUE,
+			0,
+		) {
+			vk.CmdEndRendering(cmd_buffer)
+			log.error("[BF_GPU/Vulkan] traditional: depth prepass failed")
+			return false
+		}
+		vk.CmdEndRendering(cmd_buffer)
+		depth_load = .LOAD
 	}
 
-	// 8. End rendering.
+	// 3. HDR colour target: previous layout -> COLOR_ATTACHMENT_OPTIMAL.
+	post_chain_transition_color(cmd_buffer, color_target.image, color_target.layout, .COLOR_ATTACHMENT_OPTIMAL)
+	color_target.layout = .COLOR_ATTACHMENT_OPTIMAL
+
+	color_attachment := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = color_target.view,
+		imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
+		loadOp      = .CLEAR,
+		storeOp     = .STORE,
+		clearValue  = vk.ClearValue {
+			color = vk.ClearColorValue{float32 = [4]f32{0.0, 0.0, 0.0, 1.0}},
+		},
+	}
+	depth_attachment := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = depth_view,
+		imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		loadOp      = depth_load,
+		storeOp     = .STORE,
+		clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
+	}
+	// Stencil is cleared here so the selection-outline mark pass starts at 0,
+	// even when the depth prepass already wrote depth.
+	stencil_attachment := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = depth_view,
+		imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		loadOp      = .CLEAR,
+		storeOp     = .STORE,
+		clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
+	}
+	rendering_info := vk.RenderingInfo {
+		sType = .RENDERING_INFO,
+		renderArea = vk.Rect2D {
+			offset = vk.Offset2D{x = 0, y = 0},
+			extent = st.render_extent,
+		},
+		layerCount            = 1,
+		colorAttachmentCount  = 1,
+		pColorAttachments     = &color_attachment,
+		pDepthAttachment      = &depth_attachment,
+		pStencilAttachment    = &stencil_attachment,
+	}
+	vk.CmdBeginRendering(cmd_buffer, &rendering_info)
+	vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
+
+	// Opaque first: it is the only pass that can feed the sky's depth test.
+	if !render_probe_skip_geometry() {
+		if !vulkan_traditional_draw_pass(cmd_buffer, frame_ctx, opaque_pipeline, layout, base_pc, TR_PASS_OPAQUE, 0) {
+			vk.CmdEndRendering(cmd_buffer)
+			log.error("[BF_GPU/Vulkan] traditional: opaque dispatch failed")
+			return false
+		}
+	}
+
+	// Sky after the opaque bucket, depth-tested against it, so pixels the
+	// geometry already covers never run the environment shader. Geometry debug
+	// views clear to black instead so the channel is readable. The geometry
+	// sets are re-bound afterwards: the sky uses its own pipeline layout.
+	if !debug_view_raw_geometry() {
+		post_chain_draw_sky(cmd_buffer, frame_ctx)
+		vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
+	}
+
+	if !render_probe_skip_geometry() {
+		if TR_TRANSPARENT_VALID {
+			vulkan_traditional_draw_transparent(cmd_buffer, transparent_pipeline, layout, base_pc)
+		} else if !vulkan_traditional_draw_pass(
+			cmd_buffer,
+			frame_ctx,
+			transparent_pipeline,
+			layout,
+			base_pc,
+			TR_PASS_TRANSPARENT,
+			1,
+		) {
+			vk.CmdEndRendering(cmd_buffer)
+			log.error("[BF_GPU/Vulkan] traditional: transparent dispatch failed")
+			return false
+		}
+	}
+
+	// Chunk-bounds overlay draws inside the same HDR scope. Depth testing is
+	// disabled by the line pipeline so bounds stay visible through geometry.
+	debug_record_lines(cmd_buffer)
+
+	// Selection outline, drawn inside the main scope so its mark pass depth-tests
+	// against the scene and is occluded by anything in front of the object.
+	if !render_probe_skip_geometry() && !debug_view_raw_geometry() {
+		if outline := vulkan_traditional_selection_draw(); outline.valid {
+			vulkan_traditional_record_outline(cmd_buffer, base_pc, outline)
+		}
+	}
+
 	vk.CmdEndRendering(cmd_buffer)
 
-	// 9. Depth -> DEPTH_READ_ONLY_OPTIMAL so the next frame's culling
-	//    pass can sample it as a depth pyramid source. The HiZ
-	//    generator is not in v1; this transition is purely
-	//    forward-compatible so a future HiZ pass can read the depth
-	//    without an extra barrier.
-	vulkan_traditional_transition_depth(cmd_buffer, .DEPTH_ATTACHMENT_OPTIMAL, .DEPTH_READ_ONLY_OPTIMAL)
+	// Depth+stencil -> DEPTH_STENCIL_READ_ONLY_OPTIMAL for next frame's culling
+	// and the AO pass.
+	if msaa {
+		// Resolve hdr_msaa + depth_msaa into the single-sample targets that Hi-Z
+		// and the post chain read. The resolve also leaves them in the sampled
+		// layouts this function previously established here.
+		if !vulkan_traditional_record_msaa_resolve(cmd_buffer) {
+			log.error("[BF_GPU/Vulkan] traditional: MSAA resolve failed")
+			return false
+		}
+	} else {
+		vulkan_traditional_transition_depth(cmd_buffer, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .DEPTH_STENCIL_READ_ONLY_OPTIMAL)
 
-	// 10. Swapchain -> PRESENT_SRC_KHR.
-	vulkan_transition_swapchain_to_present(cmd_buffer, image_index)
+		// HDR -> sampled; the post chain consumes it.
+		post_chain_transition_color(cmd_buffer, st.hdr.image, st.hdr.layout, .SHADER_READ_ONLY_OPTIMAL)
+		st.hdr.layout = .SHADER_READ_ONLY_OPTIMAL
+	}
 
+	// Overdraw re-records the geometry into the additive debug target. It runs
+	// after the HDR scope so the normal scene and the accumulation target never
+	// share a render pass.
+	when ODIN_DEBUG {
+		if debug_overdraw_active() {
+			vulkan_traditional_record_overdraw(cmd_buffer, frame_ctx, base_pc)
+		}
+	}
+
+	_ = image_index
 	return true
 }
 
+// vulkan_traditional_draw_pass binds one pipeline and issues the draw set for a
+// single transparency pass. The fragment shader discards geometry that does not
+// match `pass_id`, and `material_class` selects the matching region of the
+// compacted command list.
+@(private)
+traditional_push_pc :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	layout: vk.PipelineLayout,
+	pc: ^PC_Traditional_Meshlet_Pass,
+) {
+	vk.CmdPushConstants(cmd_buffer, layout, {.VERTEX, .FRAGMENT}, 0, TR_PC_BYTE_SIZE, transmute([^]u8)pc)
+}
+
+@(private)
+vulkan_traditional_draw_pass :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+	pipeline: vk.Pipeline,
+	layout: vk.PipelineLayout,
+	base_pc: PC_Traditional_Meshlet_Pass,
+	pass_id: u32,
+	material_class: u32,
+) -> bool {
+	vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, pipeline)
+
+	pc := base_pc
+	pc.material_render_type = pass_id
+
+	if MODULE_STATE_VALUE.gpu.cpu_visibility {
+		commands := MODULE_STATE_VALUE.gpu.indirect_commands
+		for i in 0 ..< len(commands) {
+			command := commands[i]
+			if command.instance_count == 0 do continue
+			pc_i := pc
+			pc_i.base_descriptor_offset = u32(i)
+			traditional_push_pc(cmd_buffer, layout, &pc_i)
+			vk.CmdDrawIndexed(
+				cmd_buffer,
+				command.index_count,
+				command.instance_count,
+				command.first_index,
+				command.vertex_offset,
+				command.first_instance,
+			)
+		}
+		return true
+	}
+
+	traditional_push_pc(cmd_buffer, layout, &pc)
+	return indirect_count_record_traditional(cmd_buffer, frame_ctx, material_class, layout, &pc)
+}
+
+// vulkan_traditional_record_overdraw re-records the geometry draws into the
+// post chain's additive debug target. It needs no depth (fragment-counting
+// overdraw ignores visibility), so it runs in its own colour-only render scope.
+@(private)
+vulkan_traditional_record_overdraw :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+	base_pc: PC_Traditional_Meshlet_Pass,
+) {
+	when ODIN_DEBUG {
+		st := &VULKAN_TRADITIONAL_STATE
+		target := POST_CHAIN_STATE.overdraw
+		if st.pipeline_overdraw == nil || target.image == {} do return
+
+		pipeline, layout := vulkan_pipeline_vk(st.pipeline_overdraw)
+		if pipeline == {} || layout == {} do return
+
+		post_chain_transition_color(cmd_buffer, target.image, target.layout, .COLOR_ATTACHMENT_OPTIMAL)
+		target.layout = .COLOR_ATTACHMENT_OPTIMAL
+
+		attachment := vk.RenderingAttachmentInfo {
+			sType       = .RENDERING_ATTACHMENT_INFO,
+			imageView   = target.view,
+			imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
+			loadOp      = .CLEAR,
+			storeOp     = .STORE,
+			clearValue  = vk.ClearValue{color = vk.ClearColorValue{float32 = [4]f32{0, 0, 0, 1}}},
+		}
+		rendering_info := vk.RenderingInfo {
+			sType                = .RENDERING_INFO,
+			renderArea           = vk.Rect2D{offset = {0, 0}, extent = target.extent},
+			layerCount           = 1,
+			colorAttachmentCount = 1,
+			pColorAttachments    = &attachment,
+		}
+		vk.CmdBeginRendering(cmd_buffer, &rendering_info)
+
+		viewport := vk.Viewport {
+			x        = 0.0,
+			y        = 0.0,
+			width    = cast(f32)target.extent.width,
+			height   = cast(f32)target.extent.height,
+			minDepth = 0.0,
+			maxDepth = 1.0,
+		}
+		scissor := vk.Rect2D{offset = {0, 0}, extent = target.extent}
+		vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
+		vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
+
+		if VULKAN_TRADITIONAL_STATE.identity_index_buffer != {} {
+			vk.CmdBindIndexBuffer(cmd_buffer, VULKAN_TRADITIONAL_STATE.identity_index_buffer, 0, .UINT32)
+		}
+
+		fid := int(VULKAN_STATE.frame_index)
+		if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
+			vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
+		}
+
+		pc := base_pc
+		pc.debug_view = 0
+		_ = vulkan_traditional_draw_pass(cmd_buffer, frame_ctx, pipeline, layout, pc, 0, TR_DRAW_CLASS_ALL)
+
+		vk.CmdEndRendering(cmd_buffer)
+
+		post_chain_transition_color(cmd_buffer, target.image, target.layout, .SHADER_READ_ONLY_OPTIMAL)
+		target.layout = .SHADER_READ_ONLY_OPTIMAL
+	}
+}
+
+// vulkan_traditional_prepare_transparent collects every transparent instance
+// of the traditional geometry domain and sorts it back-to-front by the distance
+// from the camera eye to the instance's world AABB.
+//
+// Distance to the *nearest* AABB point is the key that matters here: an
+// enclosing shell (window glass) is closer than the geometry it contains
+// (blinds, interior), so drawing the farther boxes first gives the blend the
+// order it needs even when both are centred on the same point.
+//
+// Runs in the upload stage. The asset pools it reads are owned by the loader
+// thread, so the record path must consume the resulting snapshot instead.
+// Returns false when no camera is available (the caller then falls back to the
+// indirect transparent pass).
+vulkan_traditional_prepare_transparent :: proc() -> bool {
+	gpu := &MODULE_STATE_VALUE.gpu
+	TR_TRANSPARENT_COUNT = 0
+
+	camera_index := int(gpu.frame_active_camera)
+	if camera_index >= len(gpu.cameras.data) {
+		TR_TRANSPARENT_VALID = false
+		return false
+	}
+	eye := gpu.cameras.data[camera_index].eye
+	TR_TRANSPARENT_VALID = true
+
+	dropped := false
+	for slot in 0 ..< len(gpu.models.data) {
+		component := gpu.models.data[slot]
+		if component.model_index == 0 do continue
+
+		// Resolve the material exactly like Traditional.vert does:
+		// materialLookup[material_offset + meshIndex]. Every model here is
+		// single-mesh, so meshIndex is 0.
+		lookup_index := int(component.material_offset)
+		if lookup_index >= len(gpu.material_lookup.data) do continue
+		material_dense := gpu.material_lookup.data[lookup_index]
+		if int(material_dense) >= len(gpu.materials.data) do continue
+		if gpu.materials.data[material_dense].packed_flags & MATERIAL_FLAG_TRANSPARENT == 0 do continue
+
+		alloc_index := int(component.model_index) - 1
+		if alloc_index >= len(gpu.model_allocations.data) do continue
+		mesh_alloc_index := int(gpu.model_allocations.data[alloc_index].mesh_alloc_offset)
+		if mesh_alloc_index >= len(gpu.mesh_allocations.data) do continue
+		mesh_alloc := gpu.mesh_allocations.data[mesh_alloc_index]
+		// The draw-descriptor pool and the indirect-command pool are separate
+		// arrays with the same append order. The shader reads the draw
+		// descriptor through pc.baseDescriptorOffset, but the index range
+		// comes from the indirect command.
+		descriptor := mesh_alloc.descriptor_index
+		if int(descriptor) >= len(gpu.draw_descriptors.data) do continue
+		command_index := mesh_alloc.indirect_indices[0][0]
+		if int(command_index) >= len(gpu.indirect_commands) do continue
+		command := gpu.indirect_commands[command_index]
+		if command.index_count == 0 do continue
+
+		if TR_TRANSPARENT_COUNT >= TR_TRANSPARENT_MAX {
+			dropped = true
+			continue
+		}
+
+		// Squared distance from the eye to the nearest point of the
+		// instance's world AABB.
+		sort_key: f32 = 0
+		if slot < len(gpu.culling) {
+			bounds := gpu.culling[slot].bounds
+			dx := clamp(eye[0], bounds.min.x, bounds.max.x) - eye[0]
+			dy := clamp(eye[1], bounds.min.y, bounds.max.y) - eye[1]
+			dz := clamp(eye[2], bounds.min.z, bounds.max.z) - eye[2]
+			sort_key = dx * dx + dy * dy + dz * dz
+		}
+
+		TR_TRANSPARENT_DRAWS[TR_TRANSPARENT_COUNT] = TR_Transparent_Draw {
+			descriptor    = descriptor,
+			entity        = component.entity_index,
+			index_count   = command.index_count,
+			first_index   = command.first_index,
+			vertex_offset = command.vertex_offset,
+			sort_key      = sort_key,
+		}
+		TR_TRANSPARENT_COUNT += 1
+	}
+
+	if dropped {
+		log.warnf(
+			"[BF_GPU/Vulkan] transparent pass: more than %d instances; extra geometry dropped",
+			TR_TRANSPARENT_MAX,
+		)
+	}
+	if TR_TRANSPARENT_COUNT > 1 {
+		slice.sort_by(TR_TRANSPARENT_DRAWS[:TR_TRANSPARENT_COUNT], proc(a, b: TR_Transparent_Draw) -> bool {
+			// Back-to-front: farther instances first. Entities break ties so the
+			// order is deterministic frame to frame.
+			if a.sort_key != b.sort_key do return a.sort_key > b.sort_key
+			return a.entity < b.entity
+		})
+	}
+	return true
+}
+
+// vulkan_traditional_draw_transparent emits the sorted per-instance
+// transparent draws. Each draw names its own entity through the push
+// constants, so it is independent of the culled instance ranges.
+@(private)
+vulkan_traditional_draw_transparent :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	pipeline: vk.Pipeline,
+	layout: vk.PipelineLayout,
+	base_pc: PC_Traditional_Meshlet_Pass,
+) {
+	if TR_TRANSPARENT_COUNT == 0 do return
+	vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, pipeline)
+
+	for draw in TR_TRANSPARENT_DRAWS[:TR_TRANSPARENT_COUNT] {
+		pc := base_pc
+		pc.material_render_type = TR_PASS_TRANSPARENT
+		pc.render_mode = TR_MODE_DIRECT
+		pc.base_descriptor_offset = draw.descriptor
+		pc.override_entity = draw.entity
+		vk.CmdPushConstants(
+			cmd_buffer,
+			layout,
+			{.VERTEX, .FRAGMENT},
+			0,
+			TR_PC_BYTE_SIZE,
+			transmute([^]u8)&pc,
+		)
+		vk.CmdDrawIndexed(
+			cmd_buffer,
+			draw.index_count,
+			1,
+			draw.first_index,
+			draw.vertex_offset,
+			0,
+		)
+	}
+}
+
+// TR_Outline_Mesh is one drawable mesh of the selected object.
+TR_Outline_Mesh :: struct {
+	entity:        u32,
+	descriptor:    u32,
+	index_count:   u32,
+	first_index:   u32,
+	vertex_offset: i32,
+}
+
+// TR_OUTLINE_MAX_MESHES bounds how many meshes the outline marks across the
+// selected object's whole subtree.
+TR_OUTLINE_MAX_MESHES :: 64
+
+// TR_Outline_Draw snapshots every mesh of the selected object's subtree.
+TR_Outline_Draw :: struct {
+	meshes: [TR_OUTLINE_MAX_MESHES]TR_Outline_Mesh,
+	count:  u32,
+	valid:  bool,
+}
+
+@(private)
+selection_outline_has :: proc(entity: u32) -> bool {
+	state := &VULKAN_TRADITIONAL_STATE
+	for i in 0 ..< state.selection_outline_count {
+		if state.selection_outline_entities[i] == entity do return true
+	}
+	return false
+}
+
+// vulkan_traditional_selection_draw resolves every mesh of every entity in the
+// selected object's subtree from the GPU scene snapshot, using each mesh's LOD
+// 0 direct-draw parameters. It mirrors the CPU visibility walk's per-mesh
+// iteration and records the owning entity so each mesh is marked with its own
+// world transform.
+@(private)
+vulkan_traditional_selection_draw :: proc() -> (out: TR_Outline_Draw) {
+	state := &VULKAN_TRADITIONAL_STATE
+	if state.selection_outline_count == 0 do return
+	gpu := &MODULE_STATE_VALUE.gpu
+
+	for slot in 0 ..< len(gpu.models.data) {
+		component := gpu.models.data[slot]
+		if !selection_outline_has(component.entity_index) do continue
+		if component.model_index == 0 do continue
+
+		alloc_index := int(component.model_index) - 1
+		if alloc_index >= len(gpu.model_allocations.data) do continue
+		model_alloc := gpu.model_allocations.data[alloc_index]
+		if model_alloc.mesh_alloc_count < ASSET_LOD_SLOTS do continue
+
+		mesh_count := model_alloc.mesh_alloc_count / ASSET_LOD_SLOTS
+		available := (len(gpu.mesh_allocations.data) - int(model_alloc.mesh_alloc_offset)) / int(ASSET_LOD_SLOTS)
+		if available <= 0 do continue
+		if mesh_count > u32(available) do mesh_count = u32(available)
+
+		for mesh_i in 0 ..< mesh_count {
+			if out.count >= TR_OUTLINE_MAX_MESHES do break
+			mesh_alloc_index := int(model_alloc.mesh_alloc_offset) + int(mesh_i) * int(ASSET_LOD_SLOTS)
+			if mesh_alloc_index >= len(gpu.mesh_allocations.data) do break
+			mesh_alloc := gpu.mesh_allocations.data[mesh_alloc_index]
+			// Only meshes the traditional pass actually submits have a usable
+			// command range and draw descriptor here.
+			if mesh_alloc.active_types[PIPELINE_TRADITIONAL][0] == 0 do continue
+
+			descriptor := mesh_alloc.descriptor_index
+			if int(descriptor) >= len(gpu.draw_descriptors.data) do continue
+			command_index := mesh_alloc.indirect_indices[PIPELINE_TRADITIONAL][0]
+			if int(command_index) >= len(gpu.indirect_commands) do continue
+			command := gpu.indirect_commands[command_index]
+			if command.index_count == 0 do continue
+
+			out.meshes[out.count] = TR_Outline_Mesh {
+				entity        = component.entity_index,
+				descriptor    = descriptor,
+				index_count   = command.index_count,
+				first_index   = command.first_index,
+				vertex_offset = command.vertex_offset,
+			}
+			out.count += 1
+		}
+	}
+
+	out.valid = out.count > 0
+	return
+}
+
+// vulkan_traditional_record_outline draws the selection outline inside the
+// main geometry scope so the mark pass depth-tests against the scene:
+//   1. every mesh writes its expanded silhouette to stencil = 1,
+//   2. every mesh clears its normal silhouette back to 0, leaving a ring,
+//   3. a fullscreen triangle paints the ring where stencil == 1.
+// Two phases (not per mesh) so one mesh's expansion cannot paint a ring inside
+// another mesh's silhouette. Stencil is cleared to 0 at the start of the main
+// scope, so no per-frame stencil transition is needed here.
+@(private)
+vulkan_traditional_record_outline :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	base_pc: PC_Traditional_Meshlet_Pass,
+	draw: TR_Outline_Draw,
+) {
+	state := &VULKAN_TRADITIONAL_STATE
+	mark, mark_layout := vulkan_pipeline_vk(state.pipeline_outline_mark)
+	composite, _ := vulkan_pipeline_vk(state.pipeline_outline_composite)
+	if mark == {} || composite == {} || draw.count == 0 do return
+
+	pc := base_pc
+	pc.material_render_type   = TR_PASS_OPAQUE
+
+	fid := int(VULKAN_STATE.frame_index)
+	vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, mark_layout, 0, 3, fid)
+	vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, mark)
+
+	// The pipeline keeps the compare/write masks dynamic, so they must be set
+	// explicitly: an unset dynamic mask is zero, and a zero compare mask makes
+	// EQUAL match every stencil value.
+	vk.CmdSetStencilCompareMask(cmd_buffer, vk.StencilFaceFlags_FRONT_AND_BACK, 0xFF)
+	vk.CmdSetStencilWriteMask(cmd_buffer, vk.StencilFaceFlags_FRONT_AND_BACK, 0xFF)
+
+	// Every mesh first writes its expanded silhouette to the stencil, then every
+	// mesh clears its normal silhouette back to 0; the surviving ring is the
+	// union outline. Each mesh is marked with its own entity transform.
+	vk.CmdSetStencilReference(cmd_buffer, vk.StencilFaceFlags_FRONT_AND_BACK, 1)
+	pc.render_mode = TR_MODE_OUTLINE
+	for mesh_i in 0 ..< draw.count {
+		mesh := draw.meshes[mesh_i]
+		pc.override_entity        = mesh.entity
+		pc.base_descriptor_offset = mesh.descriptor
+		traditional_push_pc(cmd_buffer, mark_layout, &pc)
+		vk.CmdDrawIndexed(cmd_buffer, mesh.index_count, 1, mesh.first_index, mesh.vertex_offset, 0)
+	}
+
+	// Normal silhouettes -> stencil = 0, so only the expanded ring survives.
+	vk.CmdSetStencilReference(cmd_buffer, vk.StencilFaceFlags_FRONT_AND_BACK, 0)
+	pc.render_mode = TR_MODE_DIRECT
+	for mesh_i in 0 ..< draw.count {
+		mesh := draw.meshes[mesh_i]
+		pc.override_entity        = mesh.entity
+		pc.base_descriptor_offset = mesh.descriptor
+		traditional_push_pc(cmd_buffer, mark_layout, &pc)
+		vk.CmdDrawIndexed(cmd_buffer, mesh.index_count, 1, mesh.first_index, mesh.vertex_offset, 0)
+	}
+
+	// Paint the surviving ring (no depth test: the ring is either visible or was
+	// not marked).
+	vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, composite)
+	vk.CmdSetStencilReference(cmd_buffer, vk.StencilFaceFlags_FRONT_AND_BACK, 1)
+	vk.CmdDraw(cmd_buffer, 3, 1, 0, 0)
+}
+
 // vulkan_traditional_transition_depth inserts a synchronization2
-// image-memory barrier on the depth attachment. Used at the entry
-// (UNDEFINED -> DEPTH_ATTACHMENT_OPTIMAL) and the exit
-// (DEPTH_ATTACHMENT_OPTIMAL -> DEPTH_READ_ONLY_OPTIMAL) of the
+// image-memory barrier on the depth+stencil attachment. Used at the entry
+// (UNDEFINED -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL) and the exit
+// (DEPTH_STENCIL_ATTACHMENT_OPTIMAL -> DEPTH_STENCIL_READ_ONLY_OPTIMAL) of the
 // rendering scope.
 vulkan_traditional_transition_depth :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	old_layout, new_layout: vk.ImageLayout,
 ) {
-	if VULKAN_TRADITIONAL_STATE.depth_image == {} do return
+	vulkan_traditional_transition_depth_image(
+		cmd_buffer,
+		VULKAN_TRADITIONAL_STATE.depth_image,
+		old_layout,
+		new_layout,
+	)
+}
 
-	src_stage: vk.PipelineStageFlags2 = {.TOP_OF_PIPE}
-	src_access: vk.AccessFlags2 = {}
-	dst_stage: vk.PipelineStageFlags2 = {.LATE_FRAGMENT_TESTS}
-	dst_access: vk.AccessFlags2 = {.DEPTH_STENCIL_ATTACHMENT_WRITE}
+// vulkan_traditional_transition_depth_image is the depth-barrier helper for an
+// arbitrary depth-stencil image (the single-sample target or the multisampled
+// resolver source).
+@(private)
+vulkan_traditional_transition_depth_image :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	image: vk.Image,
+	old_layout, new_layout: vk.ImageLayout,
+) {
+	if image == {} do return
+
+	// Depth writes happen in BOTH the early and late fragment-test stages
+	// (the clear is an early-test write, the per-fragment test is late).
+	// Naming only LATE_FRAGMENT_TESTS triggers a WRITE_AFTER_WRITE hazard
+	// against the loadOp=CLEAR at vkCmdBeginRendering.
+	src_stage: vk.PipelineStageFlags2 = {.EARLY_FRAGMENT_TESTS, .LATE_FRAGMENT_TESTS}
+	src_access: vk.AccessFlags2 = {.DEPTH_STENCIL_ATTACHMENT_WRITE, .DEPTH_STENCIL_ATTACHMENT_READ}
+	dst_stage: vk.PipelineStageFlags2 = {.EARLY_FRAGMENT_TESTS, .LATE_FRAGMENT_TESTS}
+	dst_access: vk.AccessFlags2 = {.DEPTH_STENCIL_ATTACHMENT_WRITE, .DEPTH_STENCIL_ATTACHMENT_READ}
+
+	if old_layout == .UNDEFINED {
+		src_stage = {.TOP_OF_PIPE}
+		src_access = {}
+	}
 
 	#partial switch new_layout {
-	case .DEPTH_READ_ONLY_OPTIMAL:
+	case .DEPTH_STENCIL_READ_ONLY_OPTIMAL:
 		dst_stage = {.FRAGMENT_SHADER, .COMPUTE_SHADER}
 		dst_access = {.DEPTH_STENCIL_ATTACHMENT_READ, .SHADER_READ}
 	}
@@ -595,9 +2122,9 @@ vulkan_traditional_transition_depth :: proc(
 		newLayout           = new_layout,
 		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		image               = VULKAN_TRADITIONAL_STATE.depth_image,
+		image               = image,
 		subresourceRange = vk.ImageSubresourceRange {
-			aspectMask     = {.DEPTH},
+			aspectMask     = {.DEPTH, .STENCIL},
 			baseMipLevel   = 0,
 			levelCount     = 1,
 			baseArrayLayer = 0,

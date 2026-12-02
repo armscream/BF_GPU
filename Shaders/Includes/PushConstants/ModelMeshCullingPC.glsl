@@ -7,6 +7,9 @@ struct ModelMeshCullingPC {
     uint64_t frameGlobalContextBufferAddr;
     uint lodCount;
     float lodBias;
+    // 1 when the GPU-built Morton path owns dynamic instances and the
+    // BF_ECS chunk path must only emit static models (and vice versa).
+    uint dynamicSplit;
 };
 
 #endif

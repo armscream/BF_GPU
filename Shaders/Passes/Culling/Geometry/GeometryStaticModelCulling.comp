@@ -26,7 +26,8 @@
 #include "../../../Includes/Payload/WorkGraphCullingPayload.glsl"
 #endif
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// Wavefront-sized via specialization constant (constant_id = 0).
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 #include "../../../Includes/PushConstants/ModelMeshCullingPC.glsl"
 
@@ -50,8 +51,11 @@ void main() {
     #ifdef ENABLE_WORK_GRAPH
         uint rawChunkId = payloadIn.rawChunkPayload;
     #else
-        // 1 WorkGroup processes 1 Visible Chunk & 1. Unpack chunk state
+        // 1 WorkGroup processes 1 Visible Chunk & 1. Unpack chunk state.
+        // The host dispatch is bounded by the scene's total chunk count,
+        // so workgroups past the GPU-side visible count must bail out.
         uint visibilitySlot = gl_WorkGroupID.x; 
+        if (visibilitySlot >= GET_DISPATCH_CMD(ctx.staticChunkCountBufferAddr).groupCountX) return;
         uint rawChunkId = GET_VISIBLE_CHUNK(ctx.staticChunkVisibleIndexBufferAddr, visibilitySlot);
     #endif
 
@@ -81,8 +85,16 @@ void main() {
         ModelComponent modelComp = GET_MODEL_COMP(ctx.modelBufferAddr, link.modelDenseIndex);
         bool isActive = (modelComp.flags & (1u << 0)) != 0;
         if (!isActive) continue;
+        if (modelComp.modelIndex == INVALID_INDEX || modelComp.modelIndex == 0u) continue;
+
+        // When the Morton path owns dynamic instances, the BF_ECS chunk
+        // walk emits only static models so an instance is never processed
+        // by both cluster systems.
+        if (pc.dynamicSplit != 0 && (modelComp.flags & GPU_INSTANCE_FLAG_STATIC) == 0) continue;
+
+        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_CANDIDATES);
         
-        ModelAllocationInfo mAlloc = GET_MODEL_ALLOC(ctx.globalModelAllocationBufferAddr, modelComp.modelIndex);
+        ModelAllocationInfo mAlloc = GET_MODEL_ALLOC_BY_ID(ctx.globalModelAllocationBufferAddr, modelComp.modelIndex);
         GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
 
         GpuMeshCollider localGlobalCollider = addrs.globalCollider;
@@ -109,22 +121,41 @@ void main() {
         uint visibility = chunkFullyInside ? INTERSECTION_INSIDE : INTERSECTION_INTERSECT;
         if (!chunkFullyInside && ctx.enableModelFrustumCulling == 1) { 
             visibility = TestFrustum(worldCollider, camera);
-            if (visibility == INTERSECTION_OUTSIDE) continue;
+            if (visibility == INTERSECTION_OUTSIDE) {
+                CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_FRUSTUM_CULLED);
+                continue;
+            }
         }
 
         // 5. Occlusion Culling Test
         if (IsSphereOccludedPerspective(worldCollider.center, worldCollider.radius, camera.view, camera.projVulkan, camera.params.x, camera.params.y, depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+            CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_OCCLUSION_CULLED);
             continue;
         }
+
+        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_VISIBLE);
 
         // 6. Fast-path: Process simple/small models directly
         uint safeMeshCount = mAlloc.meshAllocationCount / 4;
         if (IsModelSimpleEnoughForFastPath(safeMeshCount, addrs.vertexCount)) 
         {
-            // Calculate LOD
-            uint lod = CalculateLodFromScreenSize(screenSizePixels, pc.lodBias, pc.lodCount);
-            
+            uint lodCount = min(pc.lodCount, mAlloc.lodCount);
+
             for(uint m = 0; m < safeMeshCount; ++m) {
+                // Select the LOD before touching the mesh allocation so the
+                // expensive per-mesh state is only fetched for the chosen slot.
+                uint lod = CalculateLodFromScreenError(
+                    addrs.lodDescriptors,
+                    m,
+                    screenSizePixels,
+                    worldCollider.radius,
+                    pc.lodBias,
+                    lodCount
+                );
+                CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_LOD_0 + lod);
+
+                CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_CANDIDATES);
+
                 uint matIdx = GET_MATERIAL_INDEX(ctx.materialLookupBufferAddr, modelComp.materialOffset + m);
                 Material mat = GET_MATERIAL(ctx.materialBufferAddr, matIdx);
 
@@ -135,6 +166,7 @@ void main() {
                 uint pipeIdx = GET_PIPELINE_INDEX(ctx.pipelineLookupBufferAddr, modelComp.pipelineOffset + m);
 
                 if (meshAlloc.activeTypes[pipeIdx][matType] == 1) {
+                    CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_VISIBLE);
                     uint slotIndex = 0;
                     uint indirectIdx = meshAlloc.indirectIndices[pipeIdx][matType];
 
@@ -151,6 +183,15 @@ void main() {
                         slotIndex = atomicAdd(GET_VK_MESH_TASKS_CMD(meshletBaseAddr, indirectIdx).groupCountX, 1);
                     } else {
                         slotIndex = atomicAdd(GET_VK_DRAW_INDEXED_CMD(ctx.globalIndirectCommandBufferAddr, indirectIdx).instanceCount, 1);
+                    }
+
+                    // The fast path bypasses the mesh-culling pass, so it
+                    // must publish the traditional draw itself: the first
+                    // instance to land in a bucket bumps the GPU-resident
+                    // draw count, otherwise vkCmdDrawIndexedIndirectCount
+                    // executes zero draws.
+                    if (pipeIdx != PIPELINE_MESHLET && slotIndex == 0u && ctx.globalDrawCountBufferAddr != 0u) {
+                        atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr), 1u);
                     }
 
                     // Write Instance ID (and encode full visibility flag in the MSB)

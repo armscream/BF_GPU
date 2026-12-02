@@ -1,36 +1,25 @@
 package BF_GPU
 
 import vma "../../dependencies/odin-vma"
-import "base:runtime"
+import "core:fmt"
 import "core:log"
 import "core:mem"
-import "core:strings"
+import "core:os"
+import "core:strconv"
 import sdl "vendor:sdl3"
 import vk "vendor:vulkan"
 
-//* EXT/CAPABILITIES listing.
 BF_GPU_VULKAN_API_VERSION :: vk.API_VERSION_1_3
 
-// BF_GPU_REQUIRED_DEVICE_EXTENSIONS are device extensions the renderer
-// cannot operate without. KHR_swapchain is required for the swapchain
-// WSI; the surface extensions are instance-level and requested by
-// window_vulkan_instance_extensions(). Missing any of these is fatal.
+// KHR_swapchain is fatal when missing; the surface extensions are
+// instance-level and come from window_vulkan_instance_extensions().
 BF_GPU_REQUIRED_DEVICE_EXTENSIONS := []cstring {
 	"VK_KHR_swapchain",
 }
 
-// BF_GPU_OPTIONAL_DEVICE_EXTENSIONS are extensions the renderer asks the
-// driver for in vulkan_create_device when available. Each entry exists
-// because a feature consumes it (graphics pipeline libraries for shared
-// shader/pipeline caches, memory budget/priority for VMA hints, fragment
-// shading rate for traditional pass, descriptor buffer for bindless).
-// Missing on the current hardware logs a warning and is skipped.
-//
-// VK_EXT_mesh_shader is the optional meshlet extension the BF_GPU_Mesh
-// extension module consumes. When present, the renderer builds the
-// meshlet (task + mesh shader) pipeline alongside the traditional
-// vertex pipeline. When absent, the renderer stays on the traditional
-// path and the BF_GPU_Mesh extension silently no-ops.
+// Requested by vulkan_create_device when available; a missing entry only
+// logs a warning. VK_EXT_mesh_shader drives the optional meshlet pipeline
+// (BF_GPU_Mesh no-ops without it).
 @(private)
 BF_GPU_OPTIONAL_DEVICE_EXTENSIONS := []cstring {
 	"VK_EXT_memory_budget",
@@ -39,7 +28,6 @@ BF_GPU_OPTIONAL_DEVICE_EXTENSIONS := []cstring {
 	"VK_EXT_graphics_pipeline_library",
 	"VK_EXT_mesh_shader",
 }
-/////////////////////////////////////////////////
 
 Vulkan_Queue_Family :: struct {
 	graphics:     u32,
@@ -61,6 +49,10 @@ Vulkan_Swapchain :: struct {
 	images:        []vk.Image,
 	image_views:   []vk.ImageView,
 	image_layouts: []vk.ImageLayout,
+	// One render-finished semaphore PER IMAGE, indexed by image_index: a
+	// shared per-frame semaphore may still be consumed by the presentation
+	// engine for an older image (VUID-vkQueueSubmit-pSignalSemaphores-00067).
+	render_finished: []vk.Semaphore,
 	image_count:   u32,
 }
 
@@ -68,6 +60,10 @@ Vulkan_Context :: struct {
 	instance:                vk.Instance,
 	physical_device:         vk.PhysicalDevice,
 	device:                  vk.Device,
+	integrated_gpu:          bool,
+	// Architecture profile resolved once at device creation; zero means
+	// "not resolved" and every toggle stays on the baseline.
+	profile:                 Gpu_Profile,
 	//
 	queues:                  Vulkan_Queue_Family,
 	//
@@ -92,52 +88,35 @@ Vulkan_Context :: struct {
 	frames:                  [MAX_FRAMES_IN_FLIGHT]Vulkan_Frame,
 	frame_index:             u32,
 	//
-	// VK_EXT_mesh_shader support detected at device-creation time.
-	// When true the renderer builds the optional meshlet pipeline
-	// during vulkan_meshlet_init; when false the meshlet pass is
-	// permanently skipped and BF_GPU_Mesh is a no-op regardless of
-	// its own attach state. Detection is purely device-side; the
-	// renderer-side "should we even try" question is a separate
-	// check against the BF_GPU_Mesh extension attach list.
+	// True when the device exposes VK_EXT_mesh_shader task + mesh shader
+	// features; vulkan_meshlet_init no-ops otherwise.
 	mesh_shader_supported:   bool,
-	// timeline_semaphore_available mirrors the physical device's
-	// reported timelineSemaphore feature. Requesting the feature on a
-	// device that does not support it is a hard vkCreateDevice error,
-	// so the device-create chain only asks for it when the physical
-	// device reports true. The flag is read by the diagnostics / frame
-	// submission paths so a non-supporting device still runs (without
-	// timeline-semaphore-driven completion tracking).
+	// Mirrors the reported timelineSemaphore feature; only requested when
+	// true, since requesting an unsupported feature is a hard vkCreateDevice
+	// error.
 	timeline_semaphore_available: bool,
-	// host_query_reset_available mirrors the physical device's
-	// reported hostQueryReset feature. When false the diagnostics
-	// module falls back to vkCmdResetQueryPool on a transient
-	// command buffer; vkResetQueryPool is invalid without the
-	// feature and the validation layer reports it as a hard error.
+	// Mirrors hostQueryReset; when false diagnostics use vkCmdResetQueryPool.
 	host_query_reset_available:   bool,
-	// descriptor_binding_sampled_image_update_after_bind_available
-	// mirrors the physical device's reported
-	// descriptorBindingSampledImageUpdateAfterBind feature. The
-	// bindless texture array binding uses UPDATE_AFTER_BIND on a
-	// SAMPLED_IMAGE descriptor type, which is only valid when this
-	// feature is enabled. When unavailable the bindless texture
-	// array falls back to a PARTIALLY_BOUND-only binding (no runtime
-	// updates) and the renderer logs a warning.
+	// Mirrors descriptorBindingSampledImageUpdateAfterBind, required by the
+	// bindless sampler array's UPDATE_AFTER_BIND binding. When unavailable the
+	// array falls back to PARTIALLY_BOUND only (no runtime updates).
 	descriptor_binding_sampled_image_update_after_bind_available: bool,
-	// Optional 1.2/1.3 + pre-1.1 features. Detection runs once in
-	// vulkan_check_required_features; vulkan_create_device only
-	// requests features the physical device actually exposes
-	// (requesting a feature that is not supported is a hard
-	// vkCreateDevice error on most drivers). Grouped here so the
-	// renderer can branch on availability without re-querying.
+	// Optional 1.1/1.2/1.3 + pre-1.1 features, detected once in
+	// vulkan_check_required_features. vulkan_create_device requests only the
+	// ones the physical device reports.
 	descriptor_buffer_available:                bool, // VK_EXT_descriptor_buffer
 	mesh_shader_extension_available:            bool, // VK_EXT_mesh_shader extension presence
 	scalar_block_layout_available:              bool,
 	storage_buffer_8bit_access_available:       bool,
 	uniform_and_storage_buffer_8bit_access_available: bool,
 	vulkan_memory_model_available:              bool,
+	vulkan_memory_model_device_scope_available: bool,
 	separate_depth_stencil_layouts_available:   bool,
 	subgroup_size_control_available:            bool,
 	compute_full_subgroups_available:           bool,
+	// VkPhysicalDeviceSubgroupProperties.supportedOperations; the Morton warp
+	// sort needs SHUFFLE support (vulkan_morton_subgroup_sort_supported).
+	subgroup_supported_operations:              vk.SubgroupFeatureFlags,
 	shader_float16_available:                   bool,
 	shader_int8_available:                      bool,
 	descriptor_binding_uniform_buffer_update_after_bind_available: bool,
@@ -162,6 +141,9 @@ Vulkan_Context :: struct {
 	fragment_stores_and_atomics_available:      bool,
 	vertex_pipeline_stores_and_atomics_available: bool,
 	shader_int16_available:                     bool,
+	shader_int64_available:                     bool,
+	shader_draw_parameters_available:           bool,
+	storage_buffer_16bit_access_available:      bool,
 	shader_storage_image_read_without_format_available: bool,
 	fill_mode_non_solid_available:              bool, // wireframe debug
 	wide_lines_available:                       bool,
@@ -184,14 +166,44 @@ Vulkan_Context :: struct {
 	shader_storage_image_extended_formats_available: bool,
 	shader_storage_image_multisample_available: bool,
 	robust_buffer_access_available:             bool,
-	// RTX 3080 always exposes these; the UHD 605 in the dev box
-	// only exposes the VK_QUEUE_COMPUTE bit on the shared family.
-	// Drives the dedicated transfer queue path (transfer_queue vs
-	// graphics_queue sharing).
+	// Drives the dedicated transfer / compute queue paths; a shared graphics
+	// family sets the matching has_* flag on the graphics family instead.
 	dedicated_transfer_queue_available:         bool,
 	dedicated_compute_queue_available:          bool,
+	// Async compute culling. Startup-only (set before vulkan_init): decides the
+	// per-slot compute command pools and the buffers' sharing families, so it
+	// cannot change after resources exist. See vulkan_configure_async_compute.
+	async_compute_requested:                    bool,
+	// True when the project expressed no preference and the GPU profile may
+	// enable async compute on a suitable discrete device.
+	async_compute_auto_enable:                  bool,
+	// Stage label set by vulkan_frame when record_frame aborts (that path runs
+	// off-thread without a logger); last_record_fail_code is the vk.Result.
+	last_record_fail:                           cstring,
+	last_record_fail_code:                      i32,
+	// VK_NOT_READY/VK_TIMEOUT acquires skipped, and successful swapchain
+	// recreations.
+	acquire_skip_count:                         u64,
+	swapchain_recreate_count:                   u64,
 	//
 	initialized:             bool,
+}
+
+// vulkan_configure_async_compute must be called before vulkan_init: the flag
+// decides the buffer sharing families and the per-slot compute pools. The
+// effective gate is vulkan_async_compute_active(). With auto_enable the GPU
+// profile may turn the path on once a discrete device is picked.
+vulkan_configure_async_compute :: proc(enabled: bool, auto_enable: bool = false) {
+	VULKAN_STATE.async_compute_requested = enabled
+	VULKAN_STATE.async_compute_auto_enable = auto_enable
+}
+
+// vulkan_async_compute_supported is the hardware side of the gate: a
+// compute family distinct from graphics (sharing would serialise).
+vulkan_async_compute_supported :: proc() -> bool {
+	if VULKAN_STATE.device == nil do return false
+	if !VULKAN_STATE.dedicated_compute_queue_available do return false
+	return VULKAN_STATE.queues.compute != VULKAN_STATE.queues.graphics
 }
 
 MAX_FRAMES_IN_FLIGHT :: 2
@@ -200,7 +212,7 @@ MAX_FRAMES_IN_FLIGHT :: 2
 VULKAN_STATE: Vulkan_Context
 
 //////////////////////////////////////////////////////////////////////////////////////
-//* LIFECYCLE CODE ------------------------------------------------------
+//* LIFECYCLE
 vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 	if VULKAN_STATE.initialized {
 		log.warn("[BF_GPU/Vulkan] vulkan_init called twice; ignoring")
@@ -211,9 +223,8 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 		return false
 	}
 
-	// Lay out the per-kind buffer descriptions before the persistent
-	// buffers come up so gpu_buffer_descriptions can be called from
-	// anywhere in the package.
+	// Lay out the per-kind buffer descriptions early so
+	// gpu_buffer_descriptions can be called from anywhere in the package.
 	vulkan_buffer_layout_init()
 
 	if !vulkan_create_instance() {
@@ -262,20 +273,16 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 		return false
 	}
 
-	// Diagnostics: GPU timestamp query pool + debug-utils probe. The
-	// init captures the runtime logger so the validation
-	// system-callback can route to it; the probe is what decides
-	// whether debug labels are wired at all.
+	// GPU timestamp query pool + debug-utils probe; the probe decides whether
+	// debug labels are wired at all.
 	vulkan_diag_init_logger()
 	vulkan_diag_init()
 	vulkan_diag_probe_debug_utils()
 
-	// Persistent renderer buffers. Created once per session at startup;
-	// their device addresses feed the FrameGlobalContext mirror that
-	// the culling / indirect draw shaders read every frame. Doing this
-	// before the bindless descriptor init means the descriptor pool
-	// can be sized against the actual buffer count, and the shader
-	// cache can be initialised against real addresses.
+	// Persistent renderer buffers, created once per session. Their device
+	// addresses feed the FrameGlobalContext mirror; creating them before the
+	// bindless descriptor init lets the pool be sized against the real buffer
+	// count.
 	if !vulkan_init_renderer_buffers(frame) {
 		log.error("[BF_GPU/Vulkan] persistent renderer buffer creation failed")
 		vulkan_shutdown(frame)
@@ -313,17 +320,52 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 		return false
 	}
 
+	// Optional from here on: each failure degrades one feature and keeps the
+	// 3D path intact.
+	if !vulkan_light_culling_init() {
+		log.warn("[BF_GPU/Vulkan] Forward+ light culling unavailable; point/spot lights disabled")
+	}
+
+	if !vulkan_compaction_init() {
+		log.warn("[BF_GPU/Vulkan] draw compaction unavailable; sparse indirect draws remain")
+	}
+
 	if !vulkan_traditional_init() {
 		log.error("[BF_GPU/Vulkan] traditional indirect renderer init failed")
 		vulkan_shutdown(frame)
 		return false
 	}
 
-	// Optional meshlet (task + mesh shader) pipeline. The init is a
-	// no-op when VK_EXT_mesh_shader is unavailable OR the BF_GPU_Mesh
-	// extension has not registered a descriptor; the failure path
-	// keeps the traditional pipeline functional and silently skips
-	// the meshlet pass.
+	// Retained UI overlay (CalcUI draw lists submitted through BF_GPU.UI).
+	if !vulkan_ui_init() {
+		log.warn("[BF_GPU/Vulkan] UI overlay unavailable; BF_UI frames will not be drawn")
+	}
+
+	// Debug visualization pipelines (DEBUG builds only).
+	when ODIN_DEBUG {
+		if !vulkan_debug_init() {
+			log.warn("[BF_GPU/Vulkan] debug visualization partially unavailable")
+		}
+	}
+
+	// Hi-Z depth pyramid for GPU occlusion culling.
+	if !vulkan_hiz_init() {
+		log.warn("[BF_GPU/Vulkan] Hi-Z pyramid init failed; GPU occlusion culling disabled")
+	}
+
+	// Host-visible GPU culling counters.
+	if !vulkan_culling_stats_init() {
+		log.warn("[BF_GPU/Vulkan] GPU culling counters unavailable; diagnostics keep the CPU mirror")
+	}
+
+	// GPU Morton clustering preprocessing (keygen, bitonic sort, chunk
+	// builder); the two Morton culling passes are in the table above.
+	if !vulkan_morton_init() {
+		log.warn("[BF_GPU/Vulkan] Morton clustering pipelines unavailable; BF_GPU_MORTON is a no-op")
+	}
+
+	// No-op when VK_EXT_mesh_shader is unavailable or BF_GPU_Mesh has not
+	// registered a descriptor.
 	vulkan_meshlet_init()
 
 	vulkan_defer_init()
@@ -335,44 +377,43 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 }
 
 vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
-	// Always attempt cleanup; partial-init failure can leave a half-
-	// built context (instance but no device, device but no swapchain,
-	// ...). Each branch guards on the actual handle before touching
-	// it, so calling this with VULKAN_STATE zero is a no-op.
+	// Every branch guards on the actual handle, so a partial-init context
+	// (instance but no device, ...) tears down cleanly.
 	vulkan_unregister_backend()
 
 	if VULKAN_STATE.device != nil {
 		vk.DeviceWaitIdle(VULKAN_STATE.device)
 	}
 
-	// Drain any pending BF_DAG GPU-completion notifications while
-	// the external node is still alive. After vkDeviceWaitIdle every
-	// in-flight submission has completed, so any frame slot whose
-	// completion_value > 0 must still need a release. Doing this
-	// before the sync-object teardown keeps the BF_DAG external node
-	// in renderer_shutdown() consistent with the last GPU submission.
+	// Drain pending BF_DAG GPU-completion notifications while the external
+	// node is still alive; after vkDeviceWaitIdle every submission is done.
 	flushed := vulkan_flush_pending_completion_signals()
 	if flushed > 0 {
 		log.infof("[BF_GPU/Vulkan] Drained %d pending GPU-completion signals at shutdown", flushed)
 	}
 
-	// Diagnostics: release the GPU timestamp query pool + debug
-	// messenger before the device goes away. The query pool handle
-	// is opaque to this file; vulkan_diag_shutdown encapsulates
-	// its own unsafe teardown.
+	// Release the query pool + debug messenger before the device goes away.
 	vulkan_diag_shutdown()
 
-	// Reap everything still queued; the device wait above guarantees
-	// no in-flight work references these resources.
+	// Reap everything still queued; the device wait guarantees no in-flight
+	// work references these resources.
 	vulkan_pipeline_map_clear()
 	vulkan_shader_cache_shutdown()
 	vulkan_pipeline_cache_shutdown()
 	vulkan_culling_shutdown()
+	vulkan_light_culling_shutdown()
+	vulkan_compaction_shutdown()
+	vulkan_hiz_shutdown()
+	vulkan_culling_stats_shutdown()
+	vulkan_morton_shutdown()
+	when ODIN_DEBUG {
+		vulkan_debug_shutdown()
+	}
 	vulkan_traditional_shutdown()
 	vulkan_meshlet_shutdown()
-	// Tear down the descriptor model before any persistent images /
-	// samplers are released; vulkan_descriptor_shutdown nulls the
-	// descriptors that reference them.
+	vulkan_ui_shutdown()
+	// Descriptor model first, so the descriptors it nulls still point at
+	// live images / samplers.
 	vulkan_descriptor_shutdown()
 	vulkan_defer_shutdown()
 	vulkan_clear_resource_maps()
@@ -382,15 +423,16 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		frame := &VULKAN_STATE.frames[i]
 		if VULKAN_STATE.device != nil {
-			if frame.image_available !=
-			   cast(vk.Semaphore)0 {vk.DestroySemaphore(VULKAN_STATE.device, frame.image_available, nil)}
-			if frame.render_finished !=
-			   cast(vk.Semaphore)0 {vk.DestroySemaphore(VULKAN_STATE.device, frame.render_finished, nil)}
-			if frame.command_pool !=
-			   cast(vk.CommandPool)0 {vk.DestroyCommandPool(VULKAN_STATE.device, frame.command_pool, nil)}
+			if frame.image_available != cast(vk.Semaphore)0 {
+				vk.DestroySemaphore(VULKAN_STATE.device, frame.image_available, nil)
+			}
+			if frame.command_pool != cast(vk.CommandPool)0 {
+				vk.DestroyCommandPool(VULKAN_STATE.device, frame.command_pool, nil)
+			}
+			if frame.compute_command_pool != cast(vk.CommandPool)0 {
+				vk.DestroyCommandPool(VULKAN_STATE.device, frame.compute_command_pool, nil)
+			}
 		}
-		frame.completion_value = 0
-		frame.completion_signaled = false
 	}
 	if VULKAN_STATE.device != nil {
 		if VULKAN_STATE.graphics_timeline != cast(vk.Semaphore)0 {
@@ -403,31 +445,34 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 			vk.DestroySemaphore(VULKAN_STATE.device, VULKAN_STATE.transfer_timeline, nil)
 		}
 	}
-	VULKAN_STATE.graphics_timeline = {}
-	VULKAN_STATE.compute_timeline = {}
-	VULKAN_STATE.transfer_timeline = {}
+	// Release the asset transfer ring before the device goes away.
+	if VULKAN_STATE.device != nil && ASSET_TRANSFER_POOL != {} {
+		vk.DestroyCommandPool(VULKAN_STATE.device, ASSET_TRANSFER_POOL, nil)
+	}
+	ASSET_TRANSFER_POOL = {}
+	ASSET_TRANSFER_READY = false
+	// Release the graphics-queue upload ring (no-transfer-family fallback).
+	if VULKAN_STATE.device != nil && GRAPHICS_UPLOAD_POOL != {} {
+		vk.DestroyCommandPool(VULKAN_STATE.device, GRAPHICS_UPLOAD_POOL, nil)
+	}
+	GRAPHICS_UPLOAD_POOL = {}
+	GRAPHICS_UPLOAD_READY = false
+	GRAPHICS_UPLOAD_CURSOR = 0
+	vulkan_asset_staging_shutdown()
 
-	// Tear down any persistent GPU buffers the backend created. The
-	// frame param is optional during partial-init failure: when nil
-	// the proc releases the buffer objects but leaves any stale
-	// Frame_Context_State handle entries as-is (the Frame_Context_State
-	// is owned by the renderer module and goes away through its own
-	// path).
+	// Tear down any persistent GPU buffers the backend created. A nil frame
+	// (partial-init failure) still releases the buffer objects and leaves the
+	// Frame_Context_State handles to the renderer's own teardown.
 	vulkan_destroy_renderer_buffers(frame)
-	// Belt-and-braces: even when the frame param is nil, drain anything
-	// else that ended up in the buffer map (a future GPU_Backend path
-	// could create user buffers between init and destroy).
+	// Belt-and-braces: drain anything else that ended up in the map.
 	clear(&VULKAN_BUFFER_MAP)
 	VULKAN_BUFFER_NEXT_ID = 1
 
-	// Tear down the persistent GPU arenas after the buffer map is
-	// drained so any arena-backed handles were already released.
+	// Arenas go after the buffer map so arena-backed handles were released.
 	gpu_arena_shutdown_all()
 
-if VULKAN_STATE.allocator != nil {
-		// Release the upload ring before the VMA allocator goes away;
-		// the ring's VkBuffer + VmaAllocation must outlive no one
-		// here but they must be torn down before VMA itself.
+	if VULKAN_STATE.allocator != nil {
+		// The upload ring's VkBuffer + VmaAllocation must die before VMA.
 		vulkan_upload_ring_shutdown()
 		vma.DestroyAllocator(VULKAN_STATE.allocator)
 		VULKAN_STATE.allocator = nil
@@ -445,100 +490,26 @@ if VULKAN_STATE.allocator != nil {
 		vk.DestroyInstance(VULKAN_STATE.instance, nil)
 		VULKAN_STATE.instance = nil
 	}
-	VULKAN_STATE.queues = {}
-	VULKAN_STATE.graphics_queue = {}
-	VULKAN_STATE.compute_queue = {}
-	VULKAN_STATE.transfer_queue = {}
-	VULKAN_STATE.present_queue = {}
-	VULKAN_STATE.physical_device = {}
-	VULKAN_STATE.graphics_timeline_value = 0
-	VULKAN_STATE.compute_timeline_value = 0
-	VULKAN_STATE.transfer_timeline_value = 0
-	VULKAN_STATE.frame_index = 0
-	VULKAN_STATE.initialized = false
-	VULKAN_STATE.mesh_shader_supported = false
-	VULKAN_STATE.timeline_semaphore_available = false
-	VULKAN_STATE.host_query_reset_available = false
-	VULKAN_STATE.descriptor_binding_sampled_image_update_after_bind_available = false
-	VULKAN_STATE.descriptor_buffer_available = false
-	VULKAN_STATE.mesh_shader_extension_available = false
-	VULKAN_STATE.scalar_block_layout_available = false
-	VULKAN_STATE.storage_buffer_8bit_access_available = false
-	VULKAN_STATE.uniform_and_storage_buffer_8bit_access_available = false
-	VULKAN_STATE.vulkan_memory_model_available = false
-	VULKAN_STATE.separate_depth_stencil_layouts_available = false
-	VULKAN_STATE.subgroup_size_control_available = false
-	VULKAN_STATE.compute_full_subgroups_available = false
-	VULKAN_STATE.shader_float16_available = false
-	VULKAN_STATE.shader_int8_available = false
-	VULKAN_STATE.descriptor_binding_uniform_buffer_update_after_bind_available = false
-	VULKAN_STATE.descriptor_binding_storage_buffer_update_after_bind_available = false
-	VULKAN_STATE.descriptor_binding_storage_image_update_after_bind_available = false
-	VULKAN_STATE.descriptor_binding_update_unused_while_pending_available = false
-	VULKAN_STATE.shader_storage_buffer_array_non_uniform_indexing_available = false
-	VULKAN_STATE.shader_sampled_image_array_non_uniform_indexing_available = false
-	VULKAN_STATE.shader_uniform_buffer_array_non_uniform_indexing_available = false
-	VULKAN_STATE.storage_push_constant_8_available = false
-	VULKAN_STATE.inline_uniform_block_available = false
-	VULKAN_STATE.private_data_available = false
-	VULKAN_STATE.pipeline_creation_cache_control_available = false
-	VULKAN_STATE.shader_demote_to_helper_invocation_available = false
-	VULKAN_STATE.shader_terminate_invocation_available = false
-	VULKAN_STATE.maintenance_4_available = false
-	VULKAN_STATE.multi_draw_indirect_available = false
-	VULKAN_STATE.draw_indirect_first_instance_available = false
-	VULKAN_STATE.depth_clamp_available = false
-	VULKAN_STATE.depth_bias_clamp_available = false
-	VULKAN_STATE.sampler_anisotropy_available = false
-	VULKAN_STATE.fragment_stores_and_atomics_available = false
-	VULKAN_STATE.vertex_pipeline_stores_and_atomics_available = false
-	VULKAN_STATE.shader_int16_available = false
-	VULKAN_STATE.shader_storage_image_read_without_format_available = false
-	VULKAN_STATE.fill_mode_non_solid_available = false
-	VULKAN_STATE.wide_lines_available = false
-	VULKAN_STATE.large_points_available = false
-	VULKAN_STATE.image_cube_array_available = false
-	VULKAN_STATE.independent_blend_available = false
-	VULKAN_STATE.logic_op_available = false
-	VULKAN_STATE.dual_src_blend_available = false
-	VULKAN_STATE.multi_viewport_available = false
-	VULKAN_STATE.alpha_to_one_available = false
-	VULKAN_STATE.sample_rate_shading_available = false
-	VULKAN_STATE.occlusion_query_precise_available = false
-	VULKAN_STATE.pipeline_statistics_query_available = false
-	VULKAN_STATE.texture_compression_bc_available = false
-	VULKAN_STATE.texture_compression_etc2_available = false
-	VULKAN_STATE.texture_compression_astc_ldr_available = false
-	VULKAN_STATE.variable_multisample_rate_available = false
-	VULKAN_STATE.inherited_queries_available = false
-	VULKAN_STATE.shader_image_gather_extended_available = false
-	VULKAN_STATE.shader_storage_image_extended_formats_available = false
-	VULKAN_STATE.shader_storage_image_multisample_available = false
-	VULKAN_STATE.robust_buffer_access_available = false
-	VULKAN_STATE.dedicated_transfer_queue_available = false
-	VULKAN_STATE.dedicated_compute_queue_available = false
+
+	// Zero the shared state so a later vulkan_init starts clean. The fields
+	// the shutdown path never reset (per-session descriptors and the acquire
+	// counters) are preserved.
+	integrated := VULKAN_STATE.integrated_gpu
+	fail, fail_code := VULKAN_STATE.last_record_fail, VULKAN_STATE.last_record_fail_code
+	skips, recreates := VULKAN_STATE.acquire_skip_count, VULKAN_STATE.swapchain_recreate_count
+	VULKAN_STATE = {}
+	VULKAN_STATE.integrated_gpu = integrated
+	VULKAN_STATE.last_record_fail, VULKAN_STATE.last_record_fail_code = fail, fail_code
+	VULKAN_STATE.acquire_skip_count, VULKAN_STATE.swapchain_recreate_count = skips, recreates
 }
 
-// vulkan_run_vma_defragmentation kicks off a single VMA defrag pass
-// against the default GPU_ONLY pool. Cheap on idle heaps, no-op when
-// there is nothing to move. Called by the diagnostics layer on a long
-// period; safe to call any time the GPU is not mid-submit.
-//
-// Returns telemetry describing whether the defrag actually ran and
-// what changed, so the diagnostics layer can fold before/after into
-// the rolling defrag counters. `skipped=true` means the 25%-wasted
-// pre-check decided the cost wasn't worth it; the pre/post bytes are
-// still populated so the dump can show "ran, but no improvement".
+// vulkan_run_vma_defragmentation runs one VMA defrag pass when there is
+// meaningful free space (25% wasted threshold); safe whenever the GPU is not
+// mid-submit. Returns before/after unused bytes and what moved.
 vulkan_run_vma_defragmentation :: proc() -> (pre_unused, post_unused: u64, stats_out: vma.DefragmentationStats, skipped: bool) {
 	if VULKAN_STATE.allocator == nil do return
 	if !VULKAN_STATE.initialized do return
 
-	// Fast path: only defragment when there's measurable free space in
-	// the default pool. vma.CalculateStatistics is the slow-but-thorough
-	// query; vma.GetHeapBudgets is the cheap alternative but doesn't
-	// report fragmentation. Defrag cost is proportional to the number
-	// of movable allocations, not the heap size, so the 25%-wasted
-	// threshold is a reasonable "don't defrag for trivial gains".
 	stats: vma.TotalStatistics
 	vma.CalculateStatistics(VULKAN_STATE.allocator, &stats)
 	pre_unused = u64(stats.total.statistics.blockBytes - stats.total.statistics.allocationBytes)
@@ -561,17 +532,14 @@ vulkan_run_vma_defragmentation :: proc() -> (pre_unused, post_unused: u64, stats
 			stats_out.bytesMoved,
 		)
 	}
-	// Capture post-state so the diagnostics layer can report what
-	// the defrag actually changed.
+	// Post-state for the diagnostics layer's before/after counters.
 	post_stats: vma.TotalStatistics
 	vma.CalculateStatistics(VULKAN_STATE.allocator, &post_stats)
 	post_unused = u64(post_stats.total.statistics.blockBytes - post_stats.total.statistics.allocationBytes)
 	return
 }
 
-// Shims that expose VULKAN_STATE.allocator + physical_device to the
-// diagnostics module. The diagnostics file imports vma + vk already;
-// these procs satisfy the @(private) declarations in Diagnostics.odin.
+// Shims exposing VULKAN_STATE.allocator + physical_device to Diagnostics.odin.
 @(private)
 allocator_accessor :: proc() -> vma.Allocator {
 	return VULKAN_STATE.allocator
@@ -584,8 +552,6 @@ physical_device_accessor :: proc() -> vk.PhysicalDevice {
 @(private)
 defrag_ctx: vma.DefragmentationContext
 
-//* ---------------------------------------------------------------------
-
 vulkan_create_instance :: proc() -> bool {
 	app_info := vk.ApplicationInfo {
 		sType              = .APPLICATION_INFO,
@@ -596,10 +562,18 @@ vulkan_create_instance :: proc() -> bool {
 		apiVersion         = vk.API_VERSION_1_3,
 	}
 
-	// Combine the SDL-required surface extensions with the
-	// diagnostics-side debug-utils extension. The latter is only
-	// added when validation is enabled, so a release build never
-	// pays for the debug layer / extension chain.
+	// The vendor:vulkan loader procs are nil until load_proc_addresses_global
+	// runs with a working vkGetInstanceProcAddr (from SDL here); calling into
+	// vk.CreateInstance before that aborts with STATUS_ACCESS_VIOLATION.
+	vk_get_instance_proc_addr := sdl.Vulkan_GetVkGetInstanceProcAddr()
+	if vk_get_instance_proc_addr == nil {
+		log.error("[BF_GPU/Vulkan] SDL could not resolve vkGetInstanceProcAddr")
+		return false
+	}
+	vk.load_proc_addresses_global(rawptr(vk_get_instance_proc_addr))
+
+	// SDL-required surface extensions + the debug-utils extension, which is
+	// only added when validation is enabled and the loader reports it.
 	sdl_extensions := window_vulkan_instance_extensions()
 	debug_extensions := vulkan_debug_utils_extension_names()
 
@@ -612,19 +586,6 @@ vulkan_create_instance :: proc() -> bool {
 	}
 
 	validation_layers := vulkan_validation_layer_names()
-
-	// The vendor:vulkan loader procs are zero until
-	// load_proc_addresses_global is called with a working
-	// vkGetInstanceProcAddr. SDL exposes the loader entry point via
-	// Vulkan_GetVkGetInstanceProcAddr; we must invoke it before
-	// vk.CreateInstance or the call dereferences a nil proc pointer
-	// and the process aborts with STATUS_ACCESS_VIOLATION.
-	vk_get_instance_proc_addr := sdl.Vulkan_GetVkGetInstanceProcAddr()
-	if vk_get_instance_proc_addr == nil {
-		log.error("[BF_GPU/Vulkan] SDL could not resolve vkGetInstanceProcAddr")
-		return false
-	}
-	vk.load_proc_addresses_global(rawptr(vk_get_instance_proc_addr))
 
 	create_info := vk.InstanceCreateInfo {
 		sType                      = .INSTANCE_CREATE_INFO,
@@ -651,7 +612,6 @@ vulkan_create_instance :: proc() -> bool {
 }
 
 //* PICK PHYSICAL DEVICE
-// prior to logical device creation
 vulkan_pick_physical_device :: proc() -> bool {
 	count: u32
 	result := vk.EnumeratePhysicalDevices(VULKAN_STATE.instance, &count, nil)
@@ -669,68 +629,97 @@ vulkan_pick_physical_device :: proc() -> bool {
 	for device in devices {
 		if vulkan_device_is_suitable(device) {
 			VULKAN_STATE.physical_device = device
+			props: vk.PhysicalDeviceProperties
+			vk.GetPhysicalDeviceProperties(device, &props)
+			VULKAN_STATE.integrated_gpu = props.deviceType == .INTEGRATED_GPU
+
+			subgroup_props := vk.PhysicalDeviceSubgroupProperties {
+				sType = .PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+			}
+			props2 := vk.PhysicalDeviceProperties2 {
+				sType = .PHYSICAL_DEVICE_PROPERTIES_2,
+				pNext = &subgroup_props,
+			}
+			vk.GetPhysicalDeviceProperties2(device, &props2)
+			VULKAN_STATE.subgroup_supported_operations = subgroup_props.supportedOperations
+
+			// Resolve the architecture profile now; the async-compute decision
+			// below feeds queue creation in vulkan_create_device.
+			VULKAN_STATE.profile = gpu_profile_resolve(
+				u32(props.vendorID),
+				u32(props.deviceID),
+				VULKAN_STATE.integrated_gpu,
+				VULKAN_STATE.descriptor_buffer_available,
+				VULKAN_STATE.dedicated_compute_queue_available,
+				props.limits.maxComputeSharedMemorySize,
+				subgroup_props.subgroupSize,
+				gpu_fastpath_enabled(),
+			)
+			vulkan_gpu_profile_log()
+
+			// Auto-enable async compute when the project left the choice open
+			// and the profile recommends it. renderer_init sets auto_enable=false
+			// when BF_GPU_ASYNC_COMPUTE explicitly requests off.
+			if VULKAN_STATE.async_compute_auto_enable && VULKAN_STATE.profile.prefer_async_compute {
+				VULKAN_STATE.async_compute_requested = true
+				log.info("[BF_GPU/Vulkan] async compute auto-enabled by GPU profile; BF_GPU_ASYNC_COMPUTE=0 disables")
+			}
 			return true
 		}
 	}
 	log.error("[BF_GPU/Vulkan] no suitable Vulkan device found")
 	return false
 }
-//* DEVICE QUERIES ========================================================
+//* DEVICE QUERIES
 vulkan_device_is_suitable :: proc(device: vk.PhysicalDevice) -> bool {
 	queues := vulkan_find_queue_families(device)
 	if !queues.has_graphics do return false
 	if !queues.has_present do return false
-	// Compute / transfer are NOT a hard requirement: a shared graphics
-	// family that supports both is sufficient and is the common case on
-	// integrated GPUs. vulkan_find_queue_families falls back to the
-	// graphics family when no dedicated compute/transfer family exists,
-	// so has_compute / has_transfer may be set on the graphics family.
-	// If neither a dedicated nor a graphics-shared family supplied them,
-	// the renderer cannot do compute work - reject the device.
+	// A shared graphics family that supports compute + transfer is enough;
+	// vulkan_find_queue_families falls back to it when no dedicated family
+	// exists. Only a device with neither is rejected.
 	if !queues.has_compute do return false
 	if !queues.has_transfer do return false
 
-	if !vulkan_check_required_extensions(device) do return false
-	if !vulkan_check_required_features(device) do return false
+	extensions := vulkan_device_extension_properties(device)
+	defer delete(extensions)
+	if !vulkan_check_required_extensions(extensions) do return false
+	if !vulkan_check_required_features(device, extensions) do return false
 
-	// if !vulkan_check_device_extensions(device) do return false
 	VULKAN_STATE.queues = queues
 	return true
 }
-vulkan_enumerate_device_extensions :: proc(device: vk.PhysicalDevice) -> ([dynamic]string, bool) {
+
+// vulkan_device_extension_properties enumerates the device's extensions once;
+// callers test membership with device_extension_present.
+@(private)
+vulkan_device_extension_properties :: proc(device: vk.PhysicalDevice) -> []vk.ExtensionProperties {
 	count: u32
-	result := vk.EnumerateDeviceExtensionProperties(device, nil, &count, nil)
-	if result != .SUCCESS || count == 0 do return nil, false
-	properties := make([]vk.ExtensionProperties, count)
-	defer delete(properties)
-
-	result = vk.EnumerateDeviceExtensionProperties(device, nil, &count, raw_data(properties))
-	if result != .SUCCESS do return nil, false
-
-	names: [dynamic]string
-
-	for i in 0 ..< len(properties) {
-		cstr := cstring(raw_data(properties[i].extensionName[:]))
-		append(&names, strings.clone(string(cstr)))
+	if vk.EnumerateDeviceExtensionProperties(device, nil, &count, nil) != .SUCCESS || count == 0 {
+		return nil
 	}
-	return names, true
-}
-vulkan_has_device_extension :: proc(device: vk.PhysicalDevice, required: cstring) -> bool {
-	count: u32
-	result := vk.EnumerateDeviceExtensionProperties(device, nil, &count, nil)
-	if result != .SUCCESS || count == 0 do return false
-
 	properties := make([]vk.ExtensionProperties, count)
-	defer delete(properties)
+	if vk.EnumerateDeviceExtensionProperties(device, nil, &count, raw_data(properties)) != .SUCCESS {
+		delete(properties)
+		return nil
+	}
+	return properties
+}
 
-	result = vk.EnumerateDeviceExtensionProperties(device, nil, &count, raw_data(properties))
-	if result != .SUCCESS do return false
-
+@(private)
+device_extension_present :: proc(properties: []vk.ExtensionProperties, required: cstring) -> bool {
 	for i in 0 ..< len(properties) {
 		if extension_name_equal(properties[i].extensionName[:], required) do return true
 	}
 	return false
 }
+
+vulkan_has_device_extension :: proc(device: vk.PhysicalDevice, required: cstring) -> bool {
+	properties := vulkan_device_extension_properties(device)
+	defer delete(properties)
+	return device_extension_present(properties, required)
+}
+
 extension_name_equal :: proc(name: []byte, other: cstring) -> bool {
 	a := name
 	b := string(other)
@@ -740,26 +729,25 @@ extension_name_equal :: proc(name: []byte, other: cstring) -> bool {
 	}
 	return a[len(b)] == 0
 }
-vulkan_check_required_extensions :: proc(device: vk.PhysicalDevice) -> bool {
-	// Required device extensions: a missing KHR_swapchain is fatal;
-	// the renderer cannot present without it.
+
+vulkan_check_required_extensions :: proc(properties: []vk.ExtensionProperties) -> bool {
+	// Missing KHR_swapchain is fatal; optional extensions only warn and the
+	// consuming feature gates itself on the resulting device flag.
 	for extension in BF_GPU_REQUIRED_DEVICE_EXTENSIONS {
-		if !vulkan_has_device_extension(device, extension) {
+		if !device_extension_present(properties, extension) {
 			log.errorf("[BF_GPU/Vulkan] Missing required device extension: %s", extension)
 			return false
 		}
 	}
-	// Optional extensions: warn but do not reject. Tasks that
-	// actually consume them (#4 pipelines, #8 fragment shading)
-	// gate their own behaviour on the resulting device flag.
 	for extension in BF_GPU_OPTIONAL_DEVICE_EXTENSIONS {
-		if !vulkan_has_device_extension(device, extension) {
+		if !device_extension_present(properties, extension) {
 			log.warnf("[BF_GPU/Vulkan] Optional device extension unavailable: %s", extension)
 		}
 	}
 	return true
 }
-vulkan_check_required_features :: proc(device: vk.PhysicalDevice) -> bool {
+
+vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []vk.ExtensionProperties) -> bool {
 	features13 := vk.PhysicalDeviceVulkan13Features {
 		sType = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
 	}
@@ -767,9 +755,23 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice) -> bool {
 		sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
 		pNext = &features13,
 	}
+	features11 := vk.PhysicalDeviceVulkan11Features {
+		sType = .PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+		pNext = &features12,
+	}
 	features2 := vk.PhysicalDeviceFeatures2 {
 		sType = .PHYSICAL_DEVICE_FEATURES_2,
-		pNext = &features12,
+		pNext = &features11,
+	}
+	// VK_EXT_descriptor_buffer's feature struct is only chained when the
+	// extension is exposed; querying an unsupported feature struct is a
+	// validation error on strict drivers.
+	descriptor_buffer_features := vk.PhysicalDeviceDescriptorBufferFeaturesEXT {
+		sType = .PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+	}
+	descriptor_buffer_ext := device_extension_present(extensions, "VK_EXT_descriptor_buffer")
+	if descriptor_buffer_ext {
+		features13.pNext = &descriptor_buffer_features
 	}
 	vk.GetPhysicalDeviceFeatures2(device, &features2)
 	if !features13.dynamicRendering {
@@ -802,19 +804,9 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice) -> bool {
 		log.error("[BF_GPU/Vulkan] Draw indirect count is required but not supported")
 		return false
 	}
-	// Optional but driver-cheap features. Record availability so the
-	// device-create chain only requests features the physical device
-	// actually exposes. Requesting a feature that is not supported is
-	// a hard vkCreateDevice error on most drivers and silently disables
-	// the feature on others (Intel UHD 605 has been observed reporting
-	// hostQueryReset = true in the feature query but failing the
-	// device create when the same feature is requested via pNext).
-	//
-	// The capture below replaces the prior "set fields to zero, let
-	// validation silently force them on" path. RTX 3080 (Ampere)
-	// exposes every feature in this list; the UHD 605 fallback path
-	// simply skips the unsupported ones. The device-create pNext
-	// chain reads these booleans to decide which bits to request.
+	// Optional features: record availability so device creation only requests
+	// what the physical device exposes (requesting an unsupported feature is a
+	// hard vkCreateDevice error on most drivers).
 	VULKAN_STATE.timeline_semaphore_available = features12.timelineSemaphore == true
 	if !VULKAN_STATE.timeline_semaphore_available {
 		log.warn("[BF_GPU/Vulkan] timelineSemaphore not supported; timeline-based completion tracking disabled")
@@ -833,6 +825,7 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice) -> bool {
 	VULKAN_STATE.storage_buffer_8bit_access_available = features12.storageBuffer8BitAccess == true
 	VULKAN_STATE.uniform_and_storage_buffer_8bit_access_available = features12.uniformAndStorageBuffer8BitAccess == true
 	VULKAN_STATE.vulkan_memory_model_available = features12.vulkanMemoryModel == true
+	VULKAN_STATE.vulkan_memory_model_device_scope_available = features12.vulkanMemoryModelDeviceScope == true
 	VULKAN_STATE.separate_depth_stencil_layouts_available = features12.separateDepthStencilLayouts == true
 	VULKAN_STATE.shader_float16_available = features12.shaderFloat16 == true
 	VULKAN_STATE.shader_int8_available = features12.shaderInt8 == true
@@ -855,10 +848,7 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice) -> bool {
 	VULKAN_STATE.shader_terminate_invocation_available = features13.shaderTerminateInvocation == true
 	VULKAN_STATE.maintenance_4_available = features13.maintenance4 == true
 
-	// Pre-1.1 features that were previously left to the validation
-	// layer's "force ON" pass. The RTX 3080 build requests all of
-	// these; the UHD 605 build only requests the ones the device
-	// reports as available.
+	// Pre-1.1 features, requested only when the device reports them.
 	VULKAN_STATE.multi_draw_indirect_available = features2.features.multiDrawIndirect == true
 	VULKAN_STATE.draw_indirect_first_instance_available = features2.features.drawIndirectFirstInstance == true
 	VULKAN_STATE.depth_clamp_available = features2.features.depthClamp == true
@@ -867,6 +857,19 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice) -> bool {
 	VULKAN_STATE.fragment_stores_and_atomics_available = features2.features.fragmentStoresAndAtomics == true
 	VULKAN_STATE.vertex_pipeline_stores_and_atomics_available = features2.features.vertexPipelineStoresAndAtomics == true
 	VULKAN_STATE.shader_int16_available = features2.features.shaderInt16 == true
+	// buffer_reference addresses buffers with 64-bit pointers, but some
+	// drivers resolve those without advertising shaderInt64, so its absence
+	// is informational. gl_DrawID/gl_InstanceIndex do need
+	// shaderDrawParameters, hence the warning.
+	VULKAN_STATE.shader_int64_available = features2.features.shaderInt64 == true
+	VULKAN_STATE.shader_draw_parameters_available = features11.shaderDrawParameters == true
+	VULKAN_STATE.storage_buffer_16bit_access_available = features11.storageBuffer16BitAccess == true
+	if !VULKAN_STATE.shader_int64_available {
+		log.info("[BF_GPU/Vulkan] shaderInt64 feature bit not reported; buffer_reference addresses still resolve as 64-bit pointers on this driver")
+	}
+	if !VULKAN_STATE.shader_draw_parameters_available {
+		log.warn("[BF_GPU/Vulkan] shaderDrawParameters not reported; gl_DrawID/gl_InstanceIndex may be undefined")
+	}
 	VULKAN_STATE.shader_storage_image_read_without_format_available = features2.features.shaderStorageImageReadWithoutFormat == true
 	VULKAN_STATE.fill_mode_non_solid_available = features2.features.fillModeNonSolid == true
 	VULKAN_STATE.wide_lines_available = features2.features.wideLines == true
@@ -890,27 +893,19 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice) -> bool {
 	VULKAN_STATE.shader_storage_image_multisample_available = features2.features.shaderStorageImageMultisample == true
 	VULKAN_STATE.robust_buffer_access_available = features2.features.robustBufferAccess == true
 
-	// Extension presence. VK_EXT_descriptor_buffer is the RTX 3080
-	// bindless path; the renderer falls back to descriptor-indexing +
-	// UPDATE_AFTER_BIND pool when the extension is absent (the
-	// UHD 605 case).
-	VULKAN_STATE.descriptor_buffer_available = vulkan_has_device_extension(
-		device,
-		"VK_EXT_descriptor_buffer",
-	)
+	// VK_EXT_descriptor_buffer is the optional bindless path; the renderer
+	// falls back to descriptor-indexing + UPDATE_AFTER_BIND sets when either
+	// the extension or its descriptorBuffer feature is absent.
+	VULKAN_STATE.descriptor_buffer_available = descriptor_buffer_ext && descriptor_buffer_features.descriptorBuffer == true
 	if VULKAN_STATE.descriptor_buffer_available {
-		log.info("[BF_GPU/Vulkan] VK_EXT_descriptor_buffer present; descriptor-buffer bindless path will be selected")
+		log.info("[BF_GPU/Vulkan] VK_EXT_descriptor_buffer available; profile defaults the buffer backend when recommended (BF_GPU_DESCRIPTOR_BUFFER=0 forces sets)")
+	} else if descriptor_buffer_ext {
+		log.warn("[BF_GPU/Vulkan] VK_EXT_descriptor_buffer present but descriptorBuffer feature unavailable; using descriptor sets")
 	}
-	VULKAN_STATE.mesh_shader_extension_available = vulkan_has_device_extension(
-		device,
-		"VK_EXT_mesh_shader",
-	)
+	VULKAN_STATE.mesh_shader_extension_available = device_extension_present(extensions, "VK_EXT_mesh_shader")
 
-	// Detect dedicated transfer / compute queue families. A device
-	// with a non-graphics transfer family is what enables the
-	// async asset-streaming path; without it everything collapses
-	// onto the graphics queue. The dev box UHD 605 reports no
-	// dedicated transfer family; RTX 3080 does.
+	// A non-graphics transfer family enables the async asset-streaming path;
+	// without one everything collapses onto the graphics queue.
 	queue_count: u32
 	vk.GetPhysicalDeviceQueueFamilyProperties(device, &queue_count, nil)
 	if queue_count > 0 {
@@ -936,11 +931,11 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice) -> bool {
 	}
 	return true
 }
-//* =======================================================================
 
-//* SWAPCHAIN =============================================================
-vulkan_query_surface_capabilities :: proc(
+//* SWAPCHAIN
+	vulkan_query_surface_capabilities :: proc(
 	device: vk.PhysicalDevice,
+	surface: vk.SurfaceKHR,
 ) -> (
 	vk.SurfaceCapabilitiesKHR,
 	bool,
@@ -948,7 +943,7 @@ vulkan_query_surface_capabilities :: proc(
 	capabilities := vk.SurfaceCapabilitiesKHR{}
 	result := vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(
 		device,
-		VULKAN_STATE.surface,
+		surface,
 		&capabilities,
 	)
 	if result != .SUCCESS {
@@ -957,9 +952,12 @@ vulkan_query_surface_capabilities :: proc(
 	}
 	return capabilities, true
 }
-vulkan_query_surface_formats :: proc(device: vk.PhysicalDevice) -> ([]vk.SurfaceFormatKHR, bool) {
+vulkan_query_surface_formats :: proc(
+	device: vk.PhysicalDevice,
+	surface: vk.SurfaceKHR,
+) -> ([]vk.SurfaceFormatKHR, bool) {
 	count: u32
-	result := vk.GetPhysicalDeviceSurfaceFormatsKHR(device, VULKAN_STATE.surface, &count, nil)
+	result := vk.GetPhysicalDeviceSurfaceFormatsKHR(device, surface, &count, nil)
 	if result != .SUCCESS || count == 0 {
 		log.error("[BF_GPU/Vulkan] no surface formats available")
 		return nil, false
@@ -968,7 +966,7 @@ vulkan_query_surface_formats :: proc(device: vk.PhysicalDevice) -> ([]vk.Surface
 	formats := make([]vk.SurfaceFormatKHR, count)
 	result = vk.GetPhysicalDeviceSurfaceFormatsKHR(
 		device,
-		VULKAN_STATE.surface,
+		surface,
 		&count,
 		raw_data(formats),
 	)
@@ -981,9 +979,12 @@ vulkan_query_surface_formats :: proc(device: vk.PhysicalDevice) -> ([]vk.Surface
 
 	return formats, true
 }
-vulkan_query_present_modes :: proc(device: vk.PhysicalDevice) -> ([]vk.PresentModeKHR, bool) {
+vulkan_query_present_modes :: proc(
+	device: vk.PhysicalDevice,
+	surface: vk.SurfaceKHR,
+) -> ([]vk.PresentModeKHR, bool) {
 	count: u32
-	result := vk.GetPhysicalDeviceSurfacePresentModesKHR(device, VULKAN_STATE.surface, &count, nil)
+	result := vk.GetPhysicalDeviceSurfacePresentModesKHR(device, surface, &count, nil)
 	if result != .SUCCESS || count == 0 {
 		log.error("[BF_GPU/Vulkan] no present modes available")
 		return nil, false
@@ -992,7 +993,7 @@ vulkan_query_present_modes :: proc(device: vk.PhysicalDevice) -> ([]vk.PresentMo
 
 	result = vk.GetPhysicalDeviceSurfacePresentModesKHR(
 		device,
-		VULKAN_STATE.surface,
+		surface,
 		&count,
 		raw_data(modes),
 	)
@@ -1013,49 +1014,64 @@ vulkan_choose_surface_format :: proc(
 		if format.format == .B8G8R8A8_SRGB &&
 		   format.colorSpace == .SRGB_NONLINEAR {return format, true}
 	}
-	// TODO: make swapchain format configurable via renderer settings
-	// Fall back to the first format supplied by the implementation.
+	// TODO: make swapchain format configurable via renderer settings.
 	if len(formats) > 0 {return formats[0], true}
 
 	return {}, false
 }
 vulkan_choose_present_mode :: proc(modes: []vk.PresentModeKHR) -> vk.PresentModeKHR {
+	// Temporary A/B override for frame-time diagnosis; env wins over settings.
+	if env := os.get_env_alloc("BF_GPU_PRESENT_MODE", context.temp_allocator); len(env) > 0 {
+		switch env {
+		case "immediate": return .IMMEDIATE
+		case "mailbox":   return .MAILBOX
+		case "fifo":      return .FIFO
+		}
+	}
+	// The settings preference, then the historical mailbox -> immediate ->
+	// FIFO fallback when the surface does not offer it.
+	switch MODULE_STATE_VALUE.settings.vsync {
+	case .Off:
+		for mode in modes {
+			if mode == .IMMEDIATE {return .IMMEDIATE}
+		}
+	case .Mailbox:
+		for mode in modes {
+			if mode == .MAILBOX {return .MAILBOX}
+		}
+	case .Fifo:
+		for mode in modes {
+			if mode == .FIFO {return .FIFO}
+		}
+	}
 	for mode in modes {
 		if mode == .MAILBOX {return .MAILBOX}
 	}
-	// Mailbox if available, otherwise FIFO.
+	for mode in modes {
+		if mode == .IMMEDIATE {return .IMMEDIATE}
+	}
 	return .FIFO
 }
 vulkan_choose_swapchain_extent :: proc(
 	capabilities: vk.SurfaceCapabilitiesKHR,
-	window: Window_Handle,
+	width, height: u32,
 ) -> vk.Extent2D {
-	if capabilities.currentExtent.width != 0xFFFFFFFF {
-		return capabilities.currentExtent}
-
-	width := window.width
-	height := window.height
-
-	if width < capabilities.minImageExtent.width {
-		width = capabilities.minImageExtent.width}
-	if width > capabilities.maxImageExtent.width {
-		width = capabilities.maxImageExtent.width}
-
-	if height < capabilities.minImageExtent.height {
-		height = capabilities.minImageExtent.height}
-	if height > capabilities.maxImageExtent.height {
-		height = capabilities.maxImageExtent.height}
-
-	return vk.Extent2D{width = width, height = height}
+	// currentExtent == 0xFFFFFFFF means "choose one", clamped to the range
+	// the surface supports.
+	if capabilities.currentExtent.width != 0xFFFFFFFF do return capabilities.currentExtent
+	return vk.Extent2D {
+		width  = clamp(width, capabilities.minImageExtent.width, capabilities.maxImageExtent.width),
+		height = clamp(height, capabilities.minImageExtent.height, capabilities.maxImageExtent.height),
+	}
 }
 vulkan_create_swapchain :: proc() -> bool {
 	device := VULKAN_STATE.physical_device
-	capabilities, ok := vulkan_query_surface_capabilities(device)
+	capabilities, ok := vulkan_query_surface_capabilities(device, VULKAN_STATE.surface)
 	if !ok do return false
-	formats, ok2 := vulkan_query_surface_formats(device)
+	formats, ok2 := vulkan_query_surface_formats(device, VULKAN_STATE.surface)
 	if !ok2 do return false
 	defer delete(formats)
-	present_modes, ok3 := vulkan_query_present_modes(device)
+	present_modes, ok3 := vulkan_query_present_modes(device, VULKAN_STATE.surface)
 	if !ok3 do return false
 	defer delete(present_modes)
 	surface_format, ok4 := vulkan_choose_surface_format(formats)
@@ -1065,7 +1081,7 @@ vulkan_create_swapchain :: proc() -> bool {
 	}
 	present_mode := vulkan_choose_present_mode(present_modes)
 	window := window_get_handle()
-	extent := vulkan_choose_swapchain_extent(capabilities, window)
+	extent := vulkan_choose_swapchain_extent(capabilities, window.width, window.height)
 	image_count := capabilities.minImageCount + 1
 
 	if capabilities.maxImageCount > 0 && image_count > capabilities.maxImageCount {
@@ -1090,7 +1106,10 @@ vulkan_create_swapchain :: proc() -> bool {
 		imageColorSpace  = surface_format.colorSpace,
 		imageExtent      = extent,
 		imageArrayLayers = 1,
-		imageUsage       = {.COLOR_ATTACHMENT},
+		// TRANSFER_SRC is required by the capture harness (image -> buffer
+		// readback). Without it the copy is invalid and validation rejects
+		// the capture's layout transition.
+		imageUsage       = {.COLOR_ATTACHMENT, .TRANSFER_SRC, .TRANSFER_DST},
 		preTransform     = capabilities.currentTransform,
 		compositeAlpha   = {.OPAQUE},
 		presentMode      = present_mode,
@@ -1106,13 +1125,9 @@ vulkan_create_swapchain :: proc() -> bool {
 		create_info.imageSharingMode = .EXCLUSIVE
 	}
 
-	// vkCreateSwapchainKHR is resolved via the instance, but the
-	// Odin vendor's load_proc_addresses_instance runs right after
-	// CreateInstance when the loader has not yet finished
-	// registering the swapchain proc and returns NULL. Re-run the
-	// load with the now-stable instance so the swapchain-related
-	// procs are populated. Safe to invoke repeatedly; it is a
-	// pure var-set on the package-level procs.
+	// vkCreateSwapchainKHR is resolved via the instance, but the vendor
+	// loader can return NULL right after CreateInstance; re-running the load
+	// with the now-stable instance is a safe idempotent var-set.
 	if cast(rawptr)vk.CreateSwapchainKHR == nil {
 		vk.load_proc_addresses_instance(VULKAN_STATE.instance)
 	}
@@ -1159,16 +1174,18 @@ vulkan_create_swapchain :: proc() -> bool {
 	}
 
 	VULKAN_STATE.swapchain.image_count = image_count
-	for i in 0 ..< image_count {
-		VULKAN_STATE.swapchain.image_layouts[i] = .UNDEFINED
-	}
 
 	log.infof(
-		"[BF_GPU/Vulkan] Swapchain created: %dx%d, images=%d",
+		"[BF_GPU/Vulkan] Swapchain created: %dx%d, images=%d, presentMode=%v, available=%v",
 		extent.width,
 		extent.height,
 		image_count,
+		present_mode,
+		present_modes,
 	)
+
+	// Keep the renderer's viewport in lockstep with the live swapchain extent.
+	renderer_set_viewport(f32(extent.width), f32(extent.height))
 
 	return true
 }
@@ -1209,6 +1226,38 @@ vulkan_create_swapchain_image_views :: proc() -> bool {
 			}
 			delete(swapchain.image_views)
 			swapchain.image_views = nil
+
+			for semaphore in swapchain.render_finished {
+				if semaphore != {} {
+					vk.DestroySemaphore(VULKAN_STATE.device, semaphore, nil)
+				}
+			}
+			delete(swapchain.render_finished)
+			swapchain.render_finished = nil
+			return false
+		}
+	}
+
+	// One render-finished semaphore per swapchain image; they live and die
+	// with the swapchain.
+	swapchain.render_finished = make([]vk.Semaphore, swapchain.image_count)
+	semaphore_info := vk.SemaphoreCreateInfo {
+		sType = .SEMAPHORE_CREATE_INFO,
+	}
+	for i in 0 ..< swapchain.image_count {
+		result := vk.CreateSemaphore(
+			VULKAN_STATE.device,
+			&semaphore_info,
+			nil,
+			&swapchain.render_finished[i],
+		)
+		if result != .SUCCESS {
+			log.errorf("[BF_GPU/Vulkan] render_finished semaphore %d creation failed: %v", i, result)
+			for j in 0 ..< i {
+				vk.DestroySemaphore(VULKAN_STATE.device, swapchain.render_finished[j], nil)
+			}
+			delete(swapchain.render_finished)
+			swapchain.render_finished = nil
 			return false
 		}
 	}
@@ -1223,6 +1272,16 @@ vulkan_destroy_swapchain :: proc() {
 	}
 	delete(swapchain.image_views)
 	swapchain.image_views = nil
+
+	if VULKAN_STATE.device != nil {
+		for semaphore in swapchain.render_finished {
+			if semaphore != {} {
+				vk.DestroySemaphore(VULKAN_STATE.device, semaphore, nil)
+			}
+		}
+	}
+	delete(swapchain.render_finished)
+	swapchain.render_finished = nil
 
 	delete(swapchain.images)
 	swapchain.images = nil
@@ -1240,17 +1299,21 @@ vulkan_destroy_swapchain :: proc() {
 //* SWAPCHAIN RUNTIME
 vulkan_acquire_next_image :: proc(frame: ^Vulkan_Frame) -> (u32, vk.Result) {
 	image_index: u32
+	// Always non-blocking: Windows WSI (DXGI) does not reliably honour the
+	// acquire timeout when the surface is occluded/minimised and can stall
+	// for seconds, starving the asset loader. A skipped frame is retried next
+	// tick instead.
+	ACQUIRE_TIMEOUT_NS :: u64(0)
 	result := vk.AcquireNextImageKHR(
 		VULKAN_STATE.device,
 		VULKAN_STATE.swapchain.handle,
-		0xFFFFFFFFFFFFFFFF,
+		ACQUIRE_TIMEOUT_NS,
 		frame.image_available,
 		{},
 		&image_index,
 	)
 	return image_index, result
 }
-//* =====================================================================
 
 vulkan_find_queue_families :: proc(device: vk.PhysicalDevice) -> Vulkan_Queue_Family {
 	result := Vulkan_Queue_Family{}
@@ -1262,10 +1325,9 @@ vulkan_find_queue_families :: proc(device: vk.PhysicalDevice) -> Vulkan_Queue_Fa
 
 	vk.GetPhysicalDeviceQueueFamilyProperties(device, &count, raw_data(properties))
 
-	// First pass: prefer dedicated compute/transfer families. The
-	// QUEUE_TRANSFER / QUEUE_COMPUTE bits are set on virtually every
-	// graphics family, so we filter on "no graphics" to find the
-	// transfer-only family some discrete GPUs expose.
+	// First pass: prefer dedicated compute/transfer families. The transfer /
+	// compute bits are set on virtually every graphics family, so filter on
+	// "no graphics" to find the dedicated families discrete GPUs expose.
 	for props, i in properties {
 		family := u32(i)
 
@@ -1283,11 +1345,9 @@ vulkan_find_queue_families :: proc(device: vk.PhysicalDevice) -> Vulkan_Queue_Fa
 		}
 	}
 
-	// Second pass: fill general-purpose queues (graphics + present + any
-	// missing compute/transfer). When the device has no dedicated
-	// compute/transfer family (the integrated-GPU case), the graphics
-	// family always supports both - fall back to it so the device is
-	// still considered suitable.
+	// Second pass: graphics + present + any missing compute/transfer. With no
+	// dedicated family the graphics family supports both, so fall back to it
+	// rather than rejecting the device.
 	for props, i in properties {
 		family := u32(i)
 		if .GRAPHICS in props.queueFlags {
@@ -1312,9 +1372,8 @@ vulkan_find_queue_families :: proc(device: vk.PhysicalDevice) -> Vulkan_Queue_Fa
 		}
 	}
 
-	// Third pass: in case compute / transfer are supported by a non-
-	// graphics, non-dedicated family (rare), still prefer them over the
-	// graphics fallback so work can land on a less-loaded queue.
+	// Third pass: prefer a non-graphics family for compute/transfer even when
+	// it is not dedicated, so work lands on a less-loaded queue.
 	for props, i in properties {
 		family := u32(i)
 		if .COMPUTE in props.queueFlags && family != result.graphics {
@@ -1344,20 +1403,27 @@ vulkan_create_device :: proc() -> bool {
 	vulkan_append_unique_queue_family(&queue_infos, queues.transfer, &priority)
 	vulkan_append_unique_queue_family(&queue_infos, queues.present, &priority)
 
-	// Required + optional device extensions. Required extensions
-	// (KHR_swapchain) are unconditionally enabled; optional ones
-	// are filtered by what the physical device exposes. Forcing an
-	// unavailable extension into VkDeviceCreateInfo is a hard
-	// VK_ERROR_EXTENSION_NOT_PRESENT from vkCreateDevice.
+	// Required extensions are enabled unconditionally; optional ones only
+	// when the physical device exposes them (forcing an absent extension is
+	// a hard VK_ERROR_EXTENSION_NOT_PRESENT).
+	extensions := vulkan_device_extension_properties(VULKAN_STATE.physical_device)
+	defer delete(extensions)
 	enabled_extensions: [dynamic]cstring
 	defer delete(enabled_extensions)
 	for extension in BF_GPU_REQUIRED_DEVICE_EXTENSIONS {
 		append(&enabled_extensions, extension)
 	}
 	for extension in BF_GPU_OPTIONAL_DEVICE_EXTENSIONS {
-		if vulkan_has_device_extension(VULKAN_STATE.physical_device, extension) {
-			append(&enabled_extensions, extension)
+		if !device_extension_present(extensions, extension) do continue
+		if string(extension) == "VK_EXT_graphics_pipeline_library" {
+			// GPL is only enabled with its required companion extension.
+			if !device_extension_present(extensions, "VK_KHR_pipeline_library") {
+				log.warn("[BF_GPU/Vulkan] VK_EXT_graphics_pipeline_library requires VK_KHR_pipeline_library; skipping")
+				continue
+			}
+			append(&enabled_extensions, "VK_KHR_pipeline_library")
 		}
+		append(&enabled_extensions, extension)
 	}
 
 	features13 := vk.PhysicalDeviceVulkan13Features {
@@ -1391,6 +1457,7 @@ vulkan_create_device :: proc() -> bool {
 		storageBuffer8BitAccess                  = b32(VULKAN_STATE.storage_buffer_8bit_access_available),
 		uniformAndStorageBuffer8BitAccess        = b32(VULKAN_STATE.uniform_and_storage_buffer_8bit_access_available),
 		vulkanMemoryModel                        = b32(VULKAN_STATE.vulkan_memory_model_available),
+		vulkanMemoryModelDeviceScope             = b32(VULKAN_STATE.vulkan_memory_model_device_scope_available),
 		separateDepthStencilLayouts              = b32(VULKAN_STATE.separate_depth_stencil_layouts_available),
 		shaderFloat16                            = b32(VULKAN_STATE.shader_float16_available),
 		shaderInt8                               = b32(VULKAN_STATE.shader_int8_available),
@@ -1419,17 +1486,24 @@ vulkan_create_device :: proc() -> bool {
 	}
 	features12.pNext = &features13
 
-	// Pre-1.1 features. Previously these were left to the validation
-	// layer's "WARNING-Setting-Limit-Adjusted" pass, which silently
-	// forced them on at vkCreateDevice. Setting them explicitly here
-	// makes the device-create intent legible and removes the need to
-	// keep validation on to get correct feature state.
-	//
-	// PhysicalDeviceFeatures (pre-1.1) has no sType / pNext fields; the
-	// 1.2/1.3 feature structs above are chained via DeviceCreateInfo's
-	// pNext, while this struct is passed through pEnabledFeatures.
+	// Vulkan 1.1 features the shaders need: shaderDrawParameters makes
+	// gl_DrawID/gl_InstanceIndex well-defined for indirect draws, and
+	// storageBuffer16BitAccess matches the 16-bit storage they declare.
+	features11 := vk.PhysicalDeviceVulkan11Features {
+		sType                    = .PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+		shaderDrawParameters     = b32(VULKAN_STATE.shader_draw_parameters_available),
+		storageBuffer16BitAccess = b32(VULKAN_STATE.storage_buffer_16bit_access_available),
+		pNext                    = &features12,
+	}
+
+	// Pre-1.1 features are passed through pEnabledFeatures (the struct has
+	// no sType/pNext); the 1.2/1.3 structs above are chained via pNext.
+	robust_ba := VULKAN_STATE.robust_buffer_access_available
+	if env := os.get_env_alloc("BF_GPU_NO_ROBUST", context.temp_allocator); len(env) > 0 {
+		robust_ba = false
+	}
 	features_v10 := vk.PhysicalDeviceFeatures {
-		robustBufferAccess                   = b32(VULKAN_STATE.robust_buffer_access_available),
+		robustBufferAccess                   = b32(robust_ba),
 		fullDrawIndexUint32                   = true, // uint32 indices used by the renderer
 		imageCubeArray                       = b32(VULKAN_STATE.image_cube_array_available),
 		independentBlend                     = b32(VULKAN_STATE.independent_blend_available),
@@ -1456,6 +1530,7 @@ vulkan_create_device :: proc() -> bool {
 		shaderStorageImageReadWithoutFormat  = b32(VULKAN_STATE.shader_storage_image_read_without_format_available),
 		shaderStorageImageWriteWithoutFormat = true, // standard for compute writes
 		shaderInt16                          = b32(VULKAN_STATE.shader_int16_available),
+		shaderInt64                          = b32(VULKAN_STATE.shader_int64_available),
 		sampleRateShading                    = b32(VULKAN_STATE.sample_rate_shading_available),
 		dualSrcBlend                         = b32(VULKAN_STATE.dual_src_blend_available),
 		logicOp                              = b32(VULKAN_STATE.logic_op_available),
@@ -1463,23 +1538,34 @@ vulkan_create_device :: proc() -> bool {
 		inheritedQueries                     = b32(VULKAN_STATE.inherited_queries_available),
 	}
 
-	// VK_EXT_mesh_shader feature chain. The driver only honours the
-	// struct when VK_EXT_mesh_shader was added to the enabled
-	// extensions above; absent the extension the struct is silently
-	// ignored. The renderer keeps the supported flag separately so
-	// vulkan_meshlet_init can short-circuit when the feature is not
-	// present even though BF_GPU_Mesh attached.
+	// VK_EXT_mesh_shader feature chain; ignored by the driver unless the
+	// extension was added to enabled_extensions above. The task/mesh bits are
+	// read back after CreateDevice to set mesh_shader_supported.
 	mesh_shader_features: vk.PhysicalDeviceMeshShaderFeaturesEXT
-	mesh_shader_enabled := vulkan_has_device_extension(VULKAN_STATE.physical_device, "VK_EXT_mesh_shader")
+	mesh_shader_enabled := device_extension_present(extensions, "VK_EXT_mesh_shader")
+	var_chain: rawptr = nil
 	if mesh_shader_enabled {
 		mesh_shader_features = vk.PhysicalDeviceMeshShaderFeaturesEXT {
 			sType      = .PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
 			taskShader = true,
 			meshShader = true,
 		}
-		mesh_shader_features.pNext = nil
-		features13.pNext = &mesh_shader_features
+		var_chain = &mesh_shader_features
 	}
+
+	// VK_EXT_descriptor_buffer chain: only requested when enabled, and only
+	// advertising the plain descriptor-buffer feature the renderer uses.
+	descriptor_buffer_features: vk.PhysicalDeviceDescriptorBufferFeaturesEXT
+	descriptor_buffer_enabled := device_extension_present(extensions, "VK_EXT_descriptor_buffer")
+	if descriptor_buffer_enabled {
+		descriptor_buffer_features = vk.PhysicalDeviceDescriptorBufferFeaturesEXT {
+			sType            = .PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+			descriptorBuffer = b32(VULKAN_STATE.descriptor_buffer_available),
+		}
+		descriptor_buffer_features.pNext = var_chain
+		var_chain = &descriptor_buffer_features
+	}
+	features13.pNext = var_chain
 
 	create_info := vk.DeviceCreateInfo {
 		sType                   = .DEVICE_CREATE_INFO,
@@ -1488,7 +1574,7 @@ vulkan_create_device :: proc() -> bool {
 		enabledExtensionCount   = u32(len(enabled_extensions)),
 		ppEnabledExtensionNames = raw_data(enabled_extensions) if len(enabled_extensions) > 0 else nil,
 		pEnabledFeatures        = &features_v10,
-		pNext                   = &features12,
+		pNext                   = &features11,
 	}
 
 	result := vk.CreateDevice(
@@ -1508,12 +1594,8 @@ vulkan_create_device :: proc() -> bool {
 	vk.GetDeviceQueue(VULKAN_STATE.device, queues.transfer, 0, &VULKAN_STATE.transfer_queue)
 	vk.GetDeviceQueue(VULKAN_STATE.device, queues.present, 0, &VULKAN_STATE.present_queue)
 
-	// VK_EXT_mesh_shader detection. The extension being in the
-	// enabled list is not enough on its own - the driver must also
-	// report the taskShader / meshShader features as supported. We
-	// trust the pNext chain built above to surface that; the boolean
-	// flag here drives vulkan_meshlet_init's decision to compile
-	// the optional meshlet pipeline.
+	// Extension presence is not enough: the driver must also report the
+	// taskShader / meshShader features, which the pNext chain surfaced.
 	VULKAN_STATE.mesh_shader_supported = mesh_shader_enabled && mesh_shader_features.taskShader == true && mesh_shader_features.meshShader == true
 
 	log.infof(
@@ -1523,6 +1605,43 @@ vulkan_create_device :: proc() -> bool {
 		queues.transfer,
 		queues.present,
 		VULKAN_STATE.mesh_shader_supported,
+	)
+	if VULKAN_STATE.physical_device != nil {
+		props := vk.PhysicalDeviceProperties{}
+		vk.GetPhysicalDeviceProperties(VULKAN_STATE.physical_device, &props)
+		log.infof("[BF_GPU/Vulkan] Device: %s (api %d.%d.%d)", cstring(&props.deviceName[0]),
+			props.apiVersion >> 22, (props.apiVersion >> 12) & 0x3FF, props.apiVersion & 0xFFF)
+		driver_props := vk.PhysicalDeviceDriverProperties {
+			sType = .PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+		}
+		props2 := vk.PhysicalDeviceProperties2 {
+			sType = .PHYSICAL_DEVICE_PROPERTIES_2,
+			pNext = &driver_props,
+		}
+		vk.GetPhysicalDeviceProperties2(VULKAN_STATE.physical_device, &props2)
+		log.infof(
+			"[BF_GPU/Vulkan] Device info: vendor=0x%04X device=0x%04X type=%v driverID=%v driver=%q version=%d timestampPeriod=%.3f maxSamplerAniso=%.1f perStageSampledImages=%d maxPushConstants=%d",
+			props.vendorID, props.deviceID, props.deviceType, driver_props.driverID,
+			cstring(&driver_props.driverName[0]), props.driverVersion,
+			props.limits.timestampPeriod,
+			props.limits.maxSamplerAnisotropy,
+			props.limits.maxPerStageDescriptorSampledImages,
+			props.limits.maxPushConstantsSize,
+		)
+	}
+
+	// Capability tiers: the core row is required (the device was only accepted
+	// with all of it); everything else is an optional accelerator.
+	log.infof(
+		"[BF_GPU/Vulkan] Tier: core=required perf[descriptorBuffer=%v multiDrawIndirect=%v subgroups=%v pipelineLibrary=%v memoryBudget=%v] geometry[meshShaders=%v fragmentShadingRate=%v] integrated=%v",
+		VULKAN_STATE.descriptor_buffer_available,
+		VULKAN_STATE.multi_draw_indirect_available,
+		VULKAN_STATE.compute_full_subgroups_available || VULKAN_STATE.subgroup_size_control_available,
+		device_extension_present(extensions, "VK_EXT_graphics_pipeline_library"),
+		device_extension_present(extensions, "VK_EXT_memory_budget"),
+		VULKAN_STATE.mesh_shader_supported,
+		device_extension_present(extensions, "VK_KHR_fragment_shading_rate"),
+		VULKAN_STATE.integrated_gpu,
 	)
 	return true
 }
@@ -1544,9 +1663,14 @@ vulkan_append_unique_queue_family :: proc(
 	)
 }
 
-//* Create the command buffers per frame in flight (really just two atm, could do 3).
-// A resettable per-frame pool is useful for re-recording every frame.
+// Per-frame command pools + buffers (MAX_FRAMES_IN_FLIGHT). RESET_COMMAND_BUFFER
+// lets each frame re-record its buffer in place.
 vulkan_create_command_resources :: proc() -> bool {
+	compute_family := VULKAN_STATE.queues.compute
+	// Compute pools exist only when the culling chain can run off the
+	// graphics queue; a shared family would serialise and gain nothing.
+	create_compute := VULKAN_STATE.async_compute_requested && vulkan_async_compute_supported()
+
 	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		frame := &VULKAN_STATE.frames[i]
 		pool_info := vk.CommandPoolCreateInfo {
@@ -1578,10 +1702,60 @@ vulkan_create_command_resources :: proc() -> bool {
 			)
 			return false
 		}
+
+		if create_compute {
+			compute_pool_info := vk.CommandPoolCreateInfo {
+				sType            = .COMMAND_POOL_CREATE_INFO,
+				flags            = {.RESET_COMMAND_BUFFER},
+				queueFamilyIndex = compute_family,
+			}
+			if vk.CreateCommandPool(
+				VULKAN_STATE.device,
+				&compute_pool_info,
+				nil,
+				&frame.compute_command_pool,
+			) != .SUCCESS {
+				log.warnf("[BF_GPU/Vulkan] compute command pool creation failed for frame %d; async compute culling disabled", i)
+				vulkan_destroy_compute_command_resources()
+				break
+			}
+			compute_alloc_info := vk.CommandBufferAllocateInfo {
+				sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+				commandPool        = frame.compute_command_pool,
+				level              = .PRIMARY,
+				commandBufferCount = 1,
+			}
+			if vk.AllocateCommandBuffers(
+				VULKAN_STATE.device,
+				&compute_alloc_info,
+				&frame.compute_command_buffer,
+			) != .SUCCESS {
+				log.warnf("[BF_GPU/Vulkan] compute command buffer allocation failed for frame %d; async compute culling disabled", i)
+				vulkan_destroy_compute_command_resources()
+				break
+			}
+		}
 	}
 	return true
 }
-// Fence starts signaled bc otherwise the first frame would wait forever for a fence that was never submitted.
+
+// vulkan_destroy_compute_command_resources releases every per-slot compute
+// pool. Safe to call at any point: zeroed handles are skipped.
+@(private)
+vulkan_destroy_compute_command_resources :: proc() {
+	if VULKAN_STATE.device == nil do return
+	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
+		frame := &VULKAN_STATE.frames[i]
+		if frame.compute_command_pool != {} {
+			vk.DestroyCommandPool(VULKAN_STATE.device, frame.compute_command_pool, nil)
+		}
+		frame.compute_command_pool = {}
+		frame.compute_command_buffer = {}
+	}
+}
+
+// The only binary semaphores outside the swapchain's per-image present
+// semaphores are the per-frame acquire semaphores created here.
 vulkan_create_sync_objects :: proc() -> bool {
 	semaphore_info := vk.SemaphoreCreateInfo {
 		sType = .SEMAPHORE_CREATE_INFO,
@@ -1597,16 +1771,6 @@ vulkan_create_sync_objects :: proc() -> bool {
 		)
 		if result != .SUCCESS {
 			log.errorf("[BF_GPU/Vulkan] image_available semaphore creation failed: %v", result)
-			return false
-		}
-		result = vk.CreateSemaphore(
-			VULKAN_STATE.device,
-			&semaphore_info,
-			nil,
-			&frame.render_finished,
-		)
-		if result != .SUCCESS {
-			log.errorf("[BF_GPU/Vulkan] render_finished semaphore creation failed: %v", result)
 			return false
 		}
 	}
@@ -1629,10 +1793,15 @@ vulkan_create_allocator :: proc() -> bool {
 		log.errorf("[BF_GPU/Vulkan] VMA allocator creation failed: %v", result)
 		return false
 	}
-	// Bring up the persistent upload ring right after VMA. The ring is
-	// the fast path for the scene + asset pool uploads; it lives until
-	// vulkan_shutdown tears down the allocator.
-	if !vulkan_upload_ring_init(VULKAN_UPLOAD_RING_DEFAULT_SLOT_BYTES, MAX_FRAMES_IN_FLIGHT) {
+	// Persistent upload ring (fast path for scene + asset uploads); it lives
+	// until vulkan_shutdown tears the allocator down.
+	ring_slot_bytes := VULKAN_UPLOAD_RING_DEFAULT_SLOT_BYTES
+	if v, ok := os.lookup_env_alloc("BF_GPU_UPLOAD_RING_MB", context.temp_allocator); ok {
+		if mb, n := strconv.parse_int(v); n && mb > 0 {
+			ring_slot_bytes = vk.DeviceSize(mb) * 1024 * 1024
+		}
+	}
+	if !vulkan_upload_ring_init(ring_slot_bytes, MAX_FRAMES_IN_FLIGHT) {
 		log.error("[BF_GPU/Vulkan] upload ring creation failed")
 		return false
 	}
@@ -1664,24 +1833,11 @@ vulkan_create_timeline_semaphores :: proc() -> bool {
 }
 
 //////////////////////////////////////////////////////////////////////////////////////
-//* GPU_BACKEND REGISTRATION ------------------------------------------------------
+//* GPU_BACKEND REGISTRATION
 //
-// The Vulkan backend implements the GPU_Backend vtable declared in
-// Renderer.odin. The renderer module calls register_gpu_backend() via
-// vulkan_register_backend() after vulkan_init succeeds; until then the
-// renderer runs in a no-backend mode that skips frame submission.
-//
-// Per-proc responsibilities:
-//   - compile_shader / create_pipeline / destroy_shader / destroy_pipeline:
-//       stubs that return success/nil. Real GLSL->SPIR-V + VkPipeline
-//       wiring lives in Vk_Pipeline.odin / Vk_Shader.odin; those slots
-//       exist here so the renderer's GPU_Backend calls stay stable.
-//   - create_buffer / destroy_buffer / get_device_address / upload_buffer:
-//       VMA-backed buffer lifecycle owned by Vulkan.odin. A small map
-//       keeps the handle -> Vor_Buf* mapping alive across frames.
-//   - record_frame:
-//       delegates to vulkan_frame(), which performs acquire /
-//       submit / present and drives the swapchain.
+// Implements the GPU_Backend vtable declared in Renderer.odin; the renderer
+// calls into these through vulkan_register_backend() after vulkan_init
+// succeeds.
 
 @(private)
 Vulkan_Buffer_Map :: map[Gpu_Buffer_Handle]^Vulkan_Buffer
@@ -1692,6 +1848,16 @@ VULKAN_BUFFER_MAP: Vulkan_Buffer_Map
 @(private)
 VULKAN_BUFFER_NEXT_ID: u64 = 1 // 0 is reserved as the invalid handle
 
+// vulkan_register_buffer_entry stores an already-allocated entry and returns
+// its handle; the map owns the allocation.
+@(private)
+vulkan_register_buffer_entry :: proc(entry: ^Vulkan_Buffer) -> Gpu_Buffer_Handle {
+	handle := Gpu_Buffer_Handle(VULKAN_BUFFER_NEXT_ID)
+	VULKAN_BUFFER_NEXT_ID += 1
+	VULKAN_BUFFER_MAP[handle] = entry
+	return handle
+}
+
 @(private)
 VULKAN_BACKEND: GPU_Backend = {
 	name               = "Vulkan",
@@ -1700,6 +1866,10 @@ VULKAN_BACKEND: GPU_Backend = {
 	create_buffer      = vulkan_backend_create_buffer,
 	get_device_address = vulkan_backend_get_device_address,
 	upload_buffer      = vulkan_backend_upload_buffer,
+	upload_buffer_immediate = vulkan_backend_upload_buffer_immediate,
+	upload_image          = vulkan_backend_upload_image,
+	begin_upload_batch    = vulkan_upload_batch_begin,
+	flush_upload_batch    = vulkan_upload_batch_flush,
 	record_frame       = vulkan_backend_record_frame,
 	destroy_buffer     = vulkan_backend_destroy_buffer,
 	destroy_pipeline   = vulkan_backend_destroy_pipeline,
@@ -1712,6 +1882,36 @@ VULKAN_BACKEND: GPU_Backend = {
 	destroy_sampler      = vulkan_backend_destroy_sampler,
 	create_asset_buffer  = vulkan_backend_create_asset_buffer,
 	flush_deferred_destructions = vulkan_backend_flush_deferred_destructions,
+	completed_timeline         = vulkan_backend_completed_timeline,
+	last_error               = vulkan_backend_last_error,
+}
+
+// Last error reporting: the renderer never imports Vulkan, so failures are
+// recorded in a fixed-size buffer (the error path must not allocate) and read
+// back through GPU_Backend.last_error.
+
+@(private)
+VULKAN_LAST_ERROR: [256]u8
+
+@(private)
+VULKAN_LAST_ERROR_LEN: int = 0
+
+// vulkan_set_last_error records a short description of the most recent
+// backend failure.
+vulkan_set_last_error :: proc(message: string) {
+	n := min(len(message), len(VULKAN_LAST_ERROR))
+	for i in 0..<n do VULKAN_LAST_ERROR[i] = message[i]
+	VULKAN_LAST_ERROR_LEN = n
+}
+
+// vulkan_clear_last_error resets the recorded failure.
+vulkan_clear_last_error :: proc() {
+	VULKAN_LAST_ERROR_LEN = 0
+}
+
+// vulkan_backend_last_error is the GPU_Backend.last_error implementation.
+vulkan_backend_last_error :: proc() -> string {
+	return string(VULKAN_LAST_ERROR[:VULKAN_LAST_ERROR_LEN])
 }
 
 vulkan_register_backend :: proc() {
@@ -1725,34 +1925,23 @@ vulkan_unregister_backend :: proc() {
 	VULKAN_BUFFER_NEXT_ID = 1
 }
 
-// ---------------------------------------------------------------------------
 // Backend proc implementations.
-// ---------------------------------------------------------------------------
 
-// vulkan_backend_compile_shader / vulkan_backend_create_pipeline /
-// vulkan_backend_destroy_shader / vulkan_backend_destroy_pipeline
-// are the GPU_Backend hook forwarders. The actual implementations live
-// in Vk_Shader.odin and Vk_Pipeline.odin; this file keeps the vtable
-// binding in one place so the public GPU_Backend surface has a single
-// owner.
-
+// Forwarders for the GPU_Backend shader/pipeline slots; the real
+// implementations live in Vk_Shader.odin / Vk_Pipeline.odin.
 vulkan_backend_compile_shader :: proc(path, stage: cstring) -> rawptr {
-	// Implementation: Vk_Shader.odin::vulkan_backend_compile_shader.
 	return vulkan_backend_compile_shader_impl(path, stage)
 }
 
 vulkan_backend_create_pipeline :: proc(shader: rawptr, descriptor: rawptr) -> rawptr {
-	// Implementation: Vk_Pipeline.odin::vulkan_backend_create_pipeline.
 	return vulkan_backend_create_pipeline_impl(shader, descriptor)
 }
 
 vulkan_backend_destroy_shader :: proc(s: rawptr) {
-	// Implementation: Vk_Shader.odin::vulkan_backend_destroy_shader.
 	vulkan_backend_destroy_shader_impl(s)
 }
 
 vulkan_backend_destroy_pipeline :: proc(p: rawptr) {
-	// Implementation: Vk_Pipeline.odin::vulkan_backend_destroy_pipeline.
 	vulkan_backend_destroy_pipeline_impl(p)
 }
 
@@ -1769,22 +1958,18 @@ vulkan_backend_create_buffer :: proc(kind: Gpu_Buffer_Kind, size: u64, stride: u
 		log.errorf("[BF_GPU/Vulkan] create_buffer rejected: %s", msg)
 		return Gpu_Buffer_Handle(0)
 	}
-	// All renderer-managed persistent buffers are GPU-only storage
-	// buffers reachable through buffer_device_address. Compute /
-	// indirect / vertex usages get added by the frame layer when the
-	// pass is bound; the renderer never asks for a non-storage flag.
+	// Renderer-managed persistent buffers are GPU-only storage buffers
+	// reachable through buffer_device_address; other usages are added by the
+	// frame layer when a pass binds them.
 	usage := vk.BufferUsageFlags{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}
 	vbuf, ok := vulkan_create_buffer(vk.DeviceSize(size), usage, .GPU_ONLY)
 	if !ok {
 		return Gpu_Buffer_Handle(0)
 	}
 
-	handle := Gpu_Buffer_Handle(VULKAN_BUFFER_NEXT_ID)
-	VULKAN_BUFFER_NEXT_ID += 1
-	// The map owns the heap allocation for the buffer struct.
 	entry := new(Vulkan_Buffer)
 	entry^ = vbuf
-	VULKAN_BUFFER_MAP[handle] = entry
+	handle := vulkan_register_buffer_entry(entry)
 
 	_ = kind
 	_ = stride
@@ -1800,11 +1985,8 @@ vulkan_backend_get_device_address :: proc(handle: Gpu_Buffer_Handle) -> u64 {
 	return u64(entry.device_address)
 }
 
-// gpu_buffer_usage_to_vk translates the host-side Gpu_Buffer_Usage
-// bit-set into vk.BufferUsageFlags. Asset_Sync describes the
-// intended use; this proc is the single source of truth for the
-// translation so the asset pipeline never names vk.BufferUsageFlags
-// directly.
+// gpu_buffer_usage_to_vk translates the host-side Gpu_Buffer_Usage bit-set;
+// the single place the asset pipeline's usages meet vk.BufferUsageFlags.
 @(private)
 gpu_buffer_usage_to_vk :: proc(usage: Gpu_Buffer_Usage) -> vk.BufferUsageFlags {
 	flags: vk.BufferUsageFlags
@@ -1818,20 +2000,9 @@ gpu_buffer_usage_to_vk :: proc(usage: Gpu_Buffer_Usage) -> vk.BufferUsageFlags {
 	return flags
 }
 
-// vulkan_backend_create_asset_buffer is the GPU_Backend implementation
-// of create_asset_buffer. Asset_Sync passes the exact set of usage
-// bits the cooked payload needs (vertex + transfer-dst, index +
-// transfer-dst, storage + shader-device-address, ...). The buffer is
-// allocated as GPU_ONLY memory: Asset_Sync uploads through the
-// existing upload_buffer path, which performs a CPU-side staging
-// copy when the backend supports it.
-//
-// Prompt 04 routing: vertex / index / meshlet-geometric asset payloads
-// are suballocated from the matching persistent GPU_Arena when the
-// arena registry is initialised. The returned handle is backed by the
-// arena (entry.arena != nil); upload_buffer and destroy_buffer pick the
-// arena-aware path automatically. Non-arena usage sets fall through to
-// the original one-VkBuffer-per-asset allocation.
+// Arena-routed payloads are suballocated from the matching persistent
+// GPU_Arena (handle backed by entry.arena); other usage sets get a
+// one-VkBuffer-per-asset GPU_ONLY allocation.
 vulkan_backend_create_asset_buffer :: proc(
 	usage: Gpu_Buffer_Usage,
 	size: u64,
@@ -1846,14 +2017,14 @@ vulkan_backend_create_asset_buffer :: proc(
 		return Gpu_Buffer_Handle(0)
 	}
 
-	// Pick the GPU_Resource_Class that matches this usage set. Returns
-	// .Other when the usage set has no arena route; the function below
-	// then allocates a fresh VkBuffer + VmaAllocation as before.
+	// .Other means this usage set has no arena route.
 	class := gpu_resource_class_from_usage(usage)
 	arena := gpu_arena_for_class(class)
 	if class != .Other && arena != nil && arena.initialized {
-		align: u64 = 4
-		if .Vertex_Buffer in usage || .Index_Buffer in usage do align = 16
+		// Arena payloads are read through std430 buffer_reference, so the
+		// offset respects the struct's 16-byte base alignment; uniform
+		// pools need the descriptor's 256-byte alignment.
+		align: u64 = 16
 		if .Uniform_Buffer in usage do align = 256
 		offset, alloc_size, ok := gpu_arena_allocate(arena, size, align)
 		if !ok {
@@ -1862,8 +2033,6 @@ vulkan_backend_create_asset_buffer :: proc(
 				class, size,
 			)
 		} else {
-			handle := Gpu_Buffer_Handle(VULKAN_BUFFER_NEXT_ID)
-			VULKAN_BUFFER_NEXT_ID += 1
 			entry := new(Vulkan_Buffer)
 			entry.buffer         = arena.buffer
 			entry.allocation     = arena.allocation
@@ -1873,7 +2042,7 @@ vulkan_backend_create_asset_buffer :: proc(
 			entry.arena          = arena
 			entry.arena_offset   = vk.DeviceSize(offset)
 			entry.arena_size     = vk.DeviceSize(alloc_size)
-			VULKAN_BUFFER_MAP[handle] = entry
+			handle := vulkan_register_buffer_entry(entry)
 			diag_record_asset_buffer_created_with_kind(
 				diag_kind_from_usage(usage),
 				MODULE_STATE_VALUE.frame_ctx.frame_idx,
@@ -1895,12 +2064,10 @@ vulkan_backend_create_asset_buffer :: proc(
 		return Gpu_Buffer_Handle(0)
 	}
 
-	handle := Gpu_Buffer_Handle(VULKAN_BUFFER_NEXT_ID)
-	VULKAN_BUFFER_NEXT_ID += 1
 	entry := new(Vulkan_Buffer)
 	entry^ = vbuf
 	entry.usage_flags = usage
-	VULKAN_BUFFER_MAP[handle] = entry
+	handle := vulkan_register_buffer_entry(entry)
 	diag_record_asset_buffer_created_with_kind(
 		diag_kind_from_usage(usage),
 		MODULE_STATE_VALUE.frame_ctx.frame_idx,
@@ -1914,21 +2081,13 @@ vulkan_backend_upload_buffer :: proc(handle: Gpu_Buffer_Handle, data: rawptr, si
 	if !ok || entry == nil || data == nil || size == 0 {
 		return false
 	}
-	// Diagnostics: track host->device bytes + the upload call count.
-	// The frame_index is the just-recorded renderer's frame counter
-	// (the submit step will advance it; recording against the
-	// pre-submit counter keeps "this frame uploaded X bytes" in
-	// matching ring slots). The kind is inferred from the live
-	// buffer's stored usage flags so per-kind breakdown stays
-	// accurate without forcing the caller to declare it.
+	// Diagnostics: track host->device bytes + upload count against the
+	// pre-submit frame counter so the ring slot matches the renderer's frame.
 	kind := entry.usage_flags != {} ? diag_kind_from_usage(entry.usage_flags) : .Unknown
 	diag_record_upload_bandwidth_with_kind(kind, MODULE_STATE_VALUE.frame_ctx.frame_idx, size)
 	diag_record_upload_count_with_kind(kind, MODULE_STATE_VALUE.frame_ctx.frame_idx)
-	// Staging upload via a transient host-visible buffer and a copy
-	// command recorded on the current frame's graphics command buffer.
-	// Fast path: slice into the persistent upload ring (allocated in
-	// vulkan_create_allocator). Falls back to a per-upload transient
-	// buffer only when the ring slot is exhausted.
+	// Fast path: slice into the persistent upload ring; otherwise fall back to
+	// a per-upload transient staging buffer.
 	slot := u32(VULKAN_STATE.frame_index)
 	src_buffer, src_offset, src_ptr, ring_ok := vulkan_upload_ring_alloc(slot, size, 4)
 	if ring_ok {
@@ -1951,42 +2110,7 @@ vulkan_backend_upload_buffer :: proc(handle: Gpu_Buffer_Handle, data: rawptr, si
 		}
 	}
 
-	copy := vk.BufferCopy {
-		srcOffset = src_offset,
-		dstOffset = entry.arena != nil ? entry.arena_offset : vk.DeviceSize(0),
-		size      = vk.DeviceSize(size),
-	}
-	vk.CmdCopyBuffer(frame.command_buffer, src_buffer, entry.buffer, 1, &copy)
-
-	// Host -> device synchronization barrier (writes by the copy must
-	// be visible to the GPU shader-side reads). Arena-backed handles
-	// narrow the barrier to the suballocation's [offset, offset+size)
-	// range so unrelated suballocations sharing the arena are not
-	// dragged into the dependency.
-	barrier_offset := vk.DeviceSize(0)
-	barrier_size   := vk.DeviceSize(size)
-	if entry.arena != nil {
-		barrier_offset = entry.arena_offset
-		barrier_size   = entry.arena_size
-	}
-	barrier := vk.BufferMemoryBarrier2 {
-		sType               = .BUFFER_MEMORY_BARRIER_2,
-		srcStageMask        = {.COPY},
-		srcAccessMask       = {.TRANSFER_WRITE},
-		dstStageMask        = {.COMPUTE_SHADER, .VERTEX_SHADER, .FRAGMENT_SHADER},
-		dstAccessMask       = {.SHADER_READ},
-		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		buffer              = entry.buffer,
-		offset              = barrier_offset,
-		size                = barrier_size,
-	}
-	dep := vk.DependencyInfo {
-		sType                    = .DEPENDENCY_INFO,
-		bufferMemoryBarrierCount = 1,
-		pBufferMemoryBarriers    = &barrier,
-	}
-	vk.CmdPipelineBarrier2(frame.command_buffer, &dep)
+	vulkan_record_buffer_upload(frame.command_buffer, src_buffer, entry, size, false, src_offset)
 	return true
 }
 
@@ -2005,6 +2129,917 @@ vulkan_backend_destroy_buffer :: proc(handle: Gpu_Buffer_Handle) {
 	delete_key(&VULKAN_BUFFER_MAP, handle)
 }
 
+// Dedicated one-shot command pool for asset payload uploads. Never share the
+// per-frame pools: the loader uploads outside the frame graph and must not
+// reset a pool whose command buffers may still be in flight.
+ASSET_UPLOAD_POOL: vk.CommandPool
+ASSET_UPLOAD_POOL_FAMILY: u32 = ~u32(0)
+
+vulkan_asset_upload_pool :: proc() -> vk.CommandPool {
+	if ASSET_UPLOAD_POOL != {} do return ASSET_UPLOAD_POOL
+	family := VULKAN_STATE.queues.graphics
+	info := vk.CommandPoolCreateInfo {
+		sType            = .COMMAND_POOL_CREATE_INFO,
+		flags            = {.TRANSIENT, .RESET_COMMAND_BUFFER},
+		queueFamilyIndex = family,
+	}
+	if vk.CreateCommandPool(VULKAN_STATE.device, &info, nil, &ASSET_UPLOAD_POOL) != .SUCCESS {
+		return {}
+	}
+	ASSET_UPLOAD_POOL_FAMILY = family
+	return ASSET_UPLOAD_POOL
+}
+
+// Asynchronous asset uploads on the dedicated transfer queue. Resources are
+// CONCURRENT over {graphics, transfer} so no ownership transfers are needed
+// and the existing QUEUE_FAMILY_IGNORED barriers stay valid; the submission
+// waits on the last graphics value, and vulkan_submit_graphics waits on the
+// transfer timeline, which orders the next frame after the uploads.
+
+ASSET_TRANSFER_RING_COUNT :: 16
+
+@(private)
+ASSET_TRANSFER_READY: bool
+@(private)
+ASSET_TRANSFER_POOL: vk.CommandPool
+@(private)
+ASSET_TRANSFER_COMMANDS: [ASSET_TRANSFER_RING_COUNT]vk.CommandBuffer
+@(private)
+ASSET_TRANSFER_BUSY: [ASSET_TRANSFER_RING_COUNT]u64
+@(private)
+ASSET_TRANSFER_CURSOR: int
+
+// Staging buffers of async uploads, fixed-size (no allocator on the loader
+// path) and freed only once the timeline that read them has passed.
+Pending_Staging :: struct {
+	buffer:      vk.Buffer,
+	allocation:  vma.Allocation,
+	until:       u64,
+	// on_graphics selects which timeline `until` refers to; the two counters
+	// are not comparable.
+	on_graphics: bool,
+}
+
+ASSET_STAGING_MAX :: 64
+
+@(private)
+PENDING_STAGING: [ASSET_STAGING_MAX]Pending_Staging
+@(private)
+PENDING_STAGING_COUNT: int
+
+@(private)
+vulkan_asset_transfer_counter :: proc() -> u64 {
+	completed: u64
+	if VULKAN_STATE.device == nil do return 0
+	if VULKAN_STATE.transfer_timeline == cast(vk.Semaphore)0 do return 0
+	if vk.GetSemaphoreCounterValue(
+		VULKAN_STATE.device,
+		VULKAN_STATE.transfer_timeline,
+		&completed,
+	) != .SUCCESS {
+		return 0
+	}
+	return completed
+}
+
+@(private)
+vulkan_collect_asset_staging :: proc() {
+	if PENDING_STAGING_COUNT == 0 || VULKAN_STATE.device == nil do return
+	transfer_completed := vulkan_asset_transfer_counter()
+	graphics_completed := vulkan_graphics_timeline_counter()
+	i := 0
+	for i < PENDING_STAGING_COUNT {
+		done: bool
+		if PENDING_STAGING[i].on_graphics {
+			done = PENDING_STAGING[i].until <= graphics_completed
+		} else {
+			done = PENDING_STAGING[i].until <= transfer_completed
+		}
+		if done {
+			vma.DestroyBuffer(
+				VULKAN_STATE.allocator,
+				PENDING_STAGING[i].buffer,
+				PENDING_STAGING[i].allocation,
+			)
+			PENDING_STAGING[i] = PENDING_STAGING[PENDING_STAGING_COUNT - 1]
+			PENDING_STAGING_COUNT -= 1
+		} else {
+			i += 1
+		}
+	}
+}
+
+// vulkan_asset_staging_shutdown frees every staging buffer still pending. Only
+// valid after vkDeviceWaitIdle.
+@(private)
+vulkan_asset_staging_shutdown :: proc() {
+	for i in 0 ..< PENDING_STAGING_COUNT {
+		if VULKAN_STATE.allocator != nil {
+			vma.DestroyBuffer(
+				VULKAN_STATE.allocator,
+				PENDING_STAGING[i].buffer,
+				PENDING_STAGING[i].allocation,
+			)
+		}
+		PENDING_STAGING[i] = {}
+	}
+	PENDING_STAGING_COUNT = 0
+}
+
+// vulkan_asset_transfer_ready reports whether asset copies can run on the
+// dedicated transfer queue. A shared family means the graphics queue already is
+// the transfer queue, so the graphics upload ring is used instead.
+@(private)
+vulkan_asset_transfer_ready :: proc() -> bool {
+	return VULKAN_STATE.dedicated_transfer_queue_available &&
+	       VULKAN_STATE.transfer_queue != {} &&
+	       VULKAN_STATE.transfer_timeline != cast(vk.Semaphore)0 &&
+	       VULKAN_STATE.queues.transfer != VULKAN_STATE.queues.graphics
+}
+
+@(private)
+vulkan_asset_transfer_ring_init :: proc() -> bool {
+	if ASSET_TRANSFER_READY do return true
+	if !vulkan_asset_transfer_ready() do return false
+
+	pool_info := vk.CommandPoolCreateInfo {
+		sType            = .COMMAND_POOL_CREATE_INFO,
+		flags            = {.TRANSIENT, .RESET_COMMAND_BUFFER},
+		queueFamilyIndex = VULKAN_STATE.queues.transfer,
+	}
+	if vk.CreateCommandPool(VULKAN_STATE.device, &pool_info, nil, &ASSET_TRANSFER_POOL) != .SUCCESS {
+		log.error("[BF_GPU/Vulkan] asset transfer command pool creation failed")
+		return false
+	}
+
+	alloc_info := vk.CommandBufferAllocateInfo {
+		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+		commandPool        = ASSET_TRANSFER_POOL,
+		level              = .PRIMARY,
+		commandBufferCount = ASSET_TRANSFER_RING_COUNT,
+	}
+	if vk.AllocateCommandBuffers(
+		VULKAN_STATE.device,
+		&alloc_info,
+		&ASSET_TRANSFER_COMMANDS[0],
+	) != .SUCCESS {
+		log.error("[BF_GPU/Vulkan] asset transfer command buffers allocation failed")
+		vk.DestroyCommandPool(VULKAN_STATE.device, ASSET_TRANSFER_POOL, nil)
+		ASSET_TRANSFER_POOL = {}
+		return false
+	}
+
+	for &busy in ASSET_TRANSFER_BUSY do busy = 0
+	ASSET_TRANSFER_CURSOR = 0
+	ASSET_TRANSFER_READY = true
+	return true
+}
+
+// vulkan_asset_transfer_begin reserves a completed ring slot and begins
+// recording. Returns ok=false when no slot is free; callers that must stay on
+// the transfer queue use vulkan_asset_transfer_begin_wait instead.
+@(private)
+vulkan_asset_transfer_begin :: proc() -> (cmd: vk.CommandBuffer, slot: int, ok: bool) {
+	if !vulkan_asset_transfer_ring_init() do return {}, -1, false
+
+	vulkan_collect_asset_staging()
+
+	completed := vulkan_asset_transfer_counter()
+
+	for i in 0 ..< ASSET_TRANSFER_RING_COUNT {
+		idx := (ASSET_TRANSFER_CURSOR + i) % ASSET_TRANSFER_RING_COUNT
+		if ASSET_TRANSFER_BUSY[idx] <= completed {
+			if !vulkan_begin_command_buffer(ASSET_TRANSFER_COMMANDS[idx]) {
+				return {}, -1, false
+			}
+			return ASSET_TRANSFER_COMMANDS[idx], idx, true
+		}
+	}
+	return {}, -1, false
+}
+
+// How long asset uploads will wait for a transfer-ring slot before giving up
+// and letting the caller fall back to the graphics path. Reached only when the
+// ring is saturated (ASSET_TRANSFER_RING_COUNT copies in flight), so it should
+// essentially never block in practice.
+TRANSFER_RING_WAIT_NS :: u64(10 * 1_000_000)
+
+// vulkan_asset_transfer_begin_wait reserves a slot on the dedicated transfer
+// queue, waiting (bounded) for the oldest in-flight transfer when the ring is
+// full. Asset uploads use this so a transfer-capable device never migrates
+// them onto the graphics queue just because the ring is momentarily saturated.
+// Returns ok=false only when there is no transfer queue or the bounded wait
+// expired; the caller then uses the graphics path.
+@(private)
+vulkan_asset_transfer_begin_wait :: proc() -> (cmd: vk.CommandBuffer, slot: int, ok: bool) {
+	if !vulkan_asset_transfer_ready() do return {}, -1, false
+
+	cmd, slot, ok = vulkan_asset_transfer_begin()
+	if ok do return
+
+	oldest: u64
+	for busy in ASSET_TRANSFER_BUSY {
+		if busy == 0 do continue
+		if oldest == 0 || busy < oldest do oldest = busy
+	}
+	if oldest == 0 do return {}, -1, false
+
+	wait_values := [1]u64{oldest}
+	wait_info := vk.SemaphoreWaitInfo {
+		sType          = .SEMAPHORE_WAIT_INFO,
+		semaphoreCount = 1,
+		pSemaphores    = &VULKAN_STATE.transfer_timeline,
+		pValues        = &wait_values[0],
+	}
+	_ = vk.WaitSemaphores(VULKAN_STATE.device, &wait_info, TRANSFER_RING_WAIT_NS)
+	return vulkan_asset_transfer_begin()
+}
+
+@(private)
+vulkan_asset_transfer_end :: proc(cmd: vk.CommandBuffer, slot: int) -> bool {
+	if !vulkan_asset_transfer_ready() do return false
+	if slot < 0 || slot >= ASSET_TRANSFER_RING_COUNT do return false
+	if !vulkan_end_command_buffer(cmd) do return false
+	if !vulkan_submit_transfer(cmd) do return false
+	ASSET_TRANSFER_BUSY[slot] = VULKAN_STATE.transfer_timeline_value
+	ASSET_TRANSFER_CURSOR = (slot + 1) % ASSET_TRANSFER_RING_COUNT
+	return true
+}
+
+// Asynchronous asset uploads on the graphics queue (no dedicated transfer
+// family). Submissions are ordered GPU-side after the previous graphics value
+// plus any in-flight transfer/compute value, signal the graphics timeline so
+// the next frame observes the copies, and release ring slots / staging
+// buffers only once that timeline has passed their value.
+
+GRAPHICS_UPLOAD_RING_COUNT :: 16
+
+@(private)
+GRAPHICS_UPLOAD_READY: bool
+@(private)
+GRAPHICS_UPLOAD_POOL: vk.CommandPool
+@(private)
+GRAPHICS_UPLOAD_COMMANDS: [GRAPHICS_UPLOAD_RING_COUNT]vk.CommandBuffer
+@(private)
+GRAPHICS_UPLOAD_BUSY: [GRAPHICS_UPLOAD_RING_COUNT]u64
+@(private)
+GRAPHICS_UPLOAD_CURSOR: int
+
+@(private)
+vulkan_graphics_upload_ring_init :: proc() -> bool {
+	if GRAPHICS_UPLOAD_READY do return true
+	if VULKAN_STATE.device == nil do return false
+	if VULKAN_STATE.graphics_queue == {} do return false
+	if VULKAN_STATE.graphics_timeline == cast(vk.Semaphore)0 do return false
+
+	pool_info := vk.CommandPoolCreateInfo {
+		sType            = .COMMAND_POOL_CREATE_INFO,
+		flags            = {.TRANSIENT, .RESET_COMMAND_BUFFER},
+		queueFamilyIndex = VULKAN_STATE.queues.graphics,
+	}
+	if vk.CreateCommandPool(VULKAN_STATE.device, &pool_info, nil, &GRAPHICS_UPLOAD_POOL) != .SUCCESS {
+		log.error("[BF_GPU/Vulkan] graphics upload command pool creation failed")
+		return false
+	}
+	alloc_info := vk.CommandBufferAllocateInfo {
+		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+		commandPool        = GRAPHICS_UPLOAD_POOL,
+		level              = .PRIMARY,
+		commandBufferCount = GRAPHICS_UPLOAD_RING_COUNT,
+	}
+	if vk.AllocateCommandBuffers(
+		VULKAN_STATE.device,
+		&alloc_info,
+		&GRAPHICS_UPLOAD_COMMANDS[0],
+	) != .SUCCESS {
+		log.error("[BF_GPU/Vulkan] graphics upload command buffers allocation failed")
+		vk.DestroyCommandPool(VULKAN_STATE.device, GRAPHICS_UPLOAD_POOL, nil)
+		GRAPHICS_UPLOAD_POOL = {}
+		return false
+	}
+	for &busy in GRAPHICS_UPLOAD_BUSY do busy = 0
+	GRAPHICS_UPLOAD_CURSOR = 0
+	GRAPHICS_UPLOAD_READY = true
+	return true
+}
+
+// vulkan_graphics_upload_begin reserves a ring slot whose previous submission
+// completed; ok=false means the caller must fall back to a blocking submit.
+@(private)
+vulkan_graphics_upload_begin :: proc() -> (cmd: vk.CommandBuffer, slot: int, ok: bool) {
+	if !vulkan_graphics_upload_ring_init() do return {}, -1, false
+
+	vulkan_collect_asset_staging()
+
+	completed := vulkan_graphics_timeline_counter()
+	for i in 0 ..< GRAPHICS_UPLOAD_RING_COUNT {
+		idx := (GRAPHICS_UPLOAD_CURSOR + i) % GRAPHICS_UPLOAD_RING_COUNT
+		if GRAPHICS_UPLOAD_BUSY[idx] <= completed {
+			if !vulkan_begin_command_buffer(GRAPHICS_UPLOAD_COMMANDS[idx]) {
+				return {}, -1, false
+			}
+			return GRAPHICS_UPLOAD_COMMANDS[idx], idx, true
+		}
+	}
+	return {}, -1, false
+}
+
+@(private)
+vulkan_graphics_upload_end :: proc(cmd: vk.CommandBuffer, slot: int) -> bool {
+	if slot < 0 || slot >= GRAPHICS_UPLOAD_RING_COUNT do return false
+	if !vulkan_end_command_buffer(cmd) do return false
+
+	value := VULKAN_STATE.graphics_timeline_value + 1
+	signal_semaphores := [1]vk.Semaphore{VULKAN_STATE.graphics_timeline}
+	signal_values := [1]u64{value}
+
+	// The waits are GPU-side only: they order the copy after work that may
+	// still read the destination, without blocking the host.
+	wait_semaphores: [3]vk.Semaphore
+	wait_values: [3]u64
+	wait_stages: [3]vk.PipelineStageFlags
+	wait_count: u32
+	if VULKAN_STATE.graphics_timeline_value > 0 {
+		wait_semaphores[wait_count] = VULKAN_STATE.graphics_timeline
+		wait_values[wait_count] = VULKAN_STATE.graphics_timeline_value
+		wait_stages[wait_count] = {.ALL_COMMANDS}
+		wait_count += 1
+	}
+	if VULKAN_STATE.transfer_timeline != cast(vk.Semaphore)0 &&
+	   VULKAN_STATE.transfer_timeline_value > 0 &&
+	   VULKAN_STATE.queues.transfer != VULKAN_STATE.queues.graphics {
+		wait_semaphores[wait_count] = VULKAN_STATE.transfer_timeline
+		wait_values[wait_count] = VULKAN_STATE.transfer_timeline_value
+		wait_stages[wait_count] = {.ALL_COMMANDS}
+		wait_count += 1
+	}
+	if VULKAN_STATE.compute_timeline != cast(vk.Semaphore)0 &&
+	   VULKAN_STATE.compute_timeline_value > 0 &&
+	   VULKAN_STATE.queues.compute != VULKAN_STATE.queues.graphics {
+		wait_semaphores[wait_count] = VULKAN_STATE.compute_timeline
+		wait_values[wait_count] = VULKAN_STATE.compute_timeline_value
+		wait_stages[wait_count] = {.ALL_COMMANDS}
+		wait_count += 1
+	}
+
+	timeline_info := vk.TimelineSemaphoreSubmitInfo {
+		sType                     = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
+		waitSemaphoreValueCount   = wait_count,
+		pWaitSemaphoreValues      = &wait_values[0] if wait_count > 0 else nil,
+		signalSemaphoreValueCount = 1,
+		pSignalSemaphoreValues    = &signal_values[0],
+	}
+	command_buffers := [1]vk.CommandBuffer{cmd}
+	submit_info := vk.SubmitInfo {
+		sType                = .SUBMIT_INFO,
+		pNext                = &timeline_info,
+		waitSemaphoreCount   = wait_count,
+		pWaitSemaphores      = &wait_semaphores[0] if wait_count > 0 else nil,
+		pWaitDstStageMask    = &wait_stages[0] if wait_count > 0 else nil,
+		commandBufferCount   = 1,
+		pCommandBuffers      = &command_buffers[0],
+		signalSemaphoreCount = 1,
+		pSignalSemaphores    = &signal_semaphores[0],
+	}
+	result := vk.QueueSubmit(VULKAN_STATE.graphics_queue, 1, &submit_info, {})
+	if result != .SUCCESS {
+		log.errorf("[BF_GPU/Vulkan] graphics upload QueueSubmit failed: %v", result)
+		return false
+	}
+	VULKAN_STATE.graphics_timeline_value = value
+	GRAPHICS_UPLOAD_BUSY[slot] = value
+	GRAPHICS_UPLOAD_CURSOR = (slot + 1) % GRAPHICS_UPLOAD_RING_COUNT
+	return true
+}
+
+// Asset upload batching: one asset-loader step records all its staging copies
+// into a single command buffer (opened lazily, so an empty step never
+// submits), preferring the dedicated transfer queue over the graphics ring.
+// UPLOAD_BATCH_REQUESTED is set for the span of that step.
+@(private)
+UPLOAD_BATCH_REQUESTED: bool
+
+@(private)
+UPLOAD_BATCH_ACTIVE: bool
+
+@(private)
+UPLOAD_BATCH_ON_TRANSFER: bool
+
+@(private)
+UPLOAD_BATCH_CMD: vk.CommandBuffer
+
+@(private)
+UPLOAD_BATCH_SLOT: int
+
+@(private)
+UPLOAD_BATCH_STAGING: [ASSET_STAGING_MAX]Pending_Staging
+
+@(private)
+UPLOAD_BATCH_STAGING_COUNT: int
+
+// vulkan_upload_batch_begin starts a batch scope without touching the queue.
+@(private)
+vulkan_upload_batch_begin :: proc() -> bool {
+	if VULKAN_STATE.device == nil do return false
+	UPLOAD_BATCH_REQUESTED = true
+	return true
+}
+
+// vulkan_upload_batch_ensure_open opens the shared recording buffer on demand.
+@(private)
+vulkan_upload_batch_ensure_open :: proc() -> bool {
+	if UPLOAD_BATCH_ACTIVE do return true
+	if !UPLOAD_BATCH_REQUESTED do return false
+
+	if cmd, slot, ok := vulkan_asset_transfer_begin_wait(); ok {
+		UPLOAD_BATCH_ON_TRANSFER = true
+		UPLOAD_BATCH_CMD = cmd
+		UPLOAD_BATCH_SLOT = slot
+		UPLOAD_BATCH_STAGING_COUNT = 0
+		UPLOAD_BATCH_ACTIVE = true
+		return true
+	}
+	if cmd, slot, ok := vulkan_graphics_upload_begin(); ok {
+		UPLOAD_BATCH_ON_TRANSFER = false
+		UPLOAD_BATCH_CMD = cmd
+		UPLOAD_BATCH_SLOT = slot
+		UPLOAD_BATCH_STAGING_COUNT = 0
+		UPLOAD_BATCH_ACTIVE = true
+		return true
+	}
+	return false
+}
+
+// vulkan_upload_batch_add_staging registers a staging buffer to retire at flush.
+// false means the batch is full; the caller must flush and retry.
+@(private)
+vulkan_upload_batch_add_staging :: proc(staging: vk.Buffer, allocation: vma.Allocation) -> bool {
+	if !UPLOAD_BATCH_ACTIVE do return false
+	if UPLOAD_BATCH_STAGING_COUNT >= ASSET_STAGING_MAX do return false
+	UPLOAD_BATCH_STAGING[UPLOAD_BATCH_STAGING_COUNT] = Pending_Staging {
+		buffer      = staging,
+		allocation  = allocation,
+		on_graphics = !UPLOAD_BATCH_ON_TRANSFER,
+	}
+	UPLOAD_BATCH_STAGING_COUNT += 1
+	return true
+}
+
+// vulkan_upload_batch_flush submits the shared buffer and retires every staging
+// copy against its timeline, or frees them directly if the submit failed. A
+// scope that recorded nothing submits nothing.
+@(private)
+vulkan_upload_batch_flush :: proc() -> bool {
+	UPLOAD_BATCH_REQUESTED = false
+	if !UPLOAD_BATCH_ACTIVE do return true
+	UPLOAD_BATCH_ACTIVE = false
+
+	cmd := UPLOAD_BATCH_CMD
+	slot := UPLOAD_BATCH_SLOT
+	on_transfer := UPLOAD_BATCH_ON_TRANSFER
+	UPLOAD_BATCH_CMD = {}
+	UPLOAD_BATCH_SLOT = -1
+
+	submitted: bool
+	until: u64
+	if on_transfer {
+		submitted = vulkan_asset_transfer_end(cmd, slot)
+		until = VULKAN_STATE.transfer_timeline_value
+	} else {
+		submitted = vulkan_graphics_upload_end(cmd, slot)
+		until = VULKAN_STATE.graphics_timeline_value
+	}
+
+	for i in 0 ..< UPLOAD_BATCH_STAGING_COUNT {
+		p := UPLOAD_BATCH_STAGING[i]
+		if submitted {
+			vulkan_asset_staging_defer(p.buffer, p.allocation, 0, until, !on_transfer)
+		} else {
+			vma.DestroyBuffer(VULKAN_STATE.allocator, p.buffer, p.allocation)
+		}
+	}
+	UPLOAD_BATCH_STAGING_COUNT = 0
+	return submitted
+}
+
+// vulkan_asset_staging_defer hands a staging buffer to the deferred-lifetime
+// list; it is freed once the timeline that read it has passed `until` (which
+// defaults to the current transfer value; the graphics fallback passes an
+// explicit value and on_graphics).
+@(private)
+vulkan_asset_staging_defer :: proc(
+	staging: vk.Buffer,
+	allocation: vma.Allocation,
+	size: u64,
+	until: u64 = 0,
+	on_graphics: bool = false,
+) {
+	_ = size
+	vulkan_collect_asset_staging()
+	if PENDING_STAGING_COUNT >= ASSET_STAGING_MAX {
+		// Safety valve: block on the oldest staging buffer rather than leak it
+		// (the GPU may still be reading it).
+		oldest := PENDING_STAGING[0]
+		wait_value := oldest.until
+		sem: vk.Semaphore
+		if oldest.on_graphics {
+			sem = VULKAN_STATE.graphics_timeline
+		} else {
+			sem = VULKAN_STATE.transfer_timeline
+		}
+		wait_info := vk.SemaphoreWaitInfo {
+			sType          = .SEMAPHORE_WAIT_INFO,
+			semaphoreCount = 1,
+			pSemaphores    = &sem,
+			pValues        = &wait_value,
+		}
+		_ = vk.WaitSemaphores(VULKAN_STATE.device, &wait_info, ~u64(0))
+		vulkan_collect_asset_staging()
+	}
+	if PENDING_STAGING_COUNT >= ASSET_STAGING_MAX {
+		vma.DestroyBuffer(VULKAN_STATE.allocator, staging, allocation)
+		return
+	}
+	value := until
+	if value == 0 && !on_graphics {
+		value = VULKAN_STATE.transfer_timeline_value
+	}
+	PENDING_STAGING[PENDING_STAGING_COUNT] = Pending_Staging {
+		buffer      = staging,
+		allocation  = allocation,
+		until       = value,
+		on_graphics = on_graphics,
+	}
+	PENDING_STAGING_COUNT += 1
+}
+
+// vulkan_record_buffer_upload records a staging -> destination buffer copy plus
+// the availability barrier. Shared by every upload path.
+@(private)
+vulkan_record_buffer_upload :: proc(
+	cmd: vk.CommandBuffer,
+	staging: vk.Buffer,
+	entry: ^Vulkan_Buffer,
+	size: u64,
+	cross_queue: bool = false,
+	src_offset: vk.DeviceSize = 0,
+) {
+	copy := vk.BufferCopy {
+		srcOffset = src_offset,
+		dstOffset = entry.arena != nil ? entry.arena_offset : vk.DeviceSize(0),
+		size      = vk.DeviceSize(size),
+	}
+	vk.CmdCopyBuffer(cmd, staging, entry.buffer, 1, &copy)
+
+	// On the transfer queue the availability barrier would have to name
+	// compute/vertex/fragment stages, which a transfer-only family rejects.
+	// The transfer timeline signal is the release and the graphics queue's
+	// wait on it is the acquire. The blocking path still needs the explicit
+	// barrier because it submits on the graphics queue itself.
+	if cross_queue do return
+
+	// Arena-backed handles narrow the barrier to the suballocation's range so
+	// unrelated suballocations are not dragged into the dependency.
+	barrier_offset := vk.DeviceSize(0)
+	barrier_size := vk.DeviceSize(size)
+	if entry.arena != nil {
+		barrier_offset = entry.arena_offset
+		barrier_size = entry.arena_size
+	}
+	barrier := vk.BufferMemoryBarrier2 {
+		sType               = .BUFFER_MEMORY_BARRIER_2,
+		srcStageMask        = {.COPY},
+		srcAccessMask       = {.TRANSFER_WRITE},
+		dstStageMask        = {.COMPUTE_SHADER, .VERTEX_SHADER, .FRAGMENT_SHADER},
+		dstAccessMask       = {.SHADER_READ},
+		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+		buffer              = entry.buffer,
+		offset              = barrier_offset,
+		size                = barrier_size,
+	}
+	dep := vk.DependencyInfo {
+		sType                    = .DEPENDENCY_INFO,
+		bufferMemoryBarrierCount = 1,
+		pBufferMemoryBarriers    = &barrier,
+	}
+	vk.CmdPipelineBarrier2(cmd, &dep)
+}
+
+// vulkan_record_image_upload records the whole packed mip chain copy and the
+// layout transitions around it. Shared by both upload paths.
+@(private)
+vulkan_record_image_upload :: proc(
+	cmd: vk.CommandBuffer,
+	img: ^Vulkan_Image,
+	staging: vk.Buffer,
+	levels: u32,
+	layers: u32,
+	cross_queue: bool = false,
+) {
+	barrier := vk.ImageMemoryBarrier2 {
+		sType               = .IMAGE_MEMORY_BARRIER_2,
+		srcStageMask        = {.TOP_OF_PIPE},
+		srcAccessMask       = {},
+		dstStageMask        = {.COPY},
+		dstAccessMask       = {.TRANSFER_WRITE},
+		oldLayout           = .UNDEFINED,
+		newLayout           = .TRANSFER_DST_OPTIMAL,
+		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+		image               = img.image,
+		subresourceRange    = {aspectMask = {.COLOR}, baseMipLevel = 0, levelCount = levels, baseArrayLayer = 0, layerCount = layers},
+	}
+	dep := vk.DependencyInfo {
+		sType                   = .DEPENDENCY_INFO,
+		imageMemoryBarrierCount = 1,
+		pImageMemoryBarriers    = &barrier,
+	}
+	vk.CmdPipelineBarrier2(cmd, &dep)
+
+	buffer_offset: u64 = 0
+	for layer in 0 ..< layers {
+		for level in 0 ..< levels {
+			w := max(img.width >> level, 1)
+			h := max(img.height >> level, 1)
+			region := vk.BufferImageCopy {
+				bufferOffset     = vk.DeviceSize(buffer_offset),
+				imageSubresource = {aspectMask = {.COLOR}, mipLevel = level, baseArrayLayer = layer, layerCount = 1},
+				imageExtent      = {w, h, 1},
+			}
+			vk.CmdCopyBufferToImage(cmd, staging, img.image, .TRANSFER_DST_OPTIMAL, 1, &region)
+			buffer_offset += u64(vulkan_image_mip_size(img.format, img.width, img.height, level))
+		}
+	}
+
+	barrier2 := vk.ImageMemoryBarrier2 {
+		sType               = .IMAGE_MEMORY_BARRIER_2,
+		srcStageMask        = {.COPY},
+		srcAccessMask       = {.TRANSFER_WRITE},
+		dstStageMask        = {.FRAGMENT_SHADER},
+		dstAccessMask       = {.SHADER_READ},
+		oldLayout           = .TRANSFER_DST_OPTIMAL,
+		newLayout           = .SHADER_READ_ONLY_OPTIMAL,
+		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+		image               = img.image,
+		subresourceRange    = {aspectMask = {.COLOR}, baseMipLevel = 0, levelCount = levels, baseArrayLayer = 0, layerCount = layers},
+	}
+	// A transfer-only queue cannot name FRAGMENT_SHADER, so the cross-queue
+	// variant keeps the transition inside TRANSFER; the graphics queue's wait
+	// on the transfer timeline provides the visibility for sampler reads.
+	if cross_queue {
+		barrier2.dstStageMask = {.TRANSFER}
+		barrier2.dstAccessMask = {}
+	}
+	dep2 := vk.DependencyInfo {
+		sType                   = .DEPENDENCY_INFO,
+		imageMemoryBarrierCount = 1,
+		pImageMemoryBarriers    = &barrier2,
+	}
+	vk.CmdPipelineBarrier2(cmd, &dep2)
+}
+
+// vulkan_backend_upload_buffer_immediate uploads a buffer payload. Uses the
+// dedicated transfer queue when available, otherwise the non-blocking graphics
+// upload ring; a blocking submit is only the last resort when both are full.
+vulkan_backend_upload_buffer_immediate :: proc(
+	handle: Gpu_Buffer_Handle,
+	data: rawptr,
+	size: u64,
+) -> bool {
+	entry, ok := VULKAN_BUFFER_MAP[handle]
+	if !ok || entry == nil || data == nil || size == 0 do return false
+	if VULKAN_STATE.device == nil do return false
+
+	staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(data, size)
+	if !staging_ok do return false
+
+	// Batched path: append to the asset-loader step's shared submission.
+	if UPLOAD_BATCH_REQUESTED && vulkan_upload_batch_ensure_open() {
+		if vulkan_upload_batch_add_staging(staging, staging_alloc) {
+			vulkan_record_buffer_upload(UPLOAD_BATCH_CMD, staging, entry, size, UPLOAD_BATCH_ON_TRANSFER)
+			return true
+		}
+		_ = vulkan_upload_batch_flush()
+	}
+
+	// Async path: record on the dedicated transfer queue without a host wait;
+	// the next graphics submission waits on the transfer timeline, then frees
+	// the staging buffer. begin_wait blocks only when the ring is saturated.
+	if transfer_cmd, slot, begin_ok := vulkan_asset_transfer_begin_wait(); begin_ok {
+		vulkan_record_buffer_upload(transfer_cmd, staging, entry, size, true)
+		if vulkan_asset_transfer_end(transfer_cmd, slot) {
+			vulkan_asset_staging_defer(staging, staging_alloc, size)
+			return true
+		}
+		// The copy never executed; fall through to the graphics path.
+	}
+
+	// Fallback: graphics-queue ring, same no-host-wait ordering as the image
+	// path.
+	if gcmd, gslot, gbegin_ok := vulkan_graphics_upload_begin(); gbegin_ok {
+		vulkan_record_buffer_upload(gcmd, staging, entry, size)
+		if vulkan_graphics_upload_end(gcmd, gslot) {
+			vulkan_asset_staging_defer(
+				staging,
+				staging_alloc,
+				size,
+				VULKAN_STATE.graphics_timeline_value,
+				true,
+			)
+			return true
+		}
+	}
+
+	defer vma.DestroyBuffer(VULKAN_STATE.allocator, staging, staging_alloc)
+
+	cmd: vk.CommandBuffer
+	pool := vulkan_asset_upload_pool()
+	if pool == {} do return false
+	allocate_info := vk.CommandBufferAllocateInfo {
+		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+		commandPool        = pool,
+		level              = .PRIMARY,
+		commandBufferCount = 1,
+	}
+	if vk.AllocateCommandBuffers(VULKAN_STATE.device, &allocate_info, &cmd) != .SUCCESS {
+		return false
+	}
+	defer vk.FreeCommandBuffers(VULKAN_STATE.device, pool, 1, &cmd)
+
+	if !vulkan_begin_command_buffer(cmd) do return false
+	vulkan_record_buffer_upload(cmd, staging, entry, size)
+	if !vulkan_end_command_buffer(cmd) do return false
+
+	return vulkan_submit_graphics_and_wait(cmd)
+}
+
+// vulkan_format_block_metrics returns the texel block extent and block size for
+// the formats the cooked texture path emits; uncompressed formats are 1x1.
+@(private)
+vulkan_format_block_metrics :: proc(format: vk.Format) -> (block_w, block_h, block_bytes: u32) {
+	#partial switch format {
+	case .R8G8B8A8_UNORM, .R8G8B8A8_SRGB, .B8G8R8A8_UNORM, .B8G8R8A8_SRGB:
+		return 1, 1, 4
+	case .R8_UNORM:
+		return 1, 1, 1
+	case .R8G8_UNORM:
+		return 1, 1, 2
+	case .R16_UNORM:
+		return 1, 1, 2
+	case .R16G16B16A16_SFLOAT:
+		return 1, 1, 8
+	case .R32G32B32A32_SFLOAT:
+		return 1, 1, 16
+	case .R32_SFLOAT, .D32_SFLOAT:
+		return 1, 1, 4
+	case .BC7_UNORM_BLOCK, .BC7_SRGB_BLOCK, .BC5_UNORM_BLOCK:
+		return 4, 4, 16
+	}
+	return 1, 1, 4
+}
+
+// vulkan_image_mip_size returns the tightly packed byte size of one mip
+// level for a 2D image in `format`.
+@(private)
+vulkan_image_mip_size :: proc(format: vk.Format, width, height, level: u32) -> u32 {
+	bw, bh, block_bytes := vulkan_format_block_metrics(format)
+	w := max(width >> level, 1)
+	h := max(height >> level, 1)
+	blocks_x := (w + bw - 1) / bw
+	blocks_y := (h + bh - 1) / bh
+	return blocks_x * blocks_y * block_bytes
+}
+
+// vulkan_backend_upload_image uploads a cooked texture's whole tightly packed
+// mip chain (level 0 first) and leaves it SHADER_READ_ONLY_OPTIMAL on every
+// level.
+vulkan_backend_upload_image :: proc(
+	handle: Gpu_Image_Handle,
+	data: rawptr,
+	size: u64,
+	mip_count: u32,
+) -> bool {
+	img, ok := VULKAN_IMAGE_MAP[handle]
+	if !ok || img == nil {
+		log.errorf("[BF_GPU/IMG] upload: handle %v not found", handle)
+		vulkan_set_last_error(fmt.tprintf("image upload: handle %v not found", handle))
+		return false
+	}
+	if data == nil || size == 0 {
+		log.warnf("[BF_GPU/IMG] upload: empty payload handle=%v size=%d", handle, size)
+		return true
+	}
+	if VULKAN_STATE.device == nil {
+		vulkan_set_last_error("image upload: no Vulkan device")
+		return false
+	}
+
+	levels := min(mip_count, img.mip_count)
+	if levels == 0 do levels = 1
+	layers := max(img.array_layers, 1)
+
+	// Validate the packed mip chain up front so a short payload fails loudly.
+	// A cube / array payload is layer-major: all mip levels of layer 0, then
+	// layer 1, and so on.
+	per_layer: u64 = 0
+	for level in 0 ..< levels {
+		per_layer += u64(vulkan_image_mip_size(img.format, img.width, img.height, level))
+	}
+	required := per_layer * u64(layers)
+	if size < required {
+		log.errorf(
+			"[BF_GPU/IMG] upload: payload %d bytes < required %d for %dx%d x%d layer(s) mip chain (%d levels)",
+			size, required, img.width, img.height, layers, levels,
+		)
+		vulkan_set_last_error(fmt.tprintf(
+			"image upload: payload %d bytes < required %d for %dx%d x%d (%d mip levels)",
+			size, required, img.width, img.height, layers, levels,
+		))
+		return false
+	}
+
+	staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(data, size)
+	if !staging_ok {
+		vulkan_set_last_error("image upload: staging buffer allocation failed")
+		return false
+	}
+
+	// Batched path: append to the asset-loader step's shared submission.
+	if UPLOAD_BATCH_REQUESTED && vulkan_upload_batch_ensure_open() {
+		if vulkan_upload_batch_add_staging(staging, staging_alloc) {
+			vulkan_record_image_upload(UPLOAD_BATCH_CMD, img, staging, levels, layers, UPLOAD_BATCH_ON_TRANSFER)
+			return true
+		}
+		_ = vulkan_upload_batch_flush()
+	}
+
+	// Async path: record on the dedicated transfer queue without a host wait;
+	// the next graphics submission waits on the transfer timeline, then frees
+	// the staging buffer. begin_wait blocks only when the ring is saturated.
+	if transfer_cmd, slot, begin_ok := vulkan_asset_transfer_begin_wait(); begin_ok {
+		vulkan_record_image_upload(transfer_cmd, img, staging, levels, layers, true)
+		if vulkan_asset_transfer_end(transfer_cmd, slot) {
+			vulkan_asset_staging_defer(staging, staging_alloc, size)
+			return true
+		}
+		// The copy never executed; fall through to the graphics path.
+	}
+
+	// No dedicated transfer queue (or its ring stayed saturated past the wait):
+	// submit on the graphics queue without a host wait; the next frame is
+	// ordered after this submission.
+	if gcmd, gslot, gbegin_ok := vulkan_graphics_upload_begin(); gbegin_ok {
+		vulkan_record_image_upload(gcmd, img, staging, levels, layers)
+		if vulkan_graphics_upload_end(gcmd, gslot) {
+			vulkan_asset_staging_defer(
+				staging,
+				staging_alloc,
+				size,
+				VULKAN_STATE.graphics_timeline_value,
+				true,
+			)
+			return true
+		}
+	}
+
+	defer vma.DestroyBuffer(VULKAN_STATE.allocator, staging, staging_alloc)
+
+	pool := vulkan_asset_upload_pool()
+	if pool == {} {
+		vulkan_set_last_error("image upload: no asset upload command pool")
+		return false
+	}
+	cmd: vk.CommandBuffer
+	alloc_info := vk.CommandBufferAllocateInfo {
+		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+		commandPool        = pool,
+		level              = .PRIMARY,
+		commandBufferCount = 1,
+	}
+	if vk.AllocateCommandBuffers(VULKAN_STATE.device, &alloc_info, &cmd) != .SUCCESS {
+		vulkan_set_last_error("image upload: command buffer allocation failed")
+		return false
+	}
+	defer vk.FreeCommandBuffers(VULKAN_STATE.device, pool, 1, &cmd)
+	if !vulkan_begin_command_buffer(cmd) {
+		vulkan_set_last_error("image upload: command buffer begin failed")
+		return false
+	}
+
+	vulkan_record_image_upload(cmd, img, staging, levels, layers)
+
+	if !vulkan_end_command_buffer(cmd) {
+		vulkan_set_last_error("image upload: command buffer end failed")
+		return false
+	}
+	if !vulkan_submit_graphics_and_wait(cmd) {
+		vulkan_set_last_error("image upload: queue submit failed")
+		return false
+	}
+	return true
+}
 vulkan_backend_record_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	if !VULKAN_STATE.initialized {
 		log.warn("[BF_GPU/Vulkan] record_frame before init")
@@ -2013,14 +3048,10 @@ vulkan_backend_record_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) 
 	return vulkan_frame(gpu, ctx)
 }
 
-// ---------------------------------------------------------------------------
-//* GPU_BACKEND: image / view / sampler creation + destruction.
-//
-// These wrap the lower-level vulkan_create_* helpers, allocate handle
-// ids, and store the result in VULKAN_IMAGE_MAP / VULKAN_IMAGE_VIEW_MAP /
-// VULKAN_SAMPLER_MAP. Destruction defers until the GPU work that
-// references the resource has completed (vulkan_defer_*_*_destruction).
-// ---------------------------------------------------------------------------
+// GPU_Backend image / view / sampler creation + destruction: wrappers around
+// the vulkan_create_* helpers that allocate handle ids and populate the handle
+// maps. Destruction defers the actual release until the GPU work referencing
+// the resource has completed.
 
 vulkan_backend_create_image :: proc(desc: Image_Description) -> Gpu_Image_Handle {
 	if VULKAN_STATE.device == nil {
@@ -2070,10 +3101,8 @@ vulkan_backend_create_sampler :: proc(desc: Sampler_Description) -> Gpu_Sampler_
 vulkan_backend_destroy_image :: proc(handle: Gpu_Image_Handle) {
 	entry, ok := VULKAN_IMAGE_MAP[handle]
 	if !ok || entry == nil do return
-	// Remove from the map immediately so a subsequent lookup returns
-	// invalid; the actual VkImage / VmaAllocation release is deferred
-	// so any in-flight GPU work that references the image can finish
-	// first.
+	// Drop the map entry immediately; the release is deferred so in-flight GPU
+	// work that references the image can finish first.
 	delete_key(&VULKAN_IMAGE_MAP, handle)
 	tag := VULKAN_STATE.graphics_timeline_value
 	vulkan_defer_image_destruction(entry, tag)
@@ -2096,10 +3125,14 @@ vulkan_backend_destroy_sampler :: proc(handle: Gpu_Sampler_Handle) {
 	vulkan_defer_sampler_destruction(sampler, tag)
 }
 
-// vulkan_backend_flush_deferred_destructions is the GPU_Backend
-// implementation of flush_deferred_destructions. Called from the render
-// loop with the latest graphics_timeline_value; reaps every queued
-// entry whose tag has been signaled.
+// vulkan_backend_flush_deferred_destructions reaps every queued entry whose
+// timeline tag has been signaled.
 vulkan_backend_flush_deferred_destructions :: proc(up_to: u64) {
 	vulkan_collect_garbage(up_to)
+}
+
+// vulkan_backend_completed_timeline exposes the last graphics timeline value
+// the GPU has signaled.
+vulkan_backend_completed_timeline :: proc() -> u64 {
+	return vulkan_graphics_timeline_counter()
 }

@@ -1,0 +1,31 @@
+#ifndef BF_GPU_COMMON_POST_CHAIN_GLSL
+#define BF_GPU_COMMON_POST_CHAIN_GLSL
+
+// GPU structures shared by the post-chain compute shaders and the composite.
+
+layout(buffer_reference, std430) buffer ExposureHistogramBuffer {
+    uint bins[256];
+    uint sampleCount;
+};
+
+layout(buffer_reference, std430) buffer ExposureStateBuffer {
+    float exposure;
+    float averageLuminance;
+    float adapted;
+    float pad;
+};
+
+// Luminance range mapped onto the 256 histogram bins.
+#define BF_EXPOSURE_LOG_MIN -8.0
+#define BF_EXPOSURE_LOG_MAX  8.0
+
+// Scene-exposure key, matching ENV_EXPOSURE_KEY in Environment.odin.
+#define BF_EXPOSURE_KEY 0.39
+
+// Post PC flag bits (see PC_Post_Pass in Post_Chain.odin).
+#define BF_POST_FLAG_DEBUG_AO    (1u << 0)
+#define BF_POST_FLAG_DEBUG_BLOOM (1u << 1)
+#define BF_POST_FLAG_AO_ACTIVE   (1u << 2)
+#define BF_POST_FLAG_BLOOM_ACTIVE (1u << 3)
+
+#endif

@@ -5,6 +5,13 @@
 
 #define INFINITE_SCREEN_SIZE 100000
 
+// The Hi-Z image is stored top-down (Vulkan depth row order), while the
+// projected UV bounds from ProjectSpherePerspective are y-up. Flip at the
+// single sample site so the two conventions cannot drift apart.
+float SampleDepthPyramidTopDown(sampler2D pyramid, vec2 uvYUp, float lod) {
+    return textureLod(pyramid, vec2(uvYUp.x, 1.0 - uvYUp.y), lod).r;
+}
+
 // Zeux Approximate Sphere Projection (Változatlan)
 bool ProjectSpherePerspective(vec3 viewCenter, float radius, mat4 proj, float near, out vec4 uvBounds) {
     if (-viewCenter.z - radius < near) return false;
@@ -69,9 +76,9 @@ float CalculateSphereScreenSizeOrtho(vec3 worldCenter, float radius, mat4 viewPr
 
 bool IsSphereOccludedPerspective(vec3 worldCenter, float radius, mat4 view, mat4 proj, float zNear,
 float zFar, sampler2D depthPyramid, vec2 screenRes, bool enableDepthOcclusion, out float outScreenSizePixels) {
+    outScreenSizePixels = INFINITE_SCREEN_SIZE;
     vec3 viewCenter = (view * vec4(worldCenter, 1.0)).xyz;
     vec4 uv;
-    outScreenSizePixels = INFINITE_SCREEN_SIZE;
 
     if (ProjectSpherePerspective(viewCenter, radius, proj, zNear, uv)) {
         vec2 sizeInPixels = (vec2(uv.zw) - vec2(uv.xy)) * screenRes;
@@ -81,9 +88,19 @@ float zFar, sampler2D depthPyramid, vec2 screenRes, bool enableDepthOcclusion, o
 
         if (enableDepthOcclusion) {
             float lod = max(0.0, ceil(log2(outScreenSizePixels * 0.5)));
-            vec2 centerUV = (uv.xy + uv.zw) * 0.5;
-            centerUV.y = 1.0 - centerUV.y;
-            float maxDepth = textureLod(depthPyramid, centerUV, lod).r;
+            // Conservative footprint test. At this LOD the projected bounds
+            // span at most 2x2 texels, so sampling the four corners covers
+            // the footprint; rejecting only behind the FARTHEST of the four
+            // keeps an object whose bounds extend past one fully covered
+            // tile into a visible gap. A single centre sample would cull
+            // those (the "see-through facade" regression on atlanta).
+            vec2 uvMin = uv.xy;
+            vec2 uvMax = uv.zw;
+            float d0 = SampleDepthPyramidTopDown(depthPyramid, uvMin, lod);
+            float d1 = SampleDepthPyramidTopDown(depthPyramid, vec2(uvMax.x, uvMin.y), lod);
+            float d2 = SampleDepthPyramidTopDown(depthPyramid, vec2(uvMin.x, uvMax.y), lod);
+            float d3 = SampleDepthPyramidTopDown(depthPyramid, uvMax, lod);
+            float maxDepth = max(max(d0, d1), max(d2, d3));
 
             float sphereClosestDepth = -viewCenter.z - radius;
             float normalizedDepth = (sphereClosestDepth - zNear) / (zFar - zNear);

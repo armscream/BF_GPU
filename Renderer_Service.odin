@@ -1,0 +1,591 @@
+// Engine/src/Modules/BF_GPU/Renderer_Service.odin
+//
+// Renderer SDK service. Applications create and drive cameras, query scene
+// bounds, and read stats through Core.SDK only; they never import BF_GPU or
+// BF_ECS.
+
+package BF_GPU
+
+import "core:fmt"
+import "core:log"
+import "core:math"
+import "../../Core"
+import mth "../../Core/BF_Math"
+import ECS "../BF_ECS"
+import ode "../BF_ECS/ode_ecs/src"
+
+@(private)
+normalize_or :: proc(v: mth.Vec3, fallback: mth.Vec3, eps: f32 = 0) -> mth.Vec3 {
+	l := mth.vec3_len(v)
+	if l <= eps do return fallback
+	return {v.x / l, v.y / l, v.z / l}
+}
+
+entity_from_handle :: #force_inline proc(handle: Core.Entity_Handle) -> ECS.Entity {
+	if handle == Core.ENTITY_HANDLE_INVALID do return ECS.ENTITY_INVALID
+	return transmute(ECS.Entity)i64(handle)
+}
+
+handle_from_entity :: #force_inline proc(entity: ECS.Entity) -> Core.Entity_Handle {
+	if entity == ECS.ENTITY_INVALID do return Core.ENTITY_HANDLE_INVALID
+	return Core.Entity_Handle(transmute(i64)entity)
+}
+
+camera_world_from_desc :: proc(desc: ^Core.Camera_Desc) -> mth.Mat4 {
+	pos := mth.Vec3{desc.position[0], desc.position[1], desc.position[2]}
+	target := mth.Vec3{desc.target[0], desc.target[1], desc.target[2]}
+	up := mth.Vec3{desc.up[0], desc.up[1], desc.up[2]}
+	if up == (mth.Vec3{}) do up = {0, 1, 0}
+
+	forward := normalize_or(mth.vec3_sub(target, pos), {0, 0, -1})
+	right := normalize_or(mth.vec3_cross(forward, up), {1, 0, 0})
+	true_up := mth.vec3_cross(right, forward)
+
+	return mth.Mat4 {
+		right.x, right.y, right.z, 0,
+		true_up.x, true_up.y, true_up.z, 0,
+		-forward.x, -forward.y, -forward.z, 0,
+		pos.x, pos.y, pos.z, 1,
+	}
+}
+
+camera_component_from_desc :: proc(desc: ^Core.Camera_Desc, aspect: f32) -> ECS.Camera {
+	out := ECS.Camera {
+		projection   = .Perspective,
+		fov_y        = desc.fov_y > 0 ? desc.fov_y : 1.0471976,
+		aspect       = desc.aspect > 0 ? desc.aspect : aspect,
+		near_plane   = desc.near_plane > 0 ? desc.near_plane : 0.1,
+		far_plane    = desc.far_plane > desc.near_plane ? desc.far_plane : 2000.0,
+		ortho_height = desc.ortho_height > 0 ? desc.ortho_height : 10.0,
+		exposure     = desc.exposure > 0 ? desc.exposure : 1.0,
+	}
+	if desc.orthographic do out.projection = .Orthographic
+	return out
+}
+
+light_type_from_desc :: proc(kind: Core.Light_Kind) -> ECS.Light_Type {
+	switch kind {
+	case .Directional: return .Directional
+	case .Point:       return .Point
+	case .Spot:        return .Spot
+	}
+	return .Point
+}
+
+light_component_from_desc :: proc(desc: ^Core.Light_Desc) -> ECS.Light {
+	return ECS.Light {
+		type         = light_type_from_desc(desc.kind),
+		color        = mth.Vec3{desc.color[0], desc.color[1], desc.color[2]},
+		intensity    = desc.intensity,
+		range        = desc.range,
+		inner_cone   = desc.inner_cone,
+		outer_cone   = desc.outer_cone,
+		casts_shadow = desc.casts_shadow,
+	}
+}
+
+// Extraction reads the light's forward axis from the entity matrix (-Z), so
+// the world basis must point its -Z column along the requested direction.
+light_world_from_desc :: proc(desc: ^Core.Light_Desc) -> mth.Mat4 {
+	pos := mth.Vec3{desc.position[0], desc.position[1], desc.position[2]}
+	dir := normalize_or(
+		mth.Vec3{desc.direction[0], desc.direction[1], desc.direction[2]},
+		{0, 0, -1},
+		1e-6,
+	)
+
+	z := mth.Vec3{-dir.x, -dir.y, -dir.z}
+	up := mth.Vec3{0, 1, 0}
+	if math.abs(z.y) > 0.99 do up = {1, 0, 0}
+
+	x := normalize_or(mth.vec3_cross(up, z), {1, 0, 0})
+	y := mth.vec3_cross(z, x)
+
+	return mth.Mat4 {
+		x.x, x.y, x.z, 0,
+		y.x, y.y, y.z, 0,
+		z.x, z.y, z.z, 0,
+		pos.x, pos.y, pos.z, 1,
+	}
+}
+
+renderer_service_camera_create :: proc(desc: ^Core.Camera_Desc) -> Core.Entity_Handle {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || s.world == nil || desc == nil do return Core.ENTITY_HANDLE_INVALID
+
+	entity := ECS.entity_create(&s.world.entities)
+	if entity == ECS.ENTITY_INVALID do return Core.ENTITY_HANDLE_INVALID
+
+	transform, transform_err := ode.add_component(&s.world.builtin.transform, entity)
+	camera, camera_err := ode.add_component(&s.world.builtin.camera, entity)
+	if transform_err != nil || camera_err != nil do return Core.ENTITY_HANDLE_INVALID
+
+	aspect: f32 = 16.0 / 9.0
+	if s.viewport_h > 0 do aspect = s.viewport_w / s.viewport_h
+
+	transform.local.position = {desc.position[0], desc.position[1], desc.position[2]}
+	transform.local.rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
+	transform.local.scale = {1, 1, 1}
+	transform.world = camera_world_from_desc(desc)
+	transform.previous_world = transform.world
+	transform.dirty = false
+	camera^ = camera_component_from_desc(desc, aspect)
+
+	if desc.make_active {
+		active, active_err := ode.add_component(&s.world.builtin.camera_active, entity)
+		if active_err != nil do return Core.ENTITY_HANDLE_INVALID
+		active.value = true
+	}
+
+	_ = renderer_register_camera(entity)
+	if desc.make_active do _ = renderer_set_active_camera(entity)
+	if desc.make_main do _ = renderer_set_main_camera(entity)
+	return handle_from_entity(entity)
+}
+
+renderer_service_camera_destroy :: proc(handle: Core.Entity_Handle) -> bool {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || s.world == nil do return false
+	entity := entity_from_handle(handle)
+	if entity == ECS.ENTITY_INVALID do return false
+	_ = renderer_unregister_camera(entity)
+	target := entity
+	return ECS.world_destroy_entity(s.world, &target)
+}
+
+renderer_service_camera_update :: proc(handle: Core.Entity_Handle, desc: ^Core.Camera_Desc) -> bool {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || s.world == nil || desc == nil do return false
+	entity := entity_from_handle(handle)
+	if entity == ECS.ENTITY_INVALID do return false
+
+	transform := ode.table__get_component_by_entity(&s.world.builtin.transform, entity)
+	camera := ode.table__get_component_by_entity(&s.world.builtin.camera, entity)
+	if transform == nil || camera == nil do return false
+
+	aspect: f32 = 16.0 / 9.0
+	if s.viewport_h > 0 do aspect = s.viewport_w / s.viewport_h
+
+	transform.local.position = {desc.position[0], desc.position[1], desc.position[2]}
+	transform.previous_world = transform.world
+	transform.world = camera_world_from_desc(desc)
+	transform.dirty = false
+	camera^ = camera_component_from_desc(desc, aspect)
+	return true
+}
+
+renderer_service_camera_set_active :: proc(handle: Core.Entity_Handle) -> bool {
+	return renderer_set_active_camera(entity_from_handle(handle))
+}
+
+renderer_service_camera_set_main :: proc(handle: Core.Entity_Handle) -> bool {
+	return renderer_set_main_camera(entity_from_handle(handle))
+}
+
+// Creates the renderer-owned default camera when no camera exists yet. Runs once;
+// authored cameras always win. Idempotent.
+renderer_ensure_fallback_camera :: proc(state: ^Module_State) {
+	if state == nil || state.world == nil || len(state.cameras) > 0 do return
+
+	entity := ECS.entity_create(&state.world.entities)
+	if entity == ECS.ENTITY_INVALID {
+		fmt.printfln("[BF_GPU] fallback camera: could not create entity")
+		return
+	}
+
+	transform, transform_err := ode.add_component(&state.world.builtin.transform, entity)
+	if transform_err != nil || transform == nil {
+		fmt.printfln("[BF_GPU] fallback camera: transform component failed")
+		return
+	}
+	desc := Core.Camera_Desc {
+		position = {0, 6, -22},
+		target   = {0, 6, -21},
+		up       = {0, 1, 0},
+		fov_y    = 60.0 * 3.14159265 / 180.0,
+	}
+	transform.local.position = {0, 6, -22}
+	transform.local.rotation = quaternion(w = 0, x = 0, y = 1, z = 0)
+	transform.local.scale = {1, 1, 1}
+	transform.world = camera_world_from_desc(&desc)
+	transform.previous_world = transform.world
+	transform.dirty = false
+
+	aspect: f32 = 16.0 / 9.0
+	if state.viewport_h > 0 do aspect = state.viewport_w / state.viewport_h
+
+	camera, camera_err := ode.add_component(&state.world.builtin.camera, entity)
+	if camera_err != nil || camera == nil {
+		fmt.printfln("[BF_GPU] fallback camera: camera component failed")
+		return
+	}
+	camera^ = camera_component_from_desc(&desc, aspect)
+
+	active, active_err := ode.add_component(&state.world.builtin.camera_active, entity)
+	if active_err != nil || active == nil {
+		fmt.printfln("[BF_GPU] fallback camera: camera_active component failed")
+		return
+	}
+	active.value = true
+
+	append(&state.cameras, entity)
+	fmt.printfln("[BF_GPU] created fallback camera entity")
+}
+
+renderer_service_light_create :: proc(desc: ^Core.Light_Desc) -> Core.Entity_Handle {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || s.world == nil || desc == nil do return Core.ENTITY_HANDLE_INVALID
+
+	entity := ECS.entity_create(&s.world.entities)
+	if entity == ECS.ENTITY_INVALID do return Core.ENTITY_HANDLE_INVALID
+
+	transform, transform_err := ode.add_component(&s.world.builtin.transform, entity)
+	light, light_err := ode.add_component(&s.world.builtin.light, entity)
+	if transform_err != nil || light_err != nil do return Core.ENTITY_HANDLE_INVALID
+
+	transform.local.position = {desc.position[0], desc.position[1], desc.position[2]}
+	transform.local.rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
+	transform.local.scale = {1, 1, 1}
+	transform.world = light_world_from_desc(desc)
+	transform.previous_world = transform.world
+	transform.dirty = false
+	light^ = light_component_from_desc(desc)
+
+	_ = renderer_register_light(entity)
+	return handle_from_entity(entity)
+}
+
+renderer_service_light_destroy :: proc(handle: Core.Entity_Handle) -> bool {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || s.world == nil do return false
+	entity := entity_from_handle(handle)
+	if entity == ECS.ENTITY_INVALID do return false
+	_ = renderer_unregister_light(entity)
+	target := entity
+	return ECS.world_destroy_entity(s.world, &target)
+}
+
+renderer_service_light_update :: proc(handle: Core.Entity_Handle, desc: ^Core.Light_Desc) -> bool {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || s.world == nil || desc == nil do return false
+	entity := entity_from_handle(handle)
+	if entity == ECS.ENTITY_INVALID do return false
+
+	transform := ode.table__get_component_by_entity(&s.world.builtin.transform, entity)
+	light := ode.table__get_component_by_entity(&s.world.builtin.light, entity)
+	if transform == nil || light == nil do return false
+
+	transform.local.position = {desc.position[0], desc.position[1], desc.position[2]}
+	transform.previous_world = transform.world
+	transform.world = light_world_from_desc(desc)
+	transform.dirty = false
+	light^ = light_component_from_desc(desc)
+	return true
+}
+
+renderer_service_set_viewport :: proc(w, h: f32) {
+	renderer_set_viewport(w, h)
+}
+
+renderer_service_post_settings :: proc(out: ^Core.Renderer_Post_Settings) {
+	if out == nil do return
+	out^ = post_settings_to_core(MODULE_STATE_VALUE.settings.post)
+}
+
+renderer_service_set_post_settings :: proc(settings: ^Core.Renderer_Post_Settings) {
+	if settings == nil do return
+	prev := MODULE_STATE_VALUE.settings.post
+	next := post_settings_sanitize(post_settings_from_core(settings^))
+	MODULE_STATE_VALUE.settings.post = next
+
+	// A sample-count change cannot be applied mid-recording: the multisampled
+	// targets and every geometry pipeline bake the count. Flag it and let the
+	// upload stage rebuild with the GPU drained.
+	if anti_aliasing_samples(prev.aa) != anti_aliasing_samples(next.aa) {
+		MODULE_STATE_VALUE.aa_switch_pending = true
+	}
+}
+
+// Graphics settings (user-facing mirror).
+
+vsync_mode_to_core :: #force_inline proc(mode: Vsync_Mode) -> Core.Vsync_Mode {
+	switch mode {
+	case .Off:     return .Off
+	case .Mailbox: return .Mailbox
+	case .Fifo:    return .Fifo
+	}
+	return .Mailbox
+}
+
+vsync_mode_from_core :: #force_inline proc(mode: Core.Vsync_Mode) -> Vsync_Mode {
+	switch mode {
+	case .Off:     return .Off
+	case .Mailbox: return .Mailbox
+	case .Fifo:    return .Fifo
+	}
+	return .Mailbox
+}
+
+// Builds the SDK view from the live renderer settings. Pure: tests exercise it
+// without touching module state.
+graphics_settings_from_runtime :: proc(
+	rt: GPU_Runtime_Settings,
+	light_tiles: bool,
+) -> Core.Graphics_Settings {
+	return {
+		resolution_scale   = rt.render_scale,
+		vsync_mode         = vsync_mode_to_core(rt.vsync),
+		frame_limit        = rt.frame_rate_limit,
+		aa                 = Core.Anti_Aliasing_Mode(rt.post.aa),
+		upscaling          = .Off,
+		lod_bias           = rt.lod_bias,
+		lod_count          = rt.lod_count,
+		depth_prepass      = rt.depth_prepass,
+		specular_antialiasing = rt.specular_antialiasing,
+		shadow_pcf_taps    = rt.shadow_pcf_taps,
+		static_shadow_cache = rt.static_shadow_cache,
+		shadow_max_distance = rt.shadow_max_distance,
+		shadow_light_angular_deg = rt.shadow_light_angular_deg,
+		shadow_softness    = rt.shadow_softness,
+		shadow_blend_band  = rt.shadow_blend_band,
+		ao_mode            = rt.post.ao_mode,
+		ao_radius          = rt.post.ao_radius,
+		ao_intensity       = rt.post.ao_intensity,
+		ao_power           = rt.post.ao_power,
+		gtao_slices        = rt.post.gtao_slices,
+		gtao_steps         = rt.post.gtao_steps,
+		bloom              = rt.post.bloom,
+		bloom_strength     = rt.post.bloom_strength,
+		tonemap            = Core.Tonemap_Mode(rt.post.tonemap),
+		exposure_mode      = Core.Exposure_Mode(rt.post.exposure_mode),
+		exposure_ev        = rt.post.exposure_ev,
+		hiz_occlusion      = rt.hiz_occlusion,
+		frustum_culling    = rt.frustum_culling,
+		cone_culling       = rt.cone_culling,
+		morton_clustering  = rt.morton_clustering,
+		light_tiles        = light_tiles,
+		async_compute_cull = rt.async_compute_cull,
+		descriptor_backend = u32(vulkan_descriptor_backend()),
+	}
+}
+
+// Folds the SDK view back into GPU_Runtime_Settings, preserving fields the
+// user-facing surface does not expose. The caller runs it through
+// renderer_apply_settings, which also sanitizes.
+graphics_settings_to_runtime :: proc(
+	gs: Core.Graphics_Settings,
+	base: GPU_Runtime_Settings,
+) -> GPU_Runtime_Settings {
+	rt := base
+	rt.render_scale        = gs.resolution_scale
+	rt.vsync               = vsync_mode_from_core(gs.vsync_mode)
+	rt.frame_rate_limit    = gs.frame_limit
+	rt.lod_bias            = gs.lod_bias
+	rt.lod_count           = gs.lod_count
+	rt.depth_prepass       = gs.depth_prepass
+	rt.specular_antialiasing = gs.specular_antialiasing
+	rt.shadow_pcf_taps     = gs.shadow_pcf_taps
+	rt.static_shadow_cache = gs.static_shadow_cache
+	rt.shadow_max_distance = gs.shadow_max_distance
+	rt.shadow_light_angular_deg = gs.shadow_light_angular_deg
+	rt.shadow_softness     = gs.shadow_softness
+	rt.shadow_blend_band   = gs.shadow_blend_band
+	rt.hiz_occlusion       = gs.hiz_occlusion
+	rt.frustum_culling     = gs.frustum_culling
+	rt.cone_culling        = gs.cone_culling
+	rt.morton_clustering   = gs.morton_clustering
+	rt.async_compute_cull  = gs.async_compute_cull
+	rt.post = Post_Settings {
+		exposure_mode  = Exposure_Mode(gs.exposure_mode),
+		exposure_ev    = gs.exposure_ev,
+		tonemap        = Tonemap_Mode(gs.tonemap),
+		bloom          = gs.bloom,
+		bloom_strength = gs.bloom_strength,
+		ao_mode        = Ambient_Occlusion_Mode(gs.ao_mode),
+		ao_radius      = gs.ao_radius,
+		ao_intensity   = gs.ao_intensity,
+		ao_power       = gs.ao_power,
+		gtao_slices    = gs.gtao_slices,
+		gtao_steps     = gs.gtao_steps,
+		aa             = Anti_Aliasing_Mode(gs.aa),
+	}
+	return rt
+}
+
+renderer_service_graphics_settings :: proc(out: ^Core.Graphics_Settings) {
+	if out == nil do return
+	out^ = graphics_settings_from_runtime(
+		MODULE_STATE_VALUE.settings,
+		MODULE_STATE_VALUE.light_tiles,
+	)
+}
+
+renderer_service_set_graphics_settings :: proc(settings: ^Core.Graphics_Settings) {
+	if settings == nil do return
+	s := &MODULE_STATE_VALUE
+
+	if settings.upscaling != .Off {
+		log.warnf(
+			"[BF_GPU] upscaling mode %v is not implemented; staying at native resolution",
+			settings.upscaling,
+		)
+	}
+
+	was_vsync := s.settings.vsync
+	updated := graphics_settings_to_runtime(settings^, s.settings)
+	s.light_tiles = settings.light_tiles
+	renderer_apply_settings(updated)
+
+	// Present mode is fixed into the swapchain at creation, so a vsync change
+	// recreates it. This is a rare, user-driven event (the same path window
+	// resize already takes).
+	if was_vsync != s.settings.vsync {
+		_ = vulkan_recreate_swapchain()
+	}
+}
+
+renderer_service_scene_bounds :: proc(min_out, max_out: ^[3]f32) -> bool {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || !s.scene_bounds_valid do return false
+	if min_out != nil do min_out^ = {s.scene_bounds_min.x, s.scene_bounds_min.y, s.scene_bounds_min.z}
+	if max_out != nil do max_out^ = {s.scene_bounds_max.x, s.scene_bounds_max.y, s.scene_bounds_max.z}
+	return true
+}
+
+renderer_service_active_camera_view_proj :: proc(
+	out_view_proj: ^[16]f32,
+	out_position: ^[3]f32,
+) -> bool {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || s.world == nil do return false
+
+	entity := s.scene.active_camera_entity
+	if entity == ECS.ENTITY_INVALID do return false
+	transform := ode.table__get_component_by_entity(&s.world.builtin.transform, entity)
+	camera := ode.table__get_component_by_entity(&s.world.builtin.camera, entity)
+	if transform == nil || camera == nil do return false
+
+	view := mth.MAT4_IDENTITY
+	if inverse, ok := mat4_affine_inverse(transform.world); ok do view = inverse
+
+	aspect := camera.aspect
+	if aspect <= 0 do aspect = s.viewport_h > 0 ? s.viewport_w / s.viewport_h : 1.0
+	near := camera.near_plane > 0 ? camera.near_plane : 0.1
+	far := camera.far_plane > near ? camera.far_plane : near + 1000.0
+
+	projection: mth.Mat4
+	switch camera.projection {
+	case .Perspective:
+		projection = mat4_perspective(camera.fov_y, aspect, near, far)
+	case .Orthographic:
+		projection = mat4_orthographic(camera.ortho_height, aspect, near, far)
+	}
+
+	if out_view_proj != nil do out_view_proj^ = mat4_mul(projection, view)
+	if out_position != nil {
+		out_position^ = {transform.world[12], transform.world[13], transform.world[14]}
+	}
+	return true
+}
+
+renderer_service_stats :: proc(out: ^Core.Renderer_Stats) {
+	if out == nil do return
+	s := &MODULE_STATE_VALUE
+	out^ = Core.Renderer_Stats {
+		models            = u32(max(len(s.store.models) - 1, 0)),
+		meshes            = u32(max(len(s.store.meshes) - 1, 0)),
+		materials         = u32(max(len(s.store.materials) - 1, 0)),
+		textures          = u32(max(len(s.store.textures) - 1, 0)),
+		instances         = u32(len(s.scene.instances)),
+		visible_instances = s.gpu.frame_model_count,
+		draw_calls        = s.gpu.frame_traditional_cmd_count,
+		cameras           = s.stats.cameras,
+		pending_assets    = s.stats.pending_assets,
+		active_camera     = handle_from_entity(s.scene.active_camera_entity),
+		main_camera       = handle_from_entity(s.scene.main_camera_entity),
+		viewport_w        = s.viewport_w,
+		viewport_h        = s.viewport_h,
+	}
+}
+
+renderer_service_set_selection_outline :: proc(entity: u32) {
+	state := &VULKAN_TRADITIONAL_STATE
+	if entity == INVALID_INDEX {
+		state.selection_outline_count = 0
+		return
+	}
+	state.selection_outline_entities[0] = entity
+	state.selection_outline_count = 1
+}
+
+renderer_service_set_selection_outline_list :: proc(entities: [^]u32, count: u32) {
+	state := &VULKAN_TRADITIONAL_STATE
+	if entities == nil {
+		state.selection_outline_count = 0
+		return
+	}
+	n := count
+	if n > TR_OUTLINE_MAX_ENTITIES do n = TR_OUTLINE_MAX_ENTITIES
+	for i in 0 ..< int(n) do state.selection_outline_entities[i] = entities[i]
+	state.selection_outline_count = n
+}
+
+renderer_service_environment_set_source :: proc(path: [^]u8, len: u32) -> bool {
+	if len > 0 && path == nil do return false
+	return gpu_environment_request_source(string(path[:len]))
+}
+
+renderer_service_environment_source :: proc(out: [^]u8, capacity: u32) -> u32 {
+	src := string(ENV_RESOLVED_BUFFER[:ENV_RESOLVED_LEN])
+	n := min(len(src), int(capacity))
+	if n > 0 && out != nil do copy(out[:n], src)
+	return u32(n)
+}
+
+renderer_service_overlay_lines_set :: proc(
+	vertices: [^]Core.Overlay_Line_Vertex,
+	count: u32,
+) -> bool {
+	return overlay_lines_set(vertices, count)
+}
+
+renderer_service_overlay_lines_clear :: proc() {
+	overlay_lines_clear()
+}
+
+new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_Service_ABI {
+	svc := new(Core.Renderer_Service_ABI, allocator)
+	svc.camera_create     = renderer_service_camera_create
+	svc.camera_destroy    = renderer_service_camera_destroy
+	svc.camera_update     = renderer_service_camera_update
+	svc.camera_set_active = renderer_service_camera_set_active
+	svc.camera_set_main   = renderer_service_camera_set_main
+	svc.light_create      = renderer_service_light_create
+	svc.light_destroy     = renderer_service_light_destroy
+	svc.light_update      = renderer_service_light_update
+	svc.set_viewport      = renderer_service_set_viewport
+	svc.scene_bounds      = renderer_service_scene_bounds
+	svc.stats             = renderer_service_stats
+	svc.debug_settings    = renderer_debug_settings
+	svc.set_debug_view    = renderer_set_debug_view
+	svc.get_debug_view    = renderer_get_debug_view
+	svc.post_settings      = renderer_service_post_settings
+	svc.set_post_settings  = renderer_service_set_post_settings
+	svc.set_debug_settings = renderer_set_debug_settings
+	svc.graphics_settings     = renderer_service_graphics_settings
+	svc.set_graphics_settings = renderer_service_set_graphics_settings
+	svc.active_camera_view_proj = renderer_service_active_camera_view_proj
+	svc.set_selection_outline = renderer_service_set_selection_outline
+	svc.set_selection_outline_list = renderer_service_set_selection_outline_list
+	svc.environment_set_source = renderer_service_environment_set_source
+	svc.environment_source     = renderer_service_environment_source
+	svc.overlay_lines_set   = renderer_service_overlay_lines_set
+	svc.overlay_lines_clear = renderer_service_overlay_lines_clear
+	svc.instance           = cast(rawptr)svc
+	return svc
+}
+
+destroy_renderer_service :: proc(instance: rawptr) {
+	if instance == nil do return
+	free(cast(^Core.Renderer_Service_ABI)instance, context.allocator)
+}

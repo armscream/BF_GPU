@@ -1,33 +1,12 @@
 // BF_GPU/Frame_Context.odin
 //
-// Host-side owner of every persistent GPU buffer the culling pipeline
-// reads from. Each persistent buffer is created with
-// VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT (or the equivalent on the
-// backend) and its device address is captured at creation time. The
-// address is then stored in Gpu_Frame_Global_Context and uploaded as a
-// single SSBO at the start of each frame.
-//
-// This module is the integration point between the GPU backend (the
-// Vulkan/MoltenVK calls in Pipeline.odin) and the shader side (the
-// std430 structs in Gpu_Types.odin). Everything below is intentionally
-// backend-agnostic: the only thing it owns is u64 addresses, counts and
-// flags. The actual VkBuffer / VkImage handles live in the GPU backend.
+// Host-side registry for every persistent GPU buffer the culling pipeline
+// reads. It owns u64 device addresses, counts and flags only; the backend owns
+// the VkBuffer / VkImage handles and keeps them alive.
 
 package BF_GPU
 
 import "base:runtime"
-import "core:log"
-
-// ---------------------------------------------------------------------------
-// Persistent GPU buffer registry.
-//
-// One entry per buffer the culling pipeline reads or writes. The host
-// tracks the size, capacity, and device address; the GPU backend owns
-// the actual handle and is responsible for keeping it alive.
-//
-// Buffer_Kind is the same as the FrameGlobalContext field name so that
-// the per-frame upload loop is mechanical.
-// ---------------------------------------------------------------------------
 
 Gpu_Buffer_Handle :: distinct u64 // backend-defined (opaque); 0 == invalid
 Gpu_Image_Handle   :: distinct u64 // backend-defined (opaque); 0 == invalid
@@ -38,10 +17,8 @@ GPU_IMAGE_INVALID    :: Gpu_Image_Handle(0)
 GPU_IMAGE_VIEW_INVALID :: Gpu_Image_View_Handle(0)
 GPU_SAMPLER_INVALID  :: Gpu_Sampler_Handle(0)
 
-// Image_Usage is the host-side description of an image's intended usages.
-// The backend translates this into VkImageUsageFlags and refuses any
-// combination that the physical device cannot honor. Usage is bit_set so a
-// single allocation can be COLOR_ATTACHMENT + SAMPLED + TRANSFER_DST.
+// Intended image usages; the backend translates them into VkImageUsageFlags and
+// rejects combinations the device cannot honor.
 Image_Usage :: bit_set[Image_Usage_Flag]
 Image_Usage_Flag :: enum {
 	Color_Attachment,
@@ -53,8 +30,6 @@ Image_Usage_Flag :: enum {
 	Input_Attachment,
 }
 
-// Image_Extent_2D / Image_Extent_3D carry the host-side image dimensions
-// without leaking vulkan types to callers of the GPU_Backend.
 Image_Extent_2D :: struct {
 	width:  u32,
 	height: u32,
@@ -65,22 +40,19 @@ Image_Extent_3D :: struct {
 	depth:  u32,
 }
 
-// Image_Format mirrors the limited subset of vk.Format the renderer
-// actually uses. The backend maps this onto the matching VkFormat and
-// reports unsupported formats back as a failure.
-//
-// BC7 / BC5 entries support the .btex format's BC compression path
-// (see Engine/src/Tools/texture_baker/btex_format.odin). The
-// backend's create_image translates the host enum onto the matching
-// VkFormat when the device supports the corresponding Vulkan
-// feature; otherwise it fails the upload.
+// Subset of vk.Format the renderer uses. BC7 / BC5 support the .btex format's
+// BC compression path; the backend rejects formats the device cannot honor.
 Image_Format :: enum {
 	Undefined,
 	R8G8B8A8_Unorm,
 	R8G8B8A8_Srgb,
+	R8_Unorm,
+	R8G8_Unorm,
+	R16_Unorm,
 	B8G8R8A8_Unorm,
 	B8G8R8A8_Srgb,
 	R16G16B16A16_Sfloat,
+	B10G11R11_Ufloat,
 	R32G32B32A32_Sfloat,
 	R32_Sfloat,
 	D32_Sfloat,
@@ -91,8 +63,7 @@ Image_Format :: enum {
 	BC5_Unorm,
 }
 
-// Image_View_Kind is the host-side type describing how an image view
-// samples its image. Maps onto vk.ImageViewType.
+// Maps onto vk.ImageViewType.
 Image_View_Kind :: enum {
 	View_2D,
 	View_2D_Array,
@@ -101,9 +72,7 @@ Image_View_Kind :: enum {
 	View_3D,
 }
 
-// Image_View_Description is the host-side view descriptor passed to the
-// backend's create_image_view. The backend fills in the matching
-// VkImageViewCreateInfo.
+// Host-side view descriptor; the backend fills in VkImageViewCreateInfo.
 Image_View_Description :: struct {
 	image:      Gpu_Image_Handle,
 	kind:       Image_View_Kind,
@@ -112,10 +81,11 @@ Image_View_Description :: struct {
 	mip_count:  u32,
 	base_layer: u32,
 	layer_count:u32,
+	// samples must match the source image's sample count for multisampled
+	// images; 0 (the zero value) behaves as single-sample.
+	samples:    u32,
 }
 
-// Default values for Image_View_Description fields are populated by a
-// constructor proc (Odin does not allow defaults on struct fields).
 image_view_description_default :: proc(
 	image: Gpu_Image_Handle,
 	kind:  Image_View_Kind,
@@ -129,12 +99,10 @@ image_view_description_default :: proc(
 		mip_count   = 1,
 		base_layer  = 0,
 		layer_count = 1,
+		samples     = 1,
 	}
 }
 
-// Sampler_Description is the host-side descriptor the backend translates
-// into a VkSamplerCreateInfo. Min/mag/mipmap filter + address modes + an
-// optional anisotropy cap.
 Sampler_Filter :: enum {
 	Nearest,
 	Linear,
@@ -173,9 +141,7 @@ sampler_description_default :: proc() -> Sampler_Description {
 	}
 }
 
-// Image_Description is the host-side descriptor passed to the backend's
-// create_image. The backend fills in the matching VkImageCreateInfo and
-// VMA allocation. mip_count == 0 means "derive from dimensions".
+// Host-side image descriptor; mip_count == 0 means "derive from dimensions".
 Image_Description :: struct {
 	format:      Image_Format,
 	extent:      Image_Extent_2D,
@@ -183,6 +149,10 @@ Image_Description :: struct {
 	usage:       Image_Usage,
 	array_layers:u32,
 	samples:     u32, // MSAA; 1 disables
+	// cube marks the image as cube-compatible (array_layers must be 6).
+	// The backend sets VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT so a
+	// View_Cube view can be created from it.
+	cube:        bool,
 }
 
 image_description_default :: proc(
@@ -207,6 +177,19 @@ Gpu_Buffer_Kind :: enum {
 	Global_Draw_Count,
 	Global_Model_Allocation,
 	Global_Mesh_Allocation,
+
+	// Compaction outputs (Stage 4). The compaction pass turns the sparse
+	// loader-built command slots into a dense list: one
+	// VkDrawIndexedIndirectCommand per non-empty draw group plus the
+	// matching draw-descriptor index. The count buffer holds the dense
+	// draw count the indirect-count draw reads.
+	Global_Compact_Indirect_Command,
+	Global_Compact_Indirect_Command_Descriptor,
+	Global_Compact_Draw_Count,
+
+	// Host-built draw group table and the per-scene-slot group mapping.
+	Global_Draw_Group,
+	Global_Instance_Group,
 
 	Camera_Visible_Index,
 	Camera_Pool,
@@ -234,6 +217,20 @@ Gpu_Buffer_Kind :: enum {
 	Material_Lookup,
 	Pipeline_Lookup,
 
+	// Forward+ lights (Stage 6, clustered in Stage 9b). Pools are dense per
+	// light type; the sparse map is entity -> packed Gpu_Light_Ref. The
+	// cluster buffers are written by the light culling compute pass and read
+	// by the shading pass.
+	Direction_Light_Pool,
+	Point_Light_Pool,
+	Spot_Light_Pool,
+	Light_Sparse_Map,
+	Forward_Plus_Cluster_Range,
+	Forward_Plus_Cluster_Point_Indices,
+	Forward_Plus_Cluster_Spot_Indices,
+	Forward_Plus_Overflow_Count,
+	Forward_Plus_Cluster_Total_Count,
+
 	Scene_AABB,
 	Morton_Keys,
 	Morton_Values,
@@ -249,6 +246,12 @@ Gpu_Buffer_Kind :: enum {
 	// each frame from the host-side mirror.
 	Frame_Global_Context,
 
+	// Post-processing chain (Stage 7). The histogram accumulates luminance bins
+	// from the HDR target; the state buffer holds the adapted exposure the
+	// composite reads. Both are GPU-only and seeded by the post chain.
+	Exposure_Histogram,
+	Exposure_State,
+
 	COUNT,
 }
 
@@ -260,61 +263,68 @@ Gpu_Buffer_Entry :: struct {
 	stride:    u32,               // sizeof(struct), used by shader-side indexing
 }
 
-// ---------------------------------------------------------------------------
-// Frame_Context_State - the host-side mirror.
-//
-// Owns the buffer registry and the per-frame FrameGlobalContext snapshot.
-// The snapshot is updated each frame from the render scene and pushed to
-// the GPU at renderer_record_frame start.
-// ---------------------------------------------------------------------------
-
+// Owns the buffer registry and the per-frame FrameGlobalContext snapshot that
+// is pushed to the GPU at renderer_record_frame start.
 Frame_Context_State :: struct {
 	allocator:  runtime.Allocator,
 	buffers:    [Gpu_Buffer_Kind.COUNT]Gpu_Buffer_Entry,
+	// Second physical set of the per-frame buffers. The two arrays are swapped
+	// at the start of every frame (frame_context_swap_slot_buffers), so frame
+	// N records against its own set while frame N-1's GPU work still reads the
+	// other one. Without this, the async compute submission of frame N would
+	// overwrite the transform / visibility / command data frame N-1 is drawing
+	// from, and the overlap would be impossible.
+	buffers_other: [Gpu_Buffer_Kind.COUNT]Gpu_Buffer_Entry,
 	frame_ctx:  Gpu_Frame_Global_Context, // mirrored host state, uploaded each frame
 	frame_idx:  u64,
 }
 
-// frame_context_init initializes the host-side state. The GPU backend
-// hooks are not invoked here - that happens during module_register once
-// the backend service is available.
+// gpu_buffer_is_per_slot reports whether a persistent buffer is duplicated per
+// frame slot. Everything the upload pass or the culling chain writes is
+// duplicated so the compute submission of frame N cannot clobber what frame
+// N-1 is reading. The exposure pair is written and read only by the graphics
+// queue's post chain, so it stays single-buffered and keeps its cross-frame
+// adaptation state (duplicating it would make each slot adapt independently).
+gpu_buffer_is_per_slot :: proc(kind: Gpu_Buffer_Kind) -> bool {
+	#partial switch kind {
+	case .Exposure_Histogram, .Exposure_State, .COUNT:
+		return false
+	}
+	return true
+}
+
+// Exchanges the active and other physical buffer set once per frame, after the
+// slot-completion wait. refresh_frame_addresses must run afterwards so the
+// mirror carries this frame's addresses.
+frame_context_swap_slot_buffers :: proc(state: ^Frame_Context_State) {
+	if state == nil do return
+	for kind in Gpu_Buffer_Kind {
+		if kind == .COUNT {break}
+		if !gpu_buffer_is_per_slot(kind) do continue
+		state.buffers[kind], state.buffers_other[kind] =
+			state.buffers_other[kind], state.buffers[kind]
+	}
+}
+
+// Initializes host-side state; backend hooks run later during module_register.
 frame_context_init :: proc(state: ^Frame_Context_State, allocator := context.allocator) {
 	state.allocator = allocator
 	state.frame_idx = 0
+	// 0xFFFFFFFF means "no environment cube"; the shader then uses its
+	// analytic sky. Zero would alias bindless cube slot 0.
+	state.frame_ctx.active_environment_index = INVALID_INDEX
 	for &b in state.buffers {
+		b = {}
+	}
+	for &b in state.buffers_other {
 		b = {}
 	}
 }
 
-// frame_context_destroy frees any host-side bookkeeping. The GPU backend
-// tears down its own resources during its own unload path.
+// Frees host-side bookkeeping; the backend tears down its own resources.
 frame_context_destroy :: proc(state: ^Frame_Context_State) {
 	state^ = {}
 }
-
-// ---------------------------------------------------------------------------
-// Per-buffer address lookup. Used by Scene.odin after extraction to
-// populate the matching frame_ctx field.
-// ---------------------------------------------------------------------------
-
-frame_context_buffer_address :: #force_inline proc(state: ^Frame_Context_State, kind: Gpu_Buffer_Kind) -> u64 {
-	return state.buffers[kind].device_addr
-}
-
-// frame_context_buffer_entry returns the full entry so callers can also
-// read the current capacity (e.g. to know how many dense indices are
-// valid on the GPU side).
-frame_context_buffer_entry :: #force_inline proc(state: ^Frame_Context_State, kind: Gpu_Buffer_Kind) -> Gpu_Buffer_Entry {
-	return state.buffers[kind]
-}
-
-// ---------------------------------------------------------------------------
-// Frame-global write helpers.
-//
-// Scene.odin calls these after each frame's extraction to update the
-// FrameGlobalContext mirror. Every field that maps 1:1 to a shader-side
-// address lives here; scalar flags live in update_frame_scalar_state().
-// ---------------------------------------------------------------------------
 
 @(private)
 gctx_buffer_addrs := []Gpu_Buffer_Kind {
@@ -353,12 +363,20 @@ gctx_buffer_addrs := []Gpu_Buffer_Kind {
 	.Morton_Chunk_Visible_Indirect_Dispatch,
 	.Morton_Chunk_Visible_Index,
 	.Morton_Chunk_Transforms_Index,
+	.Direction_Light_Pool,
+	.Point_Light_Pool,
+	.Spot_Light_Pool,
+	.Light_Sparse_Map,
+	.Forward_Plus_Cluster_Range,
+	.Forward_Plus_Cluster_Point_Indices,
+	.Forward_Plus_Cluster_Spot_Indices,
+	.Forward_Plus_Overflow_Count,
+	.Forward_Plus_Cluster_Total_Count,
 }
 
-// refresh_frame_addresses walks the buffer registry and copies every
-// device address into the matching Gpu_Frame_Global_Context field. Call
-// after the GPU backend creates its buffers (typically once at startup)
-// or whenever the backend swaps an allocation.
+// Copies every buffer device address into the matching
+// Gpu_Frame_Global_Context field. Call after the backend creates its buffers
+// or swaps an allocation.
 refresh_frame_addresses :: proc(state: ^Frame_Context_State) {
 	fc := &state.frame_ctx
 	for kind, idx in gctx_buffer_addrs {
@@ -399,17 +417,23 @@ refresh_frame_addresses :: proc(state: ^Frame_Context_State) {
 		case 32: fc.morton_chunk_visible_indirect_dispatch_addr = addr
 		case 33: fc.morton_chunk_visible_index_buffer_addr = addr
 		case 34: fc.morton_chunk_transforms_index_buffer_addr = addr
+		case 35: fc.direction_light_data_buffer_addr = addr
+		case 36: fc.point_light_data_buffer_addr = addr
+		case 37: fc.spot_light_data_buffer_addr = addr
+		case 38: fc.light_sparse_map_buffer_addr = addr
+		case 39: fc.forward_plus_cluster_range_buffer_addr = addr
+		case 40: fc.forward_plus_cluster_point_index_list_buffer_addr = addr
+		case 41: fc.forward_plus_cluster_spot_index_list_buffer_addr = addr
+		case 42: fc.forward_plus_overflow_count_buffer_addr = addr
+		case 43: fc.forward_plus_cluster_total_count_buffer_addr = addr
 		}
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Per-frame scalar-state writer.
-//
-// Called once per frame after the scene extraction finishes. Translates
-// the host-side runtime settings + this frame's counts into the
-// FrameGlobalContext scalar fields the culling shaders read.
-// ---------------------------------------------------------------------------
+// Called once per frame after extraction: translates runtime settings and this
+// frame's counts into the FrameGlobalContext scalars the culling shaders read.
+@(private)
+enable_flag :: #force_inline proc(b: bool) -> u32 { return b ? 1 : 0 }
 
 update_frame_scalar_state :: proc(
 	state: ^Frame_Context_State,
@@ -418,6 +442,7 @@ update_frame_scalar_state :: proc(
 	traditional_cmd_count, meshlet_cmd_count, indirect_cmd_count: u32,
 	static_chunk_count, model_count, all_transforms, static_transforms: u32,
 	screen_w, screen_h: f32,
+	directional_lights, point_lights, spot_lights: u32,
 ) {
 	fc := &state.frame_ctx
 
@@ -437,8 +462,23 @@ update_frame_scalar_state :: proc(
 	fc.all_transform_count    = all_transforms
 	fc.static_transform_count = static_transforms
 
-	// enable flags: project settings -> cull flags
-	enable_flag :: #force_inline proc(b: bool) -> u32 { return b ? 1 : 0 }
+	// Light culling dispatches one workgroup per tile; shading resolves its
+	// tile from gl_FragCoord with the same dimensions.
+	fc.tile_size = FORWARD_PLUS_TILE_SIZE
+	fc.cluster_slice_count = FORWARD_PLUS_CLUSTER_SLICES
+	width  := u32(max(screen_w, 1))
+	height := u32(max(screen_h, 1))
+	fc.tile_count_x = (width  + FORWARD_PLUS_TILE_SIZE - 1) / FORWARD_PLUS_TILE_SIZE
+	fc.tile_count_y = (height + FORWARD_PLUS_TILE_SIZE - 1) / FORWARD_PLUS_TILE_SIZE
+
+	fc.direction_light_count        = directional_lights
+	fc.active_direction_light_count = directional_lights
+	fc.point_light_count            = point_lights
+	fc.spot_light_count             = spot_lights
+
+	fc.enable_forward_plus_directional_lights = enable_flag(directional_lights > 0)
+	fc.enable_forward_plus_point_lights       = enable_flag(point_lights > 0)
+	fc.enable_forward_plus_spot_lights        = enable_flag(spot_lights > 0)
 
 	fc.enable_meshlet_cone_culling    = enable_flag(settings.cone_culling)
 	fc.enable_chunk_frustum_culling   = enable_flag(settings.frustum_culling)
@@ -452,45 +492,7 @@ update_frame_scalar_state :: proc(
 	fc.enable_meshlet_occlusion_culling = enable_flag(settings.hiz_occlusion)
 }
 
-// frame_context_advance bumps the per-frame counter.
 frame_context_advance :: proc(state: ^Frame_Context_State) {
 	state.frame_idx += 1
 }
 
-// ---------------------------------------------------------------------------
-// Debug-only sanity check. Logs (without aborting) if a culling-critical
-// buffer is still missing a device address, which usually means the GPU
-// backend has not initialised.
-// ---------------------------------------------------------------------------
-
-@(private = "file")
-CRITICAL_BUFFERS := []Gpu_Buffer_Kind {
-	.Global_Indirect_Command,
-	.Global_Indirect_Command_Descriptor,
-	.Global_Instance_Index,
-	.Transform_Pool,
-	.Transform_Sparse_Map,
-	.Transform_Model_Link,
-	.Model_Pool,
-	.Model_Sparse_Map,
-	.Model_Address,
-	.Material_Pool,
-	.Material_Lookup,
-	.Camera_Pool,
-	.Camera_Sparse_Map,
-	.Static_Chunk_Data,
-	.Static_Chunk_Count,
-	.Static_Chunk_Visible_Index,
-	.Frame_Global_Context,
-}
-
-frame_context_validate :: proc(state: ^Frame_Context_State) -> bool {
-	ok := true
-	for kind in CRITICAL_BUFFERS {
-		if state.buffers[kind].device_addr == 0 {
-			log.warnf("[BF_GPU] missing device address for %v", kind)
-			ok = false
-		}
-	}
-	return ok
-}

@@ -1,6 +1,12 @@
 #ifndef BF_GPU_INCLUDES_UTILS_MORTON_UTILS_GLSL
 #define BF_GPU_INCLUDES_UTILS_MORTON_UTILS_GLSL
 
+// Mirrors MORTON_MAX_TRANSFORMS in Vk_Morton.odin. The sorted payload lives in
+// the keys buffer as one packed u64 per slot; the compaction counter lives in
+// the separate values buffer at MORTON_COUNTER_INDEX (slot 0).
+#define MORTON_MAX_TRANSFORMS 4096
+#define MORTON_COUNTER_INDEX  0
+
 uint expandBits9(uint v) {
     v = (v * 0x00010001u) & 0xFF0000FFu;
     v = (v * 0x00000101u) & 0x0F00F00Fu;

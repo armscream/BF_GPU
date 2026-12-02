@@ -4,6 +4,16 @@
 #extension GL_EXT_scalar_block_layout : require
 #include "../Core.glsl"
 
+// Packed instance flag bits, mirrored by GPU_INSTANCE_FLAG_* in
+// BF_GPU/types.odin. The culling chain uses STATIC / DYNAMIC to split the
+// BF_ECS chunk path from the GPU-built Morton path.
+#define GPU_INSTANCE_FLAG_LIVE           (1u << 0)
+#define GPU_INSTANCE_FLAG_CAST_SHADOW    (1u << 1)
+#define GPU_INSTANCE_FLAG_RECEIVE_SHADOW (1u << 2)
+#define GPU_INSTANCE_FLAG_STATIC         (1u << 3)
+#define GPU_INSTANCE_FLAG_DYNAMIC        (1u << 4)
+#define GPU_INSTANCE_FLAG_PENDING_ASSET  (1u << 5)
+
 struct ModelComponent { 
     uint entityIndex; 
     uint modelIndex; 

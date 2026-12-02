@@ -1,35 +1,19 @@
 // BF_GPU/Vk_Image.odin
 //
-// Vulkan image + image-view creation/destruction, VMA-backed.
-//
-// VMA owns the VkDeviceMemory that backs every image. The image +
-// allocation pair is wrapped in a Vulkan_Image record kept alive by a
-// handle map. The handle map owns the heap allocation, mirroring the
-// Vulkan_Buffer map in Vulkan.odin.
-//
-// Destruction is split into immediate and deferred paths:
-//   - destroy_image_now: image + view + allocation released immediately
-//     (used during shutdown).
-//   - vulkan_defer_image_destruction: pushes a Vulkan_Deferred_Destruction
-//     entry onto the per-backend queue, tagged with the GPU completion
-//     value at submission time. vulkan_collect_garbage(up_to) reaps every
-//     entry whose completion value has been signaled.
-//
-// Validation lives next to the create path. The validation helpers are
-// pure functions that do not require a live device and are exercised by
-// tests_vulkan_resources.odin.
+// VMA-backed image / view / sampler creation and destruction, plus the
+// deferred-destruction queue that retires resources once the GPU work that
+// referenced them has completed.
 
 package BF_GPU
 
 import vma "../../dependencies/odin-vma"
+import "core:fmt"
 import "core:log"
+import "core:sync"
 import vk "vendor:vulkan"
 
-// ---------------------------------------------------------------------------
-// Image / view types. All fields are backend-private; the rest of the
-// renderer only ever sees Gpu_Image_Handle / Gpu_Image_View_Handle.
-// ---------------------------------------------------------------------------
-
+// All fields are backend-private; the renderer only sees Gpu_Image_Handle /
+// Gpu_Image_View_Handle.
 Vulkan_Image :: struct {
 	image:       vk.Image,
 	allocation:  vma.Allocation,
@@ -40,12 +24,11 @@ Vulkan_Image :: struct {
 	mip_count:   u32,
 	array_layers:u32,
 	usage:       vk.ImageUsageFlags,
+	is_cube:     bool,
 	owns_view:   bool, // true when the backend created the view in lockstep
 }
 
-// Image_Handle_Map / Image_View_Handle_Map / Sampler_Handle_Map are the
-// registry the renderer side (Resources.odin) reaches through. Each
-// entry owns a heap allocation the map manages.
+// Handle registries. Each entry is a heap allocation owned by the map.
 Vulkan_Image_Handle_Map       :: map[Gpu_Image_Handle]^Vulkan_Image
 Vulkan_Image_View_Handle_Map  :: map[Gpu_Image_View_Handle]vk.ImageView
 Vulkan_Sampler_Handle_Map     :: map[Gpu_Sampler_Handle]vk.Sampler
@@ -64,24 +47,28 @@ VULKAN_IMAGE_VIEW_NEXT_ID:   u64 = 1
 @(private)
 VULKAN_SAMPLER_NEXT_ID:      u64 = 1
 
-// ---------------------------------------------------------------------------
-// Format translation. Image_Format -> VkFormat. Returns .UNDEFINED when
-// the host-side enum has no equivalent; the create path translates this
-// into a validation failure rather than passing .UNDEFINED to Vulkan.
-// ---------------------------------------------------------------------------
+// Format translation. Returns .UNDEFINED when the host-side enum has no
+// equivalent; the create path turns that into a validation failure.
 
 image_format_to_vk :: proc(format: Image_Format) -> vk.Format {
 	#partial switch format {
 	case .R8G8B8A8_Unorm:        return .R8G8B8A8_UNORM
 	case .R8G8B8A8_Srgb:         return .R8G8B8A8_SRGB
+	case .R8_Unorm:              return .R8_UNORM
+	case .R8G8_Unorm:            return .R8G8_UNORM
+	case .R16_Unorm:             return .R16_UNORM
 	case .B8G8R8A8_Unorm:        return .B8G8R8A8_UNORM
 	case .B8G8R8A8_Srgb:         return .B8G8R8A8_SRGB
 	case .R16G16B16A16_Sfloat:   return .R16G16B16A16_SFLOAT
+	case .B10G11R11_Ufloat:      return .B10G11R11_UFLOAT_PACK32
 	case .R32G32B32A32_Sfloat:   return .R32G32B32A32_SFLOAT
 	case .R32_Sfloat:            return .R32_SFLOAT
 	case .D32_Sfloat:            return .D32_SFLOAT
 	case .D24_Unorm_S8_Uint:     return .D24_UNORM_S8_UINT
-	case .D32_Sfloat_S8_Uint:    return .D32_SFLOAT_S8_UINT
+	case .D32_Sfloat_S8_Uint:   return .D32_SFLOAT_S8_UINT
+	case .BC7_Unorm:            return .BC7_UNORM_BLOCK
+	case .BC7_Srgb:             return .BC7_SRGB_BLOCK
+	case .BC5_Unorm:            return .BC5_UNORM_BLOCK
 	case .Undefined:             return .UNDEFINED
 	}
 	return .UNDEFINED
@@ -99,22 +86,39 @@ image_usage_to_vk :: proc(usage: Image_Usage) -> vk.ImageUsageFlags {
 	return flags
 }
 
-// vk_to_image_format is the inverse of image_format_to_vk, used by the
-// view path when the caller did not supply a format and the image's
-// creation format must be re-used. Returns .Undefined for every format
-// not enumerated in Image_Format.
+// vulkan_format_supports_hdr_target reports whether `format` works as a
+// linearly-filtered colour attachment on the HDR path (bloom samples it
+// through the shared clamp sampler).
+@(private)
+vulkan_format_supports_hdr_target :: proc(format: vk.Format) -> bool {
+	if VULKAN_STATE.physical_device == nil do return false
+	props: vk.FormatProperties
+	vk.GetPhysicalDeviceFormatProperties(VULKAN_STATE.physical_device, format, &props)
+	feat := props.optimalTilingFeatures
+	return .COLOR_ATTACHMENT in feat && .SAMPLED_IMAGE in feat && .SAMPLED_IMAGE_FILTER_LINEAR in feat
+}
+
+// vk_to_image_format is the inverse of image_format_to_vk; .Undefined for
+// formats not enumerated in Image_Format.
 vk_to_image_format :: proc(format: vk.Format) -> Image_Format {
 	#partial switch format {
 	case .R8G8B8A8_UNORM:     return .R8G8B8A8_Unorm
 	case .R8G8B8A8_SRGB:      return .R8G8B8A8_Srgb
+	case .R8_UNORM:           return .R8_Unorm
+	case .R8G8_UNORM:         return .R8G8_Unorm
+	case .R16_UNORM:          return .R16_Unorm
 	case .B8G8R8A8_UNORM:     return .B8G8R8A8_Unorm
 	case .B8G8R8A8_SRGB:      return .B8G8R8A8_Srgb
 	case .R16G16B16A16_SFLOAT:return .R16G16B16A16_Sfloat
+	case .B10G11R11_UFLOAT_PACK32: return .B10G11R11_Ufloat
 	case .R32G32B32A32_SFLOAT:return .R32G32B32A32_Sfloat
 	case .R32_SFLOAT:         return .R32_Sfloat
 	case .D32_SFLOAT:         return .D32_Sfloat
 	case .D24_UNORM_S8_UINT:  return .D24_Unorm_S8_Uint
 	case .D32_SFLOAT_S8_UINT: return .D32_Sfloat_S8_Uint
+	case .BC7_UNORM_BLOCK:          return .BC7_Unorm
+	case .BC7_SRGB_BLOCK:           return .BC7_Srgb
+	case .BC5_UNORM_BLOCK:          return .BC5_Unorm
 	case:
 		return .Undefined
 	}
@@ -131,8 +135,8 @@ image_view_kind_to_vk :: proc(kind: Image_View_Kind) -> vk.ImageViewType {
 	return .D2
 }
 
-// image_aspect_mask picks the matching aspect mask for a given format.
-// Depth-stencil formats require .DEPTH | .STENCIL, color formats .COLOR.
+// image_aspect_mask uses DEPTH (+ STENCIL for combined formats) for
+// depth-stencil formats and COLOR otherwise.
 image_aspect_mask :: proc(format: Image_Format) -> vk.ImageAspectFlags {
 	#partial switch format {
 	case .D32_Sfloat, .D24_Unorm_S8_Uint, .D32_Sfloat_S8_Uint:
@@ -145,13 +149,11 @@ image_aspect_mask :: proc(format: Image_Format) -> vk.ImageAspectFlags {
 	return {.COLOR}
 }
 
-// ---------------------------------------------------------------------------
-// Validation. Pure helpers; no live device needed.
-// ---------------------------------------------------------------------------
+// Pure validation helpers; no live device needed. Each returns the first
+// failure as a cstring for log.errorf; "" means ok.
 
-// vulkan_validate_image_description rejects descriptions that are clearly
-// invalid (zero extent, unsupported format, empty usage set). It returns
-// the first failure as a cstring suitable for log.errorf; "" == ok.
+// vulkan_validate_image_description rejects clearly invalid descriptions
+// (zero extent, unsupported format, empty usage set).
 vulkan_validate_image_description :: proc(desc: Image_Description) -> cstring {
 	if desc.extent.width == 0 || desc.extent.height == 0 {
 		return "image extent has a zero dimension"
@@ -164,6 +166,9 @@ vulkan_validate_image_description :: proc(desc: Image_Description) -> cstring {
 	}
 	if desc.array_layers == 0 || desc.array_layers > 256 {
 		return "image array_layers must be in [1, 256]"
+	}
+	if desc.cube && desc.array_layers != 6 {
+		return "cube-compatible images must have array_layers == 6"
 	}
 	if desc.samples != 1 && desc.samples != 2 && desc.samples != 4 && desc.samples != 8 && desc.samples != 16 {
 		return "image samples must be a power of two in {1, 2, 4, 8, 16}"
@@ -230,9 +235,8 @@ vulkan_validate_image_view_description :: proc(desc: Image_View_Description) -> 
 	return ""
 }
 
-// vulkan_validate_sampler_description rejects invalid sampler params.
-// Anisotropy > 1.0 requires the host to have queried device support; we
-// cap at 16.0 to match the spec.
+// vulkan_validate_sampler_description caps anisotropy at 16.0 (the spec
+// maximum; values > 1 require device support).
 vulkan_validate_sampler_description :: proc(desc: Sampler_Description) -> cstring {
 	if desc.min_lod < 0 || desc.max_lod < desc.min_lod {
 		return "sampler lod range is invalid"
@@ -243,10 +247,9 @@ vulkan_validate_sampler_description :: proc(desc: Sampler_Description) -> cstrin
 	return ""
 }
 
-// vulkan_validate_buffer_size rejects buffers that are zero-sized or
-// exceed the spec's 32-bit size limit. The stride is checked for being a
-// power of two for byte-addressable buffers; storage buffers with stride
-// 0 (raw) are valid.
+// vulkan_validate_buffer_size rejects zero-sized buffers and strides that
+// are not a multiple of 4: pool elements are u32 / f32 scalars, so the
+// shader-side array stride must be 4-byte aligned.
 vulkan_validate_buffer_size :: proc(kind: Gpu_Buffer_Kind, size: u64, stride: u32) -> cstring {
 	_ = kind
 	if size == 0 {
@@ -257,40 +260,36 @@ vulkan_validate_buffer_size :: proc(kind: Gpu_Buffer_Kind, size: u64, stride: u3
 	if size > 0x000FFFFFFFFFFFFF {
 		return "buffer size exceeds VkDeviceSize limit"
 	}
-	if stride > 0 && (stride & (stride - 1)) != 0 {
-		return "buffer stride must be a power of two or zero"
+	// No power-of-two requirement (Gpu_Model_Component is 20 bytes).
+	if stride % 4 != 0 {
+		return "buffer stride must be a multiple of 4 bytes"
 	}
 	return ""
 }
 
-// vulkan_validate_buffer_alignment checks the requested buffer creation
-// against the minimum required alignment for the buffer's intended usage.
-// Storage buffers / uniform buffers require 4; ray-tracing scratch 16;
-// the safe minimum is 4.
+// vulkan_validate_buffer_alignment is a no-op kept for the create path:
+// the minStorageBufferOffsetAlignment (>= 4) is enforced at descriptor
+// binding, not creation.
 vulkan_validate_buffer_alignment :: proc(size: u64, stride: u32) -> cstring {
 	_ = size
 	_ = stride
-	// Vulkan requires VkBufferCreateInfo.size to be a positive integer;
-	// the physical-device minStorageBufferOffsetAlignment (>= 4) is
-	// honored at the descriptor-binding level, not at creation. The
-	// minimum creation-time alignment is 1 byte.
 	return ""
 }
 
 // ---------------------------------------------------------------------------
-// Image creation. Public backend entry points go through
-// vulkan_backend_create_image / vulkan_backend_create_image_view,
-// vulkan_backend_create_sampler in Vulkan.odin.
+// Creation. Public entry points live in Vulkan.odin.
 // ---------------------------------------------------------------------------
 
 vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 	msg := vulkan_validate_image_description(desc)
 	if msg != "" {
 		log.errorf("[BF_GPU/Vulkan] image create rejected: %s", msg)
+		vulkan_set_last_error(fmt.tprintf("image create rejected: %s", msg))
 		return {}, false
 	}
 	if VULKAN_STATE.allocator == nil {
 		log.error("[BF_GPU/Vulkan] image create before VMA init")
+		vulkan_set_last_error("image create before VMA init")
 		return {}, false
 	}
 	vk_format := image_format_to_vk(desc.format)
@@ -300,8 +299,10 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 		mip_count = vulkan_derive_mip_count(desc.extent.width, desc.extent.height)
 	}
 
+	sharing_mode, sharing_count, sharing_families := vulkan_resource_sharing()
 	create_info := vk.ImageCreateInfo {
 		sType                 = .IMAGE_CREATE_INFO,
+		flags                 = desc.cube ? vk.ImageCreateFlags{.CUBE_COMPATIBLE} : vk.ImageCreateFlags{},
 		imageType             = .D2,
 		format                = vk_format,
 		extent                = vk.Extent3D{
@@ -314,7 +315,9 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 		samples               = vulkan_samples_to_vk(desc.samples),
 		tiling                = .OPTIMAL,
 		usage                 = vk_usage,
-		sharingMode           = .EXCLUSIVE,
+		sharingMode           = sharing_mode,
+		queueFamilyIndexCount = sharing_count,
+		pQueueFamilyIndices   = &sharing_families[0] if sharing_count > 0 else nil,
 		initialLayout         = .UNDEFINED,
 	}
 
@@ -334,6 +337,7 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 	)
 	if create_result != .SUCCESS {
 		log.errorf("[BF_GPU/Vulkan] CreateImage failed: %v", create_result)
+		vulkan_set_last_error(fmt.tprintf("CreateImage failed: %v", create_result))
 		return {}, false
 	}
 	result.format       = vk_format
@@ -342,9 +346,26 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 	result.mip_count    = mip_count
 	result.array_layers = desc.array_layers
 	result.usage        = vk_usage
+	result.is_cube      = desc.cube
 	result.view         = {}
 	result.owns_view    = false
 	return result, true
+}
+
+// ImageViewCreateInfo_Full mirrors VkImageViewCreateInfo from the C header;
+// vendor:vulkan omits the trailing `samples` field the driver reads. The layout
+// is ABI-compatible with the driver.
+@(private)
+ImageViewCreateInfo_Full :: struct {
+	sType:            vk.StructureType,
+	pNext:            rawptr,
+	flags:            vk.ImageViewCreateFlags,
+	image:            vk.Image,
+	viewType:         vk.ImageViewType,
+	format:           vk.Format,
+	components:       vk.ComponentMapping,
+	subresourceRange: vk.ImageSubresourceRange,
+	samples:          vk.SampleCountFlags,
 }
 
 vulkan_create_image_view_for_image :: proc(
@@ -354,15 +375,17 @@ vulkan_create_image_view_for_image :: proc(
 	msg := vulkan_validate_image_view_description(desc)
 	if msg != "" {
 		log.errorf("[BF_GPU/Vulkan] image_view create rejected: %s", msg)
+		vulkan_set_last_error(fmt.tprintf("image view create rejected: %s", msg))
 		return {}, false
 	}
 	view_format := image_format_to_vk(desc.format)
 	aspect := image_aspect_mask(desc.format)
-	create_info := vk.ImageViewCreateInfo {
+	create_info := ImageViewCreateInfo_Full {
 		sType    = .IMAGE_VIEW_CREATE_INFO,
 		image    = image.image,
 		viewType = image_view_kind_to_vk(desc.kind),
 		format   = view_format,
+		samples  = vulkan_samples_to_vk(desc.samples),
 		components = vk.ComponentMapping {
 			r = .IDENTITY,
 			g = .IDENTITY,
@@ -378,9 +401,15 @@ vulkan_create_image_view_for_image :: proc(
 		},
 	}
 	out: vk.ImageView
-	create_result := vk.CreateImageView(VULKAN_STATE.device, &create_info, nil, &out)
+	create_result := vk.CreateImageView(
+		VULKAN_STATE.device,
+		cast(^vk.ImageViewCreateInfo)&create_info,
+		nil,
+		&out,
+	)
 	if create_result != .SUCCESS {
 		log.errorf("[BF_GPU/Vulkan] CreateImageView failed: %v", create_result)
+		vulkan_set_last_error(fmt.tprintf("CreateImageView failed: %v", create_result))
 		return {}, false
 	}
 	return out, true
@@ -393,6 +422,7 @@ vulkan_create_image_view :: proc(
 	image, ok := VULKAN_IMAGE_MAP[image_handle]
 	if !ok || image == nil {
 		log.error("[BF_GPU/Vulkan] image_view references unknown image handle")
+		vulkan_set_last_error("image view references an unknown image handle")
 		return {}, false
 	}
 	return vulkan_create_image_view_for_image(image, desc)
@@ -432,6 +462,7 @@ vulkan_create_sampler :: proc(desc: Sampler_Description) -> (vk.Sampler, bool) {
 	msg := vulkan_validate_sampler_description(desc)
 	if msg != "" {
 		log.errorf("[BF_GPU/Vulkan] sampler create rejected: %s", msg)
+		vulkan_set_last_error(fmt.tprintf("sampler create rejected: %s", msg))
 		return {}, false
 	}
 	enable_aniso := desc.max_anisotropy > 1.0
@@ -457,6 +488,7 @@ vulkan_create_sampler :: proc(desc: Sampler_Description) -> (vk.Sampler, bool) {
 	create_result := vk.CreateSampler(VULKAN_STATE.device, &create_info, nil, &out)
 	if create_result != .SUCCESS {
 		log.errorf("[BF_GPU/Vulkan] CreateSampler failed: %v", create_result)
+		vulkan_set_last_error(fmt.tprintf("CreateSampler failed: %v", create_result))
 		return {}, false
 	}
 	diag_record_sampler_created()
@@ -464,10 +496,8 @@ vulkan_create_sampler :: proc(desc: Sampler_Description) -> (vk.Sampler, bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Destruction paths. immediate_destroy_* run synchronously and are used
-// during shutdown; defer_* queue an entry that vulkan_collect_garbage()
-// reaps once the GPU work that referenced the resource is known to have
-// completed (signaled timeline value <= up_to).
+// Destruction. _now procs run synchronously (shutdown); defer_* queue an
+// entry reaped once its completion value is signaled.
 // ---------------------------------------------------------------------------
 
 vulkan_destroy_image_now :: proc(image: ^Vulkan_Image) {
@@ -497,10 +527,8 @@ vulkan_destroy_sampler_now :: proc(sampler: vk.Sampler) {
 	diag_record_sampler_destroyed()
 }
 
-// vulkan_clear_resource_maps empties the image / view / sampler handle
-// maps and frees all native resources. Called during vulkan_shutdown
-// after the device is idle and the deferred-destruction queue has been
-// drained.
+// vulkan_clear_resource_maps frees every image / view / sampler. Called from
+// vulkan_shutdown after the device is idle and the defer queue has drained.
 vulkan_clear_resource_maps :: proc() {
 	for _, entry in VULKAN_IMAGE_MAP {
 		if entry != nil {
@@ -544,4 +572,191 @@ vulkan_samples_to_vk :: proc(samples: u32) -> vk.SampleCountFlags {
 	case 16: return vk.SampleCountFlags{vk.SampleCountFlag._16}
 	}
 	return vk.SampleCountFlags{vk.SampleCountFlag._1}
+}
+
+// vulkan_image_barrier records one single-image layout transition. It expresses
+// the common case only: queue-family ownership is always IGNORED, and the
+// subresource defaults cover a single-mip, single-layer color image.
+vulkan_image_barrier :: proc(
+	cmd: vk.CommandBuffer,
+	image: vk.Image,
+	src_stage: vk.PipelineStageFlags2,
+	src_access: vk.AccessFlags2,
+	dst_stage: vk.PipelineStageFlags2,
+	dst_access: vk.AccessFlags2,
+	old_layout, new_layout: vk.ImageLayout,
+	aspect: vk.ImageAspectFlags = {.COLOR},
+	base_mip: u32 = 0,
+	mip_count: u32 = 1,
+	base_layer: u32 = 0,
+	layer_count: u32 = 1,
+) {
+	barrier := vk.ImageMemoryBarrier2 {
+		sType               = .IMAGE_MEMORY_BARRIER_2,
+		srcStageMask        = src_stage,
+		srcAccessMask       = src_access,
+		dstStageMask        = dst_stage,
+		dstAccessMask       = dst_access,
+		oldLayout           = old_layout,
+		newLayout           = new_layout,
+		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+		image               = image,
+		subresourceRange    = {
+			aspectMask     = aspect,
+			baseMipLevel   = base_mip,
+			levelCount     = mip_count,
+			baseArrayLayer = base_layer,
+			layerCount     = layer_count,
+		},
+	}
+	dep := vk.DependencyInfo {
+		sType                   = .DEPENDENCY_INFO,
+		imageMemoryBarrierCount = 1,
+		pImageMemoryBarriers    = &barrier,
+	}
+	vk.CmdPipelineBarrier2(cmd, &dep)
+}
+
+// Deferred destruction: vkDestroyBuffer / vkDestroyImage must not run while the
+// GPU may still read or write the resource. Entries are queued with the current
+// graphics_timeline_value and reaped once that completion value is reached.
+
+@(private)
+Vulkan_Deferred_Destruction :: struct {
+	kind:    Vulkan_Deferred_Kind,
+	tag:     u64, // GPU completion value at deferral
+	// At most one field is set, selected by `kind`.
+	image:   ^Vulkan_Image,
+	view:    vk.ImageView,
+	sampler: vk.Sampler,
+	buffer:  ^Vulkan_Buffer,
+}
+
+Vulkan_Deferred_Kind :: enum {
+	Buffer,
+	Image,
+	Image_View,
+	Sampler,
+}
+
+@(private)
+VULKAN_DEFER_QUEUE: [dynamic]Vulkan_Deferred_Destruction
+
+// Producers (frame submit, asset unload) and the GC consumer (top of
+// vulkan_frame) run concurrently; the mutex serialises them. LOCKED only guards
+// the GC walk and is not a thread-safety primitive.
+@(private)
+VULKAN_DEFER_QUEUE_LOCKED: bool
+@(private)
+VULKAN_DEFER_QUEUE_MUTEX: sync.Mutex
+
+vulkan_defer_init :: proc() {
+	sync.mutex_lock(&VULKAN_DEFER_QUEUE_MUTEX)
+	defer sync.mutex_unlock(&VULKAN_DEFER_QUEUE_MUTEX)
+	clear(&VULKAN_DEFER_QUEUE)
+	VULKAN_DEFER_QUEUE_LOCKED = false
+}
+
+vulkan_defer_shutdown :: proc() {
+	sync.mutex_lock(&VULKAN_DEFER_QUEUE_MUTEX)
+	defer sync.mutex_unlock(&VULKAN_DEFER_QUEUE_MUTEX)
+	for entry in VULKAN_DEFER_QUEUE {
+		vulkan_destroy_deferred_entry(entry)
+	}
+	clear(&VULKAN_DEFER_QUEUE)
+}
+
+// vulkan_destroy_deferred_entry releases one queued entry. Images / buffers are
+// heap-owned by the queue and freed here; views / samplers are handles only.
+@(private)
+vulkan_destroy_deferred_entry :: proc(entry: Vulkan_Deferred_Destruction) {
+	switch entry.kind {
+	case .Buffer:
+		if entry.buffer != nil {
+			vulkan_destroy_buffer_now(entry.buffer)
+			free(entry.buffer)
+		}
+	case .Image:
+		if entry.image != nil {
+			vulkan_destroy_image_now(entry.image)
+			free(entry.image)
+		}
+	case .Image_View:
+		vulkan_destroy_image_view_now(entry.view)
+	case .Sampler:
+		vulkan_destroy_sampler_now(entry.sampler)
+	}
+}
+
+// vulkan_defer_push is the shared append path. It refuses new entries while the
+// GC walk holds the queue so the iterator sees a stable snapshot.
+@(private)
+vulkan_defer_push :: proc(entry: Vulkan_Deferred_Destruction, what: string) {
+	sync.mutex_lock(&VULKAN_DEFER_QUEUE_MUTEX)
+	defer sync.mutex_unlock(&VULKAN_DEFER_QUEUE_MUTEX)
+	if VULKAN_DEFER_QUEUE_LOCKED {
+		log.warnf("[BF_GPU/Vulkan] defer_%s_destruction called while queue is locked; leaking", what)
+		return
+	}
+	append(&VULKAN_DEFER_QUEUE, entry)
+}
+
+vulkan_defer_image_destruction :: proc(image: ^Vulkan_Image, tag: u64) {
+	if image == nil do return
+	vulkan_defer_push({kind = .Image, tag = tag, image = image}, "image")
+}
+
+vulkan_defer_image_view_destruction :: proc(view: vk.ImageView, tag: u64) {
+	vulkan_defer_push({kind = .Image_View, tag = tag, view = view}, "image_view")
+}
+
+vulkan_defer_sampler_destruction :: proc(sampler: vk.Sampler, tag: u64) {
+	vulkan_defer_push({kind = .Sampler, tag = tag, sampler = sampler}, "sampler")
+}
+
+vulkan_defer_buffer_destruction :: proc(buffer: ^Vulkan_Buffer, tag: u64) {
+	if buffer == nil do return
+	vulkan_defer_push({kind = .Buffer, tag = tag, buffer = buffer}, "buffer")
+}
+
+// vulkan_collect_garbage reaps every queued entry whose tag is <= up_to (the
+// graphics timeline value the GPU has reached). Returns the number destroyed.
+vulkan_collect_garbage :: proc(up_to: u64) -> int {
+	sync.mutex_lock(&VULKAN_DEFER_QUEUE_MUTEX)
+	defer sync.mutex_unlock(&VULKAN_DEFER_QUEUE_MUTEX)
+	if len(VULKAN_DEFER_QUEUE) == 0 do return 0
+	VULKAN_DEFER_QUEUE_LOCKED = true
+	defer VULKAN_DEFER_QUEUE_LOCKED = false
+
+	destroyed := 0
+	keep: [dynamic]Vulkan_Deferred_Destruction
+	defer delete(keep)
+
+	for entry in VULKAN_DEFER_QUEUE {
+		if entry.tag <= up_to {
+			vulkan_destroy_deferred_entry(entry)
+			destroyed += 1
+		} else {
+			append(&keep, entry)
+		}
+	}
+
+	// Replace the queue with the survivors; mutating it in-place would
+	// invalidate the iterator above.
+	clear(&VULKAN_DEFER_QUEUE)
+	for entry in keep {
+		append(&VULKAN_DEFER_QUEUE, entry)
+	}
+
+	if destroyed > 0 {
+		log.infof("[BF_GPU/Vulkan] GC'd %d deferred destructions (tag<= %d)", destroyed, up_to)
+	}
+	return destroyed
+}
+
+vulkan_defer_queue_len :: proc() -> int {
+	sync.mutex_lock(&VULKAN_DEFER_QUEUE_MUTEX)
+	defer sync.mutex_unlock(&VULKAN_DEFER_QUEUE_MUTEX)
+	return len(VULKAN_DEFER_QUEUE)
 }
