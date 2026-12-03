@@ -1,0 +1,64 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Histogram auto-exposure adaptation: reads the accumulated luminance
+// histogram, derives a percentile-trimmed average luminance, and moves the
+// exposure multiplier toward the scene key with a fixed time constant. The
+// histogram is reset here so the next frame starts from zero.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/PostChain.glsl"
+#include "../../Includes/PushConstants/PostExposurePC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    PostExposurePC pc;
+};
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) {
+        return;
+    }
+
+    ExposureHistogramBuffer hist = ExposureHistogramBuffer(pc.histogramBufferAddr);
+    ExposureStateBuffer state = ExposureStateBuffer(pc.exposureStateBufferAddr);
+
+    uint total = hist.sampleCount;
+
+    // Trim the darkest 10% and brightest 10% so a sun disc or a black corner
+    // cannot drive the whole exposure.
+    uint lowCut = total / 10u;
+    uint highCut = total - lowCut;
+
+    float sum = 0.0;
+    uint count = 0u;
+    uint acc = 0u;
+    for (uint i = 0u; i < 256u; ++i) {
+        uint binCount = hist.bins[i];
+        uint before = acc;
+        acc += binCount;
+        if (binCount == 0u || acc <= lowCut || before >= highCut) {
+            continue;
+        }
+        float binCenter = (float(i) + 0.5) / 256.0;
+        float logLum = BF_EXPOSURE_LOG_MIN + binCenter * (BF_EXPOSURE_LOG_MAX - BF_EXPOSURE_LOG_MIN);
+        sum += exp2(logLum) * float(binCount);
+        count += binCount;
+    }
+
+    if (count > 0u) {
+        float average = sum / float(count);
+        float target = BF_EXPOSURE_KEY / max(average, 1e-4);
+        float prev = state.exposure;
+        float blend = 1.0 - exp(-max(pc.dt, 0.0) * 2.0);
+        state.exposure = prev > 0.0 ? mix(prev, target, blend) : target;
+        state.averageLuminance = average;
+        state.adapted = blend;
+    }
+
+    for (uint i = 0u; i < 256u; ++i) {
+        hist.bins[i] = 0u;
+    }
+    hist.sampleCount = 0u;
+}

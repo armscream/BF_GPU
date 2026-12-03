@@ -1,0 +1,50 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Histogram auto-exposure: samples a fixed 128x128 grid of the scene-referred
+// HDR target, bins log-luminance into 256 buckets per workgroup, and merges the
+// workgroup histograms into the global histogram buffer. ExposureAdapt.comp
+// consumes and resets it in the same frame.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/PostChain.glsl"
+#include "../../Includes/PushConstants/PostExposurePC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    PostExposurePC pc;
+};
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+shared uint histogram[256];
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    if (lid < 256u) {
+        histogram[lid] = 0u;
+    }
+    barrier();
+
+    if (pc.srcTexture != INVALID_INDEX) {
+        vec2 uv = (vec2(gl_GlobalInvocationID.xy) + vec2(0.5)) / vec2(128.0);
+        vec3 hdr = texture(
+            sampler2D(bfTextures[pc.srcTexture & 0x00FFFFFFu], bfSamplers[pc.srcTexture >> 24u]),
+            uv).rgb;
+        float lum = max(dot(hdr, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+        float logLum = (log2(lum) - BF_EXPOSURE_LOG_MIN) / (BF_EXPOSURE_LOG_MAX - BF_EXPOSURE_LOG_MIN);
+        uint bin = uint(clamp(logLum, 0.0, 0.999) * 256.0);
+        atomicAdd(histogram[bin], 1u);
+    }
+    barrier();
+
+    ExposureHistogramBuffer hist = ExposureHistogramBuffer(pc.histogramBufferAddr);
+    if (lid < 256u) {
+        uint count = histogram[lid];
+        if (count > 0u) {
+            atomicAdd(hist.bins[lid], count);
+        }
+    }
+    if (lid == 0u) {
+        atomicAdd(hist.sampleCount, 256u);
+    }
+}

@@ -1,74 +1,33 @@
 // BF_GPU/Extraction.odin
 //
-// The ECS -> Render_Scene extraction contract.
+// The ECS -> Render_Scene extraction contract: the ONLY place BF_GPU reads
+// BF_ECS. Required components: Transform + Render_Model (with .Visible and not
+// .Hidden). Optional: Render_Material_Override, Chunk_Membership, Spatial_Bounds,
+// Spatial_State. Asset ids resolve through GPU_Resource_Store; an unresolved
+// asset is flagged .Pending_Asset and re-resolved next frame.
 //
-// This is the ONLY place BF_GPU reads BF_ECS. Everything downstream of it
-// (GPU_Scene, culling, indirect rendering) is derived from Render_Scene and
-// never touches the ECS again.
+// Extraction walks only the BF_ECS chunk index's visible / active chunks (or an
+// explicit entity list), never the whole world. Each contributing entity keeps a
+// stable renderer slot; every frame produces added / updated / removed sets that
+// GPU_Scene consumes (see Scene.odin).
 //
-// ---------------------------------------------------------------------------
-// The contract
-// ---------------------------------------------------------------------------
-//
-// Required components (an entity without both is not renderable):
-//
-//   Transform                 world matrix, dirty flag
-//   Render_Model              Asset_Ref of the model + Render_Instance_Flags
-//
-// Gates (an entity that fails any of these is skipped for the frame):
-//
-//   Render_Model.flags        must contain .Visible and must not contain .Hidden
-//   Spatial_State.flags       when the component exists it must contain .Visible
-//
-// Optional components:
-//
-//   Render_Material_Override  per-slot material Asset_Ref
-//   Chunk_Membership          authoritative chunk for the entity
-//   Spatial_Bounds            world-space AABB; derived from the transform
-//                             translation when absent
-//
-// Asset identity stays Asset_ID / Asset_Ref on the ECS side. The renderer
-// resolves it into GPU_Model_ID / GPU_Material_ID through GPU_Resource_Store
-// (Resources.odin) and stores the result on the Render_Instance. An asset
-// that has no GPU resource yet is extracted and flagged .Pending_Asset; it is
-// re-resolved on later frames and starts drawing once the upload lands.
-//
-// ---------------------------------------------------------------------------
-// Scope: chunks, not the whole world
-// ---------------------------------------------------------------------------
-//
-// Extraction never scans the ECS world. It walks the BF_ECS runtime chunk
-// index and visits only the entities of the chunks flagged .Visible (or
-// .Active) - the same world chunks server-side interest management consumes.
-// `Explicit_Entities` exists for editor / test paths that already know the
-// entity set.
-//
-// ---------------------------------------------------------------------------
-// Lifetime handling
-// ---------------------------------------------------------------------------
-//
-// Each contributing entity owns a stable renderer slot for as long as it keeps
-// contributing, so per-slot GPU state (previous-frame transforms, sparse maps)
-// stays valid across frames. Every frame produces three change sets:
-//
-//   added    slots that started contributing this frame
-//   updated  slots whose extracted state changed this frame
-//   removed  slots retired this frame (entity destroyed, component removed,
-//            gate failed, or the chunk left the visible set)
-//
-// GPU_Scene consumes exactly those three lists; see Scene.odin.
+// Runs in three phases: Plan (sequential chunk walk, reserves staging ranges),
+// Stage (parallel per-chunk entity reads, no Render_Scene mutation) and Merge
+// (sequential slot assignment in canonical chunk order).
 
 package BF_GPU
 
+import "base:runtime"
 import "core:log"
+import "core:math"
+import "core:os"
+import "core:time"
 import mth "../../Core/BF_Math"
 import ECS "../BF_ECS"
 
-//* COMPONENT ACCESS
-// A resolved Component_Binding: the concrete ODE table plus the type-erased
-// accessors the BF_ECS registry publishes for it. Resolving through the
-// registry (instead of importing ODE here) keeps the component -> storage
-// mapping owned by BF_ECS.
+// Component access: the concrete ODE table plus the type-erased accessors the
+// BF_ECS registry publishes. Resolving through the registry keeps the component
+// -> storage mapping owned by BF_ECS.
 Component_Access :: struct {
 	table: rawptr,
 	get:   ECS.Component_Get_Proc,
@@ -84,16 +43,14 @@ component_access_get :: #force_inline proc(
 	access: Component_Access,
 	entity: ECS.Entity,
 ) -> ^T {
-	if access.table == nil || access.get == nil do return nil
-	raw := access.get(access.table, entity)
-	if raw == nil do return nil
-	return cast(^T)raw
+	if access.table == nil do return nil
+	// Static typed access: the table is the concrete ODE Table(T) bound by
+	// component_access_bind, so no type-erased indirect call is needed.
+	return ECS.component_get_typed(T, access.table, entity)
 }
 
 // Databases searched, in order, when resolving a component binding. The first
-// database that holds a binding for the type wins, so a project may keep the
-// render components on Gameplay and the spatial ones on Spatial without the
-// renderer hard-coding either choice.
+// database that holds a binding for the type wins.
 EXTRACTION_DATABASE_ORDER :: []ECS.Database_Kind{.Gameplay, .Spatial, .Editor, .Custom}
 
 component_access_bind :: proc(
@@ -123,12 +80,12 @@ Extraction_Bindings :: struct {
 	spatial_state:     Component_Access,
 	camera:            Component_Access,
 	camera_active:     Component_Access,
+	light:             Component_Access,
 	bound:             bool,
 }
 
-// Resolves every component the contract mentions. Fails only when one of the
-// two required components is missing from the registry, because without them
-// nothing is renderable.
+// Resolves every component the contract mentions. Fails only when one of the two
+// required components is missing.
 extraction_bindings_resolve :: proc(bindings: ^Extraction_Bindings, world: ^ECS.World) -> bool {
 	if bindings == nil || world == nil do return false
 
@@ -140,6 +97,7 @@ extraction_bindings_resolve :: proc(bindings: ^Extraction_Bindings, world: ^ECS.
 	bindings.spatial_state = component_access_bind(ECS.Spatial_State, world)
 	bindings.camera = component_access_bind(ECS.Camera, world)
 	bindings.camera_active = component_access_bind(ECS.Camera_Active, world)
+	bindings.light = component_access_bind(ECS.Light, world)
 
 	bindings.bound =
 		component_access_valid(bindings.transform) && component_access_valid(bindings.render_model)
@@ -166,6 +124,9 @@ Extraction_Source :: struct {
 	// Cameras are never chunk-derived: the renderer owns the camera set and
 	// the active-camera choice. See Renderer.odin.
 	cameras:       []ECS.Entity,
+	// Lights are likewise renderer-owned (registration list), so a fixture
+	// with no Render_Model still reaches extraction. See Renderer.odin.
+	lights:        []ECS.Entity,
 	main_camera:   ECS.Entity,
 	active_camera: ECS.Entity,
 	viewport_w:    f32,
@@ -173,8 +134,8 @@ Extraction_Source :: struct {
 }
 
 // A zero-valued Entity is a *valid* entity (index 0, generation 0), so the
-// camera designations must be explicitly cleared before use. Always build a
-// source through this instead of a bare struct literal.
+// camera designations must be explicitly cleared. Always build a source through
+// this.
 extraction_source_init :: proc(src: ^Extraction_Source, world: ^ECS.World, store: ^GPU_Resource_Store) {
 	if src == nil do return
 	src.world = world
@@ -191,13 +152,26 @@ Extraction_Stats :: struct {
 	instances_added:    u32,
 	instances_updated:  u32,
 	instances_retained: u32,
+	// Subset of instances_retained that took the read-only fast path.
+	instances_unchanged: u32,
 	instances_removed:  u32,
+	// Chunks whose content version matched, so merge replayed their previous list.
+	chunks_skipped:     u32,
 	cameras:            u32,
+	lights:             u32,
 	skipped_not_renderable: u32,
 	skipped_hidden:     u32,
 	pending_assets:     u32,
+	// Per-stage wall clock (ns). chunk_walk is the Plan phase; entity_extract is
+	// the longest stripe (parallel cost, not summed CPU work); sweep covers slot
+	// retirement. Diagnostics only.
+	chunk_walk_ns:     u64,
+	entity_extract_ns: u64,
+	sweep_ns:          u64,
 }
 
+// Contributes one Render_Scene slot for as long as the entity qualifies; a
+// stable slot keeps per-slot GPU state valid across frames.
 //* LIFECYCLE
 RENDER_SCENE_DEFAULT_CAPACITY :: 1024
 
@@ -209,6 +183,7 @@ render_scene_init :: proc(
 	if scene == nil do return
 	scene.allocator = allocator
 	scene.instances = make([dynamic]Render_Instance, 0, capacity, allocator)
+	scene.origins = make([dynamic]Render_Instance_Origin, 0, capacity, allocator)
 	scene.transforms = make([dynamic]Render_Transform, 0, capacity, allocator)
 	scene.spatial = make([dynamic]Render_Spatial_Metadata, 0, capacity, allocator)
 	scene.lights = make([dynamic]Render_Light, 0, 64, allocator)
@@ -216,7 +191,9 @@ render_scene_init :: proc(
 	scene.particles = make([dynamic]Render_Particle, 0, 16, allocator)
 	scene.chunks = make([dynamic]Render_Chunk, 0, 64, allocator)
 	scene.chunk_instances = make([dynamic]u32, 0, capacity, allocator)
-	scene.entity_to_instance = make(map[ECS.Entity]Render_Instance_ID, allocator)
+	scene.prev_chunks = make([dynamic]Render_Chunk, 0, 64, allocator)
+	scene.prev_chunk_instances = make([dynamic]u32, 0, capacity, allocator)
+	scene.entity_to_instance = make([]Render_Instance_ID, max(capacity, 1024), allocator)
 	scene.free_slots = make([dynamic]u32, 0, 64, allocator)
 	scene.added = make([dynamic]Render_Instance_ID, 0, 64, allocator)
 	scene.updated = make([dynamic]Render_Instance_ID, 0, capacity, allocator)
@@ -230,6 +207,7 @@ render_scene_init :: proc(
 render_scene_destroy :: proc(scene: ^Render_Scene) {
 	if scene == nil do return
 	delete(scene.instances)
+	delete(scene.origins)
 	delete(scene.transforms)
 	delete(scene.spatial)
 	delete(scene.lights)
@@ -237,7 +215,9 @@ render_scene_destroy :: proc(scene: ^Render_Scene) {
 	delete(scene.particles)
 	delete(scene.chunks)
 	delete(scene.chunk_instances)
-	delete(scene.entity_to_instance)
+	delete(scene.prev_chunks)
+	delete(scene.prev_chunk_instances)
+	delete(scene.entity_to_instance, scene.allocator)
 	delete(scene.free_slots)
 	delete(scene.added)
 	delete(scene.updated)
@@ -254,6 +234,7 @@ render_scene_is_valid :: #force_inline proc(scene: ^Render_Scene) -> bool {
 render_scene_reset :: proc(scene: ^Render_Scene) {
 	if !render_scene_is_valid(scene) do return
 	clear(&scene.instances)
+	clear(&scene.origins)
 	clear(&scene.transforms)
 	clear(&scene.spatial)
 	clear(&scene.lights)
@@ -261,7 +242,9 @@ render_scene_reset :: proc(scene: ^Render_Scene) {
 	clear(&scene.particles)
 	clear(&scene.chunks)
 	clear(&scene.chunk_instances)
-	clear(&scene.entity_to_instance)
+	clear(&scene.prev_chunks)
+	clear(&scene.prev_chunk_instances)
+	for &slot in scene.entity_to_instance do slot = RENDER_INSTANCE_INVALID
 	clear(&scene.free_slots)
 	clear(&scene.added)
 	clear(&scene.updated)
@@ -290,25 +273,177 @@ render_scene_find :: #force_inline proc(
 	entity: ECS.Entity,
 ) -> Render_Instance_ID {
 	if !render_scene_is_valid(scene) do return RENDER_INSTANCE_INVALID
-	if id, ok := scene.entity_to_instance[entity]; ok do return id
-	return RENDER_INSTANCE_INVALID
+	return render_scene_entity_slot(scene, entity)
+}
+
+// Dense entity -> slot lookup. Out-of-range ids (an entity created after the
+// scene's initial capacity) simply read as invalid. The stored slot's entity is
+// validated so a recycled ix with a new generation does not alias the old slot.
+render_scene_entity_slot :: #force_inline proc(
+	scene: ^Render_Scene,
+	entity: ECS.Entity,
+) -> Render_Instance_ID {
+	if entity == ECS.ENTITY_INVALID do return RENDER_INSTANCE_INVALID
+	if entity.ix < 0 || entity.ix >= len(scene.entity_to_instance) {
+		return RENDER_INSTANCE_INVALID
+	}
+	id := scene.entity_to_instance[entity.ix]
+	if id == RENDER_INSTANCE_INVALID do return RENDER_INSTANCE_INVALID
+	slot := render_instance_index(id)
+	if int(slot) >= len(scene.instances) do return RENDER_INSTANCE_INVALID
+	if scene.instances[slot].entity != entity do return RENDER_INSTANCE_INVALID
+	return id
+}
+
+@(private = "file")
+render_scene_ensure_entity_capacity :: proc(scene: ^Render_Scene, eid_ix: int) -> bool {
+	if eid_ix < 0 do return false
+	if eid_ix < len(scene.entity_to_instance) do return true
+
+	new_cap := max(len(scene.entity_to_instance), 64)
+	for new_cap <= eid_ix do new_cap *= 2
+
+	old := scene.entity_to_instance
+	scene.entity_to_instance = make([]Render_Instance_ID, new_cap, scene.allocator)
+	copy(scene.entity_to_instance, old)
+	delete(old, scene.allocator)
+	return true
+}
+
+@(private = "file")
+render_scene_set_entity_slot :: proc(
+	scene: ^Render_Scene,
+	entity: ECS.Entity,
+	id: Render_Instance_ID,
+) {
+	if !render_scene_ensure_entity_capacity(scene, entity.ix) do return
+	scene.entity_to_instance[entity.ix] = id
 }
 
 //* EXTRACTION
-// Rebuilds this frame's view of the ECS into `scene`. Returns the per-frame
-// statistics and whether the extraction ran at all.
-render_scene_extract :: proc(
-	scene: ^Render_Scene,
-	src: ^Extraction_Source,
-) -> (
-	stats: Extraction_Stats,
-	ok: bool,
-) {
-	if !render_scene_is_valid(scene) do return stats, false
-	if src == nil || src.world == nil do return stats, false
+//
+// Plan reserves a staging range per chunk. Chunks are filled in parallel by a
+// dynamic work-stealing pass over plan.chunks without touching Render_Scene.
+// Merge assigns slots in canonical chunk order, writes the Render_Scene arrays
+// plus change sets, then sweeps and extracts cameras / lights.
+
+// Chunks per work-stealing grain. Chunks are coarse, so a small grain balances
+// the pool without turning the atomic cursor into a bottleneck.
+EXTRACTION_PARALLEL_GRAIN :: 4
+
+Staged_Class :: enum u8 {
+	New,
+	Updated,
+	Retained,
+	// Unchanged: nothing that could have changed did; merge only refreshes
+	// last_seen_frame and the chunk instance list.
+	Unchanged,
+}
+
+Staged_Reason :: enum u8 {
+	Accepted,
+	Not_Renderable,
+	Hidden,
+}
+
+// Staged_Entity is the parallel phase's output: exactly the state merge writes
+// into a slot, plus the classification the merge sums into stats.
+Staged_Entity :: struct {
+	entity:                  ECS.Entity,
+	model:                   Asset_Ref,
+	material_override:       Asset_Ref,
+	gpu_model:               GPU_Model_ID,
+	gpu_material_override:   GPU_Material_ID,
+	chunk:                   ECS.Chunk_ID,
+	material_override_slot:  u16,
+	material_override_index: u32,
+	flags:                   Render_Instance_Flags,
+	world:                   [16]f32,
+	bounds:                  mth.AABB,
+	class:                   Staged_Class,
+	pending:                 bool,
+}
+
+Chunk_Plan :: struct {
+	id:       ECS.Chunk_ID,
+	bounds:   mth.AABB,
+	// Staging range reserved for this chunk: [first, first + capacity).
+	first:    u32,
+	capacity: u32,
+	// How many accepted Staged_Entity records the parallel pass wrote, packed at
+	// `first`.
+	accepted: u32,
+	// False for the explicit-entity pseudo chunk, which must not emit a
+	// Render_Chunk.
+	emit:     bool,
+	// True when the chunk's content version matched the cached one: the pass
+	// skips it and merge replays [reuse_first, reuse_first + reuse_count).
+	skip:         bool,
+	reuse_first:  u32,
+	reuse_count:  u32,
+	// Content version observed by the plan; merge commits it to the cache.
+	version:      u64,
+
+	not_renderable: u32,
+	hidden:         u32,
+	pending:        u32,
+	added:          u32,
+	updated:        u32,
+	retained:       u32,
+	unchanged:      u32,
+}
+
+Extraction_Plan :: struct {
+	allocator:     runtime.Allocator,
+	chunks:        [dynamic]Chunk_Plan,
+	staging:       [dynamic]Staged_Entity,
+	staging_count: u32,
+	// Persistent across frames: last content version consumed per chunk, and
+	// the previous frame's chunk id -> index into scene.prev_chunks. Both keep
+	// their capacity across `clear(&plan.chunks)`.
+	chunk_versions: map[ECS.Chunk_ID]u64,
+	prev_index:     map[ECS.Chunk_ID]int,
+	// False when the caller disabled the chunk cache (A/B or a project that
+	// mutates components without touching the chunk).
+	skip_chunks:    bool,
+}
+
+extraction_plan_init :: proc(plan: ^Extraction_Plan, allocator := context.allocator) {
+	if plan == nil do return
+	plan.allocator = allocator
+	plan.chunks = make([dynamic]Chunk_Plan, 0, 64, allocator)
+	plan.staging = make([dynamic]Staged_Entity, 0, 1024, allocator)
+	plan.chunk_versions = make(map[ECS.Chunk_ID]u64, 64, allocator)
+	plan.prev_index = make(map[ECS.Chunk_ID]int, 64, allocator)
+	plan.skip_chunks = extraction_chunk_cache_enabled()
+}
+
+extraction_plan_destroy :: proc(plan: ^Extraction_Plan) {
+	if plan == nil || plan.allocator.procedure == nil do return
+	delete(plan.chunks)
+	delete(plan.staging)
+	delete(plan.chunk_versions)
+	delete(plan.prev_index)
+	plan^ = {}
+}
+
+// extraction_chunk_cache_enabled: default on; BF_GPU_EXTRACT_CHUNK_CACHE=0
+// (or off/false) forces the full walk for A/B testing.
+extraction_chunk_cache_enabled :: proc() -> bool {
+	value := os.get_env_alloc("BF_GPU_EXTRACT_CHUNK_CACHE", context.allocator)
+	defer delete(value)
+	if len(value) == 0 do return true
+	return !(value == "0" || value == "off" || value == "false")
+}
+
+// extraction_begin resolves the bindings and resets the per-frame change sets.
+// Plan owns it; stripes and merge assume it ran.
+extraction_begin :: proc(scene: ^Render_Scene, src: ^Extraction_Source) -> bool {
+	if !render_scene_is_valid(scene) do return false
+	if src == nil || src.world == nil do return false
 	if !src.bindings.bound {
 		if !extraction_bindings_resolve(&src.bindings, src.world) {
-			return stats, false
+			return false
 		}
 	}
 
@@ -316,213 +451,562 @@ render_scene_extract :: proc(
 	clear(&scene.added)
 	clear(&scene.updated)
 	clear(&scene.removed)
+	// Rotate this frame's output buffers into `prev_*`. The plan replays chunks
+	// whose ECS content is unchanged; GPU_Scene / diagnostics read the new lists.
+	scene.prev_chunks, scene.chunks = scene.chunks, scene.prev_chunks
+	scene.prev_chunk_instances, scene.chunk_instances =
+		scene.chunk_instances, scene.prev_chunk_instances
 	clear(&scene.chunks)
 	clear(&scene.chunk_instances)
 	clear(&scene.lights)
 	scene.pending_asset_count = 0
-
-	switch src.scope {
-	case .Visible_Chunks:
-		extract_chunk_state(scene, src, .Visible, &stats)
-	case .Active_Chunks:
-		extract_chunk_state(scene, src, .Active, &stats)
-	case .Explicit_Entities:
-		for entity in src.entities {
-			extract_entity(scene, src, entity, ECS.CHUNK_INVALID, &stats)
-		}
-	}
-
-	stats.instances_removed = render_scene_sweep(scene)
-	extract_cameras(scene, src, &stats)
-
-	// Static-instance accounting is a whole-slot property; recompute it once
-	// per frame rather than trying to keep a delta in sync with the sweep.
-	scene.static_count = 0
-	for &inst in scene.instances {
-		if .Live in inst.flags && .Static in inst.flags {
-			scene.static_count += 1
-		}
-	}
-	return stats, true
-}
-
-//* CHUNK WALK
-@(private = "file")
-Chunk_Walk :: struct {
-	scene: ^Render_Scene,
-	src:   ^Extraction_Source,
-	stats: ^Extraction_Stats,
-	index: ^ECS.Chunk_Index,
-}
-
-@(private = "file")
-extract_chunk_state :: proc(
-	scene: ^Render_Scene,
-	src: ^Extraction_Source,
-	state: ECS.Chunk_State,
-	stats: ^Extraction_Stats,
-) {
-	index := ECS.world_chunk_index(src.world)
-	if index == nil do return
-	walk := Chunk_Walk {
-		scene = scene,
-		src   = src,
-		stats = stats,
-		index = index,
-	}
-	ECS.chunk_index_for_each_state(index, state, chunk_walk_visit, cast(rawptr)&walk)
-}
-
-@(private = "file")
-chunk_walk_visit :: proc(id: ECS.Chunk_ID, chunk: ^ECS.Chunk_Runtime, user_data: rawptr) -> bool {
-	walk := cast(^Chunk_Walk)user_data
-	if walk == nil do return false
-
-	walk.stats.chunks_visited += 1
-	first := u32(len(walk.scene.chunk_instances))
-
-	entities := ECS.chunk_index_chunk_entities(walk.index, id)
-	for entity in entities {
-		instance := extract_entity(walk.scene, walk.src, entity, id, walk.stats)
-		if instance != RENDER_INSTANCE_INVALID {
-			// Store the raw GPU slot index (not the +1 Render_Instance_ID)
-			// so the GPU-side upload is a flat memcpy of u32s.
-			append(&walk.scene.chunk_instances, render_instance_index(instance))
-		}
-	}
-
-	append(
-		&walk.scene.chunks,
-		Render_Chunk {
-			id = id,
-			bounds = chunk.bounds,
-			first_instance = first,
-			instance_count = u32(len(walk.scene.chunk_instances)) - first,
-		},
-	)
 	return true
 }
 
-//* ENTITY EXTRACTION
+// render_scene_extract runs the three phases synchronously (tools and tests).
+render_scene_extract :: proc(
+	scene: ^Render_Scene,
+	src: ^Extraction_Source,
+) -> (
+	stats: Extraction_Stats,
+	ok: bool,
+) {
+	if !extraction_begin(scene, src) do return stats, false
+
+	plan: Extraction_Plan
+	extraction_plan_init(&plan, context.temp_allocator)
+	defer extraction_plan_destroy(&plan)
+
+	plan_begin := time.tick_now()
+	_ = extraction_plan(scene, src, &plan)
+	stats.chunk_walk_ns = u64(time.duration_nanoseconds(time.tick_since(plan_begin)))
+
+	entity_begin := time.tick_now()
+	extraction_stage(scene, src, &plan)
+	stats.entity_extract_ns = u64(time.duration_nanoseconds(time.tick_since(entity_begin)))
+
+	merged := extraction_merge(scene, src, &plan)
+	merged.chunk_walk_ns = stats.chunk_walk_ns
+	merged.entity_extract_ns = stats.entity_extract_ns
+	return merged, true
+}
+
+//* PLAN
 @(private = "file")
-extract_entity :: proc(
+Plan_Walk :: struct {
+	plan:   ^Extraction_Plan,
+	scene:  ^Render_Scene,
+	index:  ^ECS.Chunk_Index,
+	total:  u32,
+}
+
+// chunk_skip_allowed vetoes replay for a chunk with instances still waiting on
+// an asset upload: asset resolution is store state, not ECS state, so the
+// content version would not change when the upload lands.
+@(private = "package")
+chunk_skip_allowed :: proc(scene: ^Render_Scene, first: u32, count: u32) -> bool {
+	if count == 0 do return false
+	if u64(first) + u64(count) > u64(len(scene.prev_chunk_instances)) do return false
+	for k in 0 ..< count {
+		slot := scene.prev_chunk_instances[first + k]
+		if int(slot) >= len(scene.instances) do return false
+		if .Pending_Asset in scene.instances[slot].flags do return false
+		if scene.instances[slot].gpu_model == GPU_MODEL_INVALID do return false
+	}
+	return true
+}
+
+@(private = "file")
+plan_walk_visit :: proc(id: ECS.Chunk_ID, chunk: ^ECS.Chunk_Runtime, user_data: rawptr) -> bool {
+	walk := cast(^Plan_Walk)user_data
+	if walk == nil do return false
+
+	entities := ECS.chunk_index_chunk_entities(walk.index, id)
+	count := u32(len(entities))
+
+	// Content cache: replay when the content version is the one this extractor
+	// last consumed and the previous instance list is reusable. Any change falls
+	// through to the entity walk.
+	skip: bool
+	reuse_first: u32
+	reuse_count: u32
+	version := chunk.content_version
+	if walk.plan.skip_chunks && count > 0 {
+		if prev, ok := walk.plan.prev_index[id]; ok && prev < len(walk.scene.prev_chunks) {
+			prev_chunk := walk.scene.prev_chunks[prev]
+			if cached, seen := walk.plan.chunk_versions[id]; seen && cached == version {
+				reuse_first = prev_chunk.first_instance
+				reuse_count = prev_chunk.instance_count
+				skip = chunk_skip_allowed(walk.scene, reuse_first, reuse_count)
+			}
+		}
+	}
+
+	if skip {
+		append(&walk.plan.chunks, Chunk_Plan {
+			id          = id,
+			bounds      = chunk.bounds,
+			first       = walk.total,
+			capacity    = 0,
+			emit        = true,
+			skip        = true,
+			reuse_first = reuse_first,
+			reuse_count = reuse_count,
+			version     = version,
+		})
+		return true
+	}
+
+	// Greedy balance is gone: the parallel pass is dynamically work-stolen, so
+	// chunk order only affects staging layout, not scheduling.
+	append(&walk.plan.chunks, Chunk_Plan {
+		id       = id,
+		bounds   = chunk.bounds,
+		first    = walk.total,
+		capacity = count,
+		emit     = true,
+		version  = version,
+	})
+	walk.total += count
+	return true
+}
+
+// extraction_plan walks the chunk set (or explicit entity list) and reserves
+// the staging ranges the stripes fill. Sequential: owns the canonical order
+// merge depends on.
+extraction_plan :: proc(
+	scene: ^Render_Scene,
+	src: ^Extraction_Source,
+	plan: ^Extraction_Plan,
+) -> bool {
+	_ = scene
+	if plan == nil || src == nil do return false
+	clear(&plan.chunks)
+	plan.staging_count = 0
+
+	total: u32 = 0
+	// Rebuild the previous-frame chunk index for the content cache; keep the map
+	// capacity across frames.
+	clear(&plan.prev_index)
+	for prev, i in scene.prev_chunks {
+		plan.prev_index[prev.id] = i
+	}
+	switch src.scope {
+	case .Visible_Chunks, .Active_Chunks:
+		index := ECS.world_chunk_index(src.world)
+		if index != nil {
+			walk := Plan_Walk{plan = plan, scene = scene, index = index}
+			state := src.scope == .Visible_Chunks ? ECS.Chunk_State.Visible : ECS.Chunk_State.Active
+			ECS.chunk_index_for_each_state(index, state, plan_walk_visit, cast(rawptr)&walk)
+			total = walk.total
+		}
+	case .Explicit_Entities:
+		append(&plan.chunks, Chunk_Plan {
+			id       = ECS.CHUNK_INVALID,
+			first    = 0,
+			capacity = u32(len(src.entities)),
+			emit     = false,
+		})
+		total = u32(len(src.entities))
+	}
+	plan.staging_count = total
+
+	if int(total) > len(plan.staging) {
+		resize(&plan.staging, int(total))
+	}
+	return true
+}
+
+// extraction_process_chunk reads one chunk's entities into its pre-reserved
+// staging range. Chunks are disjoint, so this is safe to run concurrently and
+// is the unit scheduled by the parallel pass.
+extraction_process_chunk :: proc(
+	scene: ^Render_Scene,
+	src: ^Extraction_Source,
+	plan: ^Extraction_Plan,
+	index: ^ECS.Chunk_Index,
+	chunk_index: int,
+) {
+	chunk := &plan.chunks[chunk_index]
+	if chunk.skip do return
+
+	entities: []ECS.Entity
+	if chunk.emit {
+		if index == nil do return
+		entities = ECS.chunk_index_chunk_entities(index, chunk.id)
+	} else {
+		entities = src.entities
+	}
+
+	accepted: u32 = 0
+	for entity in entities {
+		staged, reason := extract_entity_stage(scene, src, entity, chunk.id)
+		switch reason {
+		case .Not_Renderable:
+			chunk.not_renderable += 1
+		case .Hidden:
+			chunk.hidden += 1
+		case .Accepted:
+			if accepted >= chunk.capacity do continue
+			plan.staging[chunk.first + accepted] = staged
+			accepted += 1
+			switch staged.class {
+			case .New:     chunk.added += 1
+			case .Updated: chunk.updated += 1
+			case .Retained:
+				chunk.retained += 1
+			case .Unchanged:
+				chunk.retained += 1
+				chunk.unchanged += 1
+			}
+			if staged.pending do chunk.pending += 1
+		}
+	}
+	chunk.accepted = accepted
+}
+
+// extraction_stage runs every chunk serially. Used by the non-DAG entry point
+// and by tests; the engine uses extraction_parallel_chunk inside one DAG node.
+extraction_stage :: proc(
+	scene: ^Render_Scene,
+	src: ^Extraction_Source,
+	plan: ^Extraction_Plan,
+) {
+	if plan == nil do return
+	index := ECS.world_chunk_index(src.world)
+	for i in 0 ..< len(plan.chunks) {
+		extraction_process_chunk(scene, src, plan, index, i)
+	}
+}
+
+// Extraction_Parallel_Ctx is the shared user state for the parallel pass.
+Extraction_Parallel_Ctx :: struct {
+	scene: ^Render_Scene,
+	src:   ^Extraction_Source,
+	plan:  ^Extraction_Plan,
+	index: ^ECS.Chunk_Index,
+}
+
+// extraction_parallel_chunk is the Scheduler_Parallel_For_Proc: it processes a
+// contiguous slice of plan.chunks. The scheduler work-steals the range, so dense
+// chunks do not skew the split the way fixed stripes did.
+extraction_parallel_chunk :: proc(user: rawptr, begin, end, worker_id: int) {
+	_ = worker_id
+	ctx := cast(^Extraction_Parallel_Ctx) user
+	if ctx == nil do return
+	lo := max(begin, 0)
+	hi := min(end, len(ctx.plan.chunks))
+	for i in lo ..< hi {
+		extraction_process_chunk(ctx.scene, ctx.src, ctx.plan, ctx.index, i)
+	}
+}
+
+// extraction_merge applies staged records in canonical chunk order, making slot
+// assignment deterministic regardless of how the parallel pass was scheduled.
+extraction_merge :: proc(
+	scene: ^Render_Scene,
+	src: ^Extraction_Source,
+	plan: ^Extraction_Plan,
+) -> (stats: Extraction_Stats) {
+	if !render_scene_is_valid(scene) || plan == nil do return stats
+
+	for &chunk in plan.chunks {
+		if chunk.skip {
+			// Unchanged: replay the previous instance list so every slot stays live
+			// without re-reading the ECS. No change-set entries are produced.
+			first := u32(len(scene.chunk_instances))
+			for k in 0 ..< chunk.reuse_count {
+				slot := scene.prev_chunk_instances[chunk.reuse_first + k]
+				append(&scene.chunk_instances, slot)
+				if int(slot) < len(scene.instances) {
+					scene.instances[slot].last_seen_frame = scene.frame_index
+				}
+			}
+			append(&scene.chunks, Render_Chunk {
+				id             = chunk.id,
+				bounds         = chunk.bounds,
+				first_instance = first,
+				instance_count = u32(len(scene.chunk_instances)) - first,
+			})
+			stats.chunks_visited      += 1
+			stats.chunks_skipped      += 1
+			stats.entities_visited    += chunk.reuse_count
+			stats.instances_retained  += chunk.reuse_count
+			stats.instances_unchanged += chunk.reuse_count
+			plan.chunk_versions[chunk.id] = chunk.version
+			continue
+		}
+
+		if chunk.emit do stats.chunks_visited += 1
+		stats.entities_visited       += chunk.capacity
+		stats.skipped_not_renderable += chunk.not_renderable
+		stats.skipped_hidden         += chunk.hidden
+		stats.instances_added        += chunk.added
+		stats.instances_updated      += chunk.updated
+		stats.instances_retained     += chunk.retained
+		stats.instances_unchanged    += chunk.unchanged
+		stats.pending_assets         += chunk.pending
+		scene.pending_asset_count    += chunk.pending
+
+		first := u32(len(scene.chunk_instances))
+		for k in 0 ..< chunk.accepted {
+			staged := plan.staging[chunk.first + k]
+			id := extract_entity_apply(scene, staged)
+			if chunk.emit {
+				// Store the raw GPU slot index (not the +1 Render_Instance_ID)
+				// so the GPU-side upload is a flat memcpy of u32s.
+				append(&scene.chunk_instances, render_instance_index(id))
+			}
+			switch staged.class {
+			case .New:     append(&scene.added, id)
+			case .Updated: append(&scene.updated, id)
+			case .Retained, .Unchanged:
+				// No change set entry; the slot stays live.
+			}
+		}
+
+		if chunk.emit {
+			append(&scene.chunks, Render_Chunk {
+				id             = chunk.id,
+				bounds         = chunk.bounds,
+				first_instance = first,
+				instance_count = u32(len(scene.chunk_instances)) - first,
+			})
+			// Commit the version this walk consumed. A chunk that produced no
+			// instances still caches its version, so the next frame replays
+			// the (empty) list instead of re-reading it.
+			plan.chunk_versions[chunk.id] = chunk.version
+		}
+	}
+
+	sweep_begin := time.tick_now()
+	stats.instances_removed = render_scene_sweep(scene)
+	stats.sweep_ns = u64(time.duration_nanoseconds(time.tick_since(sweep_begin)))
+
+	extract_cameras(scene, src, &stats)
+	extract_lights(scene, src, &stats)
+	return stats
+}
+
+//* LIGHT EXTRACTION
+//
+// Lights are collected on the transform path, before the Render_Model gate. Zero
+// ranges fall back to a room-scale default; cone angles are authored in radians
+// (glTF) and the GPU struct stores their cosines.
+
+LIGHT_DEFAULT_RANGE      :: f32(10.0)
+LIGHT_DEFAULT_OUTER_CONE :: f32(0.7853981634) // 45 degrees
+LIGHT_MIN_CONE_GAP       :: f32(0.001)
+
+@(private = "file")
+vec3_normalized :: proc(v: mth.Vec3) -> mth.Vec3 {
+	len := math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+	if len <= 1e-8 do return mth.Vec3{0, 0, -1}
+	return mth.Vec3{v[0] / len, v[1] / len, v[2] / len}
+}
+
+@(private = "file")
+extract_render_light :: proc(
+	scene: ^Render_Scene,
+	bindings: ^Extraction_Bindings,
+	entity: ECS.Entity,
+	world: mth.Mat4,
+	stats: ^Extraction_Stats,
+) {
+	if !component_access_valid(bindings.light) do return
+	light := component_access_get(ECS.Light, bindings.light, entity)
+	if light == nil do return
+	// Area lights have no Forward+ representation; point/spot/directional do.
+	if light.type == .Area do return
+
+	range := light.range
+	if light.type != .Directional && range <= 0 do range = LIGHT_DEFAULT_RANGE
+
+	outer := light.outer_cone
+	if outer <= 0 do outer = LIGHT_DEFAULT_OUTER_CONE
+	inner := light.inner_cone
+	if inner >= outer do inner = max(outer - LIGHT_MIN_CONE_GAP, 0)
+
+	// The entity forward axis is -Z. `world_direction` points where the light
+	// shines; the shaders turn it into the surface-to-light vector themselves.
+	forward := vec3_normalized(mth.Vec3{-world[8], -world[9], -world[10]})
+
+	shadow_map_index := INVALID_INDEX
+	if light.casts_shadow && light.type == .Directional do shadow_map_index = 0
+
+	append(
+		&scene.lights,
+		Render_Light {
+			entity = entity,
+			transform_index = INVALID_INDEX,
+			type = light.type,
+			colour = light.color,
+			intensity = max(light.intensity, 0),
+			range = range,
+			inner_cone = inner,
+			outer_cone = outer,
+			shadow_map_index = shadow_map_index,
+			world_position = mth.Vec3{world[12], world[13], world[14]},
+			world_direction = forward,
+			casts_shadow = light.casts_shadow,
+		},
+	)
+	stats.lights += 1
+}
+
+// extract_entity_stage reads one entity into the staged record merge applies. It
+// runs on parallel stripes, so it only reads the ECS and Render_Scene: never
+// acquires a slot or appends to a change set.
+@(private = "file")
+extract_entity_stage :: proc(
 	scene: ^Render_Scene,
 	src: ^Extraction_Source,
 	entity: ECS.Entity,
 	walk_chunk: ECS.Chunk_ID,
-	stats: ^Extraction_Stats,
-) -> Render_Instance_ID {
-	if entity == ECS.ENTITY_INVALID do return RENDER_INSTANCE_INVALID
-	stats.entities_visited += 1
+) -> (out: Staged_Entity, reason: Staged_Reason) {
+	out.entity = entity
+	out.chunk = walk_chunk
+	reason = .Not_Renderable
+	if entity == ECS.ENTITY_INVALID do return
 	bindings := &src.bindings
 
 	transform := component_access_get(ECS.Transform, bindings.transform, entity)
-	if transform == nil {
-		stats.skipped_not_renderable += 1
-		return RENDER_INSTANCE_INVALID
-	}
+	if transform == nil do return
+
 	model := component_access_get(ECS.Render_Model, bindings.render_model, entity)
-	if model == nil {
-		stats.skipped_not_renderable += 1
-		return RENDER_INSTANCE_INVALID
-	}
+	if model == nil do return
 	if .Hidden in model.flags || .Visible not_in model.flags {
-		stats.skipped_hidden += 1
-		return RENDER_INSTANCE_INVALID
+		reason = .Hidden
+		return
 	}
-	// Spatial_State is the engine-wide per-entity state; when the entity
-	// carries it, it is authoritative over renderer visibility. Entities
-	// without it default to visible.
+	// Spatial_State, when present, is authoritative over renderer visibility.
 	if state := component_access_get(ECS.Spatial_State, bindings.spatial_state, entity);
 	   state != nil {
 		if .Visible not_in state.flags {
-			stats.skipped_hidden += 1
-			return RENDER_INSTANCE_INVALID
+			reason = .Hidden
+			return
 		}
 	}
+	reason = .Accepted
 
-	id, is_new := render_scene_acquire(scene, entity)
-	slot := render_instance_index(id)
-	instance := &scene.instances[slot]
-
-	previous_flags := instance.flags
-	previous_model := instance.model
-	previous_chunk := instance.chunk
-
-	flags: Render_Instance_Flags = {.Live}
-	if .Cast_Shadow in model.flags do flags |= {.Cast_Shadow}
-	if .Receive_Shadow in model.flags do flags |= {.Receive_Shadow}
-	if .Static in model.flags do flags |= {.Static}
-	if .Dynamic in model.flags do flags |= {.Dynamic}
-
-	//* ASSET RESOLUTION
-	// Re-resolve when the slot is new, when the Asset_Ref changed, or while
-	// the asset is still unresolved (the upload may have landed since).
-	asset_changed := !is_new && previous_model.id != model.model.id
-	if is_new || asset_changed || instance.gpu_model == GPU_MODEL_INVALID {
-		instance.gpu_model = gpu_model_find(src.store, model.model.id)
-	}
-	if asset_changed do flags |= {.Asset_Dirty}
-	instance.model = model.model
-	if instance.gpu_model == GPU_MODEL_INVALID {
-		flags |= {.Pending_Asset}
-		stats.pending_assets += 1
-		scene.pending_asset_count += 1
+	// Previous slot state. Read-only: merge is the only writer and runs after all
+	// stripes finish.
+	previous: ^Render_Instance
+	previous_origin: ^Render_Instance_Origin
+	is_new := true
+	slot: u32
+	if id := render_scene_entity_slot(scene, entity); id != RENDER_INSTANCE_INVALID {
+		slot = render_instance_index(id)
+		previous = &scene.instances[slot]
+		previous_origin = &scene.origins[slot]
+		is_new = false
 	}
 
-	//* MATERIAL OVERRIDE
-	override := component_access_get(
-		ECS.Render_Material_Override,
-		bindings.material_override,
-		entity,
-	)
-	if override != nil {
-		if is_new ||
-		   instance.material_override.id != override.material.id ||
-		   instance.gpu_material_override == GPU_MATERIAL_INVALID {
-			if instance.material_override.id != override.material.id && !is_new {
-				flags |= {.Asset_Dirty}
-			}
-			instance.gpu_material_override = gpu_material_find(src.store, override.material.id)
-		}
-		instance.material_override = override.material
-		instance.material_override_slot = override.slot
-		instance.material_override_index = instance.gpu_material_override == GPU_MATERIAL_INVALID \
-			? INVALID_INDEX \
-			: u32(instance.gpu_material_override)
-	} else {
-		if !is_new && instance.material_override.id != ECS.Asset_ID(0) {
-			flags |= {.Asset_Dirty}
-		}
-		instance.material_override = {}
-		instance.gpu_material_override = GPU_MATERIAL_INVALID
-		instance.material_override_index = INVALID_INDEX
-	}
-
-	//* CHUNK
-	// The Chunk_Membership component is authoritative; the walked chunk is
-	// only a fallback for entities the caller supplied explicitly.
+	// The Chunk_Membership component is authoritative; the walked chunk is only a
+	// fallback for explicitly supplied entities.
 	chunk := walk_chunk
 	if membership := component_access_get(ECS.Chunk_Membership, bindings.chunk_membership, entity);
 	   membership != nil {
 		chunk = membership.chunk
 	}
-	instance.chunk = chunk
+	out.chunk = chunk
+
+	//* FAST PATH
+	// A clean transform and unchanged model / override / chunk / bounds means
+	// nothing a draw key reads moved; merge only refreshes last_seen_frame.
+	if !is_new && !transform.dirty {
+		world_clean := transform.world
+		if !mat4_is_zero(world_clean) &&
+		   extract_entity_unchanged(scene, bindings, entity, model, world_clean, chunk, slot, previous, previous_origin) {
+			out.flags = previous.flags
+			out.model = previous_origin.model
+			out.gpu_model = previous.gpu_model
+			out.class = .Unchanged
+			return
+		}
+	}
+
+	//* FULL PATH
+	// Compose the world matrix once; streamed entities arrive with a local
+	// transform only.
+	world := transform.world
+	transform_was_dirty := transform.dirty
+	if transform_was_dirty || mat4_is_zero(world) {
+		world = mat4_from_trs(transform.local.position, transform.local.rotation, transform.local.scale)
+		transform.world = world
+		transform.dirty = false
+	}
+
+	previous_flags: Render_Instance_Flags
+	previous_model: Asset_Ref
+	previous_chunk := ECS.CHUNK_INVALID
+	if previous != nil {
+		previous_flags = previous.flags
+		previous_model = previous_origin.model
+		previous_chunk = previous_origin.chunk
+	}
+
+	flags := render_instance_flags_from_model(model)
+
+	//* ASSET RESOLUTION
+	// Re-resolve when the slot is new, the Asset_Ref changed, or the asset is still
+	// unresolved (the upload may have landed since).
+	gpu_model := GPU_MODEL_INVALID
+	if previous != nil do gpu_model = previous.gpu_model
+	asset_changed := !is_new && previous_model.id != model.model.id
+	if is_new || asset_changed || gpu_model == GPU_MODEL_INVALID {
+		gpu_model = gpu_model_find(src.store, model.model.id)
+	}
+	if asset_changed do flags |= {.Asset_Dirty}
+	out.pending = gpu_model == GPU_MODEL_INVALID
+	if out.pending do flags |= {.Pending_Asset}
+	out.model = model.model
+	out.gpu_model = gpu_model
+
+	//* MATERIAL OVERRIDE
+	gpu_override := GPU_MATERIAL_INVALID
+	override_ref: Asset_Ref
+	override_slot: u16
+	if previous != nil {
+		gpu_override = previous.gpu_material_override
+		override_ref = previous_origin.material_override
+		override_slot = previous_origin.material_override_slot
+	}
+	override_index: u32 = INVALID_INDEX
+	if override := component_access_get(
+		ECS.Render_Material_Override,
+		bindings.material_override,
+		entity,
+	); override != nil {
+		if is_new ||
+		   override_ref.id != override.material.id ||
+		   gpu_override == GPU_MATERIAL_INVALID {
+			if !is_new && override_ref.id != override.material.id {
+				flags |= {.Asset_Dirty}
+			}
+			gpu_override = gpu_material_find(src.store, override.material.id)
+		}
+		override_ref = override.material
+		override_slot = override.slot
+		override_index = gpu_override == GPU_MATERIAL_INVALID ? INVALID_INDEX : u32(gpu_override)
+	} else {
+		if !is_new && override_ref.id != ECS.Asset_ID(0) do flags |= {.Asset_Dirty}
+		gpu_override = GPU_MATERIAL_INVALID
+		override_ref = {}
+		override_index = INVALID_INDEX
+	}
+	out.material_override = override_ref
+	out.gpu_material_override = gpu_override
+	out.material_override_slot = override_slot
+	out.material_override_index = override_index
 
 	//* TRANSFORM
-	// Only `world` is kept on Render_Transform. The previous-frame and
-	// inverse-transpose copies that used to live here were dropped in
-	// prompt 01 — the GPU side re-derives the inverse-transpose from
-	// `world` at write time, and the previous-frame matrix lives on the
-	// GPU's previous-frame buffer.
-	extracted := Render_Transform {
-		world = transform.world,
-	}
-	stored := &scene.transforms[slot]
-	if is_new || stored.world != extracted.world || transform.dirty {
+	if is_new ||
+	   (previous != nil && scene.transforms[slot].world != world) ||
+	   transform_was_dirty {
 		flags |= {.Transform_Dirty}
 	}
-	stored^ = extracted
+	out.world = world
 
 	//* SPATIAL METADATA
 	bounds: mth.AABB
@@ -533,38 +1017,140 @@ extract_entity :: proc(
 	); spatial_bounds != nil {
 		bounds = spatial_bounds.world
 	} else {
-		// No authored bounds: fall back to a degenerate box at the world
-		// origin of the transform. GPU culling treats it as a point.
-		origin := mth.Vec3{transform.world[12], transform.world[13], transform.world[14]}
+		// No authored bounds: fall back to a degenerate box at the transform origin;
+		// GPU culling treats it as a point.
+		origin := mth.Vec3{world[12], world[13], world[14]}
 		bounds = mth.AABB {
 			min = origin,
 			max = origin,
 		}
 	}
-	spatial := &scene.spatial[slot]
-	spatial.bounds = bounds
-	spatial.lod = 0
-
-	instance.entity = entity
-	instance.transform_index = slot
-	instance.spatial_index = slot
-	instance.flags = flags
-	instance.last_seen_frame = scene.frame_index
+	out.bounds = bounds
+	out.flags = flags
 
 	if is_new {
-		append(&scene.added, id)
-		stats.instances_added += 1
+		out.class = .New
 	} else if (flags & RENDER_INSTANCE_PERSISTENT_FLAGS) !=
 		   (previous_flags & RENDER_INSTANCE_PERSISTENT_FLAGS) ||
 	   chunk != previous_chunk ||
 	   .Transform_Dirty in flags ||
 	   .Asset_Dirty in flags {
-		append(&scene.updated, id)
-		stats.instances_updated += 1
+		out.class = .Updated
 	} else {
-		stats.instances_retained += 1
+		out.class = .Retained
+	}
+	return
+}
+
+// extract_entity_unchanged is the read-only fast path. It re-reads the optional
+// components that can change without a dirty transform and returns false the
+// moment any of them differs from the stored slot.
+@(private = "file")
+extract_entity_unchanged :: proc(
+	scene: ^Render_Scene,
+	bindings: ^Extraction_Bindings,
+	entity: ECS.Entity,
+	model: ^ECS.Render_Model,
+	world: [16]f32,
+	chunk: ECS.Chunk_ID,
+	slot: u32,
+	previous: ^Render_Instance,
+	origin: ^Render_Instance_Origin,
+) -> bool {
+	if previous == nil || .Live not_in previous.flags do return false
+	if previous.gpu_model == GPU_MODEL_INVALID do return false
+	if origin.model.id != model.model.id do return false
+	if chunk != origin.chunk do return false
+	if scene.transforms[slot].world != world do return false
+
+	flags := render_instance_flags_from_model(model)
+	if (flags & RENDER_INSTANCE_PERSISTENT_FLAGS) !=
+	   (previous.flags & RENDER_INSTANCE_PERSISTENT_FLAGS) {
+		return false
+	}
+
+	if override := component_access_get(
+		ECS.Render_Material_Override,
+		bindings.material_override,
+		entity,
+	); override != nil {
+		if origin.material_override.id != override.material.id do return false
+		if previous.gpu_material_override == GPU_MATERIAL_INVALID do return false
+		if origin.material_override_slot != override.slot do return false
+	} else if origin.material_override.id != ECS.Asset_ID(0) {
+		return false
+	}
+
+	if spatial_bounds := component_access_get(
+		ECS.Spatial_Bounds,
+		bindings.spatial_bounds,
+		entity,
+	); spatial_bounds != nil {
+		if scene.spatial[slot].bounds != spatial_bounds.world do return false
+	} else {
+		origin := mth.Vec3{world[12], world[13], world[14]}
+		stored := &scene.spatial[slot].bounds
+		if stored.min != origin || stored.max != origin do return false
+	}
+	return true
+}
+
+// extract_entity_apply writes a staged record into the scene. Merge calls it in
+// canonical order, so slot acquisition stays deterministic.
+@(private = "file")
+extract_entity_apply :: proc(scene: ^Render_Scene, staged: Staged_Entity) -> Render_Instance_ID {
+	id, is_new := render_scene_acquire(scene, staged.entity)
+	_ = is_new
+	slot := render_instance_index(id)
+	instance := &scene.instances[slot]
+	origin := &scene.origins[slot]
+	instance.last_seen_frame = scene.frame_index
+	if staged.class == .Unchanged do return id
+
+	previous_flags := instance.flags
+	instance.entity = staged.entity
+	origin.model = staged.model
+	origin.material_override = staged.material_override
+	instance.gpu_model = staged.gpu_model
+	instance.gpu_material_override = staged.gpu_material_override
+	instance.transform_index = slot
+	origin.material_override_index = staged.material_override_index
+	origin.material_override_slot = staged.material_override_slot
+	instance.spatial_index = slot
+	origin.chunk = staged.chunk
+	instance.flags = staged.flags
+
+	scene.transforms[slot].world = staged.world
+	scene.spatial[slot].bounds = staged.bounds
+	scene.spatial[slot].lod = 0
+
+	// Keep the static-instance count incremental instead of rescanning every
+	// live slot whenever the frame produced change sets.
+	was_static := .Static in previous_flags
+	is_static := .Static in staged.flags
+	if was_static != is_static {
+		if is_static {
+			scene.static_count += 1
+		} else if scene.static_count > 0 {
+			scene.static_count -= 1
+		}
 	}
 	return id
+}
+
+@(private = "file")
+mat4_is_zero :: #force_inline proc(world: [16]f32) -> bool {
+	return world[0] == 0 && world[5] == 0 && world[10] == 0 && world[15] == 0
+}
+
+@(private = "file")
+render_instance_flags_from_model :: #force_inline proc(model: ^ECS.Render_Model) -> Render_Instance_Flags {
+	flags: Render_Instance_Flags = {.Live}
+	if .Cast_Shadow in model.flags do flags |= {.Cast_Shadow}
+	if .Receive_Shadow in model.flags do flags |= {.Receive_Shadow}
+	if .Static in model.flags do flags |= {.Static}
+	if .Dynamic in model.flags do flags |= {.Dynamic}
+	return flags
 }
 
 // The flags that describe lasting instance state. Transform_Dirty and
@@ -590,7 +1176,7 @@ render_scene_acquire :: proc(
 	id: Render_Instance_ID,
 	is_new: bool,
 ) {
-	if existing, ok := scene.entity_to_instance[entity]; ok {
+	if existing := render_scene_entity_slot(scene, entity); existing != RENDER_INSTANCE_INVALID {
 		return existing, false
 	}
 
@@ -601,22 +1187,21 @@ render_scene_acquire :: proc(
 	} else {
 		slot = u32(len(scene.instances))
 		append(&scene.instances, Render_Instance{})
+		append(&scene.origins, Render_Instance_Origin{})
 		append(&scene.transforms, Render_Transform{})
 		append(&scene.spatial, Render_Spatial_Metadata{})
 	}
 
 	id = render_instance_id(slot)
-	scene.entity_to_instance[entity] = id
+	render_scene_set_entity_slot(scene, entity, id)
 	scene.live_count += 1
 	return id, true
 }
 
-//* SLOT RETIREMENT
-// Any live slot that this frame's walk did not touch stops contributing:
-// the entity was destroyed, lost a required component, failed a gate, or its
-// chunk left the visible set. The slot is recorded in `removed` so the GPU
-// representation can clear it, then returned to the free list.
-@(private = "file")
+// Any live slot this frame's walk did not touch stops contributing (entity
+// destroyed, component removed, gate failed, chunk left the visible set). It is
+// recorded in `removed`, then returned to the free list.
+@(private = "package")
 render_scene_sweep :: proc(scene: ^Render_Scene) -> u32 {
 	removed: u32 = 0
 	for &instance, index in scene.instances {
@@ -625,10 +1210,16 @@ render_scene_sweep :: proc(scene: ^Render_Scene) -> u32 {
 
 		id := render_instance_id(u32(index))
 		append(&scene.removed, Render_Removal{instance = id, entity = instance.entity})
-		delete_key(&scene.entity_to_instance, instance.entity)
+		if .Static in instance.flags && scene.static_count > 0 {
+			scene.static_count -= 1
+		}
+		if instance.entity.ix >= 0 && instance.entity.ix < len(scene.entity_to_instance) {
+			scene.entity_to_instance[instance.entity.ix] = RENDER_INSTANCE_INVALID
+		}
 		append(&scene.free_slots, u32(index))
 
 		instance = {}
+		scene.origins[index] = {}
 		scene.transforms[index] = {}
 		scene.spatial[index] = {}
 		if scene.live_count > 0 do scene.live_count -= 1
@@ -637,18 +1228,36 @@ render_scene_sweep :: proc(scene: ^Render_Scene) -> u32 {
 	return removed
 }
 
+// extract_lights walks the renderer-owned light registry (a light fixture needs
+// neither a Render_Model nor a chunk).
+@(private = "file")
+extract_lights :: proc(scene: ^Render_Scene, src: ^Extraction_Source, stats: ^Extraction_Stats) {
+	if !component_access_valid(src.bindings.light) do return
+
+	for entity in src.lights {
+		if entity == ECS.ENTITY_INVALID do continue
+		if !ECS.world_entity_is_alive(src.world, entity) do continue
+
+		transform := component_access_get(ECS.Transform, src.bindings.transform, entity)
+		if transform == nil do continue
+
+		world := transform.world
+		if transform.dirty || mat4_is_zero(world) {
+			world = mat4_from_trs(transform.local.position, transform.local.rotation, transform.local.scale)
+			transform.world = world
+			transform.dirty = false
+		}
+
+		extract_render_light(scene, &src.bindings, entity, world, stats)
+	}
+}
+
 //* CAMERAS
-// Explicit active-camera semantics. There is no "first camera wins" rule:
-//
-//   1. The renderer's designated active camera entity, when it is registered
-//      and still carries a Camera component.
-//   2. Otherwise the single entity carrying Camera_Active{value = true}. More
-//      than one is a project error; the extraction reports it and leaves the
-//      active camera unresolved.
-//   3. Otherwise unresolved (INVALID_INDEX) - the frame renders no view.
-//
-// The main camera follows the same rule with its own designation and falls
-// back to the active camera.
+// Explicit active-camera semantics: (1) the renderer's designated active camera
+// when it is registered and carries a Camera component; (2) the single entity
+// with Camera_Active{value = true}, if exactly one; (3) unresolved. More than one
+// flagged camera is a project error and leaves the active camera unresolved. The
+// main camera uses its own designation and falls back to the active camera.
 @(private = "file")
 extract_cameras :: proc(scene: ^Render_Scene, src: ^Extraction_Source, stats: ^Extraction_Stats) {
 	clear(&scene.cameras)

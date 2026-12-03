@@ -1,0 +1,101 @@
+#ifndef BF_GPU_INCLUDES_COMMON_LIGHT_GLSL
+#define BF_GPU_INCLUDES_COMMON_LIGHT_GLSL
+
+#include "../Core.glsl"
+
+// Light pool layouts. Every struct is 64 bytes so the std430 array stride
+// matches the host struct in BF_GPU/Gpu_Types.odin and stays a power of two.
+
+struct GpuDirectionalLight {
+    // xyz: unit direction toward the light. w: intensity.
+    vec4 directionIntensity;
+    // rgb: linear colour. a: unused.
+    vec4 colour;
+    // x: shadow map index (INVALID_INDEX when unused).
+    // y: GPU_LIGHT_FLAG_CAST_SHADOW. z/w: reserved.
+    uvec4 flags;
+    vec4 padding;
+};
+
+struct GpuPointLight {
+    // xyz: world position. w: influence radius.
+    vec4 positionRadius;
+    // rgb: linear colour. w: intensity.
+    vec4 colourIntensity;
+    // x: shadow map index (INVALID_INDEX until point shadows exist).
+    // y: GPU_LIGHT_FLAG_CAST_SHADOW. z/w: reserved.
+    uvec4 flags;
+    vec4 padding;
+};
+
+struct GpuSpotLight {
+    // xyz: world position. w: range.
+    vec4 positionRadius;
+    // xyz: unit cone direction (light forward). w: cos(outer cone).
+    vec4 directionCosOuter;
+    // rgb: linear colour. w: intensity.
+    vec4 colourIntensity;
+    // x: cos(inner cone). y: falloff exponent. z: shadow map index.
+    // w: GPU_LIGHT_FLAG_CAST_SHADOW.
+    vec4 coneParams;
+};
+
+#define GPU_LIGHT_FLAG_CAST_SHADOW 1u
+
+// Forward+ clusters. One 16x16 screen tile x one exponential view-depth
+// slice. Each cluster stores a contiguous range into two global light-index
+// pools (point and spot), so no single cluster is capped at a fixed light
+// count. Mirrors the constants in Gpu_Types.odin.
+#define FORWARD_PLUS_TILE_SIZE                       16u
+#define FORWARD_PLUS_CLUSTER_SLICES                  16u
+#define FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR       8u
+#define FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR        4u
+
+struct ForwardPlusClusterRange {
+    uint pointOffset;
+    uint pointCount;
+    uint spotOffset;
+    uint spotCount;
+};
+
+layout(buffer_reference, std430) readonly restrict buffer DirectionalLightPool { GpuDirectionalLight data[]; };
+layout(buffer_reference, std430) readonly restrict buffer PointLightPool       { GpuPointLight data[]; };
+layout(buffer_reference, std430) readonly restrict buffer SpotLightPool        { GpuSpotLight data[]; };
+
+layout(buffer_reference, std430) restrict buffer ForwardPlusClusterRangeBuffer { ForwardPlusClusterRange data[]; };
+layout(buffer_reference, std430) restrict buffer ForwardPlusLightIndexBuffer   { uint data[]; };
+layout(buffer_reference, std430) restrict buffer ForwardPlusOverflowBuffer     { uint data[]; };
+
+#define GET_DIRECTIONAL_LIGHT(addr, idx) DirectionalLightPool(addr).data[idx]
+#define GET_POINT_LIGHT(addr, idx)       PointLightPool(addr).data[idx]
+#define GET_SPOT_LIGHT(addr, idx)        SpotLightPool(addr).data[idx]
+
+#define GET_CLUSTER_RANGE(addr, idx)     ForwardPlusClusterRangeBuffer(addr).data[idx]
+#define GET_CLUSTER_POINT_INDEX(addr, idx) ForwardPlusLightIndexBuffer(addr).data[idx]
+#define GET_CLUSTER_SPOT_INDEX(addr, idx)  ForwardPlusLightIndexBuffer(addr).data[idx]
+#define GET_FORWARD_PLUS_OVERFLOW(addr)   ForwardPlusOverflowBuffer(addr).data[0]
+
+// Slice for a view-space depth (positive distance along the camera forward
+// axis) under the exponential depth partition used by the culling pass.
+uint ForwardPlusSliceFromViewDepth(uint sliceCount, float viewDepth, float nearZ, float farZ) {
+    if (sliceCount <= 1u || nearZ <= 0.0 || farZ <= nearZ || viewDepth <= nearZ) {
+        return 0u;
+    }
+    float t = log(viewDepth / nearZ) / log(farZ / nearZ);
+    return min(uint(max(t, 0.0) * float(sliceCount)), sliceCount - 1u);
+}
+
+// Cluster index for a pixel. Shared by the shading pass and the light
+// complexity debug view so both resolve the same cluster.
+uint ForwardPlusClusterIndex(
+    uint tileSize, uint tileCountX, uint tileCountY, uint sliceCount,
+    vec2 fragCoord, float viewDepth, float nearZ, float farZ
+) {
+    uvec2 tile = uvec2(fragCoord) / max(tileSize, 1u);
+    tile.x = min(tile.x, tileCountX - 1u);
+    tile.y = min(tile.y, tileCountY - 1u);
+    uint slice = ForwardPlusSliceFromViewDepth(sliceCount, viewDepth, nearZ, farZ);
+    return (slice * tileCountY + tile.y) * tileCountX + tile.x;
+}
+
+#endif
