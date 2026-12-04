@@ -128,38 +128,44 @@ void main() {
 
     // 7. Evaluate Animation & Skinning
     //
-    // Skinned models resolve a GpuSkinModel entry through the model address.
-    // The palette pass has already composed local -> global * inverse bind, so
-    // the vertex only blends the four joint matrices. Static meshes carry
-    // Gpu_SKIN_MODEL_ROOT and fall through untouched.
+    // Skinned models resolve their per-entity playback through the
+    // entity -> skin-slot sparse map. The palette pass has already blended and
+    // composed the pose, so the vertex only blends the four joint matrices.
     bool skinReady = false;
-    uint skinModelIndex = addrs.skinModelIndex;
-    if (skinModelIndex != 0xFFFFFFFFu && BF_BUFFER_PRESENT(ctx.skinModelBufferAddr)) {
-        GpuSkinModel skinModel = GET_SKIN_MODEL(ctx.skinModelBufferAddr, skinModelIndex);
-        if (skinModel.isSkinned == 1u && skinModel.jointCount > 0u &&
-            BF_BUFFER_PRESENT(skinModel.skinData) && BF_BUFFER_PRESENT(skinModel.palette)) {
-            GpuVertexSkinData skin = GET_SKIN_DATA(skinModel.skinData, realVertexIndex);
+    if (BF_BUFFER_PRESENT(ctx.skinInstanceSparseMapBufferAddr) &&
+        BF_BUFFER_PRESENT(ctx.skinInstanceBufferAddr) &&
+        BF_BUFFER_PRESENT(ctx.skinPaletteBufferAddr) &&
+        BF_BUFFER_PRESENT(ctx.skinModelBufferAddr)) {
+        uint skinSlot = GET_SPARSE_INDEX(ctx.skinInstanceSparseMapBufferAddr, entityId);
+        if (skinSlot != INVALID_INDEX) {
+            GpuSkinInstance skinInstance = GET_SKIN_INSTANCE(ctx.skinInstanceBufferAddr, skinSlot);
+            if (skinInstance.skinModelIndex != 0xFFFFFFFFu && skinInstance.jointCount > 0u) {
+                GpuSkinModel skinModel = GET_SKIN_MODEL(ctx.skinModelBufferAddr, skinInstance.skinModelIndex);
+                if (BF_BUFFER_PRESENT(skinModel.skinData)) {
+                    GpuVertexSkinData skin = GET_SKIN_DATA(skinModel.skinData, realVertexIndex);
 
-            mat3x4 skinMat = mat3x4(0.0);
-            bool hasValidBone = false;
-            for (int i = 0; i < 4; ++i) {
-                float weight = skin.boneWeights[i];
-                if (weight == 0.0) continue;
-                uint boneIdx = skin.boneIndices[i];
-                if (boneIdx == 0xFFFFFFFFu || boneIdx >= skinModel.jointCount) continue;
-                skinMat += GET_SKIN_PALETTE(skinModel.palette, skinModel.paletteBase + boneIdx) * weight;
-                hasValidBone = true;
-            }
+                    mat3x4 skinMat = mat3x4(0.0);
+                    bool hasValidBone = false;
+                    for (int i = 0; i < 4; ++i) {
+                        float weight = skin.boneWeights[i];
+                        if (weight == 0.0) continue;
+                        uint boneIdx = skin.boneIndices[i];
+                        if (boneIdx == 0xFFFFFFFFu || boneIdx >= skinInstance.jointCount) continue;
+                        skinMat += GET_SKIN_PALETTE(ctx.skinPaletteBufferAddr, skinInstance.paletteBase + boneIdx) * weight;
+                        hasValidBone = true;
+                    }
 
-            if (hasValidBone) {
-                // The palette stores the affine rows as columns, so the row
-                // vector is on the left of the multiply and the 3x3 is
-                // extracted the same way for normals / tangents.
-                mat3 skinMat3 = mat3(skinMat);
-                localPosition = vec4(localPosition, 1.0) * skinMat;
-                localNormal = normalize(localNormal * skinMat3);
-                localTangent = normalize(localTangent * skinMat3);
-                skinReady = true;
+                    if (hasValidBone) {
+                        // The palette stores the affine rows as columns, so the row
+                        // vector is on the left of the multiply and the 3x3 is
+                        // extracted the same way for normals / tangents.
+                        mat3 skinMat3 = mat3(skinMat);
+                        localPosition = vec4(localPosition, 1.0) * skinMat;
+                        localNormal = normalize(localNormal * skinMat3);
+                        localTangent = normalize(localTangent * skinMat3);
+                        skinReady = true;
+                    }
+                }
             }
         }
     }

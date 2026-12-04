@@ -56,19 +56,29 @@ struct GpuSkinModel {
     SkeletonJointBuffer skeletonJoints;
     SkeletonRestBuffer skeletonRest;
     InverseBindBuffer skeletonInverseBind;
-    ClipFrameBuffer clipFrames;
     VertexSkinDataBuffer skinData;
-    SkinPaletteBuffer palette;
     uint jointCount;
-    uint frameCount;
-    float sampleRate;
-    float duration;
-    uint frame;
+    uint clipBase;
+    uint clipCount;
     uint isSkinned;
-    uint paletteBase;
-    uint pad0;
 };
 layout(buffer_reference, std430) readonly restrict buffer SkinModelBuffer { GpuSkinModel data[]; };
+
+#define SKIN_MAX_BLEND_CLIPS 4u
+struct GpuSkinInstance {
+    uint skinModelIndex;
+    uint paletteBase;
+    uint jointCount;
+    uint clipCount;
+    // Scalar arrays keep the std430 stride at 72 bytes (matches the Odin
+    // Gpu_Skin_Instance); 16-byte-aligned vectors would pad the struct to 80.
+    uint clipIndex[SKIN_MAX_BLEND_CLIPS];
+    float clipWeight[SKIN_MAX_BLEND_CLIPS];
+    float clipStart[SKIN_MAX_BLEND_CLIPS];
+    float playRate;
+    float pad0;
+};
+layout(buffer_reference, std430) readonly restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 
 // Addresses are typed buffer references (the same 8 bytes as the host's u64
 // fields), which keeps 64-bit integers out of the shader.
@@ -89,6 +99,7 @@ layout(buffer_reference, std430) readonly restrict buffer AnimationAddressBuffer
 #define GET_ANIM_COMP(addr, idx)        (addr).data[idx]
 #define GET_ANIM_ADDRESSES(addr, idx)   (addr).data[idx]
 #define GET_SKIN_MODEL(addr, idx)       (addr).data[idx]
+#define GET_SKIN_INSTANCE(addr, idx)    (addr).data[idx]
 #define GET_SKIN_PALETTE(addr, idx)     (addr).data[idx]
 
 #endif

@@ -53,6 +53,9 @@ struct FrameGlobalContext {
     SparseMapBuffer animationSparseMapBufferAddr;
 
     SkinModelBuffer skinModelBufferAddr;
+    SkinInstanceBuffer skinInstanceBufferAddr;
+    SparseMapBuffer skinInstanceSparseMapBufferAddr;
+    SkinPaletteBuffer skinPaletteBufferAddr;
 
     MaterialLookupBuffer materialLookupBufferAddr; 
     MaterialBuffer materialBufferAddr; 

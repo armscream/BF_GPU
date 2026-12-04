@@ -163,6 +163,10 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 		return .Streaming
 	case .Skin_Model:
 		return .Streaming
+	case .Skin_Clip:
+		return .Streaming
+	case .Skin_Instance, .Skin_Instance_Sparse_Map:
+		return .Dynamic
 	case .Global_Indirect_Command_Descriptor, .Global_Model_Allocation,
 	     .Global_Mesh_Allocation, .Material_Pool, .Material_Lookup,
 	     .Pipeline_Lookup:
@@ -188,8 +192,11 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	case .Model_Address, .Animation_Address:
 		return .Residency
 	case .Skin_Model:
-		// Re-uploaded every frame: the palette address and the sampled clip
-		// frame advance with wall time.
+		return .Asset_Revision
+	case .Skin_Clip:
+		// `frames` moves as clips enter / leave residency.
+		return .Per_Frame
+	case .Skin_Instance, .Skin_Instance_Sparse_Map:
 		return .Per_Frame
 	case .Skin_Palette:
 		// Written by the skinning compute pass; the host only sizes it.
@@ -419,11 +426,25 @@ GPU_Scene :: struct {
 	// Per-asset skinned-model table (Gpu_Skin.odin). Loaded with the model and
 	// uploaded every frame so the palette address and clip frame stay current.
 	skin_models:                 [dynamic]Gpu_Skin_Model,
-	// Clip tables parallel to skin_models. One entry per skinned asset, even
-	// when no clip was cooked (rest-pose fallback).
+	// Per-asset clip metadata, parallel to skin_models.
 	skin_model_clips:            [dynamic]Skin_Model_Clips,
-	// Running joint offset into the shared palette buffer. Each model owns a
-	// contiguous block starting at its palette_base.
+	// Global Gpu_Skin_Clip table; a model's clip_base indexes into it. Entries
+	// like `frames` move as clips enter / leave residency.
+	skin_clip_table:             [dynamic]Gpu_Skin_Clip,
+	// Per-render-slot playback state the palette pass reads.
+	skin_instances:              [dynamic]Gpu_Skin_Instance,
+	// entity -> render slot for the vertex shader (INVALID when static).
+	skin_instance_sparse:        [dynamic]u32,
+	// entity -> skin model index, for the playback APIs.
+	entity_skin_model:           [dynamic]u32,
+	skin_playbacks:              map[u32]Skin_Playback,
+	retiring_skin_clip_buffers:  [dynamic]Retiring_Skin_Buffer,
+	skin_epoch:                  time.Tick,
+	skin_epoch_ready:            bool,
+	skin_frame:                  u64,
+	skin_max_joints:             u32,
+	skin_instance_count:         u32,
+	// Running joint offset into the shared per-instance palette buffer.
 	skin_palette_joints:         u32,
 	// Per-transform dense slot -> model dense slot link the culling shaders
 	// read before they have a model component index.
@@ -563,6 +584,14 @@ gpu_scene_init :: proc(
 	gpu.model_addresses.data = make([dynamic]Gpu_Model_Addresses, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.skin_models = make([dynamic]Gpu_Skin_Model, 0, 16, allocator)
 	gpu.skin_model_clips = make([dynamic]Skin_Model_Clips, 0, 16, allocator)
+	gpu.skin_clip_table = make([dynamic]Gpu_Skin_Clip, 0, 32, allocator)
+	gpu.skin_instances = make([dynamic]Gpu_Skin_Instance, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.skin_instance_sparse = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
+	gpu.entity_skin_model = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
+	gpu.skin_playbacks = make(map[u32]Skin_Playback, allocator)
+	gpu.retiring_skin_clip_buffers = make([dynamic]Retiring_Skin_Buffer, 0, 16, allocator)
+	gpu.skin_epoch = time.tick_now()
+	gpu.skin_epoch_ready = true
 	gpu.transform_model_links = make([dynamic]Gpu_Transform_Model_Link, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.indirect_commands = make([dynamic]GPU_Indirect_Command, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.instance_indices = make([dynamic]u32, 0, INSTANCE_INDEX_INITIAL_CAPACITY, allocator)
@@ -606,11 +635,20 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.draw_descriptors.data)
 	delete(gpu.model_addresses.data)
 	for &mc in gpu.skin_model_clips {
-		for &clip in mc.clips do delete(clip.name, gpu.allocator)
+		for &clip in mc.clips {
+			if len(clip.name) > 0 do delete(clip.name, gpu.allocator)
+			if clip.cpu_frames != nil do delete(clip.cpu_frames, gpu.allocator)
+		}
 		delete(mc.clips)
 	}
 	delete(gpu.skin_model_clips)
 	delete(gpu.skin_models)
+	delete(gpu.skin_clip_table)
+	delete(gpu.skin_instances)
+	delete(gpu.skin_instance_sparse)
+	delete(gpu.entity_skin_model)
+	delete(gpu.skin_playbacks)
+	delete(gpu.retiring_skin_clip_buffers)
 	delete(gpu.transform_model_links)
 	delete(gpu.indirect_commands)
 	delete(gpu.instance_indices)
@@ -819,6 +857,9 @@ gpu_scene_update :: proc(
 	)
 
 	gpu.frame_idx = scene.frame_index
+	// Rebuild the per-slot skin instance table after the slot writes resolve
+	// their model ids. Playback state is per entity, so this runs every frame.
+	gpu_skin_update(gpu, scene)
 	return true
 }
 
@@ -1541,6 +1582,14 @@ gpu_scene_clear_slot :: proc(gpu: ^GPU_Scene, removal: Render_Removal) {
 
 	sparse_map_release(&gpu.sparse.transforms, entity_index, slot)
 	sparse_map_release(&gpu.sparse.models, entity_index, slot)
+
+	if int(entity_index) < len(gpu.skin_instance_sparse) {
+		gpu.skin_instance_sparse[entity_index] = INVALID_INDEX
+	}
+	if int(entity_index) < len(gpu.entity_skin_model) {
+		gpu.entity_skin_model[entity_index] = Gpu_SKIN_MODEL_ROOT
+	}
+	if gpu.skin_playbacks != nil do delete_key(&gpu.skin_playbacks, entity_index)
 }
 
 // The chunk set the renderer received this frame, mirrored into the GPU

@@ -668,8 +668,11 @@ Gpu_Frame_Global_Context :: struct {
 	animation_sparse_map_buffer_addr: u64,
 
 	// Per-asset Gpu_Skin_Model table the palette pass and the vertex shader
-	// read. The palette address lives in each entry, so no second field.
+	// read. The palette block lives on the per-instance entry.
 	skin_model_buffer_addr: u64,
+	skin_instance_buffer_addr: u64,
+	skin_instance_sparse_map_buffer_addr: u64,
+	skin_palette_buffer_addr: u64,
 
 	material_lookup_buffer_addr: u64,
 	material_buffer_addr:        u64,
@@ -898,7 +901,7 @@ Gpu_Frame_Global_Context :: struct {
 	light_sparse_map_buffer_addr: u64,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1328)
+#assert(size_of(Gpu_Frame_Global_Context) == 1352)
 // Task payload. Mirrors Payload/TaskPayload.glsl; carried through task/mesh
 // shader stages when MeshShaders == true.
 Gpu_Task_Payload :: struct {

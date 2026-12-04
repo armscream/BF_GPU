@@ -15,23 +15,26 @@ import "core:os"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
-import "core:time"
 import formats "../../Shared/Asset_Formats"
 
 // loader_load_clips reads every `.bANIM` under `animations/` that references
-// `skeleton_id` with a matching joint count, uploads each clip's dense frame
-// grid, and returns the clips sorted by name. A read / parse / upload failure
-// skips that clip; the model then keeps its rest pose if none survive.
+// `skeleton_id` with a matching joint count, decodes each clip's dense frame
+// grid into CPU memory, and returns the clips sorted by name. GPU residency is
+// handled later by gpu_skin_residency_step; a clip only uploads when an
+// instance selects it.
 @(private)
 loader_load_clips :: proc(
 	loader: ^Asset_Loader,
-	backend: ^GPU_Backend,
 	gpu: ^GPU_Scene,
 	skeleton_id: u64,
 	joint_count: int,
 ) -> (clips: [dynamic]Skin_Clip) {
 	clips = make([dynamic]Skin_Clip, 0, 4, gpu.allocator)
 	if loader == nil || !loader.initialized do return
+
+	// First global table slot owned by this model; clip entries are appended
+	// contiguously, so a clip's table index is `base + sorted_position`.
+	base := u32(len(gpu.skin_clip_table))
 
 	dir := "animations"
 	owned_dir := false
@@ -80,33 +83,28 @@ loader_load_clips :: proc(
 		}
 
 		frame_total := frame_count * joint_count
-		blob := make([]Gpu_Clip_Frame, frame_total, loader.allocator)
+		cpu_frames := make([]Gpu_Clip_Frame, frame_total, gpu.allocator)
 		for i in 0 ..< frame_total {
 			src := view.frames[i]
-			blob[i] = Gpu_Clip_Frame {
+			cpu_frames[i] = Gpu_Clip_Frame {
 				position = {src.position[0], src.position[1], src.position[2], 0},
 				rotation = src.rotation,
 				scale    = {src.scale[0], src.scale[1], src.scale[2], 0},
 			}
 		}
-		bytes := mem.byte_slice(raw_data(blob), len(blob) * size_of(Gpu_Clip_Frame))
 
-		usage := Gpu_Buffer_Usage{.Storage_Buffer, .Shader_Device_Address}
-		handle := backend.create_asset_buffer(usage, u64(len(bytes)), 16)
-		queued := handle != Gpu_Buffer_Handle(0) && queue_asset_upload(gpu, handle, bytes)
-		if queued {
-			append(&clips, Skin_Clip {
-				name        = strings.clone(formats.banim_name(&view), gpu.allocator),
-				clip_frames = backend.get_device_address(handle),
-				frame_count = u32(frame_count),
-				sample_rate = view.header.sample_rate,
-				duration    = view.header.duration,
-			})
-		} else if handle != Gpu_Buffer_Handle(0) {
-			backend.destroy_buffer(handle)
-		}
+		table_index := u32(len(gpu.skin_clip_table))
+		append(&gpu.skin_clip_table, Gpu_Skin_Clip{})
+		append(&clips, Skin_Clip {
+			name        = strings.clone(formats.banim_name(&view), gpu.allocator),
+			cpu_frames  = cpu_frames,
+			frame_count = u32(frame_count),
+			sample_rate = view.header.sample_rate,
+			duration    = view.header.duration,
+			loop        = 1,
+			table_index = table_index,
+		})
 
-		delete(blob, loader.allocator)
 		formats.banim_view_destroy(&view)
 		delete(file_data, loader.allocator)
 	}
@@ -114,6 +112,11 @@ loader_load_clips :: proc(
 	slice.sort_by(clips[:], proc(a, b: Skin_Clip) -> bool {
 		return strings.compare(a.name, b.name) < 0
 	})
+	// The palette pass addresses a clip as `clip_base + clip_index`, so the
+	// table indices must follow the sorted order, not the file iteration order.
+	for &clip, i in clips {
+		clip.table_index = base + u32(i)
+	}
 	return clips
 }
 
@@ -191,19 +194,6 @@ loader_load_skin :: proc(
 		runtime.mem_copy(raw_data(ibm_blob), raw_data(skel.inverse_bind), byte_count)
 	}
 
-	// -- rest-pose frame (fallback when the model has no cooked clip) --
-	clip_blob := make([]Gpu_Clip_Frame, joint_count, loader.allocator)
-	defer delete(clip_blob, loader.allocator)
-	for j in 0 ..< joint_count {
-		if j >= len(skel.local) do continue
-		src := skel.local[j]
-		clip_blob[j] = Gpu_Clip_Frame {
-			position = {src.position[0], src.position[1], src.position[2], 0},
-			rotation = src.rotation,
-			scale    = {src.scale[0], src.scale[1], src.scale[2], 0},
-		}
-	}
-
 	// -- interleaved per-vertex bindings in packed vertex order --
 	skin_blob := make([]Gpu_Vertex_Skin_Data, int(total_vertices), loader.allocator)
 	defer delete(skin_blob, loader.allocator)
@@ -229,12 +219,11 @@ loader_load_skin :: proc(
 	// -- upload payloads (one per table) --
 	joints_blob_bytes := mem.byte_slice(raw_data(joints_blob), len(joints_blob) * size_of(Gpu_Skeleton_Joint))
 	rest_blob_bytes := mem.byte_slice(raw_data(rest_blob), len(rest_blob) * size_of(Gpu_Skeleton_Rest))
-	clip_blob_bytes := mem.byte_slice(raw_data(clip_blob), len(clip_blob) * size_of(Gpu_Clip_Frame))
 	skin_blob_bytes := mem.byte_slice(raw_data(skin_blob), len(skin_blob) * size_of(Gpu_Vertex_Skin_Data))
 
-	blob_bytes := [5][]u8{joints_blob_bytes, rest_blob_bytes, ibm_blob, clip_blob_bytes, skin_blob_bytes}
-	addresses: [5]u64
-	created: [5]Gpu_Buffer_Handle
+	blob_bytes := [4][]u8{joints_blob_bytes, rest_blob_bytes, ibm_blob, skin_blob_bytes}
+	addresses: [4]u64
+	created: [4]Gpu_Buffer_Handle
 	created_count := 0
 	upload_ok := true
 	for bytes, i in blob_bytes {
@@ -259,48 +248,22 @@ loader_load_skin :: proc(
 		return Gpu_SKIN_MODEL_ROOT, true
 	}
 
-	palette_base := gpu.skin_palette_joints
+	clip_base := u32(len(gpu.skin_clip_table))
+	clips := loader_load_clips(loader, gpu, formats.bsk_skeleton_id(&skel), joint_count)
+
 	index = u32(len(gpu.skin_models))
 	append(&gpu.skin_models, Gpu_Skin_Model {
 		skeleton_joints       = addresses[0],
 		skeleton_rest         = addresses[1],
 		skeleton_inverse_bind = addresses[2],
-		clip_frames           = addresses[3], // rest fallback until a clip is selected
-		skin_data             = addresses[4],
-		palette               = 0, // filled with the live palette address each frame
+		skin_data             = addresses[3],
 		joint_count           = u32(joint_count),
-		frame_count           = 1,
-		sample_rate           = 0,
-		duration              = 0,
-		frame                 = 0,
+		clip_base             = clip_base,
+		clip_count            = u32(len(clips)),
 		is_skinned            = 1,
-		palette_base          = palette_base,
 	})
-
-	clips := loader_load_clips(loader, backend, gpu, formats.bsk_skeleton_id(&skel), joint_count)
-	append(&gpu.skin_model_clips, Skin_Model_Clips {
-		clips         = clips,
-		active        = 0,
-		clock_start   = time.tick_now(),
-		clock_started = true,
-	})
-	gpu.skin_palette_joints += u32(joint_count)
-
-	// Default clip: BF_SKIN_CLIP=<name> when it matches, otherwise the first
-	// clip in name order. The model stays on its rest pose when no clip exists.
-	if len(gpu.skin_model_clips[index].clips) > 0 {
-		active: u32 = 0
-		if default_name := os.get_env_alloc("BF_SKIN_CLIP", context.temp_allocator);
-		   len(default_name) > 0 {
-			for clip, i in gpu.skin_model_clips[index].clips {
-				if strings.equal_fold(clip.name, default_name) {
-					active = u32(i)
-					break
-				}
-			}
-		}
-		_ = gpu_skin_select_clip(gpu, index, active)
-	}
+	append(&gpu.skin_model_clips, Skin_Model_Clips{clips = clips})
+	gpu_scene_mark_asset_dirty(gpu, .Skin_Model)
 	ok = true
 	return
 }

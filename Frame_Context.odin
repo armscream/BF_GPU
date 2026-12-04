@@ -220,6 +220,9 @@ Gpu_Buffer_Kind :: enum {
 	// shader.
 	Skin_Model,
 	Skin_Palette,
+	Skin_Clip,
+	Skin_Instance,
+	Skin_Instance_Sparse_Map,
 
 	Material_Pool,
 	Material_Lookup,
@@ -393,6 +396,9 @@ gctx_buffer_addrs := []Gpu_Buffer_Kind {
 	.Forward_Plus_Overflow_Count,
 	.Forward_Plus_Cluster_Total_Count,
 	.Skin_Model,
+	.Skin_Instance,
+	.Skin_Instance_Sparse_Map,
+	.Skin_Palette,
 }
 
 // Copies every buffer device address into the matching
@@ -448,6 +454,9 @@ refresh_frame_addresses :: proc(state: ^Frame_Context_State) {
 		case 42: fc.forward_plus_overflow_count_buffer_addr = addr
 		case 43: fc.forward_plus_cluster_total_count_buffer_addr = addr
 		case 44: fc.skin_model_buffer_addr = addr
+		case 45: fc.skin_instance_buffer_addr = addr
+		case 46: fc.skin_instance_sparse_map_buffer_addr = addr
+		case 47: fc.skin_palette_buffer_addr = addr
 		}
 	}
 }

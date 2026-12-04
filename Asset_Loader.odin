@@ -173,6 +173,10 @@ asset_loader_step :: proc(
 	budget := Loader_Budget{bytes = 0, start = time.tick_now()}
 	loaded := 0
 
+	// Skin clip residency follows the instance table the scene update built this
+	// frame: referenced clips upload, unreferenced ones age out and unload.
+	gpu_skin_residency_step(backend, gpu)
+
 	// One submission for every upload this step performs, so a scene load does not
 	// flood the validation submission count with one submit per texture.
 	upload_batch := backend.begin_upload_batch != nil && backend.begin_upload_batch()

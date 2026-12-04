@@ -102,6 +102,9 @@ vulkan_buffer_layout_init :: proc() {
 		// it through each model entry's palette address.
 		.Skin_Model                             = {capacity = 64,   stride = size_of(Gpu_Skin_Model)},
 		.Skin_Palette                           = {capacity = 4096, stride = size_of(Gpu_Skin_Palette)},
+		.Skin_Clip                              = {capacity = 256,  stride = size_of(Gpu_Skin_Clip)},
+		.Skin_Instance                          = {capacity = 4096, stride = size_of(Gpu_Skin_Instance)},
+		.Skin_Instance_Sparse_Map               = {capacity = 4096, stride = 4},
 
 		.Material_Pool                          = {capacity = 1024, stride = size_of(Gpu_Material)},
 		.Material_Lookup                        = {capacity = 4096, stride = 4},
@@ -1081,35 +1084,54 @@ vulkan_upload_scene :: proc(
 		)
 	}
 
-	// Skinned assets. Advance the sampled clip frame, reserve the shared
-	// palette block, then re-point every model at the (possibly resized)
-	// palette buffer before uploading the table. The palette itself is
-	// GPU-written by the skinning compute pass, so only its capacity is seeded.
-	if len(gpu.skin_models) > 0 {
-		gpu_skin_advance(gpu)
-		total_joints: u32 = 0
-		for &model in gpu.skin_models do total_joints += model.joint_count
-		if total_joints > 0 {
-			ok &= vulkan_pool_reserve(
-				cmd_buffer, frame, gpu,
-				.Skin_Palette, total_joints, size_of(Gpu_Skin_Palette),
-			)
-		}
-		palette_addr := frame.buffers[Gpu_Buffer_Kind.Skin_Palette].device_addr
-		// A zero palette means the pass never ran; the vertex shader then keeps
-		// the undeformed vertex instead of reading an unwritten matrix.
-		if !vulkan_skin_initialized() do palette_addr = 0
-		for &model in gpu.skin_models do model.palette = palette_addr
+	// Skinned assets: global clip table, per-asset model table, per-slot
+	// instance table and the entity -> slot sparse map. The palette buffer is
+	// GPU-written by the skinning pass, so only its capacity is seeded.
+	if len(gpu.skin_clip_table) > 0 {
 		ok &= vulkan_record_pool_upload(
-			cmd_buffer,
-			frame,
-			gpu,
+			cmd_buffer, frame, gpu,
+			.Skin_Clip,
+			raw_data(gpu.skin_clip_table),
+			u32(len(gpu.skin_clip_table)),
+			size_of(Gpu_Skin_Clip),
+		)
+	}
+	if len(gpu.skin_models) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer, frame, gpu,
 			.Skin_Model,
 			raw_data(gpu.skin_models),
 			u32(len(gpu.skin_models)),
 			size_of(Gpu_Skin_Model),
 		)
 	}
+	if gpu.skin_instance_count > 0 && len(gpu.skin_instances) >= int(gpu.skin_instance_count) {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer, frame, gpu,
+			.Skin_Instance,
+			raw_data(gpu.skin_instances),
+			gpu.skin_instance_count,
+			size_of(Gpu_Skin_Instance),
+		)
+	}
+	if len(gpu.skin_instance_sparse) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer, frame, gpu,
+			.Skin_Instance_Sparse_Map,
+			raw_data(gpu.skin_instance_sparse),
+			u32(len(gpu.skin_instance_sparse)),
+			4,
+		)
+	}
+	if gpu.skin_palette_joints > 0 {
+		ok &= vulkan_pool_reserve(
+			cmd_buffer, frame, gpu,
+			.Skin_Palette, gpu.skin_palette_joints, size_of(Gpu_Skin_Palette),
+		)
+	}
+	// Without the palette pass the vertex shader must not read an unwritten
+	// palette block; a zero address makes it fall back to the undeformed vertex.
+	if !vulkan_skin_initialized() do frame.frame_ctx.skin_palette_buffer_addr = 0
 
 	// Model allocation table. The culling shaders read it via
 	// GET_MODEL_ALLOC(globalModelAllocationBufferAddr, modelIndex); without

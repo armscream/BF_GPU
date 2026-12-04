@@ -207,6 +207,12 @@ render_pass_upload :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		.Forward_Plus_Cluster_Spot_Indices,
 		.Forward_Plus_Cluster_Total_Count,
 		.Forward_Plus_Overflow_Count,
+		// Skin tables are rebuilt and uploaded per frame; the palette pass and the
+		// vertex shader read them after this copy stage.
+		.Skin_Clip,
+		.Skin_Model,
+		.Skin_Instance,
+		.Skin_Instance_Sparse_Map,
 	}
 	for kind in kinds {
 		render_declare_buffer(&pass, ctx, kind, true, write_stage, write_access)
@@ -336,6 +342,8 @@ render_pass_skin :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 
 	stage: vk.PipelineStageFlags2 = {.COMPUTE_SHADER}
 	render_declare_buffer(&pass, ctx, .Skin_Model, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Skin_Clip, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Skin_Instance, false, stage, {.SHADER_READ})
 	render_declare_buffer(&pass, ctx, .Skin_Palette, true, stage, {.SHADER_WRITE})
 	return pass
 }
@@ -369,6 +377,12 @@ render_pass_shadow :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		.Global_Compact_Indirect_Command,
 		.Global_Compact_Indirect_Command_Descriptor,
 		.Global_Compact_Draw_Count,
+		// Traditional.vert is shared by the shadow pass, so the skin tables it
+		// samples must be visible before recording.
+		.Skin_Model,
+		.Skin_Instance,
+		.Skin_Instance_Sparse_Map,
+		.Skin_Palette,
 	}
 	for kind in reads {
 		render_declare_buffer(
@@ -438,6 +452,12 @@ render_pass_traditional :: proc(ctx: ^Frame_Context_State, image_index: u32) -> 
 		.Forward_Plus_Cluster_Range,
 		.Forward_Plus_Cluster_Point_Indices,
 		.Forward_Plus_Cluster_Spot_Indices,
+		// Traditional.vert resolves the per-entity skin instance, model and
+		// blended palette written by the compute pass.
+		.Skin_Model,
+		.Skin_Instance,
+		.Skin_Instance_Sparse_Map,
+		.Skin_Palette,
 	}
 	for kind in reads {
 		render_declare_buffer(
