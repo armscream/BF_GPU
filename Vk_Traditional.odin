@@ -2112,29 +2112,15 @@ vulkan_traditional_transition_depth_image :: proc(
 		dst_access = {.DEPTH_STENCIL_ATTACHMENT_READ, .SHADER_READ}
 	}
 
-	barrier := vk.ImageMemoryBarrier2 {
-		sType               = .IMAGE_MEMORY_BARRIER_2,
-		srcStageMask        = src_stage,
-		srcAccessMask       = src_access,
-		dstStageMask        = dst_stage,
-		dstAccessMask       = dst_access,
-		oldLayout           = old_layout,
-		newLayout           = new_layout,
-		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		image               = image,
-		subresourceRange = vk.ImageSubresourceRange {
-			aspectMask     = {.DEPTH, .STENCIL},
-			baseMipLevel   = 0,
-			levelCount     = 1,
-			baseArrayLayer = 0,
-			layerCount     = 1,
-		},
-	}
-	dep := vk.DependencyInfo {
-		sType                   = .DEPENDENCY_INFO,
-		imageMemoryBarrierCount = 1,
-		pImageMemoryBarriers    = &barrier,
-	}
-	vk.CmdPipelineBarrier2(cmd_buffer, &dep)
+	vulkan_image_barrier(
+		cmd_buffer,
+		image,
+		src_stage,
+		src_access,
+		dst_stage,
+		dst_access,
+		old_layout,
+		new_layout,
+		{.DEPTH, .STENCIL},
+	)
 }

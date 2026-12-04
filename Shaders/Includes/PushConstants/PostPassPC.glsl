@@ -1,0 +1,27 @@
+#ifndef BF_GPU_PUSH_CONSTANTS_POST_PASS_PC_GLSL
+#define BF_GPU_PUSH_CONSTANTS_POST_PASS_PC_GLSL
+
+// Push constants shared by the sky, bloom, SSAO, composite and FXAA passes. The
+// post pipeline layouts declare exactly sizeof(PostPassPC) bytes, so the range
+// is fully written by each draw (BestPractices-PushConstants).
+//
+// exposureStateBufferAddr is non-zero only when the histogram auto-exposure
+// pass produced an adapted value; the composite then reads it instead of the
+// `exposure` fallback. `tonemap` selects the display transform, `flags`
+// carries the SSAO-active and debug-overlay bits, and `debugView` is the
+// Core.Debug_View ordinal the composite branches on (0 = Off).
+
+struct PostPassPC {
+    uint64_t frameGlobalContextBufferAddr;
+    uint64_t exposureStateBufferAddr;
+    uint srcTexture;
+    uint auxTexture;
+    float param;
+    float param2;
+    float exposure;
+    uint tonemap;
+    uint flags;
+    uint debugView;
+};
+
+#endif

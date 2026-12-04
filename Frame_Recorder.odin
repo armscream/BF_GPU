@@ -367,25 +367,21 @@ frame_recorder_image_barrier :: proc(
 ) {
 	if cmd == {} || image == {} do return
 
-	barrier := vk.ImageMemoryBarrier2 {
-		sType               = .IMAGE_MEMORY_BARRIER_2,
-		srcStageMask        = src_stage,
-		srcAccessMask       = src_access,
-		dstStageMask        = dst_stage,
-		dstAccessMask       = dst_access,
-		oldLayout           = old_layout,
-		newLayout           = new_layout,
-		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		image               = image,
-		subresourceRange    = range,
-	}
-	dep := vk.DependencyInfo {
-		sType                   = .DEPENDENCY_INFO,
-		imageMemoryBarrierCount = 1,
-		pImageMemoryBarriers    = &barrier,
-	}
-	vk.CmdPipelineBarrier2(cmd, &dep)
+	vulkan_image_barrier(
+		cmd,
+		image,
+		src_stage,
+		src_access,
+		dst_stage,
+		dst_access,
+		old_layout,
+		new_layout,
+		range.aspectMask,
+		range.baseMipLevel,
+		range.levelCount,
+		range.baseArrayLayer,
+		range.layerCount,
+	)
 }
 
 // frame_recorder_buffer_barrier inserts one buffer range barrier. `size == 0`

@@ -117,11 +117,11 @@ struct FrameGlobalContext {
     uint64_t pointLightShadowAtlasSortKeyBufferAddr;
     uint64_t pointLightShadowAtlasSortValueBufferAddr;
 
-    uint64_t forwardPlusTileGridListBufferAddr;
-    uint64_t forwardPlusClusterCountBufferAddr;
-    uint64_t forwardPlusClusterListBufferAddr;
-    uint64_t forwardPlusPointLightIndexListBufferAddr;
-    uint64_t forwardPlusSpotLightIndexListBufferAddr;
+    uint64_t forwardPlusClusterRangeBufferAddr;
+    uint64_t forwardPlusClusterTotalCountBufferAddr;
+    uint64_t forwardPlusClusterPointIndexListBufferAddr;
+    uint64_t forwardPlusClusterSpotIndexListBufferAddr;
+    uint64_t forwardPlusOverflowCountBufferAddr;
 
     uint64_t wireframeMeshAabbIndirectCommandBufferAddr;
     uint64_t wireframeMeshSphereIndirectCommandBufferAddr;
@@ -204,7 +204,7 @@ struct FrameGlobalContext {
     uint tileCountX;
     uint tileCountY;
     float hizMipLevel;
-    float sliceScaleFactor;
+    uint clusterSliceCount;
 
     uint enableSsao;
     uint enableSsaoLight;
@@ -235,6 +235,28 @@ struct FrameGlobalContext {
 
     uint brdfLutTextureIndex;
     uint activeEnvironmentIndex;
+
+    // Sun direction recovered from the environment map (world space, toward
+    // the light). Zero when no HDRI is loaded.
+    float sunDirX;
+    float sunDirY;
+    float sunDirZ;
+
+    // Key-light colour from the environment's brightest texel. Zero when no
+    // HDRI is loaded; the shading pass then uses an analytic fallback. The
+    // trailing pad keeps the block 16 bytes to match the host struct.
+    float sunRadianceX;
+    float sunRadianceY;
+    float sunRadianceZ;
+    float sunRadiancePad;
+
+    // Device address of this frame slot's host-visible GPU culling counters
+    // (index layout in Culling.glsl). Zero when unavailable.
+    uint64_t cullingStatsBufferAddr;
+
+    // Entity -> packed light reference (type in the top two bits, pool index in
+    // the low 30). Zero until the host uploads the light sparse map.
+    uint64_t lightSparseMapBufferAddr;
 };
 
 #ifndef __cplusplus

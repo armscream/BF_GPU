@@ -30,7 +30,8 @@ BIND_PERSISTENT_TRANSFORM_POOL :: 1 // set 1, storage buffer
 BIND_PERSISTENT_MODEL_POOL     :: 2 // set 1, storage buffer
 BIND_PERSISTENT_BINDLESS_TEX   :: 3 // set 1, runtime sampled-image array (texture2D)
 BIND_PERSISTENT_BINDLESS_CUBE  :: 4 // set 1, runtime sampled-cube array (textureCube)
-BIND_PERSISTENT_BINDLESS_SAMP  :: 5 // set 1, runtime sampler array (last: variable count)
+BIND_PERSISTENT_BINDLESS_ATLAS :: 5 // set 1, runtime sampled-image array (texture2DArray)
+BIND_PERSISTENT_BINDLESS_SAMP  :: 6 // set 1, runtime sampler array (last: variable count)
 
 BIND_PER_PASS_DEPTH_PYRAMID :: 0 // set 2, combined image sampler
 BIND_PER_PASS_SHADOW_MAP    :: 1 // set 2, combined image sampler (directional shadow map)
@@ -43,6 +44,10 @@ BIND_PER_PASS_IRRADIANCE_CUBE :: 3 // set 2, combined image sampler (diffuse irr
 DESCRIPTOR_BINDLESS_TEXTURES_MAX :: 8192
 DESCRIPTOR_BINDLESS_CUBES_MAX    :: 32
 DESCRIPTOR_BINDLESS_SAMPLERS_MAX :: 32
+// Material textures live in texture2DArray atlases; one slot per atlas. Kept
+// well under the flat array so the persistent set's total sampled-image count
+// stays below common per-set device limits.
+DESCRIPTOR_BINDLESS_ATLASES_MAX  :: 2048
 
 // Pool sizing: 3 sets per MAX_FRAMES_IN_FLIGHT.
 DESCRIPTOR_POOL_MAX_SETS :: MAX_FRAMES_IN_FLIGHT * 3
@@ -72,15 +77,18 @@ Vulkan_Descriptor_State :: struct {
 	texture_to_index:   map[Gpu_Image_Handle]u32,
 	sampler_to_index:   map[Gpu_Sampler_Handle]u32,
 	cube_to_index:      map[Gpu_Image_Handle]u32,
+	atlas_to_index:     map[Gpu_Image_Handle]u32,
 	// Reverse map: bindless slot -> handle. Used to free every texture at
 	// device destruction.
 	index_to_texture:   [dynamic]Gpu_Image_Handle,
 	index_to_sampler:   [dynamic]Gpu_Sampler_Handle,
 	index_to_cube:      [dynamic]Gpu_Image_Handle,
+	index_to_atlas:     [dynamic]Gpu_Image_Handle,
 	// Free lists for slot recycling.
 	free_texture_slots: [dynamic]u32,
 	free_sampler_slots: [dynamic]u32,
 	free_cube_slots:    [dynamic]u32,
+	free_atlas_slots:   [dynamic]u32,
 	initialized:        bool,
 }
 
@@ -159,12 +167,15 @@ vulkan_descriptor_init_tables :: proc() {
 	VULKAN_DESCRIPTOR_STATE.texture_to_index = make(map[Gpu_Image_Handle]u32)
 	VULKAN_DESCRIPTOR_STATE.sampler_to_index = make(map[Gpu_Sampler_Handle]u32)
 	VULKAN_DESCRIPTOR_STATE.cube_to_index = make(map[Gpu_Image_Handle]u32)
+	VULKAN_DESCRIPTOR_STATE.atlas_to_index = make(map[Gpu_Image_Handle]u32)
 	VULKAN_DESCRIPTOR_STATE.index_to_texture = make([dynamic]Gpu_Image_Handle)
 	VULKAN_DESCRIPTOR_STATE.index_to_sampler = make([dynamic]Gpu_Sampler_Handle)
 	VULKAN_DESCRIPTOR_STATE.index_to_cube = make([dynamic]Gpu_Image_Handle)
+	VULKAN_DESCRIPTOR_STATE.index_to_atlas = make([dynamic]Gpu_Image_Handle)
 	VULKAN_DESCRIPTOR_STATE.free_texture_slots = make([dynamic]u32)
 	VULKAN_DESCRIPTOR_STATE.free_sampler_slots = make([dynamic]u32)
 	VULKAN_DESCRIPTOR_STATE.free_cube_slots = make([dynamic]u32)
+	VULKAN_DESCRIPTOR_STATE.free_atlas_slots = make([dynamic]u32)
 }
 
 vulkan_descriptor_shutdown :: proc() {
@@ -184,12 +195,15 @@ vulkan_descriptor_shutdown :: proc() {
 	delete(VULKAN_DESCRIPTOR_STATE.texture_to_index)
 	delete(VULKAN_DESCRIPTOR_STATE.sampler_to_index)
 	delete(VULKAN_DESCRIPTOR_STATE.cube_to_index)
+	delete(VULKAN_DESCRIPTOR_STATE.atlas_to_index)
 	delete(VULKAN_DESCRIPTOR_STATE.index_to_texture)
 	delete(VULKAN_DESCRIPTOR_STATE.index_to_sampler)
 	delete(VULKAN_DESCRIPTOR_STATE.index_to_cube)
+	delete(VULKAN_DESCRIPTOR_STATE.index_to_atlas)
 	delete(VULKAN_DESCRIPTOR_STATE.free_texture_slots)
 	delete(VULKAN_DESCRIPTOR_STATE.free_sampler_slots)
 	delete(VULKAN_DESCRIPTOR_STATE.free_cube_slots)
+	delete(VULKAN_DESCRIPTOR_STATE.free_atlas_slots)
 
 	vulkan_descriptor_destroy_sets()
 	vulkan_descriptor_destroy_pool()
@@ -243,7 +257,7 @@ descriptor_frame_bindings :: proc() -> [1]vk.DescriptorSetLayoutBinding {
 }
 
 @(private)
-descriptor_persistent_bindings :: proc() -> [6]vk.DescriptorSetLayoutBinding {
+descriptor_persistent_bindings :: proc() -> [7]vk.DescriptorSetLayoutBinding {
 	return {
 		{
 			binding         = BIND_PERSISTENT_MATERIAL_POOL,
@@ -273,6 +287,12 @@ descriptor_persistent_bindings :: proc() -> [6]vk.DescriptorSetLayoutBinding {
 			binding         = BIND_PERSISTENT_BINDLESS_CUBE,
 			descriptorType  = .SAMPLED_IMAGE,
 			descriptorCount = DESCRIPTOR_BINDLESS_CUBES_MAX,
+			stageFlags      = {.COMPUTE, .FRAGMENT},
+		},
+		{
+			binding         = BIND_PERSISTENT_BINDLESS_ATLAS,
+			descriptorType  = .SAMPLED_IMAGE,
+			descriptorCount = DESCRIPTOR_BINDLESS_ATLASES_MAX,
 			stageFlags      = {.COMPUTE, .FRAGMENT},
 		},
 		{
@@ -355,12 +375,13 @@ vulkan_descriptor_create_layouts :: proc() -> bool {
 	if VULKAN_STATE.descriptor_binding_sampled_image_update_after_bind_available {
 		bindless_tex_flags += {.UPDATE_AFTER_BIND}
 	}
-	persistent_flags := [6]vk.DescriptorBindingFlags {
+	persistent_flags := [7]vk.DescriptorBindingFlags {
 		{},                                                          // material pool
 		{},                                                          // transform pool
 		{},                                                          // model pool
 		bindless_tex_flags,                                          // bindless tex
 		bindless_tex_flags,                                          // bindless cube
+		bindless_tex_flags,                                          // bindless atlas
 		{.UPDATE_AFTER_BIND, .PARTIALLY_BOUND, .VARIABLE_DESCRIPTOR_COUNT}, // bindless samp (last binding)
 	}
 	persistent_flags_info := vk.DescriptorSetLayoutBindingFlagsCreateInfo {
@@ -476,7 +497,7 @@ vulkan_descriptor_create_pool :: proc() -> bool {
 		// Per-pass: depth pyramid + shadow + specular cube + irradiance cube
 		// (4 per frame), with headroom.
 		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = MAX_FRAMES_IN_FLIGHT * 6},
-		{type = .SAMPLED_IMAGE,         descriptorCount = (DESCRIPTOR_BINDLESS_TEXTURES_MAX + DESCRIPTOR_BINDLESS_CUBES_MAX) * MAX_FRAMES_IN_FLIGHT},
+		{type = .SAMPLED_IMAGE,         descriptorCount = (DESCRIPTOR_BINDLESS_TEXTURES_MAX + DESCRIPTOR_BINDLESS_CUBES_MAX + DESCRIPTOR_BINDLESS_ATLASES_MAX) * MAX_FRAMES_IN_FLIGHT},
 		{type = .SAMPLER,               descriptorCount = DESCRIPTOR_BINDLESS_SAMPLERS_MAX * MAX_FRAMES_IN_FLIGHT},
 		{type = .STORAGE_IMAGE,         descriptorCount = MAX_FRAMES_IN_FLIGHT},
 	}
@@ -765,6 +786,59 @@ vulkan_descriptor_acquire_cube_slot :: proc(handle: Gpu_Image_Handle) -> u32 {
 
 INVALID_DESCRIPTOR_INDEX :: u32(0xFFFFFFFF)
 
+// Texture2DArray atlas counterparts. Each atlas binds one array view and
+// exposes one slot; material texture words carry (atlas slot, layer).
+vulkan_descriptor_bind_texture_atlas :: proc(
+	handle: Gpu_Image_Handle,
+	view: vk.ImageView,
+	layout: vk.ImageLayout,
+) -> u32 {
+	if !VULKAN_DESCRIPTOR_STATE.initialized do return INVALID_DESCRIPTOR_INDEX
+	if handle == GPU_IMAGE_INVALID || view == {} {
+		log.warn("[BF_GPU/Vulkan] bind_texture_atlas: invalid handle or view")
+		return INVALID_DESCRIPTOR_INDEX
+	}
+
+	index, exists := VULKAN_DESCRIPTOR_STATE.atlas_to_index[handle]
+	if !exists {
+		index = vulkan_descriptor_acquire_atlas_slot(handle)
+		if index == INVALID_DESCRIPTOR_INDEX do return INVALID_DESCRIPTOR_INDEX
+		VULKAN_DESCRIPTOR_STATE.atlas_to_index[handle] = index
+	}
+
+	vulkan_descriptor_write_texture_atlas_all_frames(index, view, layout)
+	return index
+}
+
+vulkan_descriptor_unbind_texture_atlas :: proc(handle: Gpu_Image_Handle) -> bool {
+	if !VULKAN_DESCRIPTOR_STATE.initialized do return false
+	index, exists := VULKAN_DESCRIPTOR_STATE.atlas_to_index[handle]
+	if !exists do return false
+	vulkan_descriptor_write_texture_atlas_all_frames(index, {}, .UNDEFINED)
+	delete_key(&VULKAN_DESCRIPTOR_STATE.atlas_to_index, handle)
+	append(&VULKAN_DESCRIPTOR_STATE.free_atlas_slots, index)
+	return true
+}
+
+vulkan_descriptor_acquire_atlas_slot :: proc(handle: Gpu_Image_Handle) -> u32 {
+	if len(VULKAN_DESCRIPTOR_STATE.free_atlas_slots) > 0 {
+		slot := pop(&VULKAN_DESCRIPTOR_STATE.free_atlas_slots)
+		if int(slot) < len(VULKAN_DESCRIPTOR_STATE.index_to_atlas) {
+			VULKAN_DESCRIPTOR_STATE.index_to_atlas[slot] = handle
+		}
+		return slot
+	}
+	if len(VULKAN_DESCRIPTOR_STATE.index_to_atlas) >= DESCRIPTOR_BINDLESS_ATLASES_MAX {
+		log.warnf(
+			"[BF_GPU/Vulkan] bindless atlas array exhausted (max %d)",
+			DESCRIPTOR_BINDLESS_ATLASES_MAX,
+		)
+		return INVALID_DESCRIPTOR_INDEX
+	}
+	append(&VULKAN_DESCRIPTOR_STATE.index_to_atlas, handle)
+	return u32(len(VULKAN_DESCRIPTOR_STATE.index_to_atlas) - 1)
+}
+
 // vulkan_descriptor_acquire_texture_slot returns a fresh bindless slot,
 // preferring the recycle list and appending otherwise.
 vulkan_descriptor_acquire_texture_slot :: proc(handle: Gpu_Image_Handle) -> u32 {
@@ -878,6 +952,28 @@ vulkan_descriptor_write_cube_all_frames :: proc(
 	)
 }
 
+vulkan_descriptor_write_texture_atlas_all_frames :: proc(
+	index: u32,
+	view: vk.ImageView,
+	layout: vk.ImageLayout,
+) {
+	if VULKAN_STATE.device == nil do return
+	if _DESCRIPTOR_BACKEND == .Buffer {
+		for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
+			vulkan_descriptor_buffer_write_sampled_image(
+				DB_SET_PERSISTENT, i, BIND_PERSISTENT_BINDLESS_ATLAS, index, view, layout,
+			)
+		}
+		return
+	}
+	vulkan_descriptor_write_bindless_all_frames(
+		BIND_PERSISTENT_BINDLESS_ATLAS,
+		.SAMPLED_IMAGE,
+		index,
+		vk.DescriptorImageInfo{imageView = view, imageLayout = layout},
+	)
+}
+
 vulkan_descriptor_write_sampler_all_frames :: proc(index: u32, sampler: vk.Sampler) {
 	if VULKAN_STATE.device == nil do return
 	if _DESCRIPTOR_BACKEND == .Buffer {
@@ -908,6 +1004,9 @@ vulkan_descriptor_reset_persistent_sets :: proc() {
 	}
 	for _, index in VULKAN_DESCRIPTOR_STATE.cube_to_index {
 		vulkan_descriptor_write_cube_all_frames(index, {}, .UNDEFINED)
+	}
+	for _, index in VULKAN_DESCRIPTOR_STATE.atlas_to_index {
+		vulkan_descriptor_write_texture_atlas_all_frames(index, {}, .UNDEFINED)
 	}
 }
 

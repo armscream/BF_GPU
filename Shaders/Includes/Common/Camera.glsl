@@ -4,12 +4,8 @@
 struct CameraComponent {
     mat4 view;
     mat4 viewInv;
-    mat4 proj;
-    mat4 projInv;
     mat4 projVulkan;
     mat4 projVulkanInv;
-    mat4 viewProj;
-    mat4 viewProjInv;
     mat4 viewProjVulkan;
     mat4 viewProjVulkanInv;
     vec4 eye;

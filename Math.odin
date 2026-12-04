@@ -7,6 +7,7 @@ package BF_GPU
 
 import mth "../../Core/BF_Math"
 import "core:math"
+import "core:simd"
 
 MAT4_IDENTITY :: mth.MAT4_IDENTITY
 MAT3_IDENTITY :: [9]f32{1, 0, 0, 0, 1, 0, 0, 0, 1}
@@ -190,31 +191,19 @@ aabb_to_culling_bounds :: proc(box: mth.AABB) -> Culling_Bounds {
 }
 
 // World-space AABB of `box` after `m` (transform-the-8-corners expansion).
+// The eight corners are transformed four at a time per axis; only the min/max
+// survive, so the corner order is irrelevant.
 aabb_transform :: proc(box: mth.AABB, m: mth.Mat4) -> mth.AABB {
-	corners := [8]mth.Vec3 {
-		{box.min.x, box.min.y, box.min.z},
-		{box.max.x, box.min.y, box.min.z},
-		{box.min.x, box.max.y, box.min.z},
-		{box.max.x, box.max.y, box.min.z},
-		{box.min.x, box.min.y, box.max.z},
-		{box.max.x, box.min.y, box.max.z},
-		{box.min.x, box.max.y, box.max.z},
-		{box.max.x, box.max.y, box.max.z},
+	xs := simd.f32x8{box.min.x, box.max.x, box.min.x, box.max.x, box.min.x, box.max.x, box.min.x, box.max.x}
+	ys := simd.f32x8{box.min.y, box.min.y, box.max.y, box.max.y, box.min.y, box.min.y, box.max.y, box.max.y}
+	zs := simd.f32x8{box.min.z, box.min.z, box.min.z, box.min.z, box.max.z, box.max.z, box.max.z, box.max.z}
+
+	tx := m[0] * xs + m[4] * ys + m[8] * zs + m[12]
+	ty := m[1] * xs + m[5] * ys + m[9] * zs + m[13]
+	tz := m[2] * xs + m[6] * ys + m[10] * zs + m[14]
+
+	return mth.AABB {
+		min = {simd.reduce_min(tx), simd.reduce_min(ty), simd.reduce_min(tz)},
+		max = {simd.reduce_max(tx), simd.reduce_max(ty), simd.reduce_max(tz)},
 	}
-	out: mth.AABB
-	for corner, i in corners {
-		p := mat4_transform_point(m, corner)
-		if i == 0 {
-			out.min = p
-			out.max = p
-			continue
-		}
-		out.min.x = min(out.min.x, p.x)
-		out.min.y = min(out.min.y, p.y)
-		out.min.z = min(out.min.z, p.z)
-		out.max.x = max(out.max.x, p.x)
-		out.max.y = max(out.max.y, p.y)
-		out.max.z = max(out.max.z, p.z)
-	}
-	return out
 }

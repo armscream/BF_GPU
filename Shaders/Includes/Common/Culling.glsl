@@ -16,16 +16,17 @@ struct VisibleModelData {
     uint modelIndex;
 };
 
-struct ModelAllocationInfo { 
-    uint maxInstances; 
-    uint meshAllocationOffset; 
-    uint meshAllocationCount; 
-    uint padding; 
+struct ModelAllocationInfo {
+    uint maxInstances;
+    uint meshAllocationOffset;
+    uint meshAllocationCount;
+    uint lodCount; // baked LOD levels for this model
 };
 
 struct MeshAllocationInfo { 
     uint descriptorIndex; 
-    uint padding[3]; 
+    uint materialClass;
+    uint padding[2]; 
     uint indirectIndices[PIPELINE_COUNT][MATERIAL_RENDER_COUNT];
     uint instanceOffsets[PIPELINE_COUNT][MATERIAL_RENDER_COUNT];
     uint activeTypes[PIPELINE_COUNT][MATERIAL_RENDER_COUNT];
@@ -35,12 +36,76 @@ layout(buffer_reference, std430) readonly restrict buffer ModelAllocBuffer   { M
 layout(buffer_reference, std430) readonly restrict buffer MeshAllocBuffer    { MeshAllocationInfo data[]; };
 layout(buffer_reference, std430) restrict buffer VisibleModelList            { VisibleModelData data[]; };
 
-#define GET_MODEL_ALLOC(addr, idx)      ModelAllocBuffer(addr).data[idx]
+// GPU_Model_ID is a 1-based store slot (slot 0 is the reserved sentinel), but
+// the model-allocation table is a densely packed per-model array with no
+// sentinel entry: its slot N belongs to GPU_Model_ID N + 1. This is the only
+// accessor for it; the raw id form silently read the neighbour model's mesh /
+// command ranges and drew the mesh with the wrong material.
+#define GET_MODEL_ALLOC_BY_ID(addr, modelId) ModelAllocBuffer(addr).data[(modelId) - 1u]
 #define GET_MESH_ALLOC(addr, idx)       MeshAllocBuffer(addr).data[idx]
 #define GET_VISIBLE_MODEL(addr, idx)    VisibleModelList(addr).data[idx]
 
 #define GET_DISPATCH_CMD(addr)          GET_VK_DISPATCH_CMD(addr)
-#define GET_TRADITIONAL_CMD(addr, idx)  GET_VK_DRAW_CMD(addr, idx)
+#define GET_TRADITIONAL_CMD(addr, idx)  GET_VK_DRAW_INDEXED_CMD(addr, idx)
 #define GET_MESHLET_CMD(addr, idx)      GET_VK_MESH_TASKS_CMD(addr, idx)
+
+// ---------------------------------------------------------------------------
+// GPU culling counters. One host-visible u32 array per frame in flight, cleared
+// by GeometryCullingCommandReset and bumped by every culling pass. The index
+// order matches Culling_Gpu_Stats in BF_GPU/Culling_Hierarchy.odin.
+// ---------------------------------------------------------------------------
+// Every hierarchy level reports candidates, visible survivors, and the two
+// rejection reasons the GPU chain can produce (frustum and Hi-Z occlusion).
+// The meshlet slots are reserved for BF_GPU_Mesh; a traditional-only scene
+// leaves them at zero and the host reports the level inactive.
+#define CULLING_STAT_CHUNK_CANDIDATES        0u
+#define CULLING_STAT_CHUNK_VISIBLE           1u
+#define CULLING_STAT_CHUNK_FRUSTUM_CULLED    2u
+#define CULLING_STAT_CHUNK_OCCLUSION_CULLED  3u
+#define CULLING_STAT_MODEL_CANDIDATES        4u
+#define CULLING_STAT_MODEL_VISIBLE           5u
+#define CULLING_STAT_MODEL_FRUSTUM_CULLED    6u
+#define CULLING_STAT_MODEL_OCCLUSION_CULLED  7u
+#define CULLING_STAT_MESH_CANDIDATES         8u
+#define CULLING_STAT_MESH_VISIBLE            9u
+#define CULLING_STAT_MESH_FRUSTUM_CULLED    10u
+#define CULLING_STAT_MESH_OCCLUSION_CULLED  11u
+#define CULLING_STAT_MESHLET_CANDIDATES     12u
+#define CULLING_STAT_MESHLET_VISIBLE        13u
+#define CULLING_STAT_MESHLET_FRUSTUM_CULLED 14u
+#define CULLING_STAT_MESHLET_OCCLUSION_CULLED 15u
+// Clustered Forward+ light culling (Stages 6, 9b). One invocation owns one
+// cluster (a screen tile x depth slice), so TILE_COUNT is the number of
+// clusters and MAX_PER_TILE is the largest per-cluster stored range.
+#define CULLING_STAT_TILE_COUNT                  16u
+#define CULLING_STAT_POINT_LIGHT_ADMITTED        17u
+#define CULLING_STAT_POINT_LIGHT_OVERFLOW        18u
+#define CULLING_STAT_POINT_LIGHT_MAX_PER_TILE    19u
+#define CULLING_STAT_SPOT_LIGHT_ADMITTED         20u
+#define CULLING_STAT_SPOT_LIGHT_OVERFLOW         21u
+#define CULLING_STAT_SPOT_LIGHT_MAX_PER_TILE     22u
+// LOD selection histogram. Every visible mesh bumps the bucket the selector
+// picked; the host reports the distribution alongside the culling counters.
+#define CULLING_STAT_LOD_0                       23u
+#define CULLING_STAT_LOD_1                       24u
+#define CULLING_STAT_LOD_2                       25u
+#define CULLING_STAT_LOD_3                       26u
+#define CULLING_STAT_COUNT                       27u
+
+layout(buffer_reference, std430) restrict buffer CullingStatsBuffer { uint data[]; };
+
+// The address is 0 when the host could not create the counters; the shaders
+// then skip the atomics so an optional diagnostic never breaks culling.
+#define CULLING_STAT_ADD(addr, idx) \
+    if ((addr) != 0u) { atomicAdd(CullingStatsBuffer(addr).data[idx], 1u); }
+
+// Max variant used by the light culling pass for the per-tile high-water mark.
+#define CULLING_STAT_MAX(addr, idx, value) \
+    if ((addr) != 0u) { atomicMax(CullingStatsBuffer(addr).data[idx], (value)); }
+
+// Bulk-add variant: the light culling workgroup publishes its whole tile in
+// one atomic instead of one per admitted light.
+#define CULLING_STAT_ADD_N(addr, idx, value) \
+    if ((addr) != 0u) { atomicAdd(CullingStatsBuffer(addr).data[idx], (value)); }
 
 #endif

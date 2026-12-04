@@ -16,6 +16,7 @@ package BF_GPU
 import vma "../../dependencies/odin-vma"
 import "core:log"
 import "core:mem"
+import "core:sort"
 import vk "vendor:vulkan"
 
 
@@ -72,7 +73,6 @@ vulkan_buffer_layout_init :: proc() {
 		.Global_Compact_Indirect_Command_Descriptor = {capacity = 2048, stride = 4},
 		.Global_Compact_Draw_Count              = {capacity = u64(COMPACT_DRAW_CLASS_COUNT), stride = 4},
 		.Global_Draw_Group                      = {capacity = 1024, stride = size_of(Gpu_Draw_Group)},
-		.Global_Instance_Group                  = {capacity = 4096, stride = 4},
 
 		.Camera_Visible_Index                  = {capacity = 64,   stride = 4},
 		.Camera_Pool                            = {capacity = 16,   stride = size_of(Gpu_Camera)},
@@ -215,6 +215,9 @@ Vulkan_Upload_Cursor :: struct {
 	dirty_slots:     [dynamic]u32, // slot indices needing upload
 	dirty_entities:  [dynamic]u32, // entity indices needing upload
 	ranges:          [dynamic]Dirty_Range, // last computed ranges (diagnostics)
+	// Reused per-upload range scratch. Kept on the cursor so the hot path does
+	// not allocate a temporary list for every pool every frame.
+	scratch_ranges:  [dynamic]Dirty_Range,
 	bytes:           u64, // bytes uploaded by the last call (diagnostics)
 	copies:          u32, // vkCmdCopyBuffer calls issued by the last call
 	// Mirror of the last host bytes copied for a Per_Frame kind. An unchanged
@@ -238,7 +241,7 @@ VULKAN_UPLOAD_CURSORS_OTHER: [Gpu_Buffer_Kind.COUNT]Vulkan_Upload_Cursor
 vulkan_upload_swap_slot_cursors :: proc() {
 	for kind in Gpu_Buffer_Kind {
 		if kind == .COUNT {break}
-		if !gpu_buffer_is_per_slot(kind) do continue
+		if !gpu_buffer_is_per_slot(kind) || !persistent_buffers_double_buffered() do continue
 		VULKAN_UPLOAD_CURSORS[kind], VULKAN_UPLOAD_CURSORS_OTHER[kind] =
 			VULKAN_UPLOAD_CURSORS_OTHER[kind], VULKAN_UPLOAD_CURSORS[kind]
 	}
@@ -274,7 +277,7 @@ vulkan_init_renderer_buffers :: proc(frame: ^Frame_Context_State) -> bool {
 		if !vulkan_create_persistent_buffer(kind, &frame.buffers[kind], &VULKAN_UPLOAD_CURSORS[kind]) {
 			return false
 		}
-		if gpu_buffer_is_per_slot(kind) {
+		if gpu_buffer_is_per_slot(kind) && persistent_buffers_double_buffered() {
 			if !vulkan_create_persistent_buffer(kind, &frame.buffers_other[kind], &VULKAN_UPLOAD_CURSORS_OTHER[kind]) {
 				return false
 			}
@@ -332,6 +335,7 @@ vulkan_create_persistent_buffer :: proc(
 		dirty_slots     = make([dynamic]u32, 0, 256, context.allocator),
 		dirty_entities  = make([dynamic]u32, 0, 256, context.allocator),
 		ranges          = make([dynamic]Dirty_Range, 0, 64, context.allocator),
+		scratch_ranges  = make([dynamic]Dirty_Range, 0, 64, context.allocator),
 		bytes           = 0,
 		copies          = 0,
 		last_upload     = make([dynamic]u8, 0, 0, context.allocator),
@@ -344,7 +348,7 @@ vulkan_persistent_buffer_count :: proc() -> int {
 	count := 0
 	for kind in Gpu_Buffer_Kind {
 		if kind == .COUNT {break}
-		count += gpu_buffer_is_per_slot(kind) ? 2 : 1
+		count += (gpu_buffer_is_per_slot(kind) && persistent_buffers_double_buffered()) ? 2 : 1
 	}
 	return count
 }
@@ -361,6 +365,7 @@ vulkan_destroy_renderer_buffers :: proc(frame: ^Frame_Context_State) {
 		delete(cursor.dirty_slots)
 		delete(cursor.dirty_entities)
 		delete(cursor.ranges)
+		delete(cursor.scratch_ranges)
 		delete(cursor.last_upload)
 		cursor^ = {}
 
@@ -373,6 +378,7 @@ vulkan_destroy_renderer_buffers :: proc(frame: ^Frame_Context_State) {
 		delete(other.dirty_slots)
 		delete(other.dirty_entities)
 		delete(other.ranges)
+		delete(other.scratch_ranges)
 		delete(other.last_upload)
 		other^ = {}
 	}
@@ -386,7 +392,7 @@ vulkan_mark_slot_dirty :: proc(kind: Gpu_Buffer_Kind, slot: u32) {
 	ensure_cursor_dirty_alloc(cursor)
 	append(&cursor.dirty_slots, slot)
 	// Per-slot kinds own two physical buffers, so the mark must reach both.
-	if gpu_buffer_is_per_slot(kind) {
+	if gpu_buffer_is_per_slot(kind) && persistent_buffers_double_buffered() {
 		other := &VULKAN_UPLOAD_CURSORS_OTHER[kind]
 		ensure_cursor_dirty_alloc(other)
 		append(&other.dirty_slots, slot)
@@ -400,7 +406,7 @@ vulkan_mark_entity_dirty :: proc(kind: Gpu_Buffer_Kind, entity: u32) {
 	cursor := &VULKAN_UPLOAD_CURSORS[kind]
 	ensure_cursor_dirty_alloc(cursor)
 	append(&cursor.dirty_entities, entity)
-	if gpu_buffer_is_per_slot(kind) {
+	if gpu_buffer_is_per_slot(kind) && persistent_buffers_double_buffered() {
 		other := &VULKAN_UPLOAD_CURSORS_OTHER[kind]
 		ensure_cursor_dirty_alloc(other)
 		append(&other.dirty_entities, entity)
@@ -420,6 +426,9 @@ ensure_cursor_dirty_alloc :: proc(cursor: ^Vulkan_Upload_Cursor) {
 	}
 	if cursor.ranges.allocator.procedure == nil {
 		cursor.ranges.allocator = context.allocator
+	}
+	if cursor.scratch_ranges.allocator.procedure == nil {
+		cursor.scratch_ranges.allocator = context.allocator
 	}
 }
 
@@ -443,7 +452,7 @@ vulkan_reset_dirty :: proc(kind: Gpu_Buffer_Kind) {
 	cursor.bytes = 0
 	cursor.copies = 0
 	upload_cache_invalidate(cursor)
-	if gpu_buffer_is_per_slot(kind) {
+	if gpu_buffer_is_per_slot(kind) && persistent_buffers_double_buffered() {
 		other := &VULKAN_UPLOAD_CURSORS_OTHER[kind]
 		clear(&other.dirty_slots)
 		clear(&other.dirty_entities)
@@ -637,26 +646,23 @@ vulkan_record_pool_upload :: proc(
 
 	// Build the dirty range set from dirty slots, dirty entities, and the
 	// grown tail [last_uploaded_to, count). Whole-range policies upload
-	// [0, count) directly.
-	ranges_buf: [dynamic]Dirty_Range
-	ranges_buf.allocator = context.allocator
-	defer delete(ranges_buf)
+	// [0, count) directly. The scratch list lives on the cursor so this hot
+	// path does not allocate a fresh list for every pool every frame.
+	ranges_buf := &cursor.scratch_ranges
+	clear(ranges_buf)
 
 	whole := policy == .Per_Frame || policy == .Asset_Revision || policy == .Residency
 	if whole {
-		append(&ranges_buf, Dirty_Range{first = 0, last = count})
+		append(ranges_buf, Dirty_Range{first = 0, last = count})
 	} else if count > cursor.last_uploaded_to {
-		append(
-			&ranges_buf,
-			Dirty_Range{first = cursor.last_uploaded_to, last = count},
-		)
+		append(ranges_buf, Dirty_Range{first = cursor.last_uploaded_to, last = count})
 	}
 
 	if len(cursor.dirty_slots) > 0 {
-		append_ranges_from_dirty_indices(&ranges_buf, cursor.dirty_slots[:])
+		append_ranges_from_dirty_indices(ranges_buf, cursor.dirty_slots[:])
 	}
 	if len(cursor.dirty_entities) > 0 {
-		append_ranges_from_dirty_indices(&ranges_buf, cursor.dirty_entities[:])
+		append_ranges_from_dirty_indices(ranges_buf, cursor.dirty_entities[:])
 	}
 
 	// Cap to the live pool so a stale dirty index cannot push past the buffer.
@@ -665,7 +671,7 @@ vulkan_record_pool_upload :: proc(
 	}
 
 	if len(ranges_buf) > 1 {
-		merge_overlapping_ranges(&ranges_buf)
+		merge_overlapping_ranges(ranges_buf)
 	}
 
 	if len(ranges_buf) == 0 {
@@ -715,7 +721,7 @@ vulkan_record_pool_upload :: proc(
 				bc,
 			)
 			if !staging_ok do return false
-			defer vma.DestroyBuffer(VULKAN_STATE.allocator, staging, staging_alloc)
+			defer vulkan_destroy_staging_buffer(staging, staging_alloc)
 			src_buffer = staging
 			src_offset = 0
 		}
@@ -1155,7 +1161,8 @@ vulkan_upload_scene :: proc(
 		)
 	}
 
-	// Draw group table + per-slot mapping consumed by the compaction pass.
+	// Draw group table consumed by the compaction pass. The per-slot mapping is
+	// host-only (diagnostics) and is not uploaded.
 	if len(gpu.draw_groups.table) > 0 {
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
@@ -1165,17 +1172,6 @@ vulkan_upload_scene :: proc(
 			raw_data(gpu.draw_groups.table),
 			u32(len(gpu.draw_groups.table)),
 			size_of(Gpu_Draw_Group),
-		)
-	}
-	if len(gpu.instance_groups) > 0 {
-		ok &= vulkan_record_pool_upload(
-			cmd_buffer,
-			frame,
-			gpu,
-			.Global_Instance_Group,
-			raw_data(gpu.instance_groups),
-			u32(len(gpu.instance_groups)),
-			4,
 		)
 	}
 
@@ -1474,20 +1470,12 @@ merge_overlapping_ranges :: proc(ranges: ^[dynamic]Dirty_Range) {
 
 @(private)
 sort_dirty_ranges :: proc(ranges: ^[dynamic]Dirty_Range) {
-	// Simple insertion sort. Range lists per kind stay small (one entry
-	// per dirty element at most, typically O(hundreds) for a typical
-	// frame) so the O(N^2) worst case is acceptable here; pulling in
-	// the stdlib sort for one hot path is not worth the dependency.
-	n := len(ranges)
-	for i in 1 ..< n {
-		key := ranges[i]
-		j := i - 1
-		for j >= 0 && ranges[j].first > key.first {
-			ranges[j + 1] = ranges[j]
-			j -= 1
-		}
-		ranges[j + 1] = key
-	}
+	// Ranges only need ordering by their start; ties coalesce anyway. Heap sort
+	// is in-place and iterative: quick_sort_proc recurses O(n) on adversarial
+	// orders and overflows the worker stack on a full-scene first upload.
+	sort.heap_sort_proc(ranges[:], proc(a, b: Dirty_Range) -> int {
+		return int(a.first) - int(b.first)
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -1680,23 +1668,161 @@ align_up_u64 :: proc(value, alignment: u64) -> u64 {
 // allocations larger than the ring slot, or for callers that need a
 // dedicated source buffer. The persistent upload ring is the fast path;
 // this is the cold path.
-vulkan_create_staging_buffer :: proc(data: rawptr, size: u64) -> (vk.Buffer, vma.Allocation, bool) {
-	if size == 0 || data == nil do return {}, {}, false
+//
+// Staging buffers come from a dedicated VMA pool so defragmentation can
+// target them without touching long-lived, device-address-published buffers.
+@(private)
+STAGING_POOL: vma.Pool
+
+@(private)
+STAGING_POOL_READY: bool
+
+// Asset staging buffers outlive the frame that recorded their copy (they are
+// deferred until the transfer timeline passes), so they live in their own pool.
+// Keeping them apart from the one-shot staging buffers gives defragmentation a
+// long-lived pool to compact without walking short-lived churn.
+@(private)
+ASSET_STAGING_POOL: vma.Pool
+
+@(private)
+ASSET_STAGING_POOL_READY: bool
+
+// STAGING_REGISTRY maps a live staging allocation to its current VkBuffer. A
+// defrag move recreates the buffer at the new place, so the handle here is the
+// authority; owners that still hold an old handle destroy through
+// vulkan_destroy_staging_buffer, which looks the allocation up here.
+@(private)
+STAGING_REGISTRY: map[vma.Allocation]vk.Buffer
+
+@(private)
+vulkan_staging_buffer_create_info :: proc(size: u64, families: ^[3]u32) -> vk.BufferCreateInfo {
 	// Staging copies are recorded on the transfer queue (or on the compute
 	// queue when async compute owns the upload pass), so the buffer is shared
 	// with those families rather than owned by one of them.
-	sharing_mode, sharing_count, sharing_families := vulkan_resource_sharing()
-	create_info := vk.BufferCreateInfo {
+	sharing_mode, sharing_count, sharing := vulkan_resource_sharing()
+	families^ = sharing
+	return vk.BufferCreateInfo {
 		sType                 = .BUFFER_CREATE_INFO,
 		size                  = vk.DeviceSize(size),
 		usage                 = {.TRANSFER_SRC},
 		sharingMode           = sharing_mode,
 		queueFamilyIndexCount = sharing_count,
-		pQueueFamilyIndices   = &sharing_families[0] if sharing_count > 0 else nil,
+		pQueueFamilyIndices   = &families[0] if sharing_count > 0 else nil,
 	}
+}
+
+vulkan_staging_pool_init :: proc() -> bool {
+	if VULKAN_STATE.allocator == nil do return false
+	if !STAGING_POOL_READY {
+		if vulkan_staging_pool_create(&STAGING_POOL) {
+			STAGING_POOL_READY = true
+		}
+	}
+	if !ASSET_STAGING_POOL_READY {
+		if vulkan_staging_pool_create(&ASSET_STAGING_POOL) {
+			ASSET_STAGING_POOL_READY = true
+		}
+	}
+	if STAGING_REGISTRY.allocator.procedure == nil {
+		STAGING_REGISTRY = make(map[vma.Allocation]vk.Buffer, 64, context.allocator)
+	}
+	return STAGING_POOL_READY && ASSET_STAGING_POOL_READY
+}
+
+@(private)
+vulkan_staging_pool_create :: proc(out: ^vma.Pool) -> bool {
+	families: [3]u32
+	probe := vulkan_staging_buffer_create_info(1, &families)
 	alloc_info := vma.AllocationCreateInfo {
 		usage         = .CPU_ONLY,
 		requiredFlags = {.HOST_VISIBLE, .HOST_COHERENT},
+	}
+	mem_type: u32
+	if vma.FindMemoryTypeIndexForBufferInfo(VULKAN_STATE.allocator, probe, alloc_info, &mem_type) != .SUCCESS {
+		return false
+	}
+	// Let VMA size blocks: a fixed blockSize caps a single allocation, and the
+	// asset pool must accept large one-shot uploads (an HDR env cube is ~48 MiB).
+	pool_info := vma.PoolCreateInfo {
+		memoryTypeIndex = mem_type,
+	}
+	return vma.CreatePool(VULKAN_STATE.allocator, pool_info, out) == .SUCCESS
+}
+
+vulkan_staging_pool_shutdown :: proc() {
+	if VULKAN_STATE.allocator == nil {
+		delete(STAGING_REGISTRY)
+		STAGING_REGISTRY = {}
+		STAGING_POOL = nil
+		STAGING_POOL_READY = false
+		ASSET_STAGING_POOL = nil
+		ASSET_STAGING_POOL_READY = false
+		return
+	}
+	// Anything still registered outlived its owner; the device is idle here, so
+	// release it before the pool goes away.
+	for allocation, buffer in STAGING_REGISTRY {
+		vma.DestroyBuffer(VULKAN_STATE.allocator, buffer, allocation)
+	}
+	delete(STAGING_REGISTRY)
+	STAGING_REGISTRY = {}
+	if STAGING_POOL != nil {
+		vma.DestroyPool(VULKAN_STATE.allocator, STAGING_POOL)
+		STAGING_POOL = nil
+	}
+	if ASSET_STAGING_POOL != nil {
+		vma.DestroyPool(VULKAN_STATE.allocator, ASSET_STAGING_POOL)
+		ASSET_STAGING_POOL = nil
+	}
+	STAGING_POOL_READY = false
+	ASSET_STAGING_POOL_READY = false
+}
+
+// vulkan_destroy_staging_buffer frees a staging buffer. The allocation may have
+// been moved by defragmentation, so the registry's current handle wins over the
+// caller's possibly stale one.
+vulkan_destroy_staging_buffer :: proc(buffer: vk.Buffer, allocation: vma.Allocation) {
+	to_destroy := buffer
+	if allocation != nil {
+		if current, ok := STAGING_REGISTRY[allocation]; ok {
+			to_destroy = current
+			delete_key(&STAGING_REGISTRY, allocation)
+		}
+	}
+	if to_destroy != {} || allocation != nil {
+		vma.DestroyBuffer(VULKAN_STATE.allocator, to_destroy, allocation)
+	}
+}
+
+vulkan_create_staging_buffer :: proc(data: rawptr, size: u64) -> (vk.Buffer, vma.Allocation, bool) {
+	return vulkan_create_staging_buffer_from(data, size, STAGING_POOL_READY ? STAGING_POOL : nil)
+}
+
+// vulkan_create_asset_staging_buffer allocates from the long-lived asset pool so
+// the defrag pass can compact it without touching one-shot staging churn.
+// Huge one-off uploads (an HDR env cube is ~48 MiB) bypass the pool: VMA pool
+// blocks are retained, so keeping them there would pin that memory forever.
+ASSET_STAGING_POOL_MAX_ALLOCATION :: 16 * 1024 * 1024
+
+vulkan_create_asset_staging_buffer :: proc(data: rawptr, size: u64) -> (vk.Buffer, vma.Allocation, bool) {
+	pool: vma.Pool
+	if ASSET_STAGING_POOL_READY && size <= ASSET_STAGING_POOL_MAX_ALLOCATION {
+		pool = ASSET_STAGING_POOL
+	}
+	return vulkan_create_staging_buffer_from(data, size, pool)
+}
+
+@(private)
+vulkan_create_staging_buffer_from :: proc(data: rawptr, size: u64, pool: vma.Pool) -> (vk.Buffer, vma.Allocation, bool) {
+	if size == 0 || data == nil do return {}, {}, false
+	families: [3]u32
+	create_info := vulkan_staging_buffer_create_info(size, &families)
+	alloc_info := vma.AllocationCreateInfo {
+		usage         = .CPU_ONLY,
+		requiredFlags = {.HOST_VISIBLE, .HOST_COHERENT},
+	}
+	if pool != nil {
+		alloc_info.pool = pool
 	}
 	buffer: vk.Buffer = {}
 	allocation: vma.Allocation = {}
@@ -1705,10 +1831,13 @@ vulkan_create_staging_buffer :: proc(data: rawptr, size: u64) -> (vk.Buffer, vma
 		log.errorf("[BF_GPU/Vulkan] staging buffer create failed: %v", result)
 		return {}, {}, false
 	}
+	if STAGING_POOL_READY || ASSET_STAGING_POOL_READY {
+		STAGING_REGISTRY[allocation] = buffer
+	}
 	mapped: rawptr
 	map_result := vma.MapMemory(VULKAN_STATE.allocator, allocation, &mapped)
 	if map_result != .SUCCESS || mapped == nil {
-		vma.DestroyBuffer(VULKAN_STATE.allocator, buffer, allocation)
+		vulkan_destroy_staging_buffer(buffer, allocation)
 		log.errorf("[BF_GPU/Vulkan] staging buffer map failed: %v", map_result)
 		return {}, {}, false
 	}
@@ -1763,6 +1892,13 @@ vulkan_create_buffer :: proc(
 	bool,
 ) {
 	result := Vulkan_Buffer{}
+	// AUTO_PREFER_DEVICE lets VMA use host-visible device-local memory on UMA /
+	// ReBAR instead of forcing a private heap; on discrete GPUs it still picks
+	// device-local. GPU_ONLY is deprecated and equivalent there.
+	usage_mode := memory_usage
+	if usage_mode == .GPU_ONLY {
+		usage_mode = .AUTO_PREFER_DEVICE
+	}
 	sharing_mode, sharing_count, sharing_families := vulkan_resource_sharing()
 	create_info := vk.BufferCreateInfo {
 		sType                 = .BUFFER_CREATE_INFO,
@@ -1772,7 +1908,7 @@ vulkan_create_buffer :: proc(
 		queueFamilyIndexCount = sharing_count,
 		pQueueFamilyIndices   = &sharing_families[0] if sharing_count > 0 else nil,
 	}
-	allocation_info := vma.AllocationCreateInfo {usage = memory_usage}
+	allocation_info := vma.AllocationCreateInfo {usage = usage_mode}
 	allocation_info.requiredFlags = {}
 
 	vk_result := vma.CreateBuffer(VULKAN_STATE.allocator, create_info, allocation_info, &result.buffer, &result.allocation, nil)

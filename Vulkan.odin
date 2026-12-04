@@ -61,6 +61,9 @@ Vulkan_Context :: struct {
 	physical_device:         vk.PhysicalDevice,
 	device:                  vk.Device,
 	integrated_gpu:          bool,
+	// VK_EXT_memory_budget present; the allocator uses it for budget-aware
+	// placement and diagnostics read the heap budgets through it.
+	memory_budget_available: bool,
 	// Architecture profile resolved once at device creation; zero means
 	// "not resolved" and every toggle stays on the baseline.
 	profile:                 Gpu_Profile,
@@ -279,6 +282,11 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 	vulkan_diag_init()
 	vulkan_diag_probe_debug_utils()
 
+	// Per-slot buffers only need the second copy when a compute submission can
+	// overlap the next frame's uploads; otherwise the extra backing memory is
+	// pure waste.
+	PERSISTENT_BUFFERS_DOUBLE_BUFFERED = vulkan_async_compute_active()
+
 	// Persistent renderer buffers, created once per session. Their device
 	// addresses feed the FrameGlobalContext mirror; creating them before the
 	// bindless descriptor init lets the pool be sized against the real buffer
@@ -417,6 +425,7 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	vulkan_descriptor_shutdown()
 	vulkan_defer_shutdown()
 	vulkan_clear_resource_maps()
+	vulkan_sampler_cache_clear()
 
 	vulkan_destroy_swapchain()
 
@@ -459,6 +468,8 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	GRAPHICS_UPLOAD_READY = false
 	GRAPHICS_UPLOAD_CURSOR = 0
 	vulkan_asset_staging_shutdown()
+	vulkan_staging_pool_shutdown()
+	texture_atlas_registry_shutdown()
 
 	// Tear down any persistent GPU buffers the backend created. A nil frame
 	// (partial-init failure) still releases the buffer objects and leaves the
@@ -472,7 +483,9 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	gpu_arena_shutdown_all()
 
 	if VULKAN_STATE.allocator != nil {
-		// The upload ring's VkBuffer + VmaAllocation must die before VMA.
+		// The upload ring's VkBuffer + VmaAllocation must die before VMA; the
+		// image pools must outlive every image allocated from them.
+		vulkan_image_pools_shutdown()
 		vulkan_upload_ring_shutdown()
 		vma.DestroyAllocator(VULKAN_STATE.allocator)
 		VULKAN_STATE.allocator = nil
@@ -503,40 +516,136 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	VULKAN_STATE.acquire_skip_count, VULKAN_STATE.swapchain_recreate_count = skips, recreates
 }
 
-// vulkan_run_vma_defragmentation runs one VMA defrag pass when there is
-// meaningful free space (25% wasted threshold); safe whenever the GPU is not
-// mid-submit. Returns before/after unused bytes and what moved.
+// vulkan_run_vma_defragmentation runs one budgeted, incremental defrag pass
+// over the long-lived asset staging pool. Returns before/after unused bytes and
+// what moved. Skipped on integrated GPUs (shared memory would only be shuffled)
+// and whenever a recording upload batch still references live staging buffers.
 vulkan_run_vma_defragmentation :: proc() -> (pre_unused, post_unused: u64, stats_out: vma.DefragmentationStats, skipped: bool) {
 	if VULKAN_STATE.allocator == nil do return
 	if !VULKAN_STATE.initialized do return
+	if !ASSET_STAGING_POOL_READY || ASSET_STAGING_POOL == nil {
+		skipped = true
+		return
+	}
+	// UMA: everything already lives in one shared heap, so a move only stalls
+	// the GPU and copies bytes in place.
+	if VULKAN_STATE.integrated_gpu || !VULKAN_STATE.profile.discrete {
+		skipped = true
+		return
+	}
+	// A recorded batch still names the current staging handles; moving them
+	// before submission would leave those command buffers pointing at freed
+	// buffers. The next tick after the flush is safe.
+	if UPLOAD_BATCH_ACTIVE || UPLOAD_BATCH_REQUESTED {
+		skipped = true
+		return
+	}
 
-	stats: vma.TotalStatistics
-	vma.CalculateStatistics(VULKAN_STATE.allocator, &stats)
-	pre_unused = u64(stats.total.statistics.blockBytes - stats.total.statistics.allocationBytes)
-	pre_block  := u64(stats.total.statistics.blockBytes)
-	if pre_unused < (pre_block / 4) {
+	// Base the trigger on the pool we actually defragment, not on the allocator
+	// total: the asset staging pool is where the long-lived churn is.
+	pool_stats: vma.DetailedStatistics
+	vma.CalculatePoolStatistics(VULKAN_STATE.allocator, ASSET_STAGING_POOL, &pool_stats)
+	pre_block := u64(pool_stats.statistics.blockBytes)
+	pre_unused = pre_block - u64(pool_stats.statistics.allocationBytes)
+	if pre_block == 0 || pre_unused < (pre_block / 4) {
 		post_unused = pre_unused
 		skipped = true
 		return
 	}
 
-	info: vma.DefragmentationInfo
-	info.flags = {.ALGORITHM_FAST}
-	info.pool = nil // all pools
-	vma.BeginDefragmentation(VULKAN_STATE.allocator, info, &defrag_ctx)
-	vma.EndDefragmentation(VULKAN_STATE.allocator, defrag_ctx, &stats_out)
-	if stats_out.allocationsMoved > 0 || stats_out.bytesMoved > 0 {
+	// Moving live allocations requires that no submission references them.
+	vk.DeviceWaitIdle(VULKAN_STATE.device)
+
+	info := vma.DefragmentationInfo {
+		flags                 = {.ALGORITHM_FAST},
+		pool                  = ASSET_STAGING_POOL,
+		maxBytesPerPass       = 8 * 1024 * 1024,
+		maxAllocationsPerPass = 16,
+	}
+	ctx: vma.DefragmentationContext
+	if vma.BeginDefragmentation(VULKAN_STATE.allocator, info, &ctx) != .SUCCESS {
+		skipped = true
+		return
+	}
+
+	pass := vma.DefragmentationPassMoveInfo{}
+	for _ in 0 ..< 64 {
+		pass = {}
+		if vma.BeginDefragmentationPass(VULKAN_STATE.allocator, ctx, &pass) != .INCOMPLETE do break
+		if pass.moveCount == 0 do break
+		moves := cast([^]vma.DefragmentationMove)pass.pMoves
+		for i in 0 ..< int(pass.moveCount) {
+			vulkan_defrag_move_staging(&moves[i])
+		}
+		if vma.EndDefragmentationPass(VULKAN_STATE.allocator, ctx, &pass) != .INCOMPLETE do break
+	}
+	vma.EndDefragmentation(VULKAN_STATE.allocator, ctx, &stats_out)
+
+	if stats_out.allocationsMoved > 0 || stats_out.bytesFreed > 0 {
 		log.infof(
-			"[BF_GPU/Vulkan] VMA defrag moved %d allocations (%d bytes)",
+			"[BF_GPU/Vulkan] VMA asset-staging defrag: moved %d allocations (%d bytes), freed %d bytes",
 			stats_out.allocationsMoved,
 			stats_out.bytesMoved,
+			stats_out.bytesFreed,
 		)
 	}
 	// Post-state for the diagnostics layer's before/after counters.
-	post_stats: vma.TotalStatistics
-	vma.CalculateStatistics(VULKAN_STATE.allocator, &post_stats)
-	post_unused = u64(post_stats.total.statistics.blockBytes - post_stats.total.statistics.allocationBytes)
+	vma.CalculatePoolStatistics(VULKAN_STATE.allocator, ASSET_STAGING_POOL, &pool_stats)
+	post_unused = u64(pool_stats.statistics.blockBytes - pool_stats.statistics.allocationBytes)
 	return
+}
+
+// vulkan_defrag_move_staging performs one VMA move: recreate the buffer at the
+// temporary allocation, copy the host-visible contents, destroy the old buffer
+// and repoint the registry. Any failure marks the move IGNORE so VMA keeps the
+// allocation where it is.
+@(private)
+vulkan_defrag_move_staging :: proc(move: ^vma.DefragmentationMove) {
+	old_buffer, ok := STAGING_REGISTRY[move.srcAllocation]
+	if !ok {
+		move.operation = .IGNORE
+		return
+	}
+
+	ainfo: vma.AllocationInfo
+	vma.GetAllocationInfo(VULKAN_STATE.allocator, move.srcAllocation, &ainfo)
+	size := u64(ainfo.size)
+	if size == 0 {
+		move.operation = .IGNORE
+		return
+	}
+
+	families: [3]u32
+	create_info := vulkan_staging_buffer_create_info(size, &families)
+	new_buffer: vk.Buffer = {}
+	if vk.CreateBuffer(VULKAN_STATE.device, &create_info, nil, &new_buffer) != .SUCCESS {
+		move.operation = .IGNORE
+		return
+	}
+	if vma.BindBufferMemory(VULKAN_STATE.allocator, move.dstTmpAllocation, new_buffer) != .SUCCESS {
+		vk.DestroyBuffer(VULKAN_STATE.device, new_buffer, nil)
+		move.operation = .IGNORE
+		return
+	}
+
+	// Staging memory is HOST_VISIBLE | HOST_COHERENT, so a mapped copy avoids
+	// standing up a queue submission inside the defrag pass.
+	src_ptr, dst_ptr: rawptr
+	if vma.MapMemory(VULKAN_STATE.allocator, move.srcAllocation, &src_ptr) != .SUCCESS ||
+	   vma.MapMemory(VULKAN_STATE.allocator, move.dstTmpAllocation, &dst_ptr) != .SUCCESS ||
+	   src_ptr == nil || dst_ptr == nil {
+		if dst_ptr != nil do vma.UnmapMemory(VULKAN_STATE.allocator, move.dstTmpAllocation)
+		if src_ptr != nil do vma.UnmapMemory(VULKAN_STATE.allocator, move.srcAllocation)
+		vk.DestroyBuffer(VULKAN_STATE.device, new_buffer, nil)
+		move.operation = .IGNORE
+		return
+	}
+	mem.copy(dst_ptr, src_ptr, int(size))
+	vma.UnmapMemory(VULKAN_STATE.allocator, move.dstTmpAllocation)
+	vma.UnmapMemory(VULKAN_STATE.allocator, move.srcAllocation)
+
+	vk.DestroyBuffer(VULKAN_STATE.device, old_buffer, nil)
+	STAGING_REGISTRY[move.srcAllocation] = new_buffer
 }
 
 // Shims exposing VULKAN_STATE.allocator + physical_device to Diagnostics.odin.
@@ -548,9 +657,6 @@ allocator_accessor :: proc() -> vma.Allocator {
 physical_device_accessor :: proc() -> vk.PhysicalDevice {
 	return VULKAN_STATE.physical_device
 }
-
-@(private)
-defrag_ctx: vma.DefragmentationContext
 
 vulkan_create_instance :: proc() -> bool {
 	app_info := vk.ApplicationInfo {
@@ -1589,6 +1695,7 @@ vulkan_create_device :: proc() -> bool {
 	}
 
 	vk.load_proc_addresses_device(VULKAN_STATE.device)
+	VULKAN_STATE.memory_budget_available = device_extension_present(extensions, "VK_EXT_memory_budget")
 	vk.GetDeviceQueue(VULKAN_STATE.device, queues.graphics, 0, &VULKAN_STATE.graphics_queue)
 	vk.GetDeviceQueue(VULKAN_STATE.device, queues.compute, 0, &VULKAN_STATE.compute_queue)
 	vk.GetDeviceQueue(VULKAN_STATE.device, queues.transfer, 0, &VULKAN_STATE.transfer_queue)
@@ -1780,8 +1887,12 @@ vulkan_create_sync_objects :: proc() -> bool {
 vulkan_create_allocator :: proc() -> bool {
 	functions := vma.create_vulkan_functions()
 
+	flags := vma.AllocatorCreateFlags{.BUFFER_DEVICE_ADDRESS}
+	if VULKAN_STATE.memory_budget_available {
+		flags |= {.EXT_MEMORY_BUDGET}
+	}
 	create_info := vma.AllocatorCreateInfo {
-		flags            = {.BUFFER_DEVICE_ADDRESS},
+		flags            = flags,
 		instance         = VULKAN_STATE.instance,
 		physicalDevice   = VULKAN_STATE.physical_device,
 		device           = VULKAN_STATE.device,
@@ -1804,6 +1915,11 @@ vulkan_create_allocator :: proc() -> bool {
 	if !vulkan_upload_ring_init(ring_slot_bytes, MAX_FRAMES_IN_FLIGHT) {
 		log.error("[BF_GPU/Vulkan] upload ring creation failed")
 		return false
+	}
+	// Dedicated staging pool for defragmentation; fall back to the default
+	// pools (and no defrag) if the pool cannot be created.
+	if !vulkan_staging_pool_init() {
+		log.warn("[BF_GPU/Vulkan] staging VMA pools partial or unavailable; asset defragmentation disabled")
 	}
 	return true
 }
@@ -2019,8 +2135,11 @@ vulkan_backend_create_asset_buffer :: proc(
 
 	// .Other means this usage set has no arena route.
 	class := gpu_resource_class_from_usage(usage)
-	arena := gpu_arena_for_class(class)
-	if class != .Other && arena != nil && arena.initialized {
+	arena: ^GPU_Arena
+	if class != .Other {
+		arena = gpu_arena_ensure(class)
+	}
+	if arena != nil {
 		// Arena payloads are read through std430 buffer_reference, so the
 		// offset respects the struct's 16-byte base alignment; uniform
 		// pools need the descriptor's 256-byte alignment.
@@ -2097,7 +2216,7 @@ vulkan_backend_upload_buffer :: proc(handle: Gpu_Buffer_Handle, data: rawptr, si
 		trans_alloc: vma.Allocation
 		trans_src, trans_alloc, ring_ok = vulkan_create_staging_buffer(data, size)
 		if !ring_ok do return false
-		defer vma.DestroyBuffer(VULKAN_STATE.allocator, trans_src, trans_alloc)
+		defer vulkan_destroy_staging_buffer(trans_src, trans_alloc)
 		src_buffer = trans_src
 		src_offset = 0
 	}
@@ -2216,8 +2335,7 @@ vulkan_collect_asset_staging :: proc() {
 			done = PENDING_STAGING[i].until <= transfer_completed
 		}
 		if done {
-			vma.DestroyBuffer(
-				VULKAN_STATE.allocator,
+			vulkan_destroy_staging_buffer(
 				PENDING_STAGING[i].buffer,
 				PENDING_STAGING[i].allocation,
 			)
@@ -2235,8 +2353,7 @@ vulkan_collect_asset_staging :: proc() {
 vulkan_asset_staging_shutdown :: proc() {
 	for i in 0 ..< PENDING_STAGING_COUNT {
 		if VULKAN_STATE.allocator != nil {
-			vma.DestroyBuffer(
-				VULKAN_STATE.allocator,
+			vulkan_destroy_staging_buffer(
 				PENDING_STAGING[i].buffer,
 				PENDING_STAGING[i].allocation,
 			)
@@ -2615,7 +2732,7 @@ vulkan_upload_batch_flush :: proc() -> bool {
 		if submitted {
 			vulkan_asset_staging_defer(p.buffer, p.allocation, 0, until, !on_transfer)
 		} else {
-			vma.DestroyBuffer(VULKAN_STATE.allocator, p.buffer, p.allocation)
+			vulkan_destroy_staging_buffer(p.buffer, p.allocation)
 		}
 	}
 	UPLOAD_BATCH_STAGING_COUNT = 0
@@ -2657,7 +2774,7 @@ vulkan_asset_staging_defer :: proc(
 		vulkan_collect_asset_staging()
 	}
 	if PENDING_STAGING_COUNT >= ASSET_STAGING_MAX {
-		vma.DestroyBuffer(VULKAN_STATE.allocator, staging, allocation)
+		vulkan_destroy_staging_buffer(staging, allocation)
 		return
 	}
 	value := until
@@ -2812,7 +2929,7 @@ vulkan_backend_upload_buffer_immediate :: proc(
 	if !ok || entry == nil || data == nil || size == 0 do return false
 	if VULKAN_STATE.device == nil do return false
 
-	staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(data, size)
+	staging, staging_alloc, staging_ok := vulkan_create_asset_staging_buffer(data, size)
 	if !staging_ok do return false
 
 	// Batched path: append to the asset-loader step's shared submission.
@@ -2852,7 +2969,7 @@ vulkan_backend_upload_buffer_immediate :: proc(
 		}
 	}
 
-	defer vma.DestroyBuffer(VULKAN_STATE.allocator, staging, staging_alloc)
+	defer vulkan_destroy_staging_buffer(staging, staging_alloc)
 
 	cmd: vk.CommandBuffer
 	pool := vulkan_asset_upload_pool()
@@ -2960,7 +3077,7 @@ vulkan_backend_upload_image :: proc(
 		return false
 	}
 
-	staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(data, size)
+	staging, staging_alloc, staging_ok := vulkan_create_asset_staging_buffer(data, size)
 	if !staging_ok {
 		vulkan_set_last_error("image upload: staging buffer allocation failed")
 		return false
@@ -3004,7 +3121,7 @@ vulkan_backend_upload_image :: proc(
 		}
 	}
 
-	defer vma.DestroyBuffer(VULKAN_STATE.allocator, staging, staging_alloc)
+	defer vulkan_destroy_staging_buffer(staging, staging_alloc)
 
 	pool := vulkan_asset_upload_pool()
 	if pool == {} {
@@ -3084,17 +3201,55 @@ vulkan_backend_create_image_view :: proc(desc: Image_View_Description) -> Gpu_Im
 	return handle
 }
 
+// Sampler dedup cache: cooked textures repeat the same handful of sampler
+// descriptions, and the bindless sampler array is only 32 slots wide. Sharing
+// one VkSampler (and one descriptor slot) per description keeps both bounded.
+// Refcounted because textures release their sampler on reload.
+@(private)
+SAMPLER_CACHE: map[Sampler_Description]Gpu_Sampler_Handle
+@(private)
+SAMPLER_CACHE_DESC: map[Gpu_Sampler_Handle]Sampler_Description
+@(private)
+SAMPLER_REFS: map[Gpu_Sampler_Handle]u32
+
+@(private)
+vulkan_sampler_cache_ensure :: proc() {
+	if SAMPLER_CACHE.allocator.procedure != nil do return
+	SAMPLER_CACHE = make(map[Sampler_Description]Gpu_Sampler_Handle, 16, context.allocator)
+	SAMPLER_CACHE_DESC = make(map[Gpu_Sampler_Handle]Sampler_Description, 16, context.allocator)
+	SAMPLER_REFS = make(map[Gpu_Sampler_Handle]u32, 16, context.allocator)
+}
+
+@(private)
+vulkan_sampler_cache_clear :: proc() {
+	delete(SAMPLER_CACHE)
+	delete(SAMPLER_CACHE_DESC)
+	delete(SAMPLER_REFS)
+	SAMPLER_CACHE = {}
+	SAMPLER_CACHE_DESC = {}
+	SAMPLER_REFS = {}
+}
+
 vulkan_backend_create_sampler :: proc(desc: Sampler_Description) -> Gpu_Sampler_Handle {
 	if VULKAN_STATE.device == nil {
 		log.error("[BF_GPU/Vulkan] create_sampler called before Vulkan device creation")
 		return GPU_SAMPLER_INVALID
 	}
+	vulkan_sampler_cache_ensure()
+	if cached, found := SAMPLER_CACHE[desc]; found {
+		SAMPLER_REFS[cached] += 1
+		return cached
+	}
+
 	sampler, ok := vulkan_create_sampler(desc)
 	if !ok do return GPU_SAMPLER_INVALID
 
 	handle := Gpu_Sampler_Handle(VULKAN_SAMPLER_NEXT_ID)
 	VULKAN_SAMPLER_NEXT_ID += 1
 	VULKAN_SAMPLER_MAP[handle] = sampler
+	SAMPLER_CACHE[desc] = handle
+	SAMPLER_CACHE_DESC[handle] = desc
+	SAMPLER_REFS[handle] = 1
 	return handle
 }
 
@@ -3118,8 +3273,22 @@ vulkan_backend_destroy_image_view :: proc(handle: Gpu_Image_View_Handle) {
 }
 
 vulkan_backend_destroy_sampler :: proc(handle: Gpu_Sampler_Handle) {
+	// A shared sampler survives until its last user goes away.
+	if refs, tracked := SAMPLER_REFS[handle]; tracked {
+		if refs > 1 {
+			SAMPLER_REFS[handle] = refs - 1
+			return
+		}
+		delete_key(&SAMPLER_REFS, handle)
+		if desc, has_desc := SAMPLER_CACHE_DESC[handle]; has_desc {
+			delete_key(&SAMPLER_CACHE_DESC, handle)
+			delete_key(&SAMPLER_CACHE, desc)
+		}
+	}
 	sampler, ok := VULKAN_SAMPLER_MAP[handle]
 	if !ok || sampler == {} do return
+	// Only the last user frees the descriptor slot; a shared sampler keeps it.
+	vulkan_descriptor_unbind_sampler(handle)
 	delete_key(&VULKAN_SAMPLER_MAP, handle)
 	tag := VULKAN_STATE.graphics_timeline_value
 	vulkan_defer_sampler_destruction(sampler, tag)

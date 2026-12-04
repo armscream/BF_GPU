@@ -240,9 +240,10 @@ vulkan_hiz_camera_matches :: proc(camera: ^Gpu_Camera) -> bool {
 	if camera == nil do return true
 
 	// Projection change (resize / FOV edit): the projected UVs no longer
-	// correspond to the stored depth.
-	if abs(camera.proj[0] - slot.camera_proj[0]) > 1e-3 ||
-	   abs(camera.proj[5] - slot.camera_proj[5]) > 1e-3 {
+	// correspond to the stored depth. The Vulkan matrix is the one the shaders
+	// and HIZ projection use; its sign flip does not affect the change test.
+	if abs(camera.proj_vulkan[0] - slot.camera_proj[0]) > 1e-3 ||
+	   abs(camera.proj_vulkan[5] - slot.camera_proj[5]) > 1e-3 {
 		return false
 	}
 
@@ -281,7 +282,7 @@ vulkan_hiz_snapshot_camera :: proc(camera: ^Gpu_Camera) {
 	slot := vulkan_hiz_slot()
 	if slot == nil do return
 	slot.camera_view = camera.view
-	slot.camera_proj = camera.proj
+	slot.camera_proj = camera.proj_vulkan
 	slot.camera_eye = camera.eye
 	slot.camera_snapshot_valid = true
 }

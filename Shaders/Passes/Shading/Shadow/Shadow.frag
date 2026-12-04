@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Depth-only fragment stage for the directional shadow pass. The vertex work
+// (including the light-space position) lives in Traditional.vert.
+//
+// Alpha-tested and blended materials must not cast an opaque shadow: the
+// glazing would otherwise put the whole lobby behind a solid silhouette. The
+// vertex stage already emits the material id and UV, so the test can reuse the
+// same base-colour alpha the shading pass uses.
+
+#include "../../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../../Includes/Common/Material.glsl"
+#include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
+
+layout(push_constant) uniform PushConstants {
+   TraditionalMeshletPassPC pc;
+};
+
+layout(location = 2) in vec2 inUV;
+layout(location = 3) in flat uvec3 inId;
+
+void main() {
+    uint material_id = inId.y;
+    if (material_id == INVALID_INDEX) return;
+
+    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    Material mat = GET_MATERIAL(ctx.materialBufferAddr, material_id);
+    if (!IS_ALPHA_TESTED(mat) && !IS_TRANSPARENT(mat)) return;
+
+    vec2 uv = inUV * mat.uvScale;
+    float alpha = mat.color.a;
+    if (HAS_ALBEDO_TEX(mat)) {
+        alpha *= SAMPLE_MATERIAL_TEXTURE(mat.albedoTexture, uv).a;
+    }
+    if (alpha < 0.5) discard;
+}

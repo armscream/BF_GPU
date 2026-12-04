@@ -189,7 +189,6 @@ render_pass_upload :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		.Material_Pool,
 		.Pipeline_Lookup,
 		.Global_Draw_Group,
-		.Global_Instance_Group,
 		.Frame_Global_Context,
 		// Forward+ light pools are host-uploaded every frame; declaring them keeps
 		// the DAG writer tracking in step with the upload helper's self-barriers.
@@ -619,6 +618,8 @@ Readback_Copy :: struct {
 	name:          string,
 	// Shadow copies read an image; every other category reads a buffer.
 	image:         vk.Image,
+	// Array layer a shadow copy reads (one per cascade).
+	layer:         u32,
 	buffer:        vk.Buffer,
 	source_offset: vk.DeviceSize,
 	offset:        vk.DeviceSize,
@@ -727,15 +728,18 @@ readback_prepare :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) {
 
 	if .Shadow in st.categories && VULKAN_SHADOW_STATE.image != {} {
 		size := vk.DeviceSize(SHADOW_MAP_SIZE) * vk.DeviceSize(SHADOW_MAP_SIZE) * 4
-		st.copies[st.copy_count] = Readback_Copy {
-			category = .Shadow,
-			name     = "shadow",
-			image    = VULKAN_SHADOW_STATE.image,
-			offset   = offset,
-			size     = size,
+		for layer in 0 ..< SHADOW_CASCADE_MAX {
+			st.copies[st.copy_count] = Readback_Copy {
+				category = .Shadow,
+				name     = fmt.tprintf("shadow_cascade_%d", layer),
+				layer    = u32(layer),
+				image    = VULKAN_SHADOW_STATE.image,
+				offset   = offset,
+				size     = size,
+			}
+			st.copy_count += 1
+			offset += size
 		}
-		st.copy_count += 1
-		offset += size
 	}
 
 	if .Instances in st.categories {
@@ -877,7 +881,7 @@ readback_record :: proc(cmd: vk.CommandBuffer) -> bool {
 				imageSubresource = {
 					aspectMask     = {.DEPTH},
 					mipLevel       = 0,
-					baseArrayLayer = 0,
+					baseArrayLayer = copy.layer,
 					layerCount     = 1,
 				},
 				bufferOffset = copy.offset,

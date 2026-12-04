@@ -8,6 +8,7 @@ package BF_GPU
 
 import "core:fmt"
 import "core:log"
+import "core:os"
 import "core:math"
 import "../../Core"
 import mth "../../Core/BF_Math"
@@ -186,6 +187,7 @@ renderer_service_camera_set_main :: proc(handle: Core.Entity_Handle) -> bool {
 // authored cameras always win. Idempotent.
 renderer_ensure_fallback_camera :: proc(state: ^Module_State) {
 	if state == nil || state.world == nil || len(state.cameras) > 0 do return
+	if os.get_env_alloc("BF_GPU_NO_FALLBACK_CAMERA", context.temp_allocator) == "1" do return
 
 	entity := ECS.entity_create(&state.world.entities)
 	if entity == ECS.ENTITY_INVALID {

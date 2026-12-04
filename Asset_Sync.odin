@@ -243,7 +243,9 @@ defer_prev_texture_handles :: proc(
 	if existing, ok := store.texture_by_asset[asset]; ok && u32(existing) < u32(len(store.textures)) {
 		prev := store.textures[u32(existing)]
 		if prev.image_id != 0 do asset_sync_pending_image(pending, Gpu_Image_Handle(prev.image_id), current_completion)
-		if prev.sampler_id != 0 do asset_sync_pending_sampler(pending, Gpu_Sampler_Handle(prev.sampler_id), current_completion)
+		// Atlas entries own no per-texture image; their sampler ref is released
+		// with the atlas layer by texture_atlas_release_texture.
+		if !texture_is_atlas(prev.bindless_index) && prev.sampler_id != 0 do asset_sync_pending_sampler(pending, Gpu_Sampler_Handle(prev.sampler_id), current_completion)
 	}
 }
 

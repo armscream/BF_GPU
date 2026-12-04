@@ -312,13 +312,22 @@ vulkan_culling_destroy_hiz_placeholder :: proc() {
 	state.hiz_initialized = false
 }
 
+// culling_dynamic_fallback reports whether the direct model pass must own the
+// dynamic subset because chunks own the statics and Morton cannot cover it
+// (too large for the sort buffers, or clustering disabled). Without this the
+// dynamic instances would have no culling owner and never draw.
+culling_dynamic_fallback :: proc(morton_active: bool, chunk_count, dynamic_count: u32) -> bool {
+	return !morton_active && chunk_count > 0 && dynamic_count > 0
+}
+
 // vulkan_record_culling_passes issues the reset + culling dispatches into the
 // current frame's command buffer. Frame ordering (Vulkan 1.3 synchronization2):
 //
 //   1. reset dispatch (writable: indirect commands, count buffers)
 //   2. barrier: COMPUTE write -> COMPUTE shader read
 //   3. static chunk dispatch, then static model dispatch
-//   4. Morton chunk / model dispatches (or the direct chunkless model pass)
+//   4. Morton chunk / model dispatches (or the direct model pass, which
+//      covers either a chunkless scene or the split-off dynamic subset)
 //   5. mesh dispatch
 //
 // Zero counts early-out without recording the dispatch so idle frames stay
@@ -339,10 +348,11 @@ vulkan_record_culling_passes :: proc(
 	}
 	model_count := gpu.frame_model_count
 	morton_active := vulkan_morton_active()
-	// When Morton clusters the dynamic subset, the BF_ECS chunk pass must skip
-	// non-static models so an instance belongs to exactly one cluster system. A
-	// chunkless scene has no other owner, so Morton clusters all.
-	dynamic_split := morton_active && chunk_count > 0
+	dynamic_fallback := culling_dynamic_fallback(morton_active, chunk_count, vulkan_morton_cluster_count())
+	// The static/dynamic split keeps every instance in exactly one system: the
+	// BF_ECS chunk pass emits only statics, the Morton or direct model pass only
+	// dynamics. A chunkless scene has no chunk owner, so nothing is split.
+	dynamic_split := (morton_active || dynamic_fallback) && chunk_count > 0
 
 	// BF_GPU_FORCE_LOD0 pins the GPU selector to LOD0 so the CPU visibility
 	// bridge (which does not select LOD) and the GPU path can be compared.
@@ -394,6 +404,13 @@ vulkan_record_culling_passes :: proc(
 		}
 		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
 		if !vulkan_culling_dispatch_morton_model(cmd_buffer, pc_bytes, pc_size, fid) {
+			return false
+		}
+		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+	} else if dynamic_fallback && model_count > 0 {
+		// No Morton coverage for the dynamic subset: walk it directly so the
+		// instances still get culled and drawn. The shader skips statics.
+		if !vulkan_culling_dispatch_model(cmd_buffer, pc_bytes, pc_size, fid) {
 			return false
 		}
 		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
