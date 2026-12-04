@@ -1,23 +1,15 @@
 // BF_GPU/Gpu_Types.odin
 //
-// GPU-side data layout types. Every struct here mirrors a GLSL struct
-// under Engine/src/Modules/BF_GPU/Shaders/Includes/Common/*.glsl byte for
-// byte (std430 layout). These are the values that live in GPU buffers;
-// they are not what game code constructs directly. Game code produces
-// Render_Transform / Render_Camera / etc. (Types.odin) which the renderer
-// packs into the Gpu_* pools in Scene.odin.
-//
-// All multi-component math fields use BF_Math types (Mat4, Vec3, Vec4) so
-// the matrices stay 16-wide / column-major, matching the shader side.
+// GPU-side data layout types. Every struct mirrors a GLSL struct under
+// Engine/src/Modules/BF_GPU/Shaders/Includes/Common/*.glsl byte for byte
+// (std430 layout). Game code produces Render_* values (Types.odin) which the
+// renderer packs into the Gpu_* pools in Scene.odin.
 
 package BF_GPU
 
 import "core:math"
+import "core:os"
 import mth "../../Core/BF_Math"
-
-// ---------------------------------------------------------------------------
-// Layout constants shared with the shader side.
-// ---------------------------------------------------------------------------
 
 PIPELINE_TRADITIONAL :: 0
 PIPELINE_MESHLET     :: 1
@@ -28,13 +20,10 @@ MATERIAL_RENDER_COUNT :: 8
 INVALID_INDEX          :: u32(0xFFFFFFFF)
 VIS_PIPELINE_BIT       :: 31
 
-// Gpu_Buffer_Usage is the host-side usage bit-set the asset pipeline
-// passes to GPU_Backend.create_asset_buffer. The Vulkan backend
-// translates the bits into vk.BufferUsageFlagBits; other backends
-// translate them to their native equivalents. Asset_Sync uses these
-// bits so the renderer can describe a mesh vertex buffer, an index
-// buffer, or a bone-payload buffer without reaching into the backend's
-// private types.
+// Host-side usage bit-set passed to GPU_Backend.create_asset_buffer. The backend
+// translates it to native usage bits. The resource-class hints do not map to a
+// Vulkan bit; they tell the arena router which persistent arena a storage-only
+// payload belongs to.
 Gpu_Buffer_Usage :: bit_set[Gpu_Buffer_Usage_Flag]
 Gpu_Buffer_Usage_Flag :: enum u8 {
 	Vertex_Buffer,
@@ -44,47 +33,27 @@ Gpu_Buffer_Usage_Flag :: enum u8 {
 	Shader_Device_Address,
 	Transfer_Src,
 	Transfer_Dst,
+	// Resource-class hints; they route storage-only payloads to a persistent
+	// arena. No hint and no vertex/index flag means a per-asset allocation.
+	Mesh_Descriptor_Data,
+	Node_Transform_Data,
 }
 
 CHUNK_SIZE :: 32
 
 // LOD bin thresholds, copied from Shaders/Includes/Utils/CullingUtils.glsl.
-// The GPU LOD selector uses three descending thresholds: any screen
-// footprint above 512 px maps to LOD 0, above 256 px to LOD 1, above
-// 128 px to LOD 2, otherwise LOD 3. The asset pipeline MUST populate
-// the matching (model, mesh, lod) slots in Gpu_Mesh_Allocation; a slot
-// whose active_types bits are all zero is skipped at cull time.
 LOD_THRESHOLD_0 :: 512.0
 LOD_THRESHOLD_1 :: 256.0
 LOD_THRESHOLD_2 :: 128.0
 LOD_BUCKET_COUNT :: 4
 
-// Fast-path mesh culling thresholds. Mirrors IsModelSimpleEnoughForFastPath.
+// Mirrors IsModelSimpleEnoughForFastPath.
 MAX_FAST_PATH_MESHES    :: 8
 MAX_FAST_PATH_VERTICES  :: 4096
 
-// lod_threshold_for_index returns the inclusive lower bound of the
-// screen-size bucket the GPU LOD selector maps `lod` to. `idx` is
-// expected in [0, LOD_BUCKET_COUNT-1]. Mirrors the shader-side
-// CalculateLodFromScreenSize thresholds in
-// Shaders/Includes/Utils/CullingUtils.glsl.
-lod_threshold_for_index :: #force_inline proc(idx: u32) -> f32 {
-	switch idx {
-	case 0: return LOD_THRESHOLD_0
-	case 1: return LOD_THRESHOLD_1
-	case 2: return LOD_THRESHOLD_2
-	case:   return 0.0
-	}
-}
-
-// lod_select_from_screen_size mirrors the GLSL
-// CalculateLodFromScreenSize used by every culling compute shader.
-// `screen_size_px` is the projected sphere footprint in pixels (output
-// of IsSphereOccludedPerspective / IsSphereOccludedOrtho).
-// `lod_bias` is a quality knob, positive values bias toward higher
-// detail (smaller LOD index). `lod_count` clamps the output so the
-// shader never picks a slot beyond the baked asset range; values < 1
-// are coerced to 1 so the function is total.
+// Mirrors CalculateLodFromScreenSize. `screen_size_px` is the projected sphere
+// footprint in pixels; `lod_bias` biases toward higher detail; `lod_count`
+// clamps to the baked asset range (values < 1 become 1).
 lod_select_from_screen_size :: #force_inline proc(
 	screen_size_px, lod_bias: f32,
 	lod_count: u32,
@@ -111,21 +80,73 @@ lod_select_from_screen_size :: #force_inline proc(
 	return lod
 }
 
-// lod_select_threshold_count returns the number of LOD buckets the
-// GPU culling path needs to index, given a project-side `lod_count`
-// setting. The culling shaders always index a 4-slot block per
-// (model, mesh), so the answer is min(lod_count, LOD_BUCKET_COUNT).
+// Projected-error budget for the cooked-geometric-error selector; mirrors the
+// GLSL constant in CullingUtils.glsl.
+LOD_MAX_SCREEN_ERROR_PIXELS :: f32(1.0)
+
+// Reports BF_GPU_FORCE_LOD0=1 once per process; pins both CPU and GPU paths to
+// LOD0 for deterministic readback A/B comparisons.
+@(private)
+FORCE_LOD0_INIT: bool
+@(private)
+FORCE_LOD0: bool
+
+force_lod0_enabled :: proc() -> bool {
+	if !FORCE_LOD0_INIT {
+		FORCE_LOD0_INIT = true
+		FORCE_LOD0 = os.get_env_alloc("BF_GPU_FORCE_LOD0", context.temp_allocator) == "1"
+	}
+	return FORCE_LOD0
+}
+
+// Mirrors CalculateLodFromScreenError in CullingUtils.glsl. Picks the coarsest
+// level whose target_error projects within LOD_MAX_SCREEN_ERROR_PIXELS; falls
+// back to the screen-size selector when the asset carries no error data.
+lod_select_from_screen_error :: #force_inline proc(
+	geometric_errors: []f32,
+	screen_size_px, world_radius, lod_bias: f32,
+	lod_count: u32,
+) -> u32 {
+	count := lod_count
+	if count == 0 do count = 1
+	if count > LOD_BUCKET_COUNT do count = LOD_BUCKET_COUNT
+
+	// Behind the near plane / degenerate collider: keep the base LOD.
+	if world_radius <= 0.0 || screen_size_px <= 0.0 || screen_size_px >= 0.5 * 100000.0 {
+		return 0
+	}
+
+	pixels_per_unit := screen_size_px / world_radius
+	allowed := LOD_MAX_SCREEN_ERROR_PIXELS
+	if lod_bias != 0.0 {
+		allowed *= f32(math.pow(2.0, f64(-lod_bias)))
+	}
+
+	has_error := false
+	best: u32 = 0
+	for l in 0 ..< count {
+		error: f32 = 0
+		if int(l) < len(geometric_errors) do error = geometric_errors[l]
+		if error > 0.0 do has_error = true
+		if error*pixels_per_unit <= allowed do best = l
+	}
+
+	if !has_error {
+		return lod_select_from_screen_size(screen_size_px, lod_bias, lod_count)
+	}
+	return best
+}
+
+// Number of LOD buckets the culling path indexes: min(lod_count,
+// LOD_BUCKET_COUNT), at least 1.
 lod_select_threshold_count :: #force_inline proc(lod_count: u32) -> u32 {
 	if lod_count == 0 do return 1
 	if lod_count > LOD_BUCKET_COUNT do return LOD_BUCKET_COUNT
 	return lod_count
 }
 
-// ---------------------------------------------------------------------------
-// Visibility buffer packing. R32G32_UINT, exactly the layout the GLSL
+// Visibility buffer packing. R32G32_UINT, exactly the layout the
 // Visibility.glsl macros produce.
-// ---------------------------------------------------------------------------
-
 VIS_MASK_PRIMITIVE_DATA :: u32(0x000FFFFF) // 20 bits
 VIS_MASK_LOD            :: u32(0x3)        //  2 bits
 VIS_MASK_MESH           :: u32(0x3FF)      // 10 bits
@@ -165,30 +186,27 @@ finalize_vis_ms :: #force_inline proc(partial, tri_idx: u32) -> u32 {
 	return partial | ((tri_idx & VIS_MASK_MS_TRIANGLE) << VIS_SHIFT_MS_TRIANGLE)
 }
 
-// ---------------------------------------------------------------------------
 // Component GLSL mirrors.
-// ---------------------------------------------------------------------------
 
-// Gpu_Transform_Component mirrors Shaders/Includes/Common/Transform.glsl::TransformComponent.
+// Mirrors Transform.glsl::TransformComponent.
 Gpu_Transform_Component :: struct {
 	transform:    mth.Mat4, // 64
 	transform_it: mth.Mat4, // 64
 }
 
-// Gpu_Node_Transform mirrors Shaders/Includes/Common/Transform.glsl::GpuNodeTransform.
+// Mirrors Transform.glsl::GpuNodeTransform.
 Gpu_Node_Transform :: struct {
 	global_transform:    mth.Mat4,
 	global_transform_it: mth.Mat4,
 }
 
-// Gpu_Transform_Model_Link mirrors Shaders/Includes/Common/Transform.glsl::TransformModelLink.
+// Mirrors Transform.glsl::TransformModelLink.
 Gpu_Transform_Model_Link :: struct {
 	entity_index:      u32,
 	model_dense_index: u32,
 }
 
-// Gpu_Model_Component mirrors Shaders/Includes/Common/Model.glsl::ModelComponent.
-// Matches std430 scalar layout (note the `#extension GL_EXT_scalar_block_layout`).
+// Mirrors Model.glsl::ModelComponent (std430 scalar layout).
 Gpu_Model_Component :: struct {
 	entity_index:     u32,
 	model_index:      u32,
@@ -197,17 +215,15 @@ Gpu_Model_Component :: struct {
 	pipeline_offset:  u32,
 }
 
-// Gpu_Camera mirrors Shaders/Includes/Common/Camera.glsl::CameraComponent.
-// 6 frustum planes packed after the matrices. All view/proj are column-major.
+// Mirrors Camera.glsl::CameraComponent. 6 frustum planes packed after the
+// matrices; vk-bodied view/proj matrices are column-major. Only the fields
+// shaders read (plus the host HIZ snapshot) are kept; the non-Vulkan projection
+// matrix is host-only and lives on Render_Camera.
 Gpu_Camera :: struct {
 	view:              mth.Mat4,
 	view_inv:          mth.Mat4,
-	proj:              mth.Mat4,
-	proj_inv:          mth.Mat4,
 	proj_vulkan:       mth.Mat4,
 	proj_vulkan_inv:   mth.Mat4,
-	view_proj:         mth.Mat4,
-	view_proj_inv:     mth.Mat4,
 	view_proj_vulkan:  mth.Mat4,
 	view_proj_vulkan_inv: mth.Mat4,
 	eye:               mth.Vec4,
@@ -215,21 +231,30 @@ Gpu_Camera :: struct {
 	frustum:           [6]mth.Vec4,
 }
 
-// Gpu_Vertex_Position mirrors Shaders/Includes/Common/Mesh.glsl::GpuVertexPosition.
+// Mirrors Mesh.glsl::GpuVertexPosition. Compact quantized layout:
+//
+//	packed.x = (x_u16 << 16) | y_u16
+//	packed.y = (z_u16 << 16) | packed_index_u16
+//
+// `packed_index` carries the mesh slot in its low 16 bits; static meshes use
+// node index 0. Words stay 32-bit because 16/8-bit storage buffers are not
+// enabled.
 Gpu_Vertex_Position :: struct {
-	position:     mth.Vec3,
-	packed_index: u32,
+	packed: [2]u32,
 }
 
-// Gpu_Vertex_Attributes mirrors Shaders/Includes/Common/Mesh.glsl::GpuVertexAttributes.
+// Mirrors Mesh.glsl::GpuVertexAttributes.
+//
+//	packed.x = normal_oct_x | normal_oct_y << 8
+//	         | tangent_oct_x << 16 | tangent_oct_y << 24
+//	packed.y = uv_x_u16 | uv_y_u16 << 16
+//
+// The tangent octahedral Y byte carries the handedness in bit 0.
 Gpu_Vertex_Attributes :: struct {
-	normal:  mth.Vec3,
-	uv_x:    f32,
-	tangent: mth.Vec3,
-	uv_y:    f32,
+	packed: [2]u32,
 }
 
-// Gpu_Mesh_Collider mirrors Shaders/Includes/Common/Mesh.glsl::GpuMeshCollider.
+// Mirrors Mesh.glsl::GpuMeshCollider.
 Gpu_Mesh_Collider :: struct {
 	center:    mth.Vec3,
 	radius:    f32,
@@ -239,7 +264,7 @@ Gpu_Mesh_Collider :: struct {
 	padding1:  f32,
 }
 
-// Gpu_Meshlet_Collider mirrors Shaders/Includes/Common/Mesh.glsl::GpuMeshletCollider.
+// Mirrors Mesh.glsl::GpuMeshletCollider.
 Gpu_Meshlet_Collider :: struct {
 	center:    mth.Vec3,
 	radius:    f32,
@@ -253,11 +278,9 @@ Gpu_Meshlet_Collider :: struct {
 	padding2:  f32,
 }
 
-// Gpu_Model_Addresses mirrors Shaders/Includes/Common/Mesh.glsl::GpuModelAddresses.
-// All sub-buffers are accessed by buffer_device_address (uint64_t); they
-// do not need to live in a single allocation but their addresses must be
-// written into this struct so the culling and shading shaders can fetch
-// them through the FrameGlobalContext.
+// Mirrors Mesh.glsl::GpuModelAddresses. Sub-buffers are fetched by
+// buffer_device_address, so their addresses must be written here for the
+// culling and shading shaders to reach them through FrameGlobalContext.
 Gpu_Model_Addresses :: struct {
 	vertex_positions:         u64,
 	vertex_attributes:        u64,
@@ -272,18 +295,58 @@ Gpu_Model_Addresses :: struct {
 	meshlet_draw_descriptors: u64,
 	meshlet_colliders:        u64,
 	node_transforms:          u64,
+	// mesh_dequant points at the per-mesh dequantization table. The
+	// shader indexes it with the mesh slot carried in the vertex's
+	// packed index.
+	mesh_dequant:             u64,
 
 	is_ready:             u32,
 	vertex_count:         u32,
 	index_count:          u32,
 	average_lod_idx_count: u32,
 	mesh_count:           u32,
-	padding:              u32,
+	mesh_dequant_count:   u32,
+
+	// skin_model_index selects this model's entry in the Gpu_Skin_Model table
+	// (Gpu_SKIN_MODEL_ROOT for a static mesh). It occupies the first std430 pad
+	// word before the 16-byte-aligned collider.
+	skin_model_index:     u32,
+	// std430 layout: GpuMeshCollider starts with a vec3 (16-byte alignment), so
+	// std430 pads to byte 144 and the array stride becomes 192 instead of 184.
+	// This trailing pad keeps that alignment explicit.
+	_std430_pad1:         u32,
 
 	global_collider: Gpu_Mesh_Collider,
 }
 
-// Gpu_Mesh_Draw_Descriptor mirrors Shaders/Includes/Common/Mesh.glsl::MeshDrawDescriptor.
+// Fail the build if the std430 contract shifts; every model read after index 0
+// would be silently corrupted.
+#assert(size_of(Gpu_Mesh_Collider) == 48)
+#assert(offset_of(Gpu_Model_Addresses, is_ready) == 112)
+#assert(offset_of(Gpu_Model_Addresses, skin_model_index) == 136)
+#assert(offset_of(Gpu_Model_Addresses, global_collider) == 144)
+#assert(size_of(Gpu_Model_Addresses) == 192)
+
+// Mirrors Shared/Asset_Formats.Gpu_Mesh_Dequant and Mesh.glsl::GpuMeshDequant:
+// position_scale/bias (per-unit scale, local minimum), uv_scale/bias. Four
+// vec4-equivalents so it matches std430.
+Gpu_Mesh_Dequant :: struct {
+	position_scale: [4]f32,
+	position_bias:  [4]f32,
+	uv_scale:       [4]f32,
+	uv_bias:        [4]f32,
+}
+
+// Per-(model, mesh, lod) descriptor; layout matches
+// Shared/Asset_Formats.bmesh.Gpu_LOD_Descriptor.
+Gpu_LOD_Descriptor :: struct {
+	index_offset:  u32,
+	index_count:   u32,
+	vertex_offset: i32,
+	target_error:  f32,
+}
+
+// Mirrors Mesh.glsl::MeshDrawDescriptor.
 Gpu_Mesh_Draw_Descriptor :: struct {
 	model_index:      u32,
 	mesh_index:       u32,
@@ -295,7 +358,7 @@ Gpu_Mesh_Draw_Descriptor :: struct {
 	padding:          u32,
 }
 
-// Gpu_Meshlet_Draw_Descriptor mirrors Shaders/Includes/Common/Mesh.glsl::GpuMeshletDrawDescriptor.
+// Mirrors Mesh.glsl::GpuMeshletDrawDescriptor.
 Gpu_Meshlet_Draw_Descriptor :: struct {
 	meshlet_offset: u32,
 	meshlet_count:  u32,
@@ -303,7 +366,24 @@ Gpu_Meshlet_Draw_Descriptor :: struct {
 	padding:        u32,
 }
 
-// Gpu_Meshlet_Descriptor mirrors Shaders/Includes/Common/Mesh.glsl::GpuMeshletDescriptor.
+// One row of the host-built draw group table: the loader-built candidate
+// command slot that owns the group plus the instance range the GPU culling
+// chain fills. The compaction shader walks these rows in order, copying
+// non-empty commands into a dense list and writing the matching descriptor
+// index so the vertex shader can resolve through gl_DrawID after reordering.
+Gpu_Draw_Group :: struct {
+	command_index:     u32,
+	instance_offset:   u32,
+	instance_capacity: u32,
+	descriptor_index:  u32,
+	// Render_Material_Class of the mesh the command belongs to. The
+	// compaction pass writes the command into the class's region of the
+	// compact list so the opaque and transparent passes stop rasterizing
+	// each other's geometry.
+	material_class:    u32,
+}
+
+// Mirrors Mesh.glsl::GpuMeshletDescriptor.
 Gpu_Meshlet_Descriptor :: struct {
 	vertex_indices_offset:   u32,
 	vertex_count:            u32,
@@ -311,40 +391,42 @@ Gpu_Meshlet_Descriptor :: struct {
 	triangle_count:          u32,
 }
 
-// ---------------------------------------------------------------------------
 // Culling pool types.
-// ---------------------------------------------------------------------------
 
-// Gpu_Visible_Model mirrors Shaders/Includes/Common/Culling.glsl::VisibleModelData.
+// Mirrors Culling.glsl::VisibleModelData.
 Gpu_Visible_Model :: struct {
 	entity_id:  u32,
 	model_index: u32,
 }
 
-// Gpu_Model_Allocation mirrors Shaders/Includes/Common/Culling.glsl::ModelAllocationInfo.
+// Mirrors Culling.glsl::ModelAllocationInfo.
 Gpu_Model_Allocation :: struct {
 	max_instances:        u32,
 	mesh_alloc_offset:    u32,
 	mesh_alloc_count:     u32,
-	padding:              u32,
+	// Levels actually baked into this model (1..ASSET_LOD_SLOTS). The GPU
+	// LOD selector clamps against it so a model with fewer baked levels can
+	// never pick an inactive mesh-allocation slot.
+	lod_count:            u32,
 }
 
-// Gpu_Mesh_Allocation mirrors Shaders/Includes/Common/Culling.glsl::MeshAllocationInfo.
-// 4 LODs per (model, mesh) slot; 2 pipelines x 8 material render types.
+// Mirrors Culling.glsl::MeshAllocationInfo. 4 LODs per (model, mesh) slot;
+// 2 pipelines x 8 material render types.
 Gpu_Mesh_Allocation :: struct {
 	descriptor_index:    u32,
-	padding:             [3]u32,
+	// Render_Material_Class of the mesh's material. Read by the host-side
+	// draw-group table so compaction can bucket the command by class.
+	material_class:      u32,
+	padding:             [2]u32,
 	indirect_indices:    [PIPELINE_COUNT][MATERIAL_RENDER_COUNT]u32,
 	instance_offsets:    [PIPELINE_COUNT][MATERIAL_RENDER_COUNT]u32,
 	active_types:        [PIPELINE_COUNT][MATERIAL_RENDER_COUNT]u32,
 }
 
-// ---------------------------------------------------------------------------
 // Chunk types.
-// ---------------------------------------------------------------------------
 
-// Gpu_Static_Chunk mirrors Shaders/Includes/Common/StaticChunk.glsl::StaticChunk.
-// 32 entities per chunk; bounds are world-space AABB.
+// Mirrors StaticChunk.glsl::StaticChunk. 32 entities per chunk; bounds are
+// world-space AABB.
 Gpu_Static_Chunk :: struct {
 	min_bounds:          mth.Vec3,
 	first_entity_index:  u32,
@@ -352,24 +434,21 @@ Gpu_Static_Chunk :: struct {
 	entity_count:        u32,
 }
 
-// Gpu_Scene_AABB mirrors Shaders/Includes/Common/StaticChunk.glsl::SceneAABB.
-// Stores sortable-uint packed floats (see AtomicFloatUtils.glsl).
+// Mirrors StaticChunk.glsl::SceneAABB. Stores sortable-uint packed floats.
 Gpu_Scene_AABB :: struct {
 	min_x: u32, min_y: u32, min_z: u32,
 	max_x: u32, max_y: u32, max_z: u32,
 }
 
-// ---------------------------------------------------------------------------
 // Animation types.
-// ---------------------------------------------------------------------------
 
-// Gpu_Vertex_Skin_Data mirrors Shaders/Includes/Common/Animation.glsl::GpuVertexSkinData.
+// Mirrors Animation.glsl::GpuVertexSkinData.
 Gpu_Vertex_Skin_Data :: struct {
 	bone_indices: [4]u32,
 	bone_weights: [4]f32,
 }
 
-// Gpu_Animation_Component mirrors Shaders/Includes/Common/Animation.glsl::AnimationComponent.
+// Mirrors Animation.glsl::AnimationComponent.
 Gpu_Animation_Component :: struct {
 	animation_index: u32,
 	frame_index:     u32,
@@ -377,7 +456,7 @@ Gpu_Animation_Component :: struct {
 	padding1:        u32,
 }
 
-// Gpu_Animation_Descriptor mirrors Shaders/Includes/Common/Animation.glsl::GpuAnimationDescriptor.
+// Mirrors Animation.glsl::GpuAnimationDescriptor.
 Gpu_Animation_Descriptor :: struct {
 	frame_count:          u32,
 	node_count:           u32,
@@ -389,7 +468,7 @@ Gpu_Animation_Descriptor :: struct {
 	padding:              f32,
 }
 
-// Gpu_Animation_Addresses mirrors Shaders/Includes/Common/Animation.glsl::GpuAnimationAddresses.
+// Mirrors Animation.glsl::GpuAnimationAddresses.
 Gpu_Animation_Addresses :: struct {
 	is_ready:                 u32,
 	padding:                  u32,
@@ -402,13 +481,8 @@ Gpu_Animation_Addresses :: struct {
 	global_collider:          Gpu_Mesh_Collider,
 }
 
-// ---------------------------------------------------------------------------
-// Material type. Mirrors Shaders/Includes/Common/Material.glsl::Material.
-// ---------------------------------------------------------------------------
-
-// Gpu_Material mirrors the GLSL Material struct.
-// 15 packed texture/sampler pairs, each a u32 (textureId in low 24 bits,
-// samplerId in high 8 bits on the shader side; here we keep them as u32).
+// Material. Mirrors Material.glsl::Material. 15 packed texture/sampler pairs,
+// each a u32 (textureId in low 24 bits, samplerId in high 8 bits).
 Gpu_Material :: struct {
 	color:                 mth.Vec4,
 	emissive_color:        mth.Vec3,
@@ -440,13 +514,24 @@ Gpu_Material :: struct {
 	padding1:              u32,
 }
 
+// Compile-time parity with Material.glsl::Material (std430 offsets; the struct
+// rounds up to the 16-byte vec4 alignment).
+#assert(size_of(Gpu_Material) == 144)
+#assert(offset_of(Gpu_Material, emissive_color) == 16)
+#assert(offset_of(Gpu_Material, uv_scale) == 32)
+#assert(offset_of(Gpu_Material, packed_flags) == 52)
+#assert(offset_of(Gpu_Material, specular_color) == 64)
+#assert(offset_of(Gpu_Material, ior) == 80)
+#assert(offset_of(Gpu_Material, albedo_texture) == 84)
+#assert(offset_of(Gpu_Material, video_texture) == 136)
+
 // Material flag bits (packed_flags).
 MATERIAL_FLAG_DOUBLE_SIDED :: 1 << 0
 MATERIAL_FLAG_TRANSPARENT  :: 1 << 1
 MATERIAL_FLAG_ALPHA_TESTED :: 1 << 2
 
-// material_render_type maps the (transparent, alpha_tested, double_sided)
-// tuple into the 0..7 shader-side slot.
+// Maps the (transparent, alpha_tested, double_sided) flags into the 0..7
+// shader-side slot.
 material_render_type :: #force_inline proc(packed_flags: u32) -> u32 {
 	transparent  := (packed_flags & MATERIAL_FLAG_TRANSPARENT)  != 0
 	alpha_tested := (packed_flags & MATERIAL_FLAG_ALPHA_TESTED) != 0
@@ -459,23 +544,100 @@ material_render_type :: #force_inline proc(packed_flags: u32) -> u32 {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// FrameGlobalContext. Mirrors Shaders/Includes/Common/FrameGlobalContext.glsl.
-// This is the single SSBO the culling / HiZ / Morton / shading shaders
-// read every frame; it contains every persistent buffer device address
-// they need plus the per-frame scalar state.
+// Lights. Mirrors Light.glsl. Every struct is 64 bytes so its std430 array
+// stride is 16-byte aligned and matches the host size.
 //
-// The host-side mirror below holds raw u64 addresses that the GPU backend
-// fills from buffer creation handles. The struct layout is std430, so
-// padding matches the GLSL declaration exactly.
-// ---------------------------------------------------------------------------
+// Light flag bits packed into the per-type `flags` word set.
+GPU_LIGHT_FLAG_CAST_SHADOW :: 1 << 0
 
+Gpu_Directional_Light :: struct {
+	// xyz: unit direction toward the light. w: intensity.
+	direction_intensity: mth.Vec4,
+	// rgb: linear colour. a: unused.
+	colour:              mth.Vec4,
+	// x: shadow map index (INVALID_INDEX when unused).
+	// y: GPU_LIGHT_FLAG_CAST_SHADOW. z/w: reserved.
+	flags:               [4]u32,
+	_padding:            mth.Vec4,
+}
+
+Gpu_Point_Light :: struct {
+	// xyz: world position. w: influence radius.
+	position_radius:  mth.Vec4,
+	// rgb: linear colour. w: intensity.
+	colour_intensity: mth.Vec4,
+	// x: shadow map index (INVALID_INDEX until point shadows exist).
+	// y: GPU_LIGHT_FLAG_CAST_SHADOW. z/w: reserved.
+	flags:            [4]u32,
+	_padding:         mth.Vec4,
+}
+
+Gpu_Spot_Light :: struct {
+	// xyz: world position. w: range.
+	position_radius:    mth.Vec4,
+	// xyz: unit cone direction (light forward). w: cos(outer cone).
+	direction_cos_outer: mth.Vec4,
+	// rgb: linear colour. w: intensity.
+	colour_intensity:   mth.Vec4,
+	// x: cos(inner cone). y: falloff exponent. z: shadow map index.
+	// w: GPU_LIGHT_FLAG_CAST_SHADOW.
+	cone_params:        mth.Vec4,
+}
+
+#assert(size_of(Gpu_Directional_Light) == 64)
+#assert(size_of(Gpu_Point_Light) == 64)
+#assert(size_of(Gpu_Spot_Light) == 64)
+
+// One entry of the entity -> light lookup. The type lives in the top two bits
+// so a single sparse map covers all three light pools.
+Gpu_Light_Ref :: distinct u32
+GPU_LIGHT_REF_INDEX_MASK :: u32(0x3FFFFFFF)
+GPU_LIGHT_REF_TYPE_SHIFT :: 30
+
+gpu_light_ref_pack :: #force_inline proc(type: Light_Type, index: u32) -> Gpu_Light_Ref {
+	return Gpu_Light_Ref((index & GPU_LIGHT_REF_INDEX_MASK) | (u32(type) << GPU_LIGHT_REF_TYPE_SHIFT))
+}
+
+gpu_light_ref_index :: #force_inline proc(ref: Gpu_Light_Ref) -> u32 {
+	return u32(ref) & GPU_LIGHT_REF_INDEX_MASK
+}
+
+// Forward+ clusters: one 16x16 screen tile x one exponential depth slice. Light
+// lists are global per type; each cluster stores a contiguous range so no
+// single cluster has a fixed light cap. Mirrors Light.glsl.
+FORWARD_PLUS_TILE_SIZE :: u32(16)
+FORWARD_PLUS_CLUSTER_SLICES :: u32(16)
+// Global list entries reserved per cluster. Pools are sized
+// cluster_count * factor, so the total admitted light count bounds the
+// allocation, not any one cluster.
+FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR :: u32(8)
+FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR  :: u32(4)
+
+// The compact draw list is split into one region per Render_Material_Class so
+// the opaque and transparent passes stop rasterizing each other's geometry.
+// Mirrors COMPACT_DRAW_CLASS_COUNT in DrawCompaction.comp.
+COMPACT_DRAW_CLASS_COUNT :: u32(2)
+
+// Mirrors Light.glsl::ForwardPlusClusterRange; offsets index the global
+// point / spot light lists.
+Gpu_Cluster_Light_Range :: struct {
+	point_offset: u32,
+	point_count:  u32,
+	spot_offset:  u32,
+	spot_count:   u32,
+}
+
+forward_plus_cluster_count :: #force_inline proc(tile_x, tile_y, slices: u32) -> u32 {
+	return tile_x * tile_y * max(slices, 1)
+}
+
+// FrameGlobalContext. Mirrors FrameGlobalContext.glsl: the single SSBO the
+// culling / HiZ / Morton / shading shaders read every frame. std430 layout, so
+// padding must match the GLSL declaration exactly.
 Gpu_Frame_Global_Context :: struct {
-	// --- texture / environment ---
 	texture_metadata_buffer_addr: u64,
 	environment_buffer_addr:      u64,
 
-	// --- geometry dispatch / instance / draw ---
 	global_draw_count_buffer_addr:           u64,
 	global_instance_index_buffer_addr:       u64,
 	global_indirect_command_buffer_addr:     u64,
@@ -483,39 +645,121 @@ Gpu_Frame_Global_Context :: struct {
 	global_model_allocation_buffer_addr:     u64,
 	global_mesh_allocation_buffer_addr:      u64,
 
-	// --- camera ---
 	camera_visible_index_buffer_addr: u64,
 	camera_buffer_addr:               u64,
 	camera_sparse_map_buffer_addr:    u64,
 
-	// --- transform ---
-	transform_buffer_addr:           u64,
+	transform_buffer_addr:            u64,
 	transform_sparse_map_buffer_addr: u64,
 	transform_model_link_buffer_addr: u64,
 
-	// --- static chunks ---
 	static_chunk_data_buffer_addr:          u64,
 	static_chunk_visible_index_buffer_addr: u64,
 	static_chunk_count_buffer_addr:         u64,
 
-	// --- model ---
 	model_address_buffer_addr:        u64,
 	model_buffer_addr:                u64,
 	model_sparse_map_buffer_addr:     u64,
 	model_count_buffer_addr:          u64,
 	model_visible_index_buffer_addr:  u64,
 
-	// --- animation ---
 	animation_address_buffer_addr:    u64,
 	animation_buffer_addr:            u64,
 	animation_sparse_map_buffer_addr: u64,
 
-	// --- material / pipeline lookup ---
+	// Per-asset Gpu_Skin_Model table the palette pass and the vertex shader
+	// read. The palette address lives in each entry, so no second field.
+	skin_model_buffer_addr: u64,
+
 	material_lookup_buffer_addr: u64,
 	material_buffer_addr:        u64,
-	pipeline_lookup_buffer_addr:  u64,
+	pipeline_lookup_buffer_addr: u64,
 
-	// --- scene-level buffers ---
+	direction_light_indirect_command_buffer_addr:  u64,
+	direction_light_visible_index_buffer_addr:     u64,
+	direction_light_data_buffer_addr:              u64,
+	direction_light_sparse_map_buffer_addr:        u64,
+
+	direction_light_shadow_indirect_geometry_command_buffer_addr: u64,
+	direction_light_shadow_sparse_map_buffer_addr:                u64,
+	direction_light_shadow_data_buffer_addr:                      u64,
+	direction_light_shadow_collider_data_buffer_addr:             u64,
+	direction_light_shadow_instance_buffer_addr:                  u64,
+	direction_light_visible_shadow_index_buffer_addr:             u64,
+	direction_light_shadow_model_count_buffer_addr:               u64,
+	direction_light_shadow_model_visible_index_buffer_addr:       u64,
+	direction_light_shadow_chunk_count_buffer_addr:               u64,
+	direction_light_shadow_chunk_visible_index_buffer_addr:       u64,
+	direction_light_shadow_morton_chunk_count_buffer_addr:        u64,
+	direction_light_shadow_morton_chunk_visible_index_buffer_addr: u64,
+	direction_light_shadow_animated_static_dispatch_buffer_addr:  u64,
+	direction_light_shadow_animated_static_list_buffer_addr:      u64,
+
+	spot_light_indirect_command_buffer_addr:  u64,
+	spot_light_visible_index_buffer_addr:     u64,
+	spot_light_data_buffer_addr:              u64,
+	spot_light_collider_buffer_addr:          u64,
+	spot_light_sparse_map_buffer_addr:        u64,
+
+	spot_light_shadow_indirect_geometry_command_buffer_addr: u64,
+	spot_light_shadow_instance_buffer_addr:                  u64,
+	spot_light_shadow_unsorted_instance_buffer_addr:         u64,
+	spot_light_draw_descriptor_buffer_addr:                  u64,
+	spot_light_shadow_sparse_map_buffer_addr:                u64,
+	spot_light_shadow_data_buffer_addr:                      u64,
+	spot_light_visible_shadow_index_buffer_addr:             u64,
+	spot_light_shadow_model_count_buffer_addr:               u64,
+	spot_light_shadow_model_visible_index_buffer_addr:       u64,
+	spot_light_shadow_chunk_count_buffer_addr:               u64,
+	spot_light_shadow_chunk_visible_index_buffer_addr:       u64,
+	spot_light_shadow_morton_chunk_count_buffer_addr:        u64,
+	spot_light_shadow_morton_chunk_visible_index_buffer_addr: u64,
+	spot_light_shadow_grid_lookup_buffer_addr:               u64,
+	spot_light_shadow_visible_count_buffer_addr:             u64,
+	spot_light_shadow_draw_call_key_buffer_addr:             u64,
+	spot_light_shadow_sort_values_buffer_addr:               u64,
+	spot_light_shadow_visible_mesh_count_buffer_addr:        u64,
+	spot_light_shadow_finalize_dispatch_buffer_addr:         u64,
+	spot_light_shadow_atlas_sort_key_buffer_addr:            u64,
+	spot_light_shadow_atlas_sort_value_buffer_addr:          u64,
+
+	point_light_indirect_command_buffer_addr:  u64,
+	point_light_visible_index_buffer_addr:     u64,
+	point_light_data_buffer_addr:              u64,
+	point_light_collider_buffer_addr:          u64,
+	point_light_sparse_map_buffer_addr:        u64,
+
+	point_light_shadow_indirect_geometry_command_buffer_addr: u64,
+	point_light_shadow_sparse_map_buffer_addr:                u64,
+	point_light_shadow_data_buffer_addr:                      u64,
+	point_light_shadow_instance_buffer_addr:                  u64,
+	point_light_shadow_unsorted_instance_buffer_addr:         u64,
+	point_light_draw_descriptor_buffer_addr:                  u64,
+	point_light_visible_shadow_index_buffer_addr:             u64,
+	point_light_shadow_model_count_buffer_addr:               u64,
+	point_light_shadow_model_visible_index_buffer_addr:       u64,
+	point_light_shadow_chunk_count_buffer_addr:               u64,
+	point_light_shadow_chunk_visible_index_buffer_addr:       u64,
+	point_light_shadow_morton_chunk_count_buffer_addr:        u64,
+	point_light_shadow_morton_chunk_visible_index_buffer_addr: u64,
+	point_light_shadow_grid_lookup_buffer_addr:               u64,
+	point_light_shadow_visible_count_buffer_addr:             u64,
+	point_light_shadow_draw_call_key_buffer_addr:             u64,
+	point_light_shadow_sort_values_buffer_addr:               u64,
+	point_light_shadow_visible_mesh_count_buffer_addr:        u64,
+	point_light_shadow_finalize_dispatch_buffer_addr:         u64,
+	point_light_shadow_atlas_sort_key_buffer_addr:            u64,
+	point_light_shadow_atlas_sort_value_buffer_addr:          u64,
+
+	forward_plus_cluster_range_buffer_addr:      u64,
+	forward_plus_cluster_total_count_buffer_addr: u64,
+	forward_plus_cluster_point_index_list_buffer_addr: u64,
+	forward_plus_cluster_spot_index_list_buffer_addr:  u64,
+	forward_plus_overflow_count_buffer_addr:     u64,
+
+	wireframe_mesh_aabb_indirect_command_buffer_addr:   u64,
+	wireframe_mesh_sphere_indirect_command_buffer_addr: u64,
+
 	scene_aabb_buffer_addr:                u64,
 	morton_keys_buffer_addr:               u64,
 	morton_values_buffer_addr:             u64,
@@ -526,33 +770,63 @@ Gpu_Frame_Global_Context :: struct {
 	morton_chunk_visible_index_buffer_addr: u64,
 	morton_chunk_transforms_index_buffer_addr: u64,
 
-	// --- scalar state ---
-	screen_width:    f32,
-	screen_height:   f32,
-	ambient_strength: f32,
-	emissive_strength: f32,
-	alpha_limit_discard: f32,
+	ssao_kernel_buffer_addr: u64,
 
-	// --- enable flags (1 = on, 0 = off) ---
-	enable_meshlet_cone_culling:    u32,
-	enable_chunk_frustum_culling:   u32,
-	enable_model_frustum_culling:   u32,
-	enable_mesh_frustum_culling:    u32,
-	enable_meshlet_frustum_culling: u32,
-	enable_chunk_occlusion_culling: u32,
-	enable_model_occlusion_culling: u32,
-	enable_mesh_occlusion_culling:  u32,
-	enable_meshlet_occlusion_culling: u32,
+	box_collider_sparse_map_buffer_addr:     u64,
+	box_collider_data_buffer_addr:           u64,
+	sphere_collider_sparse_map_buffer_addr:  u64,
+	sphere_collider_data_buffer_addr:        u64,
+	capsule_collider_sparse_map_buffer_addr: u64,
+	capsule_collider_data_buffer_addr:       u64,
 
-	global_indirect_command_count:    u32,
+	hierarchy_sparse_map_buffer_addr: u64,
+	selection_outline_buffer_addr:    u64,
+
+	screen_width:         f32,
+	screen_height:        f32,
+	ambient_strength:     f32,
+	emissive_strength:    f32,
+	alpha_limit_discard:  f32,
+
+	enable_meshlet_cone_culling: u32,
+
+	enable_chunk_frustum_culling:      u32,
+	enable_model_frustum_culling:      u32,
+	enable_mesh_frustum_culling:       u32,
+	enable_meshlet_frustum_culling:    u32,
+	enable_point_light_frustum_culling: u32,
+	enable_spot_light_frustum_culling:  u32,
+
+	enable_chunk_occlusion_culling:      u32,
+	enable_model_occlusion_culling:      u32,
+	enable_mesh_occlusion_culling:       u32,
+	enable_meshlet_occlusion_culling:    u32,
+	enable_point_light_occlusion_culling: u32,
+	enable_spot_light_occlusion_culling:  u32,
+
+	enable_forward_plus_emissive_ao:    u32,
+	enable_forward_plus_point_lights:   u32,
+	enable_forward_plus_spot_lights:    u32,
+	enable_forward_plus_directional_lights: u32,
+
+	global_indirect_command_count:     u32,
 	global_traditional_commands_count: u32,
 	global_meshlet_commands_count:     u32,
 
-	main_camera_entity:  u32,
+	main_camera_entity:   u32,
 	active_camera_entity: u32,
 
 	static_chunk_count: u32,
 	model_count:        u32,
+	direction_light_count:  u32,
+	active_direction_light_count: u32,
+	point_light_count:      u32,
+	spot_light_count:       u32,
+
+	enable_geometry_bvh_culling:      u32,
+	enable_direction_light_bvh_culling: u32,
+	enable_spot_light_bvh_culling:    u32,
+	enable_point_light_bvh_culling:   u32,
 
 	all_transform_count:     u32,
 	static_transform_count:  u32,
@@ -564,17 +838,69 @@ Gpu_Frame_Global_Context :: struct {
 	tile_count_x:     u32,
 	tile_count_y:     u32,
 	hiz_mip_level:    f32,
-	slice_scale_factor: f32,
+	cluster_slice_count: u32,
 
-	active_environment_index: u32,
+	enable_ssao:       u32,
+	enable_ssao_light: u32,
+
+	active_direction_light_shadow_count: u32,
+	direction_light_shadow_lod_bias:      u32,
+	direction_light_shadow_max_dir_lights: u32,
+	direction_light_shadow_max_cascades:  u32,
+	direction_light_shadow_multiplier:    u32,
+	direction_light_shadow_atlas_size:    u32,
+	direction_light_shadow_min_block_size: u32,
+	direction_light_shadow_grid_size:     u32,
+	direction_light_shadow_hiz_mip_levels: u32,
+
+	spot_light_shadow_lod_bias:   u32,
+	spot_light_shadow_multiplier: u32,
+	spot_light_shadow_atlas_size: u32,
+	spot_light_shadow_min_block_size: u32,
+	spot_light_shadow_grid_size:  u32,
+	spot_light_shadow_hiz_mip_levels: u32,
+
+	point_light_shadow_lod_bias:   u32,
+	point_light_shadow_multiplier: u32,
+	point_light_shadow_atlas_size: u32,
+	point_light_shadow_min_block_size: u32,
+	point_light_shadow_grid_size:  u32,
+	point_light_shadow_hiz_mip_levels: u32,
+
 	brdf_lut_texture_index:   u32,
+	active_environment_index: u32,
+
+	// Sun direction (world space, pointing toward the light) recovered from
+	// the environment map. Zero when no HDRI was loaded; the shaders then
+	// fall back to the analytic key-light direction.
+	sun_dir_x: f32,
+	sun_dir_y: f32,
+	sun_dir_z: f32,
+
+	// Key-light colour from the environment's brightest texel, luminance-
+	// normalised to SUN_KEY_LUMINANCE. Zero when no HDRI was loaded; the
+	// shader then falls back to its analytic light colour. The trailing pad
+	// keeps this block 16 bytes so Odin and std430 agree on the tail size.
+	sun_radiance_x: f32,
+	sun_radiance_y: f32,
+	sun_radiance_z: f32,
+	sun_radiance_pad: f32,
+
+	// Device address of this frame slot's host-visible GPU culling counter
+	// array (Vk_Culling_Stats.odin). The reset pass zeroes it and every
+	// culling pass atomically increments the per-level counters. Zero when
+	// the counters could not be created; the shaders then skip the bumps.
+	culling_stats_buffer_addr: u64,
+
+	// Entity -> packed Gpu_Light_Ref lookup. Uploaded per frame from the light
+	// pools; not read by the Stage 6 shading path (which indexes the pools
+	// directly), but it is the stable lookup point/spot shadow passes need.
+	light_sparse_map_buffer_addr: u64,
 }
 
-// ---------------------------------------------------------------------------
-// Task payload. Mirrors Shaders/Includes/Payload/TaskPayload.glsl.
-// Carried through task/mesh shader stages when MeshShaders == true.
-// ---------------------------------------------------------------------------
-
+#assert(size_of(Gpu_Frame_Global_Context) == 1328)
+// Task payload. Mirrors Payload/TaskPayload.glsl; carried through task/mesh
+// shader stages when MeshShaders == true.
 Gpu_Task_Payload :: struct {
 	draw_id:           u32,
 	entity_id:         u32,
@@ -584,36 +910,43 @@ Gpu_Task_Payload :: struct {
 	meshlet_indices:    [32]u32,
 }
 
-// ---------------------------------------------------------------------------
-// Push constants. Mirrors Shaders/Includes/PushConstants/*.glsl structs.
-// These are uploaded via vkCmdPushConstants at pass-record time; the host
-// side writes the FrameGlobalContext device address (and a few scalar
-// fields) into them right before each dispatch.
-// ---------------------------------------------------------------------------
-
+// Push constants. Mirrors PushConstants/*.glsl; uploaded via
+// vkCmdPushConstants at pass-record time.
 PC_Frame_Context_Only :: struct {
 	frame_global_context_buffer_addr: u64,
 }
 
-// PC_ModelMeshCulling is the push constant for every geometry culling
-// compute shader (static-chunk, static-model, morton-model, dynamic-
-// model, mesh, morton-chunk). It carries the FrameGlobalContext device
-// address plus the LOD selector knobs so the GPU side does not need
-// to round-trip through the persistent buffer for per-pass tuning.
-// Matches Shaders/Includes/PushConstants/ModelMeshCullingPC.glsl.
-// Total size is 16 bytes; layout (std430):
-//   0  u64 frame_global_context_buffer_addr
-//   8  u32 lod_count
-//  12  f32 lod_bias
+// Push constant for every geometry culling compute shader (static-chunk,
+// static-model, morton-model, dynamic-model, mesh, morton-chunk). Layout
+// (std430): 0 u64 frame address, 8 u32 lod_count, 12 f32 lod_bias,
+// 16 u32 dynamic_split. Matches ModelMeshCullingPC.glsl.
 PC_ModelMeshCulling :: struct {
 	frame_global_context_buffer_addr: u64,
 	lod_count:                        u32,
 	lod_bias:                         f32,
+	dynamic_split:                    u32,
 }
 
 PC_Hiz_Linearize_Depth :: struct {
 	frame_global_context_buffer_addr: u64,
 	out_image_size:                   mth.Vec2,
+}
+
+// Matches ChunkBuilderPC.glsl: 0 u64 frame address, 8 u32 sort_count
+// (power-of-two Morton pad count), 12 u32 cluster_count, 16 u32 dynamic_only.
+PC_Chunk_Builder :: struct {
+	frame_global_context_buffer_addr: u64,
+	sort_count:                       u32,
+	cluster_count:                    u32,
+	dynamic_only:                     u32,
+}
+
+// Matches MortonSortPC.glsl.
+PC_Morton_Sort :: struct {
+	frame_global_context_buffer_addr: u64,
+	stage_k:                          u32,
+	stage_j:                          u32,
+	count:                            u32,
 }
 
 PC_Hiz_Down_Sample :: struct {
@@ -626,18 +959,125 @@ PC_Traditional_Meshlet_Pass :: struct {
 	base_descriptor_offset:           u32,
 	material_render_type:             u32,
 	disable_cone_culling:             u32,
+	// 1 = a shadow map was rendered this frame and may be sampled, 0 = shade
+	// without a shadow term. The map itself is a static array binding.
+	shadow_enabled:                   u32,
+	// 0 = swapchain shading, 1 = shadow-map depth only.
+	render_mode:                      u32,
+	// Shadow quality preset (0/1/4/9). Selects the PCSS tap count; the
+	// cascade count comes from shadow_cascade_count_for_taps.
+	shadow_pcf_taps:                  u32,
+	// Device address of the per-frame Gpu_Shadow_Cascade_Data array. The
+	// vertex shader indexes viewProj by shadow_cascade_index; the fragment
+	// shader reads every cascade for selection and PCSS.
+	shadow_cascade_buffer_addr:       u64,
+	shadow_cascade_index:             u32,
+	// Entity id to shade for this draw instead of the one in the instance
+	// buffer. The sorted transparent pass issues per-instance draws, so it
+	// bypasses the culled instance ranges. INVALID_INDEX = read the buffer.
+	override_entity:                  u32,
+	// Device address of the compact draw-descriptor index buffer, or 0 when
+	// the indirect draw consumes the sparse candidate command list directly
+	// (compaction unavailable / CPU visibility bridge).
+	compact_descriptor_buffer_addr:   u64,
+	// Geometry debug view selector (Core.Debug_View ordinal), 0 = Off. Only
+	// non-zero in DEBUG builds; RELEASE always pushes 0.
+	debug_view:                       u32,
+	// Traditional shading toggles (TR_SHADING_*). Was padding; the layout is
+	// unchanged, so shader and host stay in sync.
+	shading_flags:                    u32,
+	// Per-cascade shadow culling outputs (BF_GPU_SHADOW_CASCADE_CULL). When
+	// shadow_instance_buffer_addr != 0 the shadow vertex pass reads instances
+	// from the cascade's compacted list at
+	// desc.instance_offset + shadow_cascade_index * shadow_instance_stride + i,
+	// and resolves its descriptor from shadow_draw_group_buffer_addr[gl_DrawID].
+	shadow_instance_buffer_addr:     u64,
+	shadow_draw_group_buffer_addr:   u64,
+	shadow_instance_stride:          u32,
 }
 
-// ---------------------------------------------------------------------------
-// Frame-level settings consumed at startup.
-//
-// `mesh_shaders` is NOT a project setting - it is derived at init time
-// from whether the BF_GPU_Mesh extension has registered a meshlet
-// pipeline with the extension point. Renderer_Settings has no
-// MeshShaders field; mesh-shader support is governed entirely by the
-// project's [[extensions]] table.
-// ---------------------------------------------------------------------------
+// PC_Shadow_Cascade_Cull drives Passes/Shadow/ShadowCascadeCull.comp. One
+// workgroup owns one (cascade, draw group) pair and rewrites that group's
+// command into the cascade's region with only the casters inside the cascade.
+PC_Shadow_Cascade_Cull :: struct {
+	frame_global_context_buffer_addr: u64,
+	draw_group_buffer_addr:           u64,
+	cascade_buffer_addr:              u64,
+	shadow_command_buffer_addr:       u64,
+	shadow_instance_buffer_addr:      u64,
+	// Optional per-cascade (tested, kept) counters, 0 when stats are off.
+	shadow_stats_buffer_addr:         u64,
+	instance_stride:                  u32,
+	cascade_count:                    u32,
+	group_stride:                     u32,
+	group_count:                      u32,
+}
 
+// SHADOW_CASCADE_MAX is the array-layer count of the directional shadow map and
+// the fixed size of the shader-side cascade table.
+SHADOW_CASCADE_MAX :: 4
+
+// Per-frame storage buffer shared by the shadow and shading passes; uploaded
+// once per frame after the cascades are fitted.
+Gpu_Shadow_Cascade_Data :: struct {
+	view_proj:      [SHADOW_CASCADE_MAX]mth.Mat4,
+	// Far view-depth of each cascade (positive view-space units).
+	split_distance: mth.Vec4,
+	// World units per shadow-map texel, per cascade.
+	texel_world:    mth.Vec4,
+	// Full world-space width of the fitted cascade, per cascade.
+	extent:        mth.Vec4,
+	// Orthographic light-view near/far distances, per cascade.
+	depth_near:     mth.Vec4,
+	depth_far:      mth.Vec4,
+	// x = active cascade count, y = tan(angular_radius) * softness,
+	// z = cascade blend band (fraction), w = maximum PCSS radius in UV.
+	params:         mth.Vec4,
+}
+
+// Traditional shading flag bits (must match Traditional.frag).
+TR_SHADING_SPECULAR_AA :: u32(1 << 0)
+// Diagnostic A/B: replace bindless material-texture fetches with the caller's
+// neutral value, leaving BRDF/scalar factors identical so the GPU pass-time
+// delta isolates bindless indirection.
+TR_SHADING_BINDLESS_BYPASS :: u32(1 << 1)
+// MSAA alpha-to-coverage: alpha-tested materials emit real alpha instead of
+// hard-discarding, so the sample mask comes from the coverage.
+TR_SHADING_ALPHA_TO_COVERAGE :: u32(1 << 2)
+
+#assert(size_of(PC_Traditional_Meshlet_Pass) == 88)
+
+// Push-constant block for DrawCompaction.comp; the pass reads the sparse
+// candidate command buffer via the host-built draw group table and writes the
+// dense compact buffers.
+PC_Draw_Compaction :: struct {
+	indirect_command_buffer_addr:   u64,
+	compact_command_buffer_addr:    u64,
+	compact_descriptor_buffer_addr: u64,
+	compact_count_buffer_addr:      u64,
+	draw_group_buffer_addr:         u64,
+	group_count:                    u32,
+	// Draw commands the compaction pass may write into each material-class
+	// region. The shader writes class `c` at `c * compact_class_capacity`.
+	compact_class_capacity:         u32,
+}
+
+#assert(size_of(PC_Draw_Compaction) == 48)
+
+// Gpu_Exposure_State mirrors Shaders/Includes/Common/PostChain.glsl. The
+// histogram auto-exposure compute pass writes it; the composite reads it when
+// the exposure mode is Auto.
+Gpu_Exposure_State :: struct {
+	exposure:         f32, // adapted exposure multiplier for the composite
+	average_luminance: f32, // percentile average of the last histogram
+	adapted:          f32, // 0..1 lerp factor applied this frame (diagnostics)
+	_pad:             f32,
+}
+
+#assert(size_of(Gpu_Exposure_State) == 16)
+
+// Frame-level settings consumed at startup. `mesh_shaders` is not a project
+// setting; it is derived from whether BF_GPU_Mesh registered a meshlet pipeline.
 GPU_Runtime_Settings :: struct {
 	mesh_shaders:        bool, // auto-detected from BF_GPU_Mesh extension presence
 	hiz_occlusion:       bool,
@@ -645,13 +1085,43 @@ GPU_Runtime_Settings :: struct {
 	cone_culling:        bool,
 	async_compute_cull:  bool,
 	gpu_sort_extension:  GPU_Sort_Extension,
+	// GPU Morton clustering: rebuilds the dynamic chunk set from transform
+	// positions and a GPU bitonic sort. BF_GPU_MORTON=0 disables it;
+	// BF_GPU_MORTON=1 forces it. Default is auto: both the Morton and direct
+	// model paths are measured and Morton is kept only when it wins.
+	morton_clustering:   bool,
+	// Auto-select Morton from measured GPU culling time (BF_GPU_MORTON empty or
+	// "auto"). Forced on/off sets this false.
+	morton_auto:         bool,
 	lod_count:           u32,
-	// Positive values bias the GPU LOD selector toward higher detail
-	// (smaller LOD index), negative values toward coarser LODs. The
-	// selector multiplies the projected screen footprint by 2^lod_bias
-	// before threshold comparison, matching the GLSL
-	// CalculateLodFromScreenSize semantics.
+	// Multiplies the projected screen footprint by 2^lod_bias before threshold
+	// comparison; positive biases toward higher detail.
 	lod_bias:            f32,
+	// Internal render resolution fraction of the swapchain; always clamped to
+	// [RENDER_SCALE_MIN, 1.0].
+	render_scale:        f32,
+	// Directional shadow PCF taps per pixel; snapped to 0, 1, 4 or 9 by
+	// renderer_apply_settings.
+	shadow_pcf_taps:     u32,
+	shadow_max_distance: f32,
+	shadow_light_angular_deg: f32, // apparent sun angular diameter (PCSS penumbra)
+	shadow_softness:     f32,      // artistic multiplier on the sun angular size
+	shadow_blend_band:   f32,      // cascade depth-range fraction used to dither
+	// Reuse the directional shadow map while the light fit, change sets and
+	// culling camera are unchanged.
+	static_shadow_cache: bool,
+	// Fill depth in a prepass so shading tests LESS_OR_EQUAL without writing
+	// depth (one shaded fragment per pixel).
+	depth_prepass:       bool,
+	// Widen roughness by screen-space normal variance to clamp specular aliasing.
+	specular_antialiasing: bool,
+	// A vsync change recreates the swapchain; the cap is enforced by present.
+	vsync:               Vsync_Mode,
+	frame_rate_limit:     u32,
+	// Per-step cooked asset read budget; 0 keeps the loader default.
+	asset_upload_budget_bytes: u64,
+	asset_upload_budget_ms:    f64,
+	post: Post_Settings,
 }
 
 GPU_Sort_Extension :: enum u8 {
@@ -660,13 +1130,84 @@ GPU_Sort_Extension :: enum u8 {
 	AMD_Shader_Subgroup_Sort,
 }
 
-// ---------------------------------------------------------------------------
-// Pass + material descriptors extensions hand to BF_GPU's
-// Renderer_Extension_Point. These are the public ABI for extensions;
-// BF_GPU reads them at attach time and ignores any contribution whose
-// descriptor it does not understand.
-// ---------------------------------------------------------------------------
+// Swapchain present mode; mirrors Core.Vsync_Mode so the SDK settings can be
+// translated without a Core import. Off=IMMEDIATE, Mailbox=MAILBOX, Fifo=FIFO.
+Vsync_Mode :: enum u8 {
+	Off,
+	Mailbox,
+	Fifo,
+}
 
+// LOD buckets the culling path reserves; a model's real LOD count comes from
+// the cooked .bmodel.
+DEFAULT_GPU_LOD_COUNT :: u32(4)
+
+// Lowest accepted internal render resolution; the composite upscales the HDR
+// target so the swapchain stays native size.
+RENDER_SCALE_MIN :: f32(0.25)
+
+// Snaps an author-supplied tap count to a supported kernel (0/1/4/9).
+shadow_pcf_taps_sanitize :: proc(taps: u32) -> u32 {
+	switch taps {
+	case 0:
+		return 0
+	case 1:
+		return 1
+	case 4:
+		return 4
+	case:
+		return 9
+	}
+}
+
+// Maps the menu quality preset to the CSM cascade count.
+shadow_cascade_count_for_taps :: proc(taps: u32) -> u32 {
+	switch taps {
+	case 0: return 0
+	case 1: return 2
+	case 4: return 3
+	case:  return 4
+	}
+}
+
+// Per-pixel PCSS tap count for the same preset; keep in sync with pcss_taps()
+// in Traditional.frag.
+shadow_pcss_taps_for_quality :: proc(taps: u32) -> u32 {
+	switch taps {
+	case 0: return 0
+	case 1: return 8
+	case 4: return 16
+	case:  return 24
+	}
+}
+
+shadow_max_distance_sanitize :: proc(distance: f32) -> f32 {
+	if distance <= 0 do return 200.0
+	return clamp(distance, 1.0, 10000.0)
+}
+
+shadow_light_angular_deg_sanitize :: proc(degrees: f32) -> f32 {
+	return clamp(degrees, 0.0, 10.0)
+}
+
+shadow_softness_sanitize :: proc(softness: f32) -> f32 {
+	if softness <= 0 do return 4.0
+	return clamp(softness, 0.1, 32.0)
+}
+
+shadow_blend_band_sanitize :: proc(band: f32) -> f32 {
+	return clamp(band, 0.0, 0.5)
+}
+
+// Clamps an author-supplied render scale; non-positive falls back to native.
+render_scale_sanitize :: proc(scale: f32) -> f32 {
+	if !(scale > 0) do return 1.0
+	return clamp(scale, RENDER_SCALE_MIN, 1.0)
+}
+
+// Pass + material descriptors extensions hand to BF_GPU's
+// Renderer_Extension_Point. This is the public ABI; unknown contributions are
+// ignored at attach time.
 Write_Target :: enum u8 {
 	None,
 	Visibility_Buffer,

@@ -96,6 +96,13 @@ vulkan_buffer_layout_init :: proc() {
 		.Animation_Pool                         = {capacity = 64,   stride = size_of(Gpu_Animation_Component)},
 		.Animation_Sparse_Map                   = {capacity = 4096, stride = 4},
 
+		// Skinned-model table and the shared palette blocks. The palette is
+		// grown by the upload pass to hold one mat3x4 per joint across every
+		// skinned asset; the compute pass writes it and the vertex shader reads
+		// it through each model entry's palette address.
+		.Skin_Model                             = {capacity = 64,   stride = size_of(Gpu_Skin_Model)},
+		.Skin_Palette                           = {capacity = 4096, stride = size_of(Gpu_Skin_Palette)},
+
 		.Material_Pool                          = {capacity = 1024, stride = size_of(Gpu_Material)},
 		.Material_Lookup                        = {capacity = 4096, stride = 4},
 		.Pipeline_Lookup                        = {capacity = 4096, stride = 4},
@@ -119,7 +126,7 @@ vulkan_buffer_layout_init :: proc() {
 
 		.Scene_AABB                             = {capacity = 1,    stride = size_of(Gpu_Scene_AABB)},
 
-		.Morton_Keys                            = {capacity = 4096, stride = 8}, // packed (key << 32 | dense index)
+		.Morton_Keys                            = {capacity = 4096, stride = 8}, // uvec2 (key, dense index)
 		.Morton_Values                          = {capacity = 1,    stride = 4}, // compaction counter
 		.Morton_Chunk_Data                      = {capacity = 128,  stride = size_of(Gpu_Static_Chunk)},
 		.Morton_Chunk_Indirect_Dispatch         = {capacity = 1,    stride = 12},
@@ -1071,6 +1078,36 @@ vulkan_upload_scene :: proc(
 			raw_data(gpu.model_addresses.data),
 			u32(len(gpu.model_addresses.data)),
 			size_of(Gpu_Model_Addresses),
+		)
+	}
+
+	// Skinned assets. Advance the sampled clip frame, reserve the shared
+	// palette block, then re-point every model at the (possibly resized)
+	// palette buffer before uploading the table. The palette itself is
+	// GPU-written by the skinning compute pass, so only its capacity is seeded.
+	if len(gpu.skin_models) > 0 {
+		gpu_skin_advance(gpu)
+		total_joints: u32 = 0
+		for &model in gpu.skin_models do total_joints += model.joint_count
+		if total_joints > 0 {
+			ok &= vulkan_pool_reserve(
+				cmd_buffer, frame, gpu,
+				.Skin_Palette, total_joints, size_of(Gpu_Skin_Palette),
+			)
+		}
+		palette_addr := frame.buffers[Gpu_Buffer_Kind.Skin_Palette].device_addr
+		// A zero palette means the pass never ran; the vertex shader then keeps
+		// the undeformed vertex instead of reading an unwritten matrix.
+		if !vulkan_skin_initialized() do palette_addr = 0
+		for &model in gpu.skin_models do model.palette = palette_addr
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Skin_Model,
+			raw_data(gpu.skin_models),
+			u32(len(gpu.skin_models)),
+			size_of(Gpu_Skin_Model),
 		)
 	}
 

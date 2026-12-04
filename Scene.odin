@@ -161,6 +161,8 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 		return .Dynamic
 	case .Model_Address, .Animation_Address:
 		return .Streaming
+	case .Skin_Model:
+		return .Streaming
 	case .Global_Indirect_Command_Descriptor, .Global_Model_Allocation,
 	     .Global_Mesh_Allocation, .Material_Pool, .Material_Lookup,
 	     .Pipeline_Lookup:
@@ -169,7 +171,7 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 	     .Direction_Light_Pool, .Point_Light_Pool, .Spot_Light_Pool, .Light_Sparse_Map,
 	     .Forward_Plus_Cluster_Range, .Forward_Plus_Cluster_Point_Indices,
 	     .Forward_Plus_Cluster_Spot_Indices, .Forward_Plus_Overflow_Count,
-	     .Forward_Plus_Cluster_Total_Count:
+	     .Forward_Plus_Cluster_Total_Count, .Skin_Palette:
 		return .Frame
 	case .COUNT:
 		return .Commands
@@ -185,6 +187,13 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 		return .Dirty_Ranges
 	case .Model_Address, .Animation_Address:
 		return .Residency
+	case .Skin_Model:
+		// Re-uploaded every frame: the palette address and the sampled clip
+		// frame advance with wall time.
+		return .Per_Frame
+	case .Skin_Palette:
+		// Written by the skinning compute pass; the host only sizes it.
+		return .Gpu_Written
 	case .Global_Indirect_Command, .Global_Indirect_Command_Descriptor,
 	     .Global_Model_Allocation, .Global_Mesh_Allocation,
 	     .Material_Pool, .Material_Lookup, .Pipeline_Lookup:
@@ -407,6 +416,14 @@ GPU_Scene :: struct {
 	mesh_lod_errors:             [dynamic][ASSET_LOD_SLOTS]f32,
 	draw_descriptors:            Mesh_Draw_Descriptor_Pool,
 	model_addresses:             Model_Address_Pool,
+	// Per-asset skinned-model table (Gpu_Skin.odin). Loaded with the model and
+	// uploaded every frame so the palette address and clip frame stay current.
+	skin_models:                 [dynamic]Gpu_Skin_Model,
+	// Running joint offset into the shared palette buffer. Each model owns a
+	// contiguous block starting at its palette_base.
+	skin_palette_joints:         u32,
+	skin_clock_start:            time.Tick,
+	skin_clock_started:          bool,
 	// Per-transform dense slot -> model dense slot link the culling shaders
 	// read before they have a model component index.
 	transform_model_links:       [dynamic]Gpu_Transform_Model_Link,
@@ -543,6 +560,7 @@ gpu_scene_init :: proc(
 	gpu.cpu_bridge_structure.mesh_world = make([dynamic]Cpu_Mesh_World, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.draw_descriptors.data = make([dynamic]Gpu_Mesh_Draw_Descriptor, 0, DEFAULT_POOL_CAPACITY * 4, allocator)
 	gpu.model_addresses.data = make([dynamic]Gpu_Model_Addresses, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.skin_models = make([dynamic]Gpu_Skin_Model, 0, 16, allocator)
 	gpu.transform_model_links = make([dynamic]Gpu_Transform_Model_Link, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.indirect_commands = make([dynamic]GPU_Indirect_Command, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.instance_indices = make([dynamic]u32, 0, INSTANCE_INDEX_INITIAL_CAPACITY, allocator)
@@ -585,6 +603,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.cpu_bridge_structure.mesh_world)
 	delete(gpu.draw_descriptors.data)
 	delete(gpu.model_addresses.data)
+	delete(gpu.skin_models)
 	delete(gpu.transform_model_links)
 	delete(gpu.indirect_commands)
 	delete(gpu.instance_indices)

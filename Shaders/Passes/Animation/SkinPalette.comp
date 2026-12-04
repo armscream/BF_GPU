@@ -1,0 +1,114 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Batched skinning palette builder.
+//
+// One workgroup per skinned mesh asset. Each invocation composes one joint:
+// sample its local quaternion TRS from the clip, walk the parent chain, apply
+// the inverse bind matrix, and write a 3x4 palette entry. Instances of the
+// same asset share the palette, and every skinned asset is processed by one
+// dispatch, mirroring marrow's batch-first palette construction.
+
+layout(local_size_x = 64) in;
+
+struct GpuSkinModel {
+    uint64_t skeleton_joints;       // SkeletonJoint[]
+    uint64_t skeleton_rest;         // SkeletonRest[]
+    uint64_t skeleton_inverse_bind; // mat4[]
+    uint64_t clip_frames;           // ClipFrame[]
+    uint64_t skin_data;             // GpuVertexSkinData[] (vertex shader)
+    uint64_t palette;               // mat3x4[]
+    uint joint_count;
+    uint frame_count;
+    float sample_rate;
+    float duration;
+    uint frame;
+    uint is_skinned;
+    uint palette_base;
+    uint pad0;
+};
+
+layout(buffer_reference, std430) readonly restrict buffer SkinModelBuffer { GpuSkinModel data[]; };
+
+// x = parent joint index (0xFFFFFFFF for a root)
+struct SkeletonJoint { uvec4 meta; };
+layout(buffer_reference, std430) readonly restrict buffer SkeletonJointBuffer { SkeletonJoint data[]; };
+
+struct SkeletonRest {
+    vec4 position;
+    vec4 rotation;
+    vec4 scale;
+};
+layout(buffer_reference, std430) readonly restrict buffer SkeletonRestBuffer { SkeletonRest data[]; };
+
+layout(buffer_reference, std430) readonly restrict buffer InverseBindBuffer { mat4 data[]; };
+
+struct ClipFrame {
+    vec4 position;
+    vec4 rotation;
+    vec4 scale;
+};
+layout(buffer_reference, std430) readonly restrict buffer ClipFrameBuffer { ClipFrame data[]; };
+
+layout(buffer_reference, std430) restrict buffer SkinPaletteBuffer { mat3x4 data[]; };
+
+layout(push_constant) uniform PushConstants {
+    SkinModelBuffer models;
+} pc;
+
+mat4 quat_to_mat4(vec4 q) {
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    return mat4(
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y), 0.0,
+        2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x), 0.0,
+        2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y), 0.0,
+        0.0, 0.0, 0.0, 1.0
+    );
+}
+
+mat4 trs(vec4 position, vec4 rotation, vec4 scale) {
+    mat4 r = quat_to_mat4(rotation);
+    mat4 s = mat4(
+        vec4(scale.x, 0.0, 0.0, 0.0),
+        vec4(0.0, scale.y, 0.0, 0.0),
+        vec4(0.0, 0.0, scale.z, 0.0),
+        vec4(0.0, 0.0, 0.0, 1.0)
+    );
+    mat4 m = r * s;
+    m[3] = vec4(position.xyz, 1.0);
+    return m;
+}
+
+mat4 local_of(GpuSkinModel m, uint joint) {
+    uint frame = min(m.frame, m.frame_count - 1u);
+    ClipFrame f = ClipFrameBuffer(m.clip_frames).data[frame * m.joint_count + joint];
+    return trs(f.position, f.rotation, f.scale);
+}
+
+uint parent_of(GpuSkinModel m, uint joint) {
+    return SkeletonJointBuffer(m.skeleton_joints).data[joint].meta.x;
+}
+
+void main() {
+    uint model_index = gl_WorkGroupID.x;
+    GpuSkinModel m = pc.models.data[model_index];
+    if (m.is_skinned == 0u || m.joint_count == 0u) return;
+
+    uint joint = gl_LocalInvocationIndex;
+    if (joint >= m.joint_count) return;
+
+    // Compose local -> global by walking the joint chain. The palette already
+    // folds in the inverse bind matrix, so the vertex shader only blends.
+    mat4 global = local_of(m, joint);
+    uint parent = parent_of(m, joint);
+    for (uint guard = 0u; guard < m.joint_count && parent != 0xFFFFFFFFu; ++guard) {
+        global = local_of(m, parent) * global;
+        parent = parent_of(m, parent);
+    }
+
+    mat4 inverse_bind = InverseBindBuffer(m.skeleton_inverse_bind).data[joint];
+    // Store the affine rows as columns so the 48-byte mat3x4 layout keeps
+    // the translation (a 4th vec4 column would be 64 bytes under std430).
+    SkinPaletteBuffer(m.palette).data[m.palette_base + joint] = mat3x4(transpose(global * inverse_bind));
+}

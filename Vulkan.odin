@@ -338,6 +338,12 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 		log.warn("[BF_GPU/Vulkan] draw compaction unavailable; sparse indirect draws remain")
 	}
 
+	// Batched skinning palette pass. Optional: without it, skinned models keep
+	// their rest/undeformed vertices.
+	if !vulkan_skin_init() {
+		log.warn("[BF_GPU/Vulkan] skin palette pass unavailable; skinned meshes will not deform")
+	}
+
 	if !vulkan_traditional_init() {
 		log.error("[BF_GPU/Vulkan] traditional indirect renderer init failed")
 		vulkan_shutdown(frame)
@@ -411,6 +417,7 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	vulkan_culling_shutdown()
 	vulkan_light_culling_shutdown()
 	vulkan_compaction_shutdown()
+	vulkan_skin_shutdown()
 	vulkan_hiz_shutdown()
 	vulkan_culling_stats_shutdown()
 	vulkan_morton_shutdown()

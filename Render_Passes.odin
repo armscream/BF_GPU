@@ -81,6 +81,12 @@ render_record_compaction :: proc(rec: ^Frame_Recorder) -> bool {
 }
 
 @(private)
+render_record_skin :: proc(rec: ^Frame_Recorder) -> bool {
+	if rec.ctx == nil || rec.gpu == nil do return true
+	return vulkan_skin_record(frame_recorder_command_buffer(rec), rec.ctx, rec.gpu)
+}
+
+@(private)
 render_record_traditional :: proc(rec: ^Frame_Recorder) -> bool {
 	if rec.frame == nil do return false
 	if vulkan_traditional_initialized() {
@@ -312,6 +318,25 @@ render_pass_compaction :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	for kind in writes {
 		render_declare_buffer(&pass, ctx, kind, true, stage, {.SHADER_WRITE})
 	}
+	return pass
+}
+
+// render_pass_skin builds the skinning palettes. Declared as a compute pass so
+// it can run in the leading compute segment; the recorder falls back to the
+// graphics buffer when no compute target exists. The Compute_To_Graphics edge
+// publishes the palette writes to the vertex shader.
+render_pass_skin :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
+	pass := Frame_Pass_Desc {
+		name       = "BF_GPU.SkinPalette",
+		phase      = .Frame,
+		queue      = .Compute,
+		sync_after = .Compute_To_Graphics,
+		record     = render_record_skin,
+	}
+
+	stage: vk.PipelineStageFlags2 = {.COMPUTE_SHADER}
+	render_declare_buffer(&pass, ctx, .Skin_Model, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Skin_Palette, true, stage, {.SHADER_WRITE})
 	return pass
 }
 

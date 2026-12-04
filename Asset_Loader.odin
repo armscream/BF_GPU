@@ -1009,6 +1009,18 @@ loader_load_model :: proc(
 		}
 	}
 
+	// Skinned model: ingest the rig and matching clip before the geometry
+	// payloads are queued, so the skin table entry is appended exactly once.
+	skin_model_index := Gpu_SKIN_MODEL_ROOT
+	if bmodel_parsed {
+		if skel_source := formats.bmodel_skeleton_source(&view, 0); len(skel_source) > 0 {
+			skin_model_index, _ = loader_load_skin(
+				loader, backend, gpu, record_source,
+				skel_source, slots[:], total_vertices,
+			)
+		}
+	}
+
 	pos_bytes := int(total_vertices) * size_of(Gpu_Vertex_Position)
 	attr_bytes := int(total_vertices) * size_of(Gpu_Vertex_Attributes)
 	index_bytes := int(total_indices) * 4
@@ -1346,6 +1358,7 @@ loader_load_model :: proc(
 		lod_descriptors        = meta_address + u64(off_lod),
 		mesh_dequant           = meta_address + u64(off_dequant),
 		node_transforms        = loader.node_address,
+		skin_model_index       = skin_model_index,
 		is_ready               = 1,
 		vertex_count           = total_vertices,
 		index_count            = total_indices,

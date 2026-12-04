@@ -253,6 +253,10 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	// its query results are readable now (during recording they are reset).
 	vulkan_diag_collect_timestamps(MODULE_STATE_VALUE.frame_ctx.frame_idx)
 
+	// Feed the completed frame's culling time to the Morton auto-selector and
+	// latch this frame's path before any pass reads vulkan_morton_active().
+	vulkan_morton_autotune_begin_frame(MODULE_STATE_VALUE.frame_ctx.frame_idx)
+
 	// The slot's previous submission is complete, so its host-visible culling
 	// counter array holds final numbers. Sample it for the diagnostics.
 	vulkan_culling_stats_sample(int(VULKAN_STATE.frame_index))
@@ -375,6 +379,13 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	// path, which draws its per-command list directly.
 	if gpu != nil && ctx != nil && !gpu.cpu_visibility && vulkan_compaction_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_compaction(ctx)) do return false
+	}
+
+	// Batched skinning palettes. Runs in the leading compute segment, before
+	// the shadow / shading passes that sample the palette through the vertex
+	// shader.
+	if gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_skin_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_skin(ctx)) do return false
 	}
 
 	// Directional shadow map. Rendered before the shading pass that samples

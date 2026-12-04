@@ -187,9 +187,9 @@ Gpu_Buffer_Kind :: enum {
 	Global_Compact_Indirect_Command_Descriptor,
 	Global_Compact_Draw_Count,
 
-	// Host-built draw group table and the per-scene-slot group mapping.
+	// Host-built draw group table. The per-scene-slot group mapping stays on the
+	// host; no shader reads it, so it has no GPU buffer.
 	Global_Draw_Group,
-	Global_Instance_Group,
 
 	Camera_Visible_Index,
 	Camera_Pool,
@@ -212,6 +212,14 @@ Gpu_Buffer_Kind :: enum {
 	Animation_Address,
 	Animation_Pool,
 	Animation_Sparse_Map,
+
+	// Skinned-model contract (Gpu_Skin.odin). Skin_Model is the per-asset
+	// table the palette compute pass reads and the vertex shader resolves
+	// through the model address; Skin_Palette holds one mat3x4 block per
+	// skinned asset, written by the compute pass and read by the vertex
+	// shader.
+	Skin_Model,
+	Skin_Palette,
 
 	Material_Pool,
 	Material_Lookup,
@@ -293,6 +301,18 @@ gpu_buffer_is_per_slot :: proc(kind: Gpu_Buffer_Kind) -> bool {
 	return true
 }
 
+// Set by vulkan_init. Only async compute overlaps the culling chain with the
+// previous frame's draw, and only that overlap needs a second physical copy of
+// every persistent buffer; a single queue serialises submissions, so one copy
+// is enough.
+@(private)
+PERSISTENT_BUFFERS_DOUBLE_BUFFERED: bool = true
+
+@(private)
+persistent_buffers_double_buffered :: #force_inline proc() -> bool {
+	return PERSISTENT_BUFFERS_DOUBLE_BUFFERED
+}
+
 // Exchanges the active and other physical buffer set once per frame, after the
 // slot-completion wait. refresh_frame_addresses must run afterwards so the
 // mirror carries this frame's addresses.
@@ -300,7 +320,7 @@ frame_context_swap_slot_buffers :: proc(state: ^Frame_Context_State) {
 	if state == nil do return
 	for kind in Gpu_Buffer_Kind {
 		if kind == .COUNT {break}
-		if !gpu_buffer_is_per_slot(kind) do continue
+		if !gpu_buffer_is_per_slot(kind) || !persistent_buffers_double_buffered() do continue
 		state.buffers[kind], state.buffers_other[kind] =
 			state.buffers_other[kind], state.buffers[kind]
 	}
@@ -372,6 +392,7 @@ gctx_buffer_addrs := []Gpu_Buffer_Kind {
 	.Forward_Plus_Cluster_Spot_Indices,
 	.Forward_Plus_Overflow_Count,
 	.Forward_Plus_Cluster_Total_Count,
+	.Skin_Model,
 }
 
 // Copies every buffer device address into the matching
@@ -426,6 +447,7 @@ refresh_frame_addresses :: proc(state: ^Frame_Context_State) {
 		case 41: fc.forward_plus_cluster_spot_index_list_buffer_addr = addr
 		case 42: fc.forward_plus_overflow_count_buffer_addr = addr
 		case 43: fc.forward_plus_cluster_total_count_buffer_addr = addr
+		case 44: fc.skin_model_buffer_addr = addr
 		}
 	}
 }

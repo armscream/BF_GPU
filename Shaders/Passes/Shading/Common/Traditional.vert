@@ -26,6 +26,10 @@ layout(push_constant) uniform PushConstants {
    TraditionalMeshletPassPC pc;
 };
 
+// Mirrors Gpu_Draw_Group (Gpu_Types.odin). The buffer-reference block comes
+// from Common/ShadowCascade.glsl; the per-cascade shadow command list is
+// emitted in draw-group order, so gl_DrawID names the group directly.
+
 void main() {
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
 
@@ -34,9 +38,13 @@ void main() {
     //    Indirect draws resolve it through the compact descriptor index the
     //    compaction pass wrote for gl_DrawID; when compaction is unavailable
     //    the address is 0 and the sparse candidate order is still used.
+    //    The per-cascade shadow cull path emits commands in draw-group order,
+    //    so it resolves the descriptor straight from the group table.
     uint descriptorIndex = pc.baseDescriptorOffset;
     if (pc.renderMode == 0u || pc.renderMode == 1u) {
-        if (pc.compactDescriptorBufferAddr != 0u) {
+        if (pc.renderMode == 1u && BF_BUFFER_PRESENT(pc.shadowDrawGroupBufferAddr)) {
+            descriptorIndex = (pc.shadowDrawGroupBufferAddr).data[gl_DrawIDARB].descriptorIndex;
+        } else if (BF_BUFFER_PRESENT(pc.compactDescriptorBufferAddr)) {
             // The compact descriptor list is split by material class, the same
             // as the command list, so the class region base is added here.
             descriptorIndex = GET_COMPACT_DESCRIPTOR_INDEX(
@@ -56,7 +64,17 @@ void main() {
         // the culled instance range is not consulted.
         entityId = pc.overrideEntity;
     } else {
-        uint rawEntityData = GET_INSTANCE(ctx.globalInstanceIndexBufferAddr, desc.instanceOffset + gl_InstanceIndex);
+        // Per-cascade shadow culling rewrites each cascade's instance list; the
+        // cascade region base is added so the shared descriptor still names the
+        // command's local range.
+        uint instanceIndex = desc.instanceOffset + gl_InstanceIndex;
+        uint rawEntityData;
+        if (pc.renderMode == 1u && BF_BUFFER_PRESENT(pc.shadowInstanceBufferAddr)) {
+            instanceIndex = desc.instanceOffset + pc.shadowCascadeIndex * pc.shadowInstanceStride + gl_InstanceIndex;
+            rawEntityData = (pc.shadowInstanceBufferAddr).data[instanceIndex];
+        } else {
+            rawEntityData = (ctx.globalInstanceIndexBufferAddr).data[instanceIndex];
+        }
         entityId = rawEntityData & ~(1u << 31); // Clear the culling bit mask
     }
 
@@ -85,7 +103,7 @@ void main() {
 
     // Per-mesh dequantization metadata (scale / bias).
     GpuMeshDequant dequant = GpuMeshDequant(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
-    if (addrs.meshDequant != 0u && meshIndex < addrs.meshDequantCount) {
+    if (BF_BUFFER_PRESENT(addrs.meshDequant) && meshIndex < addrs.meshDequantCount) {
         dequant = GET_MESH_DEQUANT(addrs.meshDequant, meshIndex);
     }
 
@@ -109,7 +127,44 @@ void main() {
     mat4 finalModelMatIT = mat4(1.0);
 
     // 7. Evaluate Animation & Skinning
-    if (ctx.animationSparseMapBufferAddr != 0) {
+    //
+    // Skinned models resolve a GpuSkinModel entry through the model address.
+    // The palette pass has already composed local -> global * inverse bind, so
+    // the vertex only blends the four joint matrices. Static meshes carry
+    // Gpu_SKIN_MODEL_ROOT and fall through untouched.
+    bool skinReady = false;
+    uint skinModelIndex = addrs.skinModelIndex;
+    if (skinModelIndex != 0xFFFFFFFFu && BF_BUFFER_PRESENT(ctx.skinModelBufferAddr)) {
+        GpuSkinModel skinModel = GET_SKIN_MODEL(ctx.skinModelBufferAddr, skinModelIndex);
+        if (skinModel.isSkinned == 1u && skinModel.jointCount > 0u &&
+            BF_BUFFER_PRESENT(skinModel.skinData) && BF_BUFFER_PRESENT(skinModel.palette)) {
+            GpuVertexSkinData skin = GET_SKIN_DATA(skinModel.skinData, realVertexIndex);
+
+            mat3x4 skinMat = mat3x4(0.0);
+            bool hasValidBone = false;
+            for (int i = 0; i < 4; ++i) {
+                float weight = skin.boneWeights[i];
+                if (weight == 0.0) continue;
+                uint boneIdx = skin.boneIndices[i];
+                if (boneIdx == 0xFFFFFFFFu || boneIdx >= skinModel.jointCount) continue;
+                skinMat += GET_SKIN_PALETTE(skinModel.palette, skinModel.paletteBase + boneIdx) * weight;
+                hasValidBone = true;
+            }
+
+            if (hasValidBone) {
+                // The palette stores the affine rows as columns, so the row
+                // vector is on the left of the multiply and the 3x3 is
+                // extracted the same way for normals / tangents.
+                mat3 skinMat3 = mat3(skinMat);
+                localPosition = vec4(localPosition, 1.0) * skinMat;
+                localNormal = normalize(localNormal * skinMat3);
+                localTangent = normalize(localTangent * skinMat3);
+                skinReady = true;
+            }
+        }
+    }
+
+    if (!skinReady && BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
         uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, entityId);
 
         if (animSparseIndex != INVALID_INDEX) {

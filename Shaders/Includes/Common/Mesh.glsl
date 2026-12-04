@@ -2,6 +2,7 @@
 #define BF_GPU_INCLUDES_COMMON_MESH_GLSL
 
 #include "../Core.glsl"
+#include "Transform.glsl"
 
 // COMPACT VERTEX LAYOUT
 //
@@ -62,32 +63,6 @@ struct GpuMeshletCollider {
     float padding2;
 };
 
-struct GpuModelAddresses {
-    uint64_t vertexPositions;
-    uint64_t vertexAttributes;
-    uint64_t indices;
-    uint64_t meshMaterialIndices;
-    uint64_t meshDescriptors;
-    uint64_t meshColliders;
-    uint64_t lodDescriptors;
-    uint64_t meshletVertexIndices;
-    uint64_t meshletTriangleIndices;
-    uint64_t meshletDescriptors;
-    uint64_t meshletDrawDescriptors;
-    uint64_t meshletColliders;
-    uint64_t nodeTransforms;
-    uint64_t meshDequant;
-
-    uint isReady;
-    uint vertexCount;
-    uint indexCount;
-    uint averageLodIndexCount;
-    uint meshCount;
-    uint meshDequantCount;
-
-    GpuMeshCollider globalCollider;
-};
-
 struct MeshDrawDescriptor {
     uint modelIndex;
     uint meshIndex;
@@ -132,7 +107,6 @@ struct DebugMeshletInstance {
 layout(buffer_reference, std430) readonly restrict buffer PositionBuffer         { GpuVertexPosition data[]; };
 layout(buffer_reference, std430) readonly restrict buffer AttributeBuffer        { GpuVertexAttributes data[]; };
 layout(buffer_reference, std430) readonly restrict buffer IndexBuffer            { uint data[]; };
-layout(buffer_reference, std430) readonly restrict buffer ModelAddressBuffer     { GpuModelAddresses data[]; };
 layout(buffer_reference, std430) readonly restrict buffer DescriptorBuffer       { MeshDrawDescriptor data[]; };
 layout(buffer_reference, std430) readonly restrict buffer MeshletDrawDescBuffer  { GpuMeshletDrawDescriptor data[]; };
 layout(buffer_reference, std430) readonly restrict buffer MeshletDescBuffer      { GpuMeshletDescriptor data[]; };
@@ -146,22 +120,54 @@ layout(buffer_reference, std430) readonly restrict buffer DebugMeshletInstanceBu
 layout(buffer_reference, std430) readonly restrict buffer MaterialIndices        { uint data[]; };
 layout(buffer_reference, std430) readonly restrict buffer PipelineIndices { uint data[]; };
 
-#define GET_PIPELINE_INDEX(addr, idx)         PipelineIndices(addr).data[idx]
-#define GET_VERTEX_POS(addr, idx)             PositionBuffer(addr).data[idx]
-#define GET_VERTEX_ATTR(addr, idx)            AttributeBuffer(addr).data[idx]
-#define GET_INDEX(addr, idx)                  IndexBuffer(addr).data[idx]
-#define GET_DEFUALT_MATERIAL_INDEX(addr, idx)         MaterialIndices(addr).data[idx]
-#define GET_MODEL_ADDRESSES(addr, idx)        ModelAddressBuffer(addr).data[idx]
-#define GET_DRAW_DESCRIPTOR(addr, idx)        DescriptorBuffer(addr).data[idx]
-#define GET_MESHLET_DRAW_DESC(addr, idx)      MeshletDrawDescBuffer(addr).data[idx]
-#define GET_MESHLET_DESC(addr, idx)           MeshletDescBuffer(addr).data[idx]
-#define GET_MESH_COLLIDER(addr, idx)          MeshColliderBuffer(addr).data[idx]
-#define GET_MESHLET_COLLIDER(addr, idx)       MeshletColliderBuffer(addr).data[idx]
-#define GET_MESH_DEQUANT(addr, idx)           MeshDequantBuffer(addr).data[idx]
-#define GET_LOD_DESCRIPTOR(addr, idx)         LodDescriptorBuffer(addr).data[idx]
-#define GET_MESHLET_VERTEX_INDEX(addr, idx)   VertexIndicesBuffer(addr).data[idx]
-#define GET_MESHLET_TRIANGLE_INDEX(addr, idx) TriangleIndicesBuffer(addr).data[idx]
-#define GET_DEBUG_MESHLET_INSTANCE_BUFFER(addr, idx)  DebugMeshletInstanceBuffer(addr).data[idx]
+// Addresses are typed buffer references (the same 8 bytes as the host's u64
+// fields), which keeps 64-bit integers out of the shader.
+struct GpuModelAddresses {
+    PositionBuffer vertexPositions;
+    AttributeBuffer vertexAttributes;
+    IndexBuffer indices;
+    MaterialIndices meshMaterialIndices;
+    DescriptorBuffer meshDescriptors;
+    MeshColliderBuffer meshColliders;
+    LodDescriptorBuffer lodDescriptors;
+    VertexIndicesBuffer meshletVertexIndices;
+    TriangleIndicesBuffer meshletTriangleIndices;
+    MeshletDescBuffer meshletDescriptors;
+    MeshletDrawDescBuffer meshletDrawDescriptors;
+    MeshletColliderBuffer meshletColliders;
+    NodeBuffer nodeTransforms;
+    MeshDequantBuffer meshDequant;
+
+    uint isReady;
+    uint vertexCount;
+    uint indexCount;
+    uint averageLodIndexCount;
+    uint meshCount;
+    uint meshDequantCount;
+    // Selects this model's GpuSkinModel entry (0xFFFFFFFF for a static mesh).
+    uint skinModelIndex;
+    uint skinPad;
+
+    GpuMeshCollider globalCollider;
+};
+layout(buffer_reference, std430) readonly restrict buffer ModelAddressBuffer     { GpuModelAddresses data[]; };
+
+#define GET_PIPELINE_INDEX(addr, idx)         (addr).data[idx]
+#define GET_VERTEX_POS(addr, idx)             (addr).data[idx]
+#define GET_VERTEX_ATTR(addr, idx)            (addr).data[idx]
+#define GET_INDEX(addr, idx)                  (addr).data[idx]
+#define GET_DEFUALT_MATERIAL_INDEX(addr, idx)         (addr).data[idx]
+#define GET_MODEL_ADDRESSES(addr, idx)        (addr).data[idx]
+#define GET_DRAW_DESCRIPTOR(addr, idx)        (addr).data[idx]
+#define GET_MESHLET_DRAW_DESC(addr, idx)      (addr).data[idx]
+#define GET_MESHLET_DESC(addr, idx)           (addr).data[idx]
+#define GET_MESH_COLLIDER(addr, idx)          (addr).data[idx]
+#define GET_MESHLET_COLLIDER(addr, idx)       (addr).data[idx]
+#define GET_MESH_DEQUANT(addr, idx)           (addr).data[idx]
+#define GET_LOD_DESCRIPTOR(addr, idx)         (addr).data[idx]
+#define GET_MESHLET_VERTEX_INDEX(addr, idx)   (addr).data[idx]
+#define GET_MESHLET_TRIANGLE_INDEX(addr, idx) (addr).data[idx]
+#define GET_DEBUG_MESHLET_INSTANCE_BUFFER(addr, idx)  (addr).data[idx]
 
 // ---------------------------------------------------------------------------
 // Compact vertex decoding
