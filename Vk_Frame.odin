@@ -349,6 +349,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	// The recorder owns pass order, pass-level debug labels / timestamps and
 	// the frame-level synchronization2 edges. The pass bodies still record
 	// their own sub-pass transitions; see Frame_Recorder.odin.
+	vulkan_anim_begin_frame()
 	frame_recorder_begin(&FRAME_RECORDER, frame.command_buffer, frame, ctx, gpu, image_index, compute_cmd)
 
 	// Per-frame Render_Scene -> GPU_Scene -> Vulkan buffer upload, recorded before
@@ -386,6 +387,13 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	// pass in the same compute segment.
 	if gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_anim_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_anim_blend(ctx)) do return false
+	}
+
+	// State machine resolution: advances the carried per-slot state and
+	// overwrites the blend pass's direct fallback for state-driven slots. Must
+	// follow the blend pass and precede the palette pass.
+	if gpu != nil && ctx != nil && len(gpu.anim_graphs) > 0 && vulkan_anim_sm_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_anim_state(ctx)) do return false
 	}
 
 	// Batched skinning palettes. Runs in the leading compute segment, before
@@ -600,9 +608,9 @@ vulkan_submit_compute :: proc(frame: ^Vulkan_Frame) -> bool {
 	VULKAN_STATE.compute_timeline_value += 1
 	signal_value := VULKAN_STATE.compute_timeline_value
 
-	wait_semaphores: [1]vk.Semaphore
-	wait_stages: [1]vk.PipelineStageFlags
-	wait_values: [1]u64
+	wait_semaphores: [2]vk.Semaphore
+	wait_stages: [2]vk.PipelineStageFlags
+	wait_values: [2]u64
 	wait_count: u32 = 0
 	if VULKAN_STATE.dedicated_transfer_queue_available &&
 	   VULKAN_STATE.transfer_timeline != cast(vk.Semaphore)0 &&
@@ -610,6 +618,15 @@ vulkan_submit_compute :: proc(frame: ^Vulkan_Frame) -> bool {
 		wait_semaphores[wait_count] = VULKAN_STATE.transfer_timeline
 		wait_stages[wait_count] = {.COMPUTE_SHADER}
 		wait_values[wait_count] = VULKAN_STATE.transfer_timeline_value
+		wait_count += 1
+	}
+	// The state pass reads and writes the carried runtime-state buffer. Order
+	// this submission behind the previous compute submission so its writes are
+	// visible to the carry-forward copy and the in-place update.
+	if VULKAN_ANIM_SM_PENDING && VULKAN_STATE.compute_timeline_value > 1 {
+		wait_semaphores[wait_count] = VULKAN_STATE.compute_timeline
+		wait_stages[wait_count] = {.TRANSFER, .COMPUTE_SHADER}
+		wait_values[wait_count] = VULKAN_STATE.compute_timeline_value - 1
 		wait_count += 1
 	}
 
@@ -683,9 +700,9 @@ vulkan_submit_graphics :: proc(frame: ^Vulkan_Frame, image_index: u32, compute_w
 	//
 	// Arrays are sized to 3 unconditionally so the dedicated paths can
 	// populate higher indices; shorter lists are reported through the counts.
-	wait_semaphores: [3]vk.Semaphore
-	wait_stages: [3]vk.PipelineStageFlags
-	wait_values: [3]u64
+	wait_semaphores: [4]vk.Semaphore
+	wait_stages: [4]vk.PipelineStageFlags
+	wait_values: [4]u64
 	wait_count: u32 = 0
 	if !render_probe_no_acquire_wait() {
 		wait_semaphores[wait_count] = frame.image_available
@@ -705,6 +722,16 @@ vulkan_submit_graphics :: proc(frame: ^Vulkan_Frame, image_index: u32, compute_w
 		wait_semaphores[wait_count] = VULKAN_STATE.compute_timeline
 		wait_stages[wait_count] = {.DRAW_INDIRECT, .VERTEX_SHADER, .FRAGMENT_SHADER, .COMPUTE_SHADER}
 		wait_values[wait_count] = compute_wait_value
+		wait_count += 1
+	}
+	// Without a dedicated compute queue the state pass records on graphics and
+	// updates the single persistent state buffer in place; order it behind the
+	// previous graphics submission so that update is visible.
+	if VULKAN_ANIM_SM_PENDING && compute_wait_value == 0 && signal_value > 1 &&
+	   VULKAN_STATE.graphics_timeline != cast(vk.Semaphore)0 {
+		wait_semaphores[wait_count] = VULKAN_STATE.graphics_timeline
+		wait_stages[wait_count] = {.TRANSFER, .COMPUTE_SHADER}
+		wait_values[wait_count] = signal_value - 1
 		wait_count += 1
 	}
 

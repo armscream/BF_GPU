@@ -165,8 +165,12 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 		return .Streaming
 	case .Skin_Clip:
 		return .Streaming
-	case .Skin_Instance, .Skin_Instance_Sparse_Map, .Anim_Params:
+	case .Skin_Instance, .Skin_Instance_Sparse_Map, .Anim_Params, .Anim_State_Input:
 		return .Dynamic
+	case .Anim_Graph:
+		return .Static
+	case .Anim_Runtime_State:
+		return .Frame
 	case .Global_Indirect_Command_Descriptor, .Global_Model_Allocation,
 	     .Global_Mesh_Allocation, .Material_Pool, .Material_Lookup,
 	     .Pipeline_Lookup:
@@ -196,8 +200,11 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	case .Skin_Clip:
 		// `frames` moves as clips enter / leave residency.
 		return .Per_Frame
-	case .Skin_Instance, .Skin_Instance_Sparse_Map, .Anim_Params:
+	case .Skin_Instance, .Skin_Instance_Sparse_Map, .Anim_Params, .Anim_Graph, .Anim_State_Input:
 		return .Per_Frame
+	case .Anim_Runtime_State:
+		// Written by the state pass; the host only sizes and seeds it.
+		return .Gpu_Written
 	case .Skin_Palette:
 		// Written by the skinning compute pass; the host only sizes it.
 		return .Gpu_Written
@@ -436,6 +443,10 @@ GPU_Scene :: struct {
 	// Per-render-slot authored blend programs the GPU blend pass resolves into
 	// the packed clip slots above (Gpu_Anim.odin).
 	anim_params:                 [dynamic]Gpu_Anim_Params,
+	// Per-entity state machine graphs and the per-frame slot selection the
+	// state pass reads. Runtime state lives on the GPU (Anim_Runtime_State).
+	anim_graphs:                 [dynamic]Gpu_Anim_Graph,
+	anim_state_inputs:           [dynamic]Gpu_Anim_State_Input,
 	// entity -> render slot for the vertex shader (INVALID when static).
 	skin_instance_sparse:        [dynamic]u32,
 	// entity -> skin model index, for the playback APIs.
@@ -590,6 +601,8 @@ gpu_scene_init :: proc(
 	gpu.skin_clip_table = make([dynamic]Gpu_Skin_Clip, 0, 32, allocator)
 	gpu.skin_instances = make([dynamic]Gpu_Skin_Instance, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.anim_params = make([dynamic]Gpu_Anim_Params, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.anim_graphs = make([dynamic]Gpu_Anim_Graph, 0, 16, allocator)
+	gpu.anim_state_inputs = make([dynamic]Gpu_Anim_State_Input, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.skin_instance_sparse = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.entity_skin_model = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.skin_playbacks = make(map[u32]Skin_Playback, allocator)
@@ -650,6 +663,8 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.skin_clip_table)
 	delete(gpu.skin_instances)
 	delete(gpu.anim_params)
+	delete(gpu.anim_graphs)
+	delete(gpu.anim_state_inputs)
 	delete(gpu.skin_instance_sparse)
 	delete(gpu.entity_skin_model)
 	delete(gpu.skin_playbacks)

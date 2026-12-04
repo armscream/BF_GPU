@@ -128,6 +128,11 @@ Skin_Playback :: struct {
 	samples:      [ANIM_MAX_SAMPLES]u32,
 	thresholds:   [ANIM_MAX_SAMPLES]f32,
 	positions:    [ANIM_MAX_SAMPLES * 2]f32,
+	// State machine selection (Gpu_Anim_Graph). state_graph is meaningful
+	// only when mode == ANIM_MODE_STATE.
+	state_graph:  u32,
+	state_input0: f32,
+	state_input1: f32,
 }
 
 @(private)
@@ -295,6 +300,15 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	for i in 0 ..< slot_count {
 		gpu.anim_params[i] = Gpu_Anim_Params{mode = ANIM_MODE_OFF}
 	}
+	if len(gpu.anim_state_inputs) < slot_count {
+		grow := slot_count - len(gpu.anim_state_inputs)
+		for _ in 0 ..< grow {
+			append(&gpu.anim_state_inputs, Gpu_Anim_State_Input{})
+		}
+	}
+	for i in 0 ..< slot_count {
+		gpu.anim_state_inputs[i] = Gpu_Anim_State_Input{}
+	}
 
 	now := gpu_skin_now(gpu)
 	for instance, slot in scene.instances {
@@ -350,7 +364,23 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		}
 		// The GPU blend pass overwrites the packed slots for blend modes; the
 		// direct slots above remain the fallback when the pass is unavailable.
-		gpu.anim_params[slot] = gpu_anim_param_from_playback(pb)
+		if pb.mode == ANIM_MODE_STATE {
+			// State slots resolve in the state pass. Keep a direct fallback in
+			// the blend program so a skipped state pass still draws clip 0.
+			fallback := pb
+			fallback.mode = ANIM_MODE_DIRECT
+			gpu.anim_params[slot] = gpu_anim_param_from_playback(fallback)
+			gpu.anim_state_inputs[slot] = Gpu_Anim_State_Input {
+				graph_index = pb.state_graph,
+				enabled     = 1,
+				input0      = pb.state_input0,
+				input1      = pb.state_input1,
+			}
+			gpu_skin_mark_state_clips(gpu, skin_index, pb.state_graph)
+		} else {
+			gpu.anim_params[slot] = gpu_anim_param_from_playback(pb)
+			gpu.anim_state_inputs[slot] = Gpu_Anim_State_Input{}
+		}
 	}
 }
 
@@ -361,6 +391,26 @@ gpu_skin_reserve_entity :: proc(gpu: ^GPU_Scene, entity_index: u32) {
 	}
 	for len(gpu.entity_skin_model) <= int(entity_index) {
 		append(&gpu.entity_skin_model, Gpu_SKIN_MODEL_ROOT)
+	}
+}
+
+// gpu_skin_mark_state_clips keeps every clip a state machine can sample
+// resident, so a transition never lands on an evicted clip.
+@(private)
+gpu_skin_mark_state_clips :: proc(gpu: ^GPU_Scene, skin_index, graph_index: u32) {
+	if graph_index >= u32(len(gpu.anim_graphs)) do return
+	if skin_index >= u32(len(gpu.skin_model_clips)) do return
+	g := &gpu.anim_graphs[graph_index]
+	states := min(int(g.state_count), ANIM_MAX_STATES)
+	for s in 0 ..< states {
+		def := g.states[s]
+		n := min(int(def.sample_count), ANIM_MAX_STATE_SAMPLES)
+		for j in 0 ..< n {
+			ci := def.samples[j]
+			if ci >= u32(len(gpu.skin_model_clips[skin_index].clips)) do continue
+			gpu.skin_model_clips[skin_index].clips[ci].needed = true
+			gpu.skin_model_clips[skin_index].clips[ci].last_used = gpu.skin_frame
+		}
 	}
 }
 

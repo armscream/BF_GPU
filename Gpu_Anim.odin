@@ -195,3 +195,145 @@ gpu_anim_param_from_playback :: proc(pb: Skin_Playback) -> Gpu_Anim_Params {
 	return params
 }
 
+//* GPU state machine.
+//
+// A state machine is authored as one Gpu_Anim_Graph per entity: up to four
+// states, each a 1D blend program, and up to eight parameter-driven
+// transitions with a crossfade duration. The per-slot runtime state (current /
+// previous state, transition start) is persisted on the GPU; the state pass
+// advances it and resolves the crossfaded clip slots. A crossfade combines two
+// 1D programs, so it stays within the palette's four clip slots.
+
+ANIM_MAX_STATES :: 4
+ANIM_MAX_TRANSITIONS :: 8
+ANIM_MAX_STATE_SAMPLES :: 4
+
+ANIM_MODE_STATE :: u32(3)
+
+ANIM_TRANSITION_GREATER :: u32(0)
+ANIM_TRANSITION_LESS :: u32(1)
+
+// Gpu_Anim_State_Def is one state's 1D blend program.
+Gpu_Anim_State_Def :: struct {
+	sample_count: u32,
+	speed:        f32,
+	_pad0:        u32,
+	_pad1:        u32,
+	samples:      [ANIM_MAX_STATE_SAMPLES]u32,
+	thresholds:   [ANIM_MAX_STATE_SAMPLES]f32,
+}
+
+// Gpu_Anim_Transition fires when `param` compares against `threshold` in the
+// `op` direction, crossfading from `from` to `to` over `duration` seconds.
+Gpu_Anim_Transition :: struct {
+	from:      u32,
+	to:        u32,
+	param:     u32, // 0 = input0, 1 = input1
+	op:        u32, // ANIM_TRANSITION_*
+	threshold: f32,
+	duration:  f32,
+	_pad0:     u32,
+	_pad1:     u32,
+}
+
+// Gpu_Anim_Graph mirrors AnimState.comp::GpuAnimGraph.
+Gpu_Anim_Graph :: struct {
+	state_count:      u32,
+	transition_count: u32,
+	default_state:    u32,
+	_pad0:            u32,
+	states:           [ANIM_MAX_STATES]Gpu_Anim_State_Def,
+	transitions:      [ANIM_MAX_TRANSITIONS]Gpu_Anim_Transition,
+}
+
+// Gpu_Anim_Runtime_State is the GPU-persisted per-slot state machine cursor.
+// `magic` marks an initialised entry so a slot that becomes active after the
+// buffer was created (uninitialised memory) reinitialises instead of trusting
+// the garbage.
+Gpu_Anim_Runtime_State :: struct {
+	current:          u32,
+	previous:         u32,
+	magic:            u32,
+	_pad0:            u32,
+	transition_start: f32, // absolute seconds
+	duration:         f32,
+	_pad1:            u32,
+	_pad2:            u32,
+}
+
+// Gpu_Anim_State_Input is the per-frame per-slot state machine selection.
+Gpu_Anim_State_Input :: struct {
+	graph_index: u32,
+	enabled:     u32,
+	input0:      f32,
+	input1:      f32,
+}
+
+#assert(size_of(Gpu_Anim_State_Def) == 48)
+#assert(size_of(Gpu_Anim_Transition) == 32)
+#assert(size_of(Gpu_Anim_Graph) == 464)
+#assert(size_of(Gpu_Anim_Runtime_State) == 32)
+#assert(size_of(Gpu_Anim_State_Input) == 16)
+
+// gpu_entity_set_state_machine authors a state machine on an entity. Returns
+// false when the graph is malformed or references a clip the model lacks.
+gpu_entity_set_state_machine :: proc(
+	gpu: ^GPU_Scene,
+	entity: Entity,
+	graph: Gpu_Anim_Graph,
+) -> bool {
+	if gpu == nil do return false
+	if graph.state_count == 0 || graph.state_count > ANIM_MAX_STATES do return false
+	if graph.transition_count > ANIM_MAX_TRANSITIONS do return false
+	if graph.default_state >= graph.state_count do return false
+
+	for i in 0 ..< int(graph.transition_count) {
+		tr := graph.transitions[i]
+		if tr.from >= graph.state_count || tr.to >= graph.state_count do return false
+		if tr.param > 1 do return false
+		if tr.op != ANIM_TRANSITION_GREATER && tr.op != ANIM_TRANSITION_LESS do return false
+	}
+
+	skin_index := gpu_entity_skin_model(gpu, entity)
+	if skin_index == Gpu_SKIN_MODEL_ROOT || skin_index >= u32(len(gpu.skin_models)) do return false
+	clip_limit := gpu.skin_models[skin_index].clip_count
+	for i in 0 ..< int(graph.state_count) {
+		def := graph.states[i]
+		count := min(int(def.sample_count), ANIM_MAX_STATE_SAMPLES)
+		for j in 0 ..< count {
+			if def.samples[j] >= clip_limit do return false
+		}
+	}
+
+	index := u32(len(gpu.anim_graphs))
+	append(&gpu.anim_graphs, graph)
+
+	pb := gpu_skin_playback_get(gpu, entity)
+	now := gpu_skin_now(gpu)
+	// Deterministic direct fallback (clip 0) if the state pass is unavailable.
+	pb.clip_index = {0, 0, 0, 0}
+	pb.weight = {1, 0, 0, 0}
+	pb.start = {now, now, now, now}
+	pb.play_rate = 1
+	pb.mode = ANIM_MODE_STATE
+	pb.state_graph = index
+	gpu.skin_playbacks[u32(entity.ix)] = pb
+	return true
+}
+
+// gpu_entity_set_state_input updates the parameters a state machine's
+// transitions and state blends read.
+gpu_entity_set_state_input :: proc(
+	gpu: ^GPU_Scene,
+	entity: Entity,
+	input0, input1: f32,
+) -> bool {
+	if gpu == nil do return false
+	pb, found := gpu.skin_playbacks[u32(entity.ix)]
+	if !found || pb.mode != ANIM_MODE_STATE do return false
+	pb.state_input0 = input0
+	pb.state_input1 = input1
+	gpu.skin_playbacks[u32(entity.ix)] = pb
+	return true
+}
+

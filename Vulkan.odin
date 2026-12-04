@@ -348,6 +348,11 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 	if !vulkan_anim_init() {
 		log.warn("[BF_GPU/Vulkan] animation blend pass unavailable; blend nodes resolve on the host")
 	}
+	// GPU animation state machine. Optional: without it, state slots keep the
+	// direct fallback the blend pass wrote.
+	if !vulkan_anim_sm_init() {
+		log.warn("[BF_GPU/Vulkan] animation state pass unavailable; state machines keep the direct fallback")
+	}
 
 	if !vulkan_traditional_init() {
 		log.error("[BF_GPU/Vulkan] traditional indirect renderer init failed")
@@ -424,6 +429,7 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	vulkan_compaction_shutdown()
 	vulkan_skin_shutdown()
 	vulkan_anim_shutdown()
+	vulkan_anim_sm_shutdown()
 	vulkan_hiz_shutdown()
 	vulkan_culling_stats_shutdown()
 	vulkan_morton_shutdown()

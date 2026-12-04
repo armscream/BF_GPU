@@ -55,6 +55,8 @@ test_skin_scene_destroy :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	delete(gpu.skin_clip_table)
 	delete(gpu.skin_instances)
 	delete(gpu.anim_params)
+	delete(gpu.anim_state_inputs)
+	delete(gpu.anim_graphs)
 	delete(gpu.skin_instance_sparse)
 	delete(gpu.entity_skin_model)
 	delete(gpu.skin_playbacks)

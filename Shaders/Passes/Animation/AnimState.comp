@@ -1,0 +1,215 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Per-slot animation state machine.
+//
+// Each slot owns a persisted GpuAnimRuntimeState (current / previous state and
+// the transition clock). This pass advances that state, evaluates parameter
+// driven transitions, crossfades the two active states' 1D blend programs, and
+// writes the resolved clip slots the palette samples. The runtime state is
+// carried from the previous frame by the host (copy) and read here; when
+// `carry` is 0 the slot is initialised from the graph's default state.
+
+#define SKIN_MAX_BLEND_CLIPS 4u
+#define ANIM_MAX_STATES 4u
+#define ANIM_MAX_TRANSITIONS 8u
+#define ANIM_MAX_STATE_SAMPLES 4u
+#define ANIM_STATE_MAGIC 0x414E534Du // "ANSM": marks an initialised runtime entry
+
+layout(local_size_x = 64) in;
+
+struct GpuAnimStateDef {
+    uint sample_count;
+    float speed;
+    uint pad0;
+    uint pad1;
+    uint samples[ANIM_MAX_STATE_SAMPLES];
+    float thresholds[ANIM_MAX_STATE_SAMPLES];
+};
+
+struct GpuAnimTransition {
+    uint from;
+    uint to;
+    uint param;
+    uint op;
+    float threshold;
+    float duration;
+    uint pad0;
+    uint pad1;
+};
+
+struct GpuAnimGraph {
+    uint state_count;
+    uint transition_count;
+    uint default_state;
+    uint pad0;
+    GpuAnimStateDef states[ANIM_MAX_STATES];
+    GpuAnimTransition transitions[ANIM_MAX_TRANSITIONS];
+};
+layout(buffer_reference, std430) readonly restrict buffer AnimGraphBuffer { GpuAnimGraph data[]; };
+
+struct GpuAnimRuntimeState {
+    uint current;
+    uint previous;
+    uint magic;
+    uint pad0;
+    float transition_start;
+    float duration;
+    uint pad1;
+    uint pad2;
+};
+layout(buffer_reference, std430) restrict buffer AnimStateBuffer { GpuAnimRuntimeState data[]; };
+
+struct GpuAnimStateInput {
+    uint graph_index;
+    uint enabled;
+    float input0;
+    float input1;
+};
+layout(buffer_reference, std430) readonly restrict buffer AnimInputBuffer { GpuAnimStateInput data[]; };
+
+// Mirrors Gpu_Skin_Instance (scalar arrays keep the std430 stride at 72).
+struct GpuSkinInstance {
+    uint skin_model_index;
+    uint palette_base;
+    uint joint_count;
+    uint clip_count;
+    uint clip_index[SKIN_MAX_BLEND_CLIPS];
+    float clip_weight[SKIN_MAX_BLEND_CLIPS];
+    float clip_start[SKIN_MAX_BLEND_CLIPS];
+    float play_rate;
+    float pad0;
+};
+layout(buffer_reference, std430) restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
+
+layout(push_constant) uniform PushConstants {
+    AnimGraphBuffer graphs;
+    AnimInputBuffer inputs;
+    AnimStateBuffer states;
+    SkinInstanceBuffer instances;
+    uint count;
+    uint carry;
+    uint graph_count;
+    uint pad0;
+    float time;
+    float pad1;
+} pc;
+
+// A state is a 1D blend: two clips and their interpolation weights at `x`.
+void resolve_state(uint graph_index, uint state_index, float x,
+                   out uint c0, out float w0, out uint c1, out float w1, out uint n) {
+    c0 = 0u; w0 = 0.0; c1 = 0u; w1 = 0.0; n = 0u;
+    if (state_index >= ANIM_MAX_STATES) return;
+    GpuAnimStateDef def = pc.graphs.data[graph_index].states[state_index];
+    uint k = min(def.sample_count, ANIM_MAX_STATE_SAMPLES);
+    if (k == 0u) return;
+    if (k == 1u || x <= def.thresholds[0]) {
+        c0 = def.samples[0]; w0 = 1.0; n = 1u; return;
+    }
+    if (x >= def.thresholds[k - 1u]) {
+        c0 = def.samples[k - 1u]; w0 = 1.0; n = 1u; return;
+    }
+    uint hi = 1u;
+    while (hi < k && def.thresholds[hi] < x) hi += 1u;
+    uint lo = hi - 1u;
+    float t0 = def.thresholds[lo];
+    float t1 = def.thresholds[hi];
+    float t = (t1 > t0) ? (x - t0) / (t1 - t0) : 0.0;
+    c0 = def.samples[lo]; w0 = 1.0 - t;
+    c1 = def.samples[hi]; w1 = t;
+    n = 2u;
+}
+
+void main() {
+    uint index = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+    if (index >= pc.count) return;
+
+    GpuAnimStateInput sel = pc.inputs.data[index];
+    if (sel.enabled == 0u) return;
+    if (sel.graph_index >= pc.graph_count) return;
+
+    uint gi = sel.graph_index;
+    uint sc = min(pc.graphs.data[gi].state_count, ANIM_MAX_STATES);
+    if (sc == 0u) return;
+
+    GpuAnimRuntimeState st = pc.states.data[index];
+    bool reinit = (pc.carry == 0u) || st.magic != ANIM_STATE_MAGIC || st.current >= sc || st.previous >= sc ||
+                  !(st.duration >= 0.0); // also catches NaN
+    if (reinit) {
+        st.current = min(pc.graphs.data[gi].default_state, sc - 1u);
+        st.previous = st.current;
+        st.transition_start = 0.0;
+        st.duration = 0.0;
+    }
+    st.magic = ANIM_STATE_MAGIC;
+
+    float alpha = 1.0;
+    if (st.duration > 0.0) {
+        alpha = clamp((pc.time - st.transition_start) / st.duration, 0.0, 1.0);
+    }
+
+    // Only evaluate transitions once the current crossfade has settled.
+    if (alpha >= 1.0) {
+        uint tc = min(pc.graphs.data[gi].transition_count, ANIM_MAX_TRANSITIONS);
+        for (uint i = 0u; i < tc; ++i) {
+            GpuAnimTransition tr = pc.graphs.data[gi].transitions[i];
+            if (tr.from != st.current) continue;
+            if (tr.to >= sc) continue;
+            float v = (tr.param == 0u) ? sel.input0 : sel.input1;
+            bool hit = (tr.op == 0u) ? (v > tr.threshold) : (v < tr.threshold);
+            if (hit) {
+                st.previous = st.current;
+                st.current = tr.to;
+                st.transition_start = pc.time;
+                st.duration = max(tr.duration, 0.0);
+                alpha = (st.duration > 0.0) ? 0.0 : 1.0;
+                break;
+            }
+        }
+    }
+    if (st.duration <= 0.0) alpha = 1.0;
+
+    uint p0, p1, c0, c1;
+    float pw0, pw1, cw0, cw1;
+    uint pn, cn;
+    resolve_state(gi, st.previous, sel.input0, p0, pw0, p1, pw1, pn);
+    resolve_state(gi, st.current, sel.input0, c0, cw0, c1, cw1, cn);
+
+    for (uint i = 0u; i < SKIN_MAX_BLEND_CLIPS; ++i) {
+        pc.instances.data[index].clip_index[i] = 0u;
+        pc.instances.data[index].clip_weight[i] = 0.0;
+        pc.instances.data[index].clip_start[i] = 0.0;
+    }
+
+    uint out_count = 0u;
+    float wprev = 1.0 - alpha;
+    float wcur = alpha;
+    if (pn > 0u && wprev > 0.0) {
+        pc.instances.data[index].clip_index[out_count] = p0;
+        pc.instances.data[index].clip_weight[out_count] = pw0 * wprev;
+        out_count += 1u;
+    }
+    if (pn > 1u && wprev > 0.0 && out_count < SKIN_MAX_BLEND_CLIPS) {
+        pc.instances.data[index].clip_index[out_count] = p1;
+        pc.instances.data[index].clip_weight[out_count] = pw1 * wprev;
+        out_count += 1u;
+    }
+    if (cn > 0u && wcur > 0.0 && out_count < SKIN_MAX_BLEND_CLIPS) {
+        pc.instances.data[index].clip_index[out_count] = c0;
+        pc.instances.data[index].clip_weight[out_count] = cw0 * wcur;
+        out_count += 1u;
+    }
+    if (cn > 1u && wcur > 0.0 && out_count < SKIN_MAX_BLEND_CLIPS) {
+        pc.instances.data[index].clip_index[out_count] = c1;
+        pc.instances.data[index].clip_weight[out_count] = cw1 * wcur;
+        out_count += 1u;
+    }
+
+    float rate = pc.graphs.data[gi].states[st.current].speed;
+    if (rate == 0.0) rate = 1.0;
+    pc.instances.data[index].play_rate = rate;
+    pc.instances.data[index].clip_count = out_count;
+
+    pc.states.data[index] = st;
+}

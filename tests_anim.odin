@@ -94,3 +94,93 @@ gpu_entity_clear_blend_restores_direct :: proc(t: ^testing.T) {
 	testing.expect_value(t, gpu.skin_playbacks[u32(entity.ix)].mode, ANIM_MODE_DIRECT)
 	testing.expect_value(t, gpu.skin_playbacks[u32(entity.ix)].sample_count, u32(0))
 }
+
+@(private)
+test_anim_state_graph :: proc() -> Gpu_Anim_Graph {
+	graph := Gpu_Anim_Graph {
+		state_count      = 2,
+		transition_count = 1,
+		default_state    = 0,
+	}
+	graph.states[0] = Gpu_Anim_State_Def {
+		sample_count = 2,
+		speed        = 1,
+		samples      = [ANIM_MAX_STATE_SAMPLES]u32{0, 1, 0, 0},
+		thresholds   = [ANIM_MAX_STATE_SAMPLES]f32{0, 1, 0, 0},
+	}
+	graph.states[1] = Gpu_Anim_State_Def {
+		sample_count = 2,
+		speed        = 1,
+		samples      = [ANIM_MAX_STATE_SAMPLES]u32{1, 0, 0, 0},
+		thresholds   = [ANIM_MAX_STATE_SAMPLES]f32{0, 1, 0, 0},
+	}
+	graph.transitions[0] = Gpu_Anim_Transition {
+		from      = 0,
+		to        = 1,
+		param     = 0,
+		op        = ANIM_TRANSITION_GREATER,
+		threshold = 0.5,
+		duration  = 0.2,
+	}
+	return graph
+}
+
+@(test)
+gpu_entity_state_machine_authors_and_lowers :: proc(t: ^testing.T) {
+	gpu := GPU_Scene{}
+	scene := Render_Scene{}
+	test_skin_scene(&gpu, &scene, 2)
+	defer test_skin_scene_destroy(&gpu, &scene)
+	entity := Entity{ix = 5, gen = 1}
+
+	gpu_skin_update(&gpu, &scene)
+	testing.expect(t, gpu_entity_set_state_machine(&gpu, entity, test_anim_state_graph()))
+	pb := gpu.skin_playbacks[u32(entity.ix)]
+	testing.expect_value(t, pb.mode, ANIM_MODE_STATE)
+	testing.expect_value(t, pb.state_graph, u32(0))
+	testing.expect_value(t, len(gpu.anim_graphs), 1)
+
+	gpu_skin_update(&gpu, &scene)
+	// A state slot keeps a direct fallback in the blend program so a missing
+	// state pass still draws, while the state input marks it for the pass.
+	testing.expect_value(t, gpu.anim_params[0].mode, ANIM_MODE_DIRECT)
+	testing.expect_value(t, gpu.anim_state_inputs[0].enabled, u32(1))
+	testing.expect_value(t, gpu.anim_state_inputs[0].graph_index, u32(0))
+	// Every clip a state can sample stays resident.
+	testing.expect(t, gpu.skin_model_clips[0].clips[0].needed)
+	testing.expect(t, gpu.skin_model_clips[0].clips[1].needed)
+
+	testing.expect(t, gpu_entity_set_state_input(&gpu, entity, 0.75, 0.25))
+	gpu_skin_update(&gpu, &scene)
+	testing.expect_value(t, gpu.anim_state_inputs[0].input0, f32(0.75))
+	testing.expect_value(t, gpu.anim_state_inputs[0].input1, f32(0.25))
+}
+
+@(test)
+gpu_entity_state_machine_rejects_bad_graph :: proc(t: ^testing.T) {
+	gpu := GPU_Scene{}
+	scene := Render_Scene{}
+	test_skin_scene(&gpu, &scene, 2)
+	defer test_skin_scene_destroy(&gpu, &scene)
+	entity := Entity{ix = 5, gen = 1}
+
+	gpu_skin_update(&gpu, &scene)
+
+	empty := Gpu_Anim_Graph{}
+	testing.expect(t, !gpu_entity_set_state_machine(&gpu, entity, empty))
+
+	bad_default := test_anim_state_graph()
+	bad_default.default_state = 5
+	testing.expect(t, !gpu_entity_set_state_machine(&gpu, entity, bad_default))
+
+	bad_transition := test_anim_state_graph()
+	bad_transition.transitions[0].to = 7
+	testing.expect(t, !gpu_entity_set_state_machine(&gpu, entity, bad_transition))
+
+	bad_clip := test_anim_state_graph()
+	bad_clip.states[0].samples[1] = 9
+	testing.expect(t, !gpu_entity_set_state_machine(&gpu, entity, bad_clip))
+
+	// set_state_input is a no-op until a state machine is authored.
+	testing.expect(t, !gpu_entity_set_state_input(&gpu, entity, 1, 0))
+}
