@@ -101,18 +101,31 @@ test_anim_state_graph :: proc() -> Gpu_Anim_Graph {
 		state_count      = 2,
 		transition_count = 1,
 		default_state    = 0,
+		node_count       = 3,
+	}
+	graph.nodes[0] = Gpu_Anim_Node {
+		kind = ANIM_NODE_CLIP,
+		clip = 0,
+	}
+	graph.nodes[1] = Gpu_Anim_Node {
+		kind = ANIM_NODE_CLIP,
+		clip = 1,
+	}
+	// State 0 drives a 1D blend of both clips; state 1 is a single clip.
+	graph.nodes[2] = Gpu_Anim_Node {
+		kind        = ANIM_NODE_BLEND_1D,
+		param       = 0,
+		child_count = 2,
+		children    = [ANIM_MAX_NODE_CHILDREN]u32{0, 1, 0, 0},
+		x           = [ANIM_MAX_NODE_CHILDREN]f32{0, 1, 0, 0},
 	}
 	graph.states[0] = Gpu_Anim_State_Def {
-		sample_count = 2,
-		speed        = 1,
-		samples      = [ANIM_MAX_STATE_SAMPLES]u32{0, 1, 0, 0},
-		thresholds   = [ANIM_MAX_STATE_SAMPLES]f32{0, 1, 0, 0},
+		root_node = 2,
+		speed     = 1,
 	}
 	graph.states[1] = Gpu_Anim_State_Def {
-		sample_count = 2,
-		speed        = 1,
-		samples      = [ANIM_MAX_STATE_SAMPLES]u32{1, 0, 0, 0},
-		thresholds   = [ANIM_MAX_STATE_SAMPLES]f32{0, 1, 0, 0},
+		root_node = 1,
+		speed     = 1,
 	}
 	graph.transitions[0] = Gpu_Anim_Transition {
 		from      = 0,
@@ -178,8 +191,16 @@ gpu_entity_state_machine_rejects_bad_graph :: proc(t: ^testing.T) {
 	testing.expect(t, !gpu_entity_set_state_machine(&gpu, entity, bad_transition))
 
 	bad_clip := test_anim_state_graph()
-	bad_clip.states[0].samples[1] = 9
+	bad_clip.nodes[0].clip = 9
 	testing.expect(t, !gpu_entity_set_state_machine(&gpu, entity, bad_clip))
+
+	bad_child := test_anim_state_graph()
+	bad_child.nodes[2].children[0] = 2 // not below the parent index
+	testing.expect(t, !gpu_entity_set_state_machine(&gpu, entity, bad_child))
+
+	bad_kind := test_anim_state_graph()
+	bad_kind.nodes[0].kind = 99
+	testing.expect(t, !gpu_entity_set_state_machine(&gpu, entity, bad_kind))
 
 	// set_state_input is a no-op until a state machine is authored.
 	testing.expect(t, !gpu_entity_set_state_input(&gpu, entity, 1, 0))

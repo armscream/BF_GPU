@@ -195,32 +195,51 @@ gpu_anim_param_from_playback :: proc(pb: Skin_Playback) -> Gpu_Anim_Params {
 	return params
 }
 
-//* GPU state machine.
+//* GPU state machine and pose nodes.
 //
-// A state machine is authored as one Gpu_Anim_Graph per entity: up to four
-// states, each a 1D blend program, and up to eight parameter-driven
-// transitions with a crossfade duration. The per-slot runtime state (current /
-// previous state, transition start) is persisted on the GPU; the state pass
-// advances it and resolves the crossfaded clip slots. A crossfade combines two
-// 1D programs, so it stays within the palette's four clip slots.
+// A state machine is one Gpu_Anim_Graph per entity: up to four states, up to
+// eight parameter-driven transitions with a crossfade duration, and a flat
+// node table. Each state references a root pose node. Nodes are evaluated
+// bottom-up (children must have lower indices) and may be a clip player, a 1D
+// blend or a 2D blend, so a state can drive a nested blend tree. Every node's
+// pose is collapsed to the palette's four clip slots.
 
 ANIM_MAX_STATES :: 4
 ANIM_MAX_TRANSITIONS :: 8
-ANIM_MAX_STATE_SAMPLES :: 4
+ANIM_MAX_NODES :: 16
+ANIM_MAX_NODE_CHILDREN :: 4
 
 ANIM_MODE_STATE :: u32(3)
 
 ANIM_TRANSITION_GREATER :: u32(0)
 ANIM_TRANSITION_LESS :: u32(1)
 
-// Gpu_Anim_State_Def is one state's 1D blend program.
+ANIM_NODE_CLIP :: u32(0)
+ANIM_NODE_BLEND_1D :: u32(1)
+ANIM_NODE_BLEND_2D :: u32(2)
+
+// Gpu_Anim_State_Def names the pose node a state evaluates.
 Gpu_Anim_State_Def :: struct {
-	sample_count: u32,
-	speed:        f32,
-	_pad0:        u32,
-	_pad1:        u32,
-	samples:      [ANIM_MAX_STATE_SAMPLES]u32,
-	thresholds:   [ANIM_MAX_STATE_SAMPLES]f32,
+	root_node: u32,
+	speed:     f32,
+	_pad0:     u32,
+	_pad1:     u32,
+}
+
+// Gpu_Anim_Node is one pose node. A CLIP outputs `clip`; 1D/2D blends combine
+// their `children` using `x`/`y` (thresholds for 1D, positions for 2D). A 1D
+// blend reads the input channel named by `param`; a 2D blend reads input0 as x
+// and input1 as y. Children must have a lower index than their parent.
+Gpu_Anim_Node :: struct {
+	kind:        u32,
+	param:       u32,
+	child_count: u32,
+	_pad0:       u32,
+	clip:        u32,
+	speed:       f32,
+	children:    [ANIM_MAX_NODE_CHILDREN]u32,
+	x:           [ANIM_MAX_NODE_CHILDREN]f32,
+	y:           [ANIM_MAX_NODE_CHILDREN]f32,
 }
 
 // Gpu_Anim_Transition fires when `param` compares against `threshold` in the
@@ -241,9 +260,10 @@ Gpu_Anim_Graph :: struct {
 	state_count:      u32,
 	transition_count: u32,
 	default_state:    u32,
-	_pad0:            u32,
+	node_count:       u32,
 	states:           [ANIM_MAX_STATES]Gpu_Anim_State_Def,
 	transitions:      [ANIM_MAX_TRANSITIONS]Gpu_Anim_Transition,
+	nodes:            [ANIM_MAX_NODES]Gpu_Anim_Node,
 }
 
 // Gpu_Anim_Runtime_State is the GPU-persisted per-slot state machine cursor.
@@ -269,9 +289,10 @@ Gpu_Anim_State_Input :: struct {
 	input1:      f32,
 }
 
-#assert(size_of(Gpu_Anim_State_Def) == 48)
+#assert(size_of(Gpu_Anim_State_Def) == 16)
+#assert(size_of(Gpu_Anim_Node) == 72)
 #assert(size_of(Gpu_Anim_Transition) == 32)
-#assert(size_of(Gpu_Anim_Graph) == 464)
+#assert(size_of(Gpu_Anim_Graph) == 1488)
 #assert(size_of(Gpu_Anim_Runtime_State) == 32)
 #assert(size_of(Gpu_Anim_State_Input) == 16)
 
@@ -296,13 +317,31 @@ gpu_entity_set_state_machine :: proc(
 
 	skin_index := gpu_entity_skin_model(gpu, entity)
 	if skin_index == Gpu_SKIN_MODEL_ROOT || skin_index >= u32(len(gpu.skin_models)) do return false
-	clip_limit := gpu.skin_models[skin_index].clip_count
-	for i in 0 ..< int(graph.state_count) {
-		def := graph.states[i]
-		count := min(int(def.sample_count), ANIM_MAX_STATE_SAMPLES)
-		for j in 0 ..< count {
-			if def.samples[j] >= clip_limit do return false
+
+	// Pose node table: valid kinds, bounded children, topological order.
+	if graph.node_count == 0 || graph.node_count > ANIM_MAX_NODES do return false
+	for i in 0 ..< int(graph.node_count) {
+		node := graph.nodes[i]
+		switch node.kind {
+		case ANIM_NODE_CLIP:
+		case ANIM_NODE_BLEND_1D, ANIM_NODE_BLEND_2D:
+			if node.child_count == 0 do return false
+		case:
+			return false
 		}
+		if node.child_count > ANIM_MAX_NODE_CHILDREN do return false
+		for j in 0 ..< int(node.child_count) {
+			if node.children[j] >= u32(i) do return false
+		}
+	}
+	for i in 0 ..< int(graph.state_count) {
+		if graph.states[i].root_node >= graph.node_count do return false
+	}
+
+	clip_limit := gpu.skin_models[skin_index].clip_count
+	for i in 0 ..< int(graph.node_count) {
+		node := graph.nodes[i]
+		if node.kind == ANIM_NODE_CLIP && node.clip >= clip_limit do return false
 	}
 
 	index := u32(len(gpu.anim_graphs))

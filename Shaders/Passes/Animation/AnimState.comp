@@ -2,30 +2,51 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
-// Per-slot animation state machine.
+// Per-slot animation state machine with nested pose nodes.
 //
 // Each slot owns a persisted GpuAnimRuntimeState (current / previous state and
 // the transition clock). This pass advances that state, evaluates parameter
-// driven transitions, crossfades the two active states' 1D blend programs, and
-// writes the resolved clip slots the palette samples. The runtime state is
-// carried from the previous frame by the host (copy) and read here; when
-// `carry` is 0 the slot is initialised from the graph's default state.
+// driven transitions, evaluates the pose-node tree rooted at each state, and
+// crossfades the two states' poses into the clip slots the palette samples.
+//
+// Pose nodes are evaluated bottom-up: children must have a lower index than
+// their parent (validated on the host), so a node can read its children's
+// already-resolved poses. A node is a clip player, a 1D blend or a 2D blend.
+// Each node's pose is collapsed to the palette's four clip slots by the
+// pose_add / pose_blend helpers, which merge duplicate clips and drop the
+// weakest entries when more than four are present.
 
 #define SKIN_MAX_BLEND_CLIPS 4u
 #define ANIM_MAX_STATES 4u
 #define ANIM_MAX_TRANSITIONS 8u
-#define ANIM_MAX_STATE_SAMPLES 4u
+#define ANIM_MAX_NODES 16u
+#define ANIM_MAX_NODE_CHILDREN 4u
+
+#define ANIM_NODE_CLIP 0u
+#define ANIM_NODE_BLEND_1D 1u
+#define ANIM_NODE_BLEND_2D 2u
+
 #define ANIM_STATE_MAGIC 0x414E534Du // "ANSM": marks an initialised runtime entry
 
 layout(local_size_x = 64) in;
 
 struct GpuAnimStateDef {
-    uint sample_count;
+    uint root_node;
     float speed;
     uint pad0;
     uint pad1;
-    uint samples[ANIM_MAX_STATE_SAMPLES];
-    float thresholds[ANIM_MAX_STATE_SAMPLES];
+};
+
+struct GpuAnimNode {
+    uint kind;
+    uint param;
+    uint child_count;
+    uint pad0;
+    uint clip;
+    float speed;
+    uint children[ANIM_MAX_NODE_CHILDREN];
+    float x[ANIM_MAX_NODE_CHILDREN];
+    float y[ANIM_MAX_NODE_CHILDREN];
 };
 
 struct GpuAnimTransition {
@@ -43,9 +64,10 @@ struct GpuAnimGraph {
     uint state_count;
     uint transition_count;
     uint default_state;
-    uint pad0;
+    uint node_count;
     GpuAnimStateDef states[ANIM_MAX_STATES];
     GpuAnimTransition transitions[ANIM_MAX_TRANSITIONS];
+    GpuAnimNode nodes[ANIM_MAX_NODES];
 };
 layout(buffer_reference, std430) readonly restrict buffer AnimGraphBuffer { GpuAnimGraph data[]; };
 
@@ -96,29 +118,111 @@ layout(push_constant) uniform PushConstants {
     float pad1;
 } pc;
 
-// A state is a 1D blend: two clips and their interpolation weights at `x`.
-void resolve_state(uint graph_index, uint state_index, float x,
-                   out uint c0, out float w0, out uint c1, out float w1, out uint n) {
-    c0 = 0u; w0 = 0.0; c1 = 0u; w1 = 0.0; n = 0u;
-    if (state_index >= ANIM_MAX_STATES) return;
-    GpuAnimStateDef def = pc.graphs.data[graph_index].states[state_index];
-    uint k = min(def.sample_count, ANIM_MAX_STATE_SAMPLES);
-    if (k == 0u) return;
-    if (k == 1u || x <= def.thresholds[0]) {
-        c0 = def.samples[0]; w0 = 1.0; n = 1u; return;
+struct Pose {
+    uint clip[SKIN_MAX_BLEND_CLIPS];
+    float weight[SKIN_MAX_BLEND_CLIPS];
+    uint count;
+};
+
+Pose pose_empty() {
+    Pose p;
+    p.count = 0u;
+    return p;
+}
+
+// Adds one clip. Duplicate clips merge; a fifth distinct clip replaces the
+// weakest existing entry, keeping the palette's four-slot budget.
+void pose_add(inout Pose p, uint clip, float w) {
+    if (w <= 0.0) return;
+    for (uint i = 0u; i < p.count; ++i) {
+        if (p.clip[i] == clip) { p.weight[i] += w; return; }
     }
-    if (x >= def.thresholds[k - 1u]) {
-        c0 = def.samples[k - 1u]; w0 = 1.0; n = 1u; return;
+    if (p.count < SKIN_MAX_BLEND_CLIPS) {
+        p.clip[p.count] = clip;
+        p.weight[p.count] = w;
+        p.count += 1u;
+        return;
     }
-    uint hi = 1u;
-    while (hi < k && def.thresholds[hi] < x) hi += 1u;
-    uint lo = hi - 1u;
-    float t0 = def.thresholds[lo];
-    float t1 = def.thresholds[hi];
-    float t = (t1 > t0) ? (x - t0) / (t1 - t0) : 0.0;
-    c0 = def.samples[lo]; w0 = 1.0 - t;
-    c1 = def.samples[hi]; w1 = t;
-    n = 2u;
+    uint weakest = 0u;
+    for (uint i = 1u; i < SKIN_MAX_BLEND_CLIPS; ++i) {
+        if (p.weight[i] < p.weight[weakest]) weakest = i;
+    }
+    if (w > p.weight[weakest]) {
+        p.clip[weakest] = clip;
+        p.weight[weakest] = w;
+    }
+}
+
+void pose_add_pose(inout Pose dst, Pose src, float scale) {
+    for (uint i = 0u; i < src.count; ++i) {
+        pose_add(dst, src.clip[i], src.weight[i] * scale);
+    }
+}
+
+Pose pose_blend(Pose a, Pose b, float t) {
+    Pose r = pose_empty();
+    pose_add_pose(r, a, 1.0 - t);
+    pose_add_pose(r, b, t);
+    return r;
+}
+
+float channel(uint param, GpuAnimStateInput sel) {
+    return (param == 0u) ? sel.input0 : sel.input1;
+}
+
+// Evaluates every node in index order and returns the pose at `root`.
+Pose eval_graph_root(uint gi, uint root, GpuAnimStateInput sel) {
+    Pose poses[ANIM_MAX_NODES];
+    uint nc = min(pc.graphs.data[gi].node_count, ANIM_MAX_NODES);
+    for (uint i = 0u; i < nc; ++i) {
+        GpuAnimNode n = pc.graphs.data[gi].nodes[i];
+        Pose p = pose_empty();
+        if (n.kind == ANIM_NODE_CLIP) {
+            pose_add(p, n.clip, 1.0);
+        } else if (n.kind == ANIM_NODE_BLEND_1D) {
+            uint k = min(n.child_count, ANIM_MAX_NODE_CHILDREN);
+            if (k > 0u) {
+                float x = channel(n.param, sel);
+                if (k == 1u || x <= n.x[0]) {
+                    p = poses[n.children[0]];
+                } else if (x >= n.x[k - 1u]) {
+                    p = poses[n.children[k - 1u]];
+                } else {
+                    uint hi = 1u;
+                    while (hi < k && n.x[hi] < x) hi += 1u;
+                    uint lo = hi - 1u;
+                    float t0 = n.x[lo];
+                    float t1 = n.x[hi];
+                    float t = (t1 > t0) ? (x - t0) / (t1 - t0) : 0.0;
+                    p = pose_blend(poses[n.children[lo]], poses[n.children[hi]], t);
+                }
+            }
+        } else if (n.kind == ANIM_NODE_BLEND_2D) {
+            uint k = min(n.child_count, ANIM_MAX_NODE_CHILDREN);
+            if (k == 1u) {
+                p = poses[n.children[0]];
+            } else if (k > 1u) {
+                float w[ANIM_MAX_NODE_CHILDREN];
+                float total = 0.0;
+                for (uint j = 0u; j < k; ++j) {
+                    float dx = n.x[j] - sel.input0;
+                    float dy = n.y[j] - sel.input1;
+                    w[j] = 1.0 / (dx * dx + dy * dy + 1e-4);
+                    total += w[j];
+                }
+                if (total <= 0.0) {
+                    p = poses[n.children[0]];
+                } else {
+                    for (uint j = 0u; j < k; ++j) {
+                        pose_add_pose(p, poses[n.children[j]], w[j] / total);
+                    }
+                }
+            }
+        }
+        poses[i] = p;
+    }
+    if (root >= nc) return pose_empty();
+    return poses[root];
 }
 
 void main() {
@@ -134,8 +238,8 @@ void main() {
     if (sc == 0u) return;
 
     GpuAnimRuntimeState st = pc.states.data[index];
-    bool reinit = (pc.carry == 0u) || st.magic != ANIM_STATE_MAGIC || st.current >= sc || st.previous >= sc ||
-                  !(st.duration >= 0.0); // also catches NaN
+    bool reinit = (pc.carry == 0u) || st.magic != ANIM_STATE_MAGIC || st.current >= sc ||
+                  st.previous >= sc || !(st.duration >= 0.0); // also catches NaN
     if (reinit) {
         st.current = min(pc.graphs.data[gi].default_state, sc - 1u);
         st.previous = st.current;
@@ -156,7 +260,7 @@ void main() {
             GpuAnimTransition tr = pc.graphs.data[gi].transitions[i];
             if (tr.from != st.current) continue;
             if (tr.to >= sc) continue;
-            float v = (tr.param == 0u) ? sel.input0 : sel.input1;
+            float v = channel(tr.param, sel);
             bool hit = (tr.op == 0u) ? (v > tr.threshold) : (v < tr.threshold);
             if (hit) {
                 st.previous = st.current;
@@ -170,40 +274,19 @@ void main() {
     }
     if (st.duration <= 0.0) alpha = 1.0;
 
-    uint p0, p1, c0, c1;
-    float pw0, pw1, cw0, cw1;
-    uint pn, cn;
-    resolve_state(gi, st.previous, sel.input0, p0, pw0, p1, pw1, pn);
-    resolve_state(gi, st.current, sel.input0, c0, cw0, c1, cw1, cn);
+    Pose prev_pose = eval_graph_root(gi, pc.graphs.data[gi].states[st.previous].root_node, sel);
+    Pose cur_pose = eval_graph_root(gi, pc.graphs.data[gi].states[st.current].root_node, sel);
+    Pose out_pose = pose_blend(prev_pose, cur_pose, alpha);
 
     for (uint i = 0u; i < SKIN_MAX_BLEND_CLIPS; ++i) {
         pc.instances.data[index].clip_index[i] = 0u;
         pc.instances.data[index].clip_weight[i] = 0.0;
         pc.instances.data[index].clip_start[i] = 0.0;
     }
-
-    uint out_count = 0u;
-    float wprev = 1.0 - alpha;
-    float wcur = alpha;
-    if (pn > 0u && wprev > 0.0) {
-        pc.instances.data[index].clip_index[out_count] = p0;
-        pc.instances.data[index].clip_weight[out_count] = pw0 * wprev;
-        out_count += 1u;
-    }
-    if (pn > 1u && wprev > 0.0 && out_count < SKIN_MAX_BLEND_CLIPS) {
-        pc.instances.data[index].clip_index[out_count] = p1;
-        pc.instances.data[index].clip_weight[out_count] = pw1 * wprev;
-        out_count += 1u;
-    }
-    if (cn > 0u && wcur > 0.0 && out_count < SKIN_MAX_BLEND_CLIPS) {
-        pc.instances.data[index].clip_index[out_count] = c0;
-        pc.instances.data[index].clip_weight[out_count] = cw0 * wcur;
-        out_count += 1u;
-    }
-    if (cn > 1u && wcur > 0.0 && out_count < SKIN_MAX_BLEND_CLIPS) {
-        pc.instances.data[index].clip_index[out_count] = c1;
-        pc.instances.data[index].clip_weight[out_count] = cw1 * wcur;
-        out_count += 1u;
+    uint out_count = min(out_pose.count, SKIN_MAX_BLEND_CLIPS);
+    for (uint i = 0u; i < out_count; ++i) {
+        pc.instances.data[index].clip_index[i] = out_pose.clip[i];
+        pc.instances.data[index].clip_weight[i] = out_pose.weight[i];
     }
 
     float rate = pc.graphs.data[gi].states[st.current].speed;

@@ -401,16 +401,13 @@ gpu_skin_mark_state_clips :: proc(gpu: ^GPU_Scene, skin_index, graph_index: u32)
 	if graph_index >= u32(len(gpu.anim_graphs)) do return
 	if skin_index >= u32(len(gpu.skin_model_clips)) do return
 	g := &gpu.anim_graphs[graph_index]
-	states := min(int(g.state_count), ANIM_MAX_STATES)
-	for s in 0 ..< states {
-		def := g.states[s]
-		n := min(int(def.sample_count), ANIM_MAX_STATE_SAMPLES)
-		for j in 0 ..< n {
-			ci := def.samples[j]
-			if ci >= u32(len(gpu.skin_model_clips[skin_index].clips)) do continue
-			gpu.skin_model_clips[skin_index].clips[ci].needed = true
-			gpu.skin_model_clips[skin_index].clips[ci].last_used = gpu.skin_frame
-		}
+	nodes := min(int(g.node_count), ANIM_MAX_NODES)
+	for i in 0 ..< nodes {
+		if g.nodes[i].kind != ANIM_NODE_CLIP do continue
+		ci := g.nodes[i].clip
+		if ci >= u32(len(gpu.skin_model_clips[skin_index].clips)) do continue
+		gpu.skin_model_clips[skin_index].clips[ci].needed = true
+		gpu.skin_model_clips[skin_index].clips[ci].last_used = gpu.skin_frame
 	}
 }
 
