@@ -165,7 +165,7 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 		return .Streaming
 	case .Skin_Clip:
 		return .Streaming
-	case .Skin_Instance, .Skin_Instance_Sparse_Map:
+	case .Skin_Instance, .Skin_Instance_Sparse_Map, .Anim_Params:
 		return .Dynamic
 	case .Global_Indirect_Command_Descriptor, .Global_Model_Allocation,
 	     .Global_Mesh_Allocation, .Material_Pool, .Material_Lookup,
@@ -196,7 +196,7 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	case .Skin_Clip:
 		// `frames` moves as clips enter / leave residency.
 		return .Per_Frame
-	case .Skin_Instance, .Skin_Instance_Sparse_Map:
+	case .Skin_Instance, .Skin_Instance_Sparse_Map, .Anim_Params:
 		return .Per_Frame
 	case .Skin_Palette:
 		// Written by the skinning compute pass; the host only sizes it.
@@ -433,6 +433,9 @@ GPU_Scene :: struct {
 	skin_clip_table:             [dynamic]Gpu_Skin_Clip,
 	// Per-render-slot playback state the palette pass reads.
 	skin_instances:              [dynamic]Gpu_Skin_Instance,
+	// Per-render-slot authored blend programs the GPU blend pass resolves into
+	// the packed clip slots above (Gpu_Anim.odin).
+	anim_params:                 [dynamic]Gpu_Anim_Params,
 	// entity -> render slot for the vertex shader (INVALID when static).
 	skin_instance_sparse:        [dynamic]u32,
 	// entity -> skin model index, for the playback APIs.
@@ -586,6 +589,7 @@ gpu_scene_init :: proc(
 	gpu.skin_model_clips = make([dynamic]Skin_Model_Clips, 0, 16, allocator)
 	gpu.skin_clip_table = make([dynamic]Gpu_Skin_Clip, 0, 32, allocator)
 	gpu.skin_instances = make([dynamic]Gpu_Skin_Instance, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.anim_params = make([dynamic]Gpu_Anim_Params, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.skin_instance_sparse = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.entity_skin_model = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.skin_playbacks = make(map[u32]Skin_Playback, allocator)
@@ -645,6 +649,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.skin_models)
 	delete(gpu.skin_clip_table)
 	delete(gpu.skin_instances)
+	delete(gpu.anim_params)
 	delete(gpu.skin_instance_sparse)
 	delete(gpu.entity_skin_model)
 	delete(gpu.skin_playbacks)

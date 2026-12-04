@@ -105,6 +105,7 @@ vulkan_buffer_layout_init :: proc() {
 		.Skin_Clip                              = {capacity = 256,  stride = size_of(Gpu_Skin_Clip)},
 		.Skin_Instance                          = {capacity = 4096, stride = size_of(Gpu_Skin_Instance)},
 		.Skin_Instance_Sparse_Map               = {capacity = 4096, stride = 4},
+		.Anim_Params                            = {capacity = 4096, stride = size_of(Gpu_Anim_Params)},
 
 		.Material_Pool                          = {capacity = 1024, stride = size_of(Gpu_Material)},
 		.Material_Lookup                        = {capacity = 4096, stride = 4},
@@ -1121,6 +1122,15 @@ vulkan_upload_scene :: proc(
 			raw_data(gpu.skin_instance_sparse),
 			u32(len(gpu.skin_instance_sparse)),
 			4,
+		)
+	}
+	if len(gpu.anim_params) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer, frame, gpu,
+			.Anim_Params,
+			raw_data(gpu.anim_params),
+			u32(len(gpu.anim_params)),
+			size_of(Gpu_Anim_Params),
 		)
 	}
 	if gpu.skin_palette_joints > 0 {

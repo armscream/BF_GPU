@@ -343,6 +343,11 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 	if !vulkan_skin_init() {
 		log.warn("[BF_GPU/Vulkan] skin palette pass unavailable; skinned meshes will not deform")
 	}
+	// GPU animation blend resolution. Optional: without it, slots fall back to
+	// the direct clip slots the host packed.
+	if !vulkan_anim_init() {
+		log.warn("[BF_GPU/Vulkan] animation blend pass unavailable; blend nodes resolve on the host")
+	}
 
 	if !vulkan_traditional_init() {
 		log.error("[BF_GPU/Vulkan] traditional indirect renderer init failed")
@@ -418,6 +423,7 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	vulkan_light_culling_shutdown()
 	vulkan_compaction_shutdown()
 	vulkan_skin_shutdown()
+	vulkan_anim_shutdown()
 	vulkan_hiz_shutdown()
 	vulkan_culling_stats_shutdown()
 	vulkan_morton_shutdown()

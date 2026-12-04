@@ -223,6 +223,7 @@ Gpu_Buffer_Kind :: enum {
 	Skin_Clip,
 	Skin_Instance,
 	Skin_Instance_Sparse_Map,
+	Anim_Params,
 
 	Material_Pool,
 	Material_Lookup,

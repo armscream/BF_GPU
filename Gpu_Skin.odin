@@ -118,6 +118,16 @@ Skin_Playback :: struct {
 	start:      [SKIN_MAX_BLEND_CLIPS]f32, // absolute seconds
 	play_rate:  f32,
 	curves:     [8]f32,
+	// Authored blend program resolved by the GPU blend pass (Gpu_Anim.odin).
+	// Mode 0 keeps the direct clip slots above; blend modes use the sample
+	// table below and let the pass compute the resolved weights.
+	mode:         u32,
+	sample_count: u32,
+	blend_x:      f32,
+	blend_y:      f32,
+	samples:      [ANIM_MAX_SAMPLES]u32,
+	thresholds:   [ANIM_MAX_SAMPLES]f32,
+	positions:    [ANIM_MAX_SAMPLES * 2]f32,
 }
 
 @(private)
@@ -276,6 +286,15 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	for i in 0 ..< slot_count {
 		gpu.skin_instances[i] = Gpu_Skin_Instance{skin_model_index = Gpu_SKIN_MODEL_ROOT}
 	}
+	if len(gpu.anim_params) < slot_count {
+		grow := slot_count - len(gpu.anim_params)
+		for _ in 0 ..< grow {
+			append(&gpu.anim_params, Gpu_Anim_Params{mode = ANIM_MODE_OFF})
+		}
+	}
+	for i in 0 ..< slot_count {
+		gpu.anim_params[i] = Gpu_Anim_Params{mode = ANIM_MODE_OFF}
+	}
 
 	now := gpu_skin_now(gpu)
 	for instance, slot in scene.instances {
@@ -329,6 +348,9 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 				}
 			}
 		}
+		// The GPU blend pass overwrites the packed slots for blend modes; the
+		// direct slots above remain the fallback when the pass is unavailable.
+		gpu.anim_params[slot] = gpu_anim_param_from_playback(pb)
 	}
 }
 

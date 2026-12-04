@@ -87,6 +87,12 @@ render_record_skin :: proc(rec: ^Frame_Recorder) -> bool {
 }
 
 @(private)
+render_record_anim_blend :: proc(rec: ^Frame_Recorder) -> bool {
+	if rec.ctx == nil || rec.gpu == nil do return true
+	return vulkan_anim_record(frame_recorder_command_buffer(rec), rec.ctx, rec.gpu)
+}
+
+@(private)
 render_record_traditional :: proc(rec: ^Frame_Recorder) -> bool {
 	if rec.frame == nil do return false
 	if vulkan_traditional_initialized() {
@@ -213,6 +219,7 @@ render_pass_upload :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		.Skin_Model,
 		.Skin_Instance,
 		.Skin_Instance_Sparse_Map,
+		.Anim_Params,
 	}
 	for kind in kinds {
 		render_declare_buffer(&pass, ctx, kind, true, write_stage, write_access)
@@ -324,6 +331,23 @@ render_pass_compaction :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	for kind in writes {
 		render_declare_buffer(&pass, ctx, kind, true, stage, {.SHADER_WRITE})
 	}
+	return pass
+}
+
+// render_pass_anim_blend resolves each slot's authored blend program into the
+// packed clip slots the palette pass reads. Declared compute so it shares the
+// leading compute segment; the pass publishes its writes before returning.
+render_pass_anim_blend :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
+	pass := Frame_Pass_Desc {
+		name   = "BF_GPU.AnimBlend",
+		phase  = .Frame,
+		queue  = .Compute,
+		record = render_record_anim_blend,
+	}
+
+	stage: vk.PipelineStageFlags2 = {.COMPUTE_SHADER}
+	render_declare_buffer(&pass, ctx, .Anim_Params, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Skin_Instance, true, stage, {.SHADER_WRITE})
 	return pass
 }
 

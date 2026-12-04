@@ -381,6 +381,13 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_compaction(ctx)) do return false
 	}
 
+	// Animation blend resolution: turn each slot's authored blend program into
+	// the packed clip slots the palette pass samples. Runs before the palette
+	// pass in the same compute segment.
+	if gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_anim_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_anim_blend(ctx)) do return false
+	}
+
 	// Batched skinning palettes. Runs in the leading compute segment, before
 	// the shadow / shading passes that sample the palette through the vertex
 	// shader.
