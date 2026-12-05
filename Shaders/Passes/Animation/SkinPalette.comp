@@ -128,25 +128,55 @@ mat4 blended_local(GpuSkinModel m, GpuSkinInstance inst, uint joint) {
         GpuSkinClip clip = pc.clips.data[m.clip_base + clip_index];
         if (clip.frames == 0u || clip.frame_count == 0u) continue;
 
-        uint frame = 0u;
+        // Continuous sample position in frames. Interpolate between the two
+        // neighbouring frames so playback is smooth instead of snapping to the
+        // floor frame, which read as stutter and a visible pop at the loop seam.
+        uint frame_count = clip.frame_count;
+        uint frame0 = 0u;
+        uint frame1 = 0u;
+        float frac = 0.0;
         if (clip.sample_rate > 0.0) {
             float t = max(pc.time - inst.clip_start[slot], 0.0) * inst.play_rate;
-            frame = uint(t * clip.sample_rate);
-        }
-        if (clip.loop != 0u) {
-            frame = frame % clip.frame_count;
-        } else {
-            frame = min(frame, clip.frame_count - 1u);
+            float p = t * clip.sample_rate;
+            if (clip.loop != 0u) {
+                // The cook stores `frame_count = ceil(duration * rate) + 1`, so
+                // the final frame duplicates frame 0. Wrapping by frame_count
+                // would replay that duplicate for one tick each loop (a visible
+                // hitch), so the true loop period is frame_count - 1.
+                uint period = frame_count > 1u ? (frame_count - 1u) : 1u;
+                float pf = floor(p);
+                frame0 = uint(pf) % period;
+                frame1 = (frame0 + 1u) % period;
+                frac = p - pf;
+            } else if (p >= float(frame_count - 1u)) {
+                frame0 = frame_count - 1u;
+                frame1 = frame0;
+            } else {
+                float pf = floor(p);
+                frame0 = uint(pf);
+                frame1 = frame0 + 1u;
+                frac = p - pf;
+            }
         }
 
-        ClipFrame f = ClipFrameBuffer(clip.frames).data[frame * m.joint_count + joint];
+        uint row0 = frame0 * m.joint_count + joint;
+        uint row1 = frame1 * m.joint_count + joint;
+        ClipFrame a = ClipFrameBuffer(clip.frames).data[row0];
+        ClipFrame b = ClipFrameBuffer(clip.frames).data[row1];
 
-        position += f.position * weight;
-        scale += f.scale * weight;
+        vec4 interp_position = mix(a.position, b.position, frac);
+        vec4 interp_scale = mix(a.scale, b.scale, frac);
+        vec4 q0 = a.rotation;
+        vec4 q1 = b.rotation;
+        if (dot(q0, q1) < 0.0) q1 = -q1;
+        vec4 interp_rotation = normalize(mix(q0, q1, frac));
+
+        position += interp_position * weight;
+        scale += interp_scale * weight;
 
         // Shortest-arc nlerp: flip the incoming quaternion into the current
         // hemisphere before accumulating.
-        vec4 q = f.rotation;
+        vec4 q = interp_rotation;
         if (dot(rotation, q) < 0.0) q = -q;
         rotation += q * weight;
         total_weight += weight;
