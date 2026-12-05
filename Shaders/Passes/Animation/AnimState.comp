@@ -25,6 +25,7 @@
 #define ANIM_NODE_CLIP 0u
 #define ANIM_NODE_BLEND_1D 1u
 #define ANIM_NODE_BLEND_2D 2u
+#define ANIM_NODE_LAYER 3u
 
 #define ANIM_STATE_MAGIC 0x414E534Du // "ANSM": marks an initialised runtime entry
 
@@ -41,7 +42,7 @@ struct GpuAnimNode {
     uint kind;
     uint param;
     uint child_count;
-    uint pad0;
+    float weight;
     uint clip;
     float speed;
     uint children[ANIM_MAX_NODE_CHILDREN];
@@ -217,6 +218,16 @@ Pose eval_graph_root(uint gi, uint root, GpuAnimStateInput sel) {
                         pose_add_pose(p, poses[n.children[j]], w[j] / total);
                     }
                 }
+            }
+        } else if (n.kind == ANIM_NODE_LAYER) {
+            // child 0 = base, child 1 = override; the layer weight scales the
+            // procedural input so a graph can fade a layer in or out.
+            uint k = min(n.child_count, ANIM_MAX_NODE_CHILDREN);
+            if (k >= 2u) {
+                float w = clamp(channel(n.param, sel) * n.weight, 0.0, 1.0);
+                p = pose_blend(poses[n.children[0]], poses[n.children[1]], w);
+            } else if (k == 1u) {
+                p = poses[n.children[0]];
             }
         }
         poses[i] = p;

@@ -217,6 +217,11 @@ ANIM_TRANSITION_LESS :: u32(1)
 ANIM_NODE_CLIP :: u32(0)
 ANIM_NODE_BLEND_1D :: u32(1)
 ANIM_NODE_BLEND_2D :: u32(2)
+// ANIM_NODE_LAYER blends two poses (child 0 = base, child 1 = override) by
+// `weight * input`. This is the layered/additive pose node: a procedural layer
+// can override a locomotion base without disturbing the clip-space weights of
+// the base tree.
+ANIM_NODE_LAYER :: u32(3)
 
 // Gpu_Anim_State_Def names the pose node a state evaluates.
 Gpu_Anim_State_Def :: struct {
@@ -234,7 +239,7 @@ Gpu_Anim_Node :: struct {
 	kind:        u32,
 	param:       u32,
 	child_count: u32,
-	_pad0:       u32,
+	weight:      f32,
 	clip:        u32,
 	speed:       f32,
 	children:    [ANIM_MAX_NODE_CHILDREN]u32,
@@ -326,6 +331,8 @@ gpu_entity_set_state_machine :: proc(
 		case ANIM_NODE_CLIP:
 		case ANIM_NODE_BLEND_1D, ANIM_NODE_BLEND_2D:
 			if node.child_count == 0 do return false
+		case ANIM_NODE_LAYER:
+			if node.child_count < 2 do return false
 		case:
 			return false
 		}

@@ -170,6 +170,50 @@ gpu_entity_state_machine_authors_and_lowers :: proc(t: ^testing.T) {
 }
 
 @(test)
+gpu_state_machine_accepts_layer_node :: proc(t: ^testing.T) {
+	gpu := GPU_Scene{}
+	scene := Render_Scene{}
+	test_skin_scene(&gpu, &scene, 2)
+	defer test_skin_scene_destroy(&gpu, &scene)
+	entity := Entity{ix = 5, gen = 1}
+
+	gpu_skin_update(&gpu, &scene)
+
+	build :: proc() -> Gpu_Anim_Graph {
+		g := Gpu_Anim_Graph {
+			state_count      = 1,
+			transition_count = 0,
+			default_state    = 0,
+			node_count       = 4,
+		}
+		g.nodes[0] = Gpu_Anim_Node{kind = ANIM_NODE_CLIP, clip = 0}
+		g.nodes[1] = Gpu_Anim_Node{kind = ANIM_NODE_CLIP, clip = 1}
+		g.nodes[2] = Gpu_Anim_Node{
+			kind        = ANIM_NODE_BLEND_1D,
+			child_count = 2,
+			children    = [ANIM_MAX_NODE_CHILDREN]u32{0, 1, 0, 0},
+			x           = [ANIM_MAX_NODE_CHILDREN]f32{0, 1, 0, 0},
+		}
+		g.nodes[3] = Gpu_Anim_Node{
+			kind        = ANIM_NODE_LAYER,
+			param       = 0,
+			weight      = 0.75,
+			child_count = 2,
+			children    = [ANIM_MAX_NODE_CHILDREN]u32{2, 1, 0, 0},
+		}
+		g.states[0] = Gpu_Anim_State_Def{root_node = 3, speed = 1}
+		return g
+	}
+
+	testing.expect(t, gpu_entity_set_state_machine(&gpu, entity, build()))
+
+	// A layer needs a base and an override child.
+	bad := build()
+	bad.nodes[3].child_count = 1
+	testing.expect(t, !gpu_entity_set_state_machine(&gpu, entity, bad))
+}
+
+@(test)
 gpu_entity_state_machine_rejects_bad_graph :: proc(t: ^testing.T) {
 	gpu := GPU_Scene{}
 	scene := Render_Scene{}
