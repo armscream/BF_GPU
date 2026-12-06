@@ -58,7 +58,9 @@ float G_Smith(float NoV, float NoL, float alpha) {
 }
 
 vec3 F_Schlick(vec3 f0, float VoH) {
-    return f0 + (vec3(1.0) - f0) * pow(1.0 - VoH, 5.0);
+    float x = 1.0 - VoH;
+    float x2 = x * x;
+    return f0 + (vec3(1.0) - f0) * (x2 * x2 * x);
 }
 
 // One direct-light contribution shared by the directional, point and spot
@@ -114,19 +116,19 @@ float pcss_noise(vec2 p) {
 }
 
 int pcss_taps(uint quality) {
-    if (quality >= 9u) return 24;
-    if (quality >= 4u) return 16;
+    if (quality >= 9u) return 16;
+    if (quality >= 4u) return 12;
     return 8;
 }
 
-int pcss_select_cascade(ShadowCascadeData sc, float viewDepth, float noise) {
-    int count = int(sc.params.x + 0.5);
+int pcss_select_cascade(ShadowCascadeBuffer scb, float viewDepth, float noise) {
+    int count = int(scb.data.params.x + 0.5);
     for (int i = 0; i < 4; ++i) {
         if (i >= count) break;
-        float split = sc.splitDistance[i];
+        float split = scb.data.splitDistance[i];
         if (viewDepth <= split) {
             int cascade = i;
-            float band = sc.params.z;
+            float band = scb.data.params.z;
             if (band > 0.0 && i + 1 < count) {
                 float edge = split * (1.0 - band);
                 if (viewDepth > edge) {
@@ -147,19 +149,21 @@ float sample_directional_shadow(vec3 worldPos, vec3 n, float NoL, float viewDept
     // the PCSS taps would be pure waste.
     if (NoL <= 0.0) return 1.0;
 
-    ShadowCascadeData sc = GET_SHADOW_CASCADE(pc.shadowCascadeBufferAddr);
+    // Read fields through the buffer reference rather than copying the whole
+    // ShadowCascadeData (mat4[4] + 7 vec4) into registers per fragment.
+    ShadowCascadeBuffer scb = pc.shadowCascadeBufferAddr;
     float noise = pcss_noise(gl_FragCoord.xy);
-    int cascade = pcss_select_cascade(sc, viewDepth, noise);
+    int cascade = pcss_select_cascade(scb, viewDepth, noise);
     if (cascade < 0) return 1.0;
 
-    float texelWorld = sc.texelWorld[cascade];
-    float extent = max(sc.extent[cascade], 1e-4);
-    float depthNear = sc.depthNear[cascade];
-    float depthFar = sc.depthFar[cascade];
+    float texelWorld = scb.data.texelWorld[cascade];
+    float extent = max(scb.data.extent[cascade], 1e-4);
+    float depthNear = scb.data.depthNear[cascade];
+    float depthFar = scb.data.depthFar[cascade];
     float depthScale = max(depthFar - depthNear, 1e-4);
-    float sunTan = max(sc.params.y, 1e-6);
+    float sunTan = max(scb.data.params.y, 1e-6);
 
-    vec4 lp = sc.viewProj[cascade] * vec4(worldPos + n * (2.0 * texelWorld), 1.0);
+    vec4 lp = scb.data.viewProj[cascade] * vec4(worldPos + n * (2.0 * texelWorld), 1.0);
     if (abs(lp.w) < 1e-6) return 1.0;
     vec3 p = lp.xyz / lp.w;
     if (p.z < 0.0 || p.z > 1.0) return 1.0;
@@ -168,19 +172,24 @@ float sample_directional_shadow(vec3 worldPos, vec3 n, float NoL, float viewDept
 
     float bias = 0.0008 + 0.0030 * (1.0 - NoL);
     float receiver = p.z - bias;
-    float maxRadiusUV = max(sc.params.w, 1.0 / float(SHADOW_MAP_SIZE));
-    float searchUV = clamp((depthScale * sunTan) / extent,
-                           1.0 / float(SHADOW_MAP_SIZE), maxRadiusUV);
+    // The blocker search spans the maximum penumbra radius by design (the
+    // per-fragment estimate below narrows the PCF radius). The old
+    // depthScale*sunTan/extent expression always clamped here anyway.
+    float maxRadiusUV = max(scb.data.params.w, 1.0 / float(SHADOW_MAP_SIZE));
+    float searchUV = maxRadiusUV;
     float angle = noise * 6.28318530718;
     int taps = pcss_taps(pc.shadowPcfTaps);
+    // The blocker pass is only an average, so half the taps suffice and roughly
+    // halve the per-fragment shadow fetches.
+    int blockerTaps = max(taps / 2, 4);
 
     // 1. Blocker search. Average the shadow-map depths of the samples closer
     // than the receiver. No blockers means fully lit.
     float blockerSum = 0.0;
     float blockerCount = 0.0;
     for (int i = 0; i < 32; ++i) {
-        if (i >= taps) break;
-        vec2 offset = pcss_rotate(pcss_vogel(i, taps), angle) * searchUV;
+        if (i >= blockerTaps) break;
+        vec2 offset = pcss_rotate(pcss_vogel(i, blockerTaps), angle) * searchUV;
         vec2 suv = clamp(uv + offset, 0.0, 1.0);
         float depth = textureLod(bfShadowMap, vec3(suv, float(cascade)), 0.0).r;
         if (depth < receiver) {
@@ -274,11 +283,12 @@ void main() {
     }
     float alpha = HAS_ALBEDO_TEX(mat) ? albedo.a : mat.color.a;
 
-    // Opaque alpha-tested materials use alpha-to-coverage when MSAA is on:
-    // emit the real alpha and let the sample mask cut the silhouette instead
-    // of a hard 0.5 discard. Transparent and non-MSAA paths keep the hard test.
+    // Opt-in alpha-to-coverage: only materials that request it (and MSAA is
+    // active) feed the fragment's alpha into the sample mask instead of a hard
+    // 0.5 cutoff. Everything else keeps the crisp discard and alpha 1.0.
     bool alpha_to_coverage =
-        (pc.shadingFlags & BF_SHADING_ALPHA_TO_COVERAGE) != 0u && !IS_TRANSPARENT(mat);
+        (pc.shadingFlags & BF_SHADING_ALPHA_TO_COVERAGE) != 0u &&
+        IS_ALPHA_TO_COVERAGE(mat) && !IS_TRANSPARENT(mat);
     if (IS_ALPHA_TESTED(mat)) {
         if (alpha_to_coverage) {
             if (alpha <= 0.0) discard;
@@ -362,6 +372,8 @@ void main() {
             dbg = n * 0.5 + 0.5;
         } else if (pc.debugView == 3u) {   // Albedo
             dbg = albedo.rgb;
+        } else if (pc.debugView == 17u) {  // Unlit: albedo, no lighting
+            dbg = albedo.rgb;
         } else if (pc.debugView == 4u) {   // Metallic
             dbg = vec3(metallic);
         } else if (pc.debugView == 5u) {   // Roughness
@@ -385,7 +397,7 @@ void main() {
     // same surface-to-light convention.
     vec3 envSun = vec3(ctx.sunDirX, ctx.sunDirY, ctx.sunDirZ);
     bool hasDirectionalLights =
-        ctx.directionLightCount > 0u && ctx.directionLightDataBufferAddr != 0u;
+        ctx.directionLightCount > 0u && BF_BUFFER_PRESENT(ctx.directionLightDataBufferAddr);
 
     vec3 keyL = dot(envSun, envSun) > 0.25 ? normalize(envSun) : normalize(vec3(0.60, 0.55, -0.45));
     vec3 keyRadiance = vec3(ctx.sunRadianceX, ctx.sunRadianceY, ctx.sunRadianceZ);
@@ -421,7 +433,7 @@ void main() {
     // one range per (16x16 tile, exponential depth slice); the lookup matches
     // the tile grid origin and slice partition the compute pass used.
     if ((ctx.enableForwardPlusPointLights != 0u || ctx.enableForwardPlusSpotLights != 0u) &&
-        hasCamera && ctx.forwardPlusClusterRangeBufferAddr != 0ul) {
+        hasCamera && BF_BUFFER_PRESENT(ctx.forwardPlusClusterRangeBufferAddr)) {
         uint clusterIndex = ForwardPlusClusterIndex(
             ctx.tileSize, ctx.tileCountX, ctx.tileCountY, ctx.clusterSliceCount,
             gl_FragCoord.xy, viewDepth, GET_CAMERA_NEAR(cam), GET_CAMERA_FAR(cam));
@@ -439,7 +451,9 @@ void main() {
                 float range = light.positionRadius.w;
                 if (dist >= range || dist <= 1e-4) continue;
 
-                float window = clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0);
+                float d = dist / range;
+                float d2 = d * d;
+                float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
                 float atten = (window * window) / max(dist * dist, 1e-4);
                 vec3 radiance = light.colourIntensity.rgb * light.colourIntensity.w * atten;
                 direct += eval_direct_light(
@@ -467,7 +481,9 @@ void main() {
                 float cone = clamp((cosTheta - cosOuter) / max(cosInner - cosOuter, 1e-4), 0.0, 1.0);
                 if (cone <= 0.0) continue;
 
-                float window = clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0);
+                float d = dist / range;
+                float d2 = d * d;
+                float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
                 float atten = (window * window) / max(dist * dist, 1e-4);
                 vec3 radiance = light.colourIntensity.rgb * light.colourIntensity.w * atten * cone;
                 direct += eval_direct_light(
@@ -522,9 +538,9 @@ void main() {
         vec3 premul = (direct + ambient + emissive) * alpha + specular_env;
         outColor = vec4(premul, alpha);
     } else {
-        // Alpha-to-coverage reads the output alpha; non-alpha-tested opaque
-        // materials keep full coverage.
-        float coverage = (alpha_to_coverage && IS_ALPHA_TESTED(mat)) ? alpha : 1.0;
+        // Only opted-in materials emit <1 alpha; every other opaque fragment
+        // writes 1.0 so the pipeline's alpha-to-coverage is a no-op for it.
+        float coverage = alpha_to_coverage ? alpha : 1.0;
         outColor = vec4(color, coverage);
     }
 }

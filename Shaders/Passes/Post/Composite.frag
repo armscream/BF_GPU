@@ -7,7 +7,7 @@
 // with FXAA or a hardware blit).
 //
 // Debug views branch on pc.debugView (Core.Debug_View ordinal):
-//   Wireframe / Normals / Albedo / Metallic / Roughness / LOD
+//   Wireframe / Normals / Albedo / Metallic / Roughness / LOD / Unlit
 //                              -> pass the HDR geometry debug channel through
 //   Depth / HiZ / ShadowMap    -> scene depth pyramid / directional shadow map
 //   Overdraw                   -> additive R16_UNORM accumulation heatmap
@@ -21,6 +21,7 @@
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Utils/Color.glsl"
+#include "../../Includes/Utils/DepthMath.glsl"
 #include "../../Includes/Common/PostChain.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../Includes/Common/Camera.glsl"
@@ -61,11 +62,20 @@ const uint BF_DEBUG_SHADOW_MAP       = 13u;
 const uint BF_DEBUG_MESHLET          = 14u;
 const uint BF_DEBUG_BLOOM            = 15u;
 const uint BF_DEBUG_CUSTOM           = 16u;
+const uint BF_DEBUG_UNLIT            = 17u;
 
 vec3 bf_tonemap(vec3 x, uint mode) {
     if (mode == 1u) {
-        // Reinhard.
-        return x / (1.0 + x);
+        // Balanced Reinhard: tone-map luminance (keeps saturation), with a
+        // gentle toe so the brightness gain does not lift the blacks into a grey
+        // wash. `gain` sets midtone brightness; `toe` crushes the darkest values
+        // back toward black so shadows stay dark and contrast is preserved.
+        const float gain = 1.5;
+        const float toe  = 0.0;
+        float l  = max(dot(x, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+        float lf = max(l - toe, 0.0);
+        float lt = (lf * gain) / (1.0 + lf * gain);
+        return clamp(x * (lt / max(l, 1e-4)), 0.0, 1.0);
     }
     if (mode == 2u) {
         // Neutral: plain clamped linear.
@@ -85,15 +95,112 @@ vec3 bf_heat(float t) {
     return c;
 }
 
+// Unreal-style complexity palette. `t` 0 = cheapest, 1 = most expensive, walked
+// through dark blue, blue, cyan, green, yellow, orange, red, magenta and white.
+// Overdraw and light complexity share it so the optimisation views read the same
+// way as the reference debug views. The editor legend mirrors these stops.
+vec3 bf_complexity_colour(float t) {
+    t = clamp(t, 0.0, 1.0);
+    const vec3 stops[9] = vec3[9](
+        vec3(0.00, 0.00, 0.50),
+        vec3(0.00, 0.00, 1.00),
+        vec3(0.00, 1.00, 1.00),
+        vec3(0.00, 1.00, 0.00),
+        vec3(1.00, 1.00, 0.00),
+        vec3(1.00, 0.50, 0.00),
+        vec3(1.00, 0.00, 0.00),
+        vec3(1.00, 0.00, 1.00),
+        vec3(1.00, 1.00, 1.00));
+    float s = t * 8.0;
+    uint i = uint(min(floor(s), 7.0));
+    return mix(stops[i], stops[i + 1u], fract(s));
+}
+
+// Top of the complexity ramp: overlapped fragments / lights per pixel.
+const float BF_OVERDRAW_SCALE = 8.0;
+const float BF_LIGHT_COMPLEXITY_SCALE = 8.0;
+
 bool bf_is_geometry_debug(uint view) {
     return view == BF_DEBUG_WIREFRAME || view == BF_DEBUG_NORMALS ||
            view == BF_DEBUG_ALBEDO || view == BF_DEBUG_METALLIC ||
-           view == BF_DEBUG_ROUGHNESS || view == BF_DEBUG_LOD;
+           view == BF_DEBUG_ROUGHNESS || view == BF_DEBUG_LOD ||
+           view == BF_DEBUG_UNLIT;
+}
+
+// ---------------------------------------------------------------------------
+// Height fog / aerial perspective (Stage 21).
+// ---------------------------------------------------------------------------
+
+float bf_fog_density_at(float density, float falloff, float base, float y) {
+    return density * exp(-falloff * (y - base));
+}
+
+// Analytic integral of the exponential height density along a ray. Fog only
+// accumulates beyond `start`, and `maxDist` (0 = unlimited) caps the path.
+float bf_fog_optical_depth(
+    float camY, float dirY, float distance,
+    float density, float falloff, float base, float start, float maxDist
+) {
+    if (density <= 0.0 || distance <= 0.0) return 0.0;
+    float t0 = max(start, 0.0);
+    float t1 = maxDist > 0.0 ? min(distance, maxDist) : distance;
+    if (t1 <= t0) return 0.0;
+
+    float span = t1 - t0;
+    float density0 = bf_fog_density_at(density, falloff, base, camY + dirY * t0);
+    float k = falloff * dirY;
+    if (abs(k) < 1e-6) return density0 * span;
+    return density0 * (1.0 - exp(-k * span)) / k;
+}
+
+float bf_fog_phase(float cosTheta, float g) {
+    g = clamp(g, -0.95, 0.95);
+    float denom = max(1.0 + g * g - 2.0 * g * cosTheta, 1e-4);
+    return (1.0 - g * g) / (12.566370614 * pow(denom, 1.5));
+}
+
+// Scene-referred fog: attenuate the shaded colour and add the ambient + sun
+// in-scattering. Depth >= 1 is sky; the path is clamped to the configured
+// max distance so the sky gains aerial perspective without a finite hit.
+vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameGlobalContext ctx) {
+    if (ctx.fogDensity <= 0.0) return scene;
+    uint dense = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    if (dense == INVALID_INDEX) return scene;
+    CameraComponent cam = GET_CAMERA(ctx.cameraBufferAddr, dense);
+
+    vec3 worldPos = ReconstructWorldPosition(uv, depth, cam.viewProjVulkanInv);
+    vec3 toPoint = worldPos - cam.eye.xyz;
+    float distance = length(toPoint);
+    vec3 dir = distance > 1e-5 ? toPoint / distance : vec3(0.0, 0.0, -1.0);
+    if (depth >= 1.0) distance = ctx.fogMaxDistance;
+
+    float od = bf_fog_optical_depth(
+        cam.eye.y, dir.y, distance,
+        ctx.fogDensity, ctx.fogFalloff, ctx.fogBaseHeight,
+        ctx.fogStart, ctx.fogMaxDistance);
+    float transmittance = exp(-max(od, 0.0));
+
+    // Key light mirrors Traditional.frag so the scattering glow matches the
+    // direct term.
+    vec3 envSun = vec3(ctx.sunDirX, ctx.sunDirY, ctx.sunDirZ);
+    vec3 keyL = dot(envSun, envSun) > 0.25 ? normalize(envSun) : normalize(vec3(0.60, 0.55, -0.45));
+    vec3 keyRadiance = vec3(ctx.sunRadianceX, ctx.sunRadianceY, ctx.sunRadianceZ);
+    if (dot(keyRadiance, keyRadiance) < 1e-4) keyRadiance = vec3(1.15, 1.12, 1.06);
+    if (ctx.directionLightCount > 0u && BF_BUFFER_PRESENT(ctx.directionLightDataBufferAddr)) {
+        GpuDirectionalLight first = GET_DIRECTIONAL_LIGHT(ctx.directionLightDataBufferAddr, 0u);
+        keyL = normalize(first.directionIntensity.xyz);
+        keyRadiance = first.colour.rgb * first.directionIntensity.w;
+    }
+
+    float phase = bf_fog_phase(dot(dir, keyL), ctx.fogAnisotropy);
+    vec3 fogColour = vec3(ctx.fogColorR, ctx.fogColorG, ctx.fogColorB);
+    vec3 inscatter = fogColour + keyRadiance * ctx.fogSunScatter * phase;
+    return scene * transmittance + inscatter * (1.0 - transmittance);
 }
 
 vec3 bf_light_complexity() {
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-    if (ctx.forwardPlusClusterRangeBufferAddr == 0ul || ctx.tileSize == 0u ||
+    if (!BF_BUFFER_PRESENT(ctx.forwardPlusClusterRangeBufferAddr) || ctx.tileSize == 0u ||
         ctx.clusterSliceCount == 0u) {
         return vec3(0.0);
     }
@@ -117,8 +224,8 @@ vec3 bf_light_complexity() {
         GET_CAMERA_NEAR(cam), GET_CAMERA_FAR(cam));
     ForwardPlusClusterRange cluster =
         GET_CLUSTER_RANGE(ctx.forwardPlusClusterRangeBufferAddr, clusterIndex);
-    float n = float(cluster.pointCount + cluster.spotCount);
-    return bf_heat(n / 16.0);
+    float n = float(cluster.pointCount + cluster.spotCount + ctx.directionLightCount);
+    return n <= 0.0 ? vec3(0.0) : bf_complexity_colour(n / BF_LIGHT_COMPLEXITY_SCALE);
 }
 
 void main() {
@@ -145,8 +252,12 @@ void main() {
     }
 
     if (pc.debugView == BF_DEBUG_OVERDRAW) {
-        float v = texture(compositeOverdraw, outUV).r;
-        outColor = vec4(bf_heat(v), 1.0);
+        // Overdraw.frag adds 1/32 per covered fragment; map the fragment count
+        // through the Unreal-style ramp (see BF_OVERDRAW_SCALE).
+        float packed = texture(compositeOverdraw, outUV).r;
+        float fragments = packed * 32.0;
+        vec3 col = fragments <= 0.0 ? vec3(0.0) : bf_complexity_colour(fragments / BF_OVERDRAW_SCALE);
+        outColor = vec4(col, 1.0);
         return;
     }
 
@@ -156,8 +267,20 @@ void main() {
     }
 
     if (pc.debugView == BF_DEBUG_SHADOW_MAP) {
-        float d = texture(compositeShadow, vec3(outUV, 0.0)).r;
-        outColor = vec4(vec3(1.0 - clamp(d, 0.0, 1.0)), 1.0);
+        // 2x2 grid, one quadrant per cascade (0 top-left .. 3 bottom-right).
+        // Sampling only layer 0 made this view look black for any camera whose
+        // near-cascade slice is empty, which hid real caster coverage.
+        uint cx = uint(clamp(outUV.x, 0.0, 0.99999) * 2.0);
+        uint cy = uint(clamp(outUV.y, 0.0, 0.99999) * 2.0);
+        vec2 local = vec2(outUV.x * 2.0 - float(cx), outUV.y * 2.0 - float(cy));
+        uint layer = cy * 2u + cx;
+        float d = texture(compositeShadow, vec3(local, float(layer))).r;
+        vec3 col = vec3(1.0 - clamp(d, 0.0, 1.0));
+        // Green seams separate the four cascades.
+        if (local.x < 0.003 || local.x > 0.997 || local.y < 0.003 || local.y > 0.997) {
+            col = vec3(0.0, 0.5, 0.0);
+        }
+        outColor = vec4(col, 1.0);
         return;
     }
 
@@ -185,25 +308,30 @@ void main() {
         return;
     }
 
-    	float ao = 1.0;
-    	if ((pc.flags & BF_POST_FLAG_AO_ACTIVE) != 0u) {
-    		ao = texture(compositeAO, outUV).r;
-    	}
-    	if ((pc.flags & BF_POST_FLAG_DEBUG_AO) != 0u) {
-    		// Left half raw horizon pass, right half denoised: the denoise quality
-    		// is visible without a second debug mode.
-    		float raw = texture(compositeAORaw, outUV).r;
-    		float value = outUV.x < 0.5 ? raw : ao;
-    		outColor = vec4(vec3(value), 1.0);
-    		return;
-    	}
+    float ao = 1.0;
+    if ((pc.flags & BF_POST_FLAG_AO_ACTIVE) != 0u) {
+        ao = texture(compositeAO, outUV).r;
+    }
+    if ((pc.flags & BF_POST_FLAG_DEBUG_AO) != 0u) {
+        // Left half raw horizon pass, right half denoised: the denoise quality
+        // is visible without a second debug mode.
+        float raw = texture(compositeAORaw, outUV).r;
+        float value = outUV.x < 0.5 ? raw : ao;
+        outColor = vec4(vec3(value), 1.0);
+        return;
+    }
 
     float exposure = pc.exposure;
-    if (pc.exposureStateBufferAddr != 0ul) {
-        float adapted = ExposureStateBuffer(pc.exposureStateBufferAddr).exposure;
+    if (BF_BUFFER_PRESENT(pc.exposureStateBufferAddr)) {
+        float adapted = (pc.exposureStateBufferAddr).exposure;
         if (adapted > 0.0) exposure = adapted;
     }
 
-    vec3 color = (hdr * ao + bloom * pc.param) * exposure;
+    vec3 scene = hdr * ao;
+    FrameGlobalContext fogCtx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    if (fogCtx.fogDensity > 0.0) {
+        scene = bf_height_fog(scene, outUV, texture(compositeDepth, outUV).r, fogCtx);
+    }
+    vec3 color = (scene + bloom * pc.param) * exposure;
     outColor = vec4(bf_tonemap(color, pc.tonemap), 1.0);
 }

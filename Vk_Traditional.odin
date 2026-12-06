@@ -20,6 +20,7 @@ package BF_GPU
 
 import vma "../../dependencies/odin-vma"
 import "core:log"
+import "core:os"
 import "core:slice"
 import "core:strings"
 import vk "vendor:vulkan"
@@ -43,6 +44,13 @@ Vulkan_Traditional_State :: struct {
 	pipeline_depth_prepass: rawptr,
 	depth_prepass_shader:   rawptr,
 	pipeline_opaque_no_depth: rawptr,
+	// Single-sided opaque variants with hardware backface culling. The compact
+	// list splits opaque draws into a cull-back region (single-sided) and a
+	// no-cull region (double-sided), so the opaque pass binds one of these per
+	// region. Null when the pipeline failed to build; the pass then falls back
+	// to the no-cull pipeline.
+	pipeline_opaque_cull_back:          rawptr,
+	pipeline_opaque_no_depth_cull_back: rawptr,
 
 	// Debug pipelines (DEBUG builds only): wireframe (fillModeNonSolid) and
 	// overdraw (additive minimal fragment shader into the post chain target).
@@ -59,6 +67,9 @@ Vulkan_Traditional_State :: struct {
 	// Depth attachment, lifetime bound to the swapchain extent.
 	depth_image:      vk.Image,
 	depth_image_view: vk.ImageView,
+	// DEPTH-only views for descriptor sampling: a combined depth/stencil view
+	// cannot be bound as a sampled image.
+	depth_sample_view: vk.ImageView,
 	depth_allocation: vma.Allocation,
 	depth_format:     vk.Format,
 	depth_handle:     Gpu_Image_Handle,
@@ -67,6 +78,7 @@ Vulkan_Traditional_State :: struct {
 	// effect and Hi-Z consume) at the end of the geometry pass.
 	depth_msaa_image:      vk.Image,
 	depth_msaa_view:       vk.ImageView,
+	depth_msaa_sample_view: vk.ImageView,
 	depth_msaa_allocation: vma.Allocation,
 	depth_msaa_handle:     Gpu_Image_Handle,
 	depth_msaa_layout:     vk.ImageLayout,
@@ -123,12 +135,20 @@ vulkan_traditional_render_extent :: proc() -> vk.Extent2D {
 	if extent.width == 0 || extent.height == 0 do return extent
 
 	scale := render_scale_sanitize(MODULE_STATE_VALUE.settings.render_scale)
-	if scale >= 0.999 do return extent
-
-	return vk.Extent2D {
-		width  = max(u32(f32(extent.width) * scale + 0.5), 1),
-		height = max(u32(f32(extent.height) * scale + 0.5), 1),
+	if scale < 0.999 {
+		extent = vk.Extent2D {
+			width  = max(u32(f32(extent.width) * scale + 0.5), 1),
+			height = max(u32(f32(extent.height) * scale + 0.5), 1),
+		}
 	}
+
+	// The editor clips the 3D scene to the viewport cell; render at the clip
+	// resolution so the camera aspect, post targets and tile grid all follow it.
+	clip := scene_clip_rect(extent)
+	if clip.extent.width > 0 && clip.extent.height > 0 {
+		return clip.extent
+	}
+	return extent
 }
 
 // Pass ids written into PC.material_render_type: the fragment shader discards
@@ -181,6 +201,27 @@ TR_TRANSPARENT_COUNT: int
 
 @(private)
 TR_TRANSPARENT_VALID: bool
+
+@(private)
+TRADITIONAL_BACKFACE_CULL_ENV_INIT: bool
+@(private)
+TRADITIONAL_BACKFACE_CULL: bool
+
+// traditional_backface_cull_enabled reports whether hardware culling of the
+// away-facing side is requested. It is opt-in (BF_GPU_BACKFACE_CULL=1) because
+// cooked assets in this project mix screen-space winding conventions, so a
+// single global cull side is only correct once import normalises winding. When
+// off, single-sided opaque geometry uses the no-cull pipeline (the fragment
+// shader still flips backface normals).
+@(private)
+traditional_backface_cull_enabled :: proc() -> bool {
+	if !TRADITIONAL_BACKFACE_CULL_ENV_INIT {
+		TRADITIONAL_BACKFACE_CULL_ENV_INIT = true
+		env := os.get_env_alloc("BF_GPU_BACKFACE_CULL", context.temp_allocator)
+		TRADITIONAL_BACKFACE_CULL = env == "1" || env == "on" || env == "true"
+	}
+	return TRADITIONAL_BACKFACE_CULL
+}
 
 // Lifecycle.
 
@@ -308,8 +349,10 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	state := &VULKAN_TRADITIONAL_STATE
 	for p in ([]rawptr{
 		state.pipeline_opaque,
+		state.pipeline_opaque_cull_back,
 		state.pipeline_transparent,
 		state.pipeline_opaque_no_depth,
+		state.pipeline_opaque_no_depth_cull_back,
 		state.pipeline_depth_prepass,
 		state.pipeline_wireframe_opaque,
 		state.pipeline_wireframe_transparent,
@@ -331,8 +374,10 @@ vulkan_traditional_destroy_pipelines :: proc() {
 		if s != nil do vulkan_backend_destroy_shader_impl(s)
 	}
 	state.pipeline_opaque                = nil
+	state.pipeline_opaque_cull_back      = nil
 	state.pipeline_transparent           = nil
 	state.pipeline_opaque_no_depth       = nil
+	state.pipeline_opaque_no_depth_cull_back = nil
 	state.pipeline_depth_prepass         = nil
 	state.pipeline_wireframe_opaque      = nil
 	state.pipeline_wireframe_transparent = nil
@@ -564,9 +609,17 @@ vulkan_traditional_create_depth_attachment :: proc() -> bool {
 		vulkan_backend_destroy_image(img_handle)
 		return false
 	}
+	sample_view, sample_ok := vulkan_create_image_view_for_image(img_entry, view_desc, {.DEPTH})
+	if !sample_ok || sample_view == {} {
+		log.error("[BF_GPU/Vulkan] traditional: depth sample view creation failed")
+		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
+		vulkan_backend_destroy_image(img_handle)
+		return false
+	}
 
 	VULKAN_TRADITIONAL_STATE.depth_image       = vimg.image
 	VULKAN_TRADITIONAL_STATE.depth_image_view  = view
+	VULKAN_TRADITIONAL_STATE.depth_sample_view = sample_view
 	VULKAN_TRADITIONAL_STATE.depth_allocation  = vimg.allocation
 	VULKAN_TRADITIONAL_STATE.depth_format      = vimg.format
 	VULKAN_TRADITIONAL_STATE.depth_handle      = img_handle
@@ -622,9 +675,17 @@ vulkan_traditional_create_msaa_depth_attachment :: proc(extent: vk.Extent2D) -> 
 		vulkan_backend_destroy_image(handle)
 		return false
 	}
+	sample_view, sample_ok := vulkan_create_image_view_for_image(entry, view_desc, {.DEPTH})
+	if !sample_ok || sample_view == {} {
+		log.error("[BF_GPU/Vulkan] traditional: MSAA depth sample view creation failed")
+		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
+		vulkan_backend_destroy_image(handle)
+		return false
+	}
 
 	VULKAN_TRADITIONAL_STATE.depth_msaa_image      = entry.image
 	VULKAN_TRADITIONAL_STATE.depth_msaa_view       = view
+	VULKAN_TRADITIONAL_STATE.depth_msaa_sample_view = sample_view
 	VULKAN_TRADITIONAL_STATE.depth_msaa_allocation = entry.allocation
 	VULKAN_TRADITIONAL_STATE.depth_msaa_handle     = handle
 	VULKAN_TRADITIONAL_STATE.depth_msaa_layout     = .UNDEFINED
@@ -634,6 +695,9 @@ vulkan_traditional_create_msaa_depth_attachment :: proc(extent: vk.Extent2D) -> 
 @(private)
 vulkan_traditional_destroy_msaa_depth_attachment :: proc() {
 	state := &VULKAN_TRADITIONAL_STATE
+	if state.depth_msaa_sample_view != {} && VULKAN_STATE.device != nil {
+		vk.DestroyImageView(VULKAN_STATE.device, state.depth_msaa_sample_view, nil)
+	}
 	if state.depth_msaa_view != {} && VULKAN_STATE.device != nil {
 		vk.DestroyImageView(VULKAN_STATE.device, state.depth_msaa_view, nil)
 	}
@@ -642,6 +706,7 @@ vulkan_traditional_destroy_msaa_depth_attachment :: proc() {
 	}
 	state.depth_msaa_image      = {}
 	state.depth_msaa_view       = {}
+	state.depth_msaa_sample_view = {}
 	state.depth_msaa_allocation = nil
 	state.depth_msaa_handle     = Gpu_Image_Handle(0)
 	state.depth_msaa_layout     = {}
@@ -652,6 +717,9 @@ vulkan_traditional_destroy_msaa_depth_attachment :: proc() {
 vulkan_traditional_destroy_depth_attachment :: proc() {
 	state := &VULKAN_TRADITIONAL_STATE
 	vulkan_traditional_destroy_msaa_depth_attachment()
+	if state.depth_sample_view != {} && VULKAN_STATE.device != nil {
+		vk.DestroyImageView(VULKAN_STATE.device, state.depth_sample_view, nil)
+	}
 	if state.depth_image_view != {} && VULKAN_STATE.device != nil {
 		vk.DestroyImageView(VULKAN_STATE.device, state.depth_image_view, nil)
 	}
@@ -663,6 +731,7 @@ vulkan_traditional_destroy_depth_attachment :: proc() {
 	}
 	state.depth_image = {}
 	state.depth_image_view = {}
+	state.depth_sample_view = {}
 	state.depth_allocation = nil
 	state.depth_format = {}
 	state.depth_handle = Gpu_Image_Handle(0)
@@ -781,7 +850,12 @@ vulkan_traditional_build_msaa_resolve :: proc() -> bool {
 		descriptor_set_layouts = set_layouts[:],
 		color_formats          = formats[:],
 		depth_format           = state.depth_format,
-		depth_test             = false,
+		// Vulkan ignores depthWriteEnable when the depth test is disabled, so the
+		// resolve would clear depth to 1.0 and never store gl_FragDepth. That left
+		// the post chain (fog, GTAO, Hi-Z) seeing the whole scene as sky under
+		// MSAA. Enable the test (compare is ALWAYS at test=false, LESS_OR_EQUAL
+		// here, and the target is cleared to 1.0) so the resolved depth lands.
+		depth_test             = true,
 		depth_write            = true,
 		cull_mode              = {},
 		front_face             = .CLOCKWISE,
@@ -839,9 +913,11 @@ vulkan_traditional_write_msaa_resolve_descriptor :: proc() {
 	sampler: vk.Sampler
 	if s, ok := VULKAN_SAMPLER_MAP[POST_CHAIN_STATE.post_depth_sampler]; ok do sampler = s
 
+	depth_sample := state.depth_msaa_sample_view
+	if depth_sample == {} do depth_sample = state.depth_msaa_view
 	infos := [2]vk.DescriptorImageInfo {
 		{sampler = sampler, imageView = POST_CHAIN_STATE.hdr_msaa.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
-		{sampler = sampler, imageView = state.depth_msaa_view, imageLayout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = depth_sample, imageLayout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL},
 	}
 	writes: [2]vk.WriteDescriptorSet
 	for i in 0 ..< len(writes) {
@@ -1208,6 +1284,9 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		cull_mode = {},
 		front_face          = .CLOCKWISE,
 		samples             = vulkan_traditional_msaa_samples(),
+		// Enabled whenever the pass is multisampled. Individual materials opt in
+		// via MATERIAL_FLAG_ALPHA_TO_COVERAGE; a non-opted fragment writes alpha
+		// 1.0 so coverage is unaffected. Ignored at samples == 1.
 		alpha_to_coverage   = VULKAN_TRADITIONAL_STATE.msaa_samples > 1,
 		blend_enable        = false,
 	}
@@ -1218,6 +1297,21 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		vulkan_backend_destroy_shader_impl(vert)
 		vulkan_backend_destroy_shader_impl(frag)
 		return false
+	}
+
+	// Single-sided opaque with hardware culling of the away-facing side. The
+	// authored winding makes the camera-facing face the shader's `!gl_FrontFacing`
+	// side (the fragment flips its normal), so culling the away side is CULL_FRONT
+	// with the same frontFace as the no-cull pipeline. Double-sided materials stay
+	// on the no-cull pipeline above; the compact list separates them by class.
+	// Failure is non-fatal: the opaque pass falls back to no-cull.
+	cull_back_desc := descriptor
+	cull_back_desc.name      = "BF_GPU.Traditional.Opaque.CullBack"
+	cull_back_desc.cull_mode = {.FRONT}
+	if cull_back := vulkan_create_graphics_pipeline(&cull_back_desc); cull_back != nil {
+		VULKAN_TRADITIONAL_STATE.pipeline_opaque_cull_back = cull_back
+	} else {
+		log.warn("[BF_GPU/Vulkan] traditional: cull-back opaque pipeline failed; single-sided uses no cull")
 	}
 
 	transparent_desc := descriptor
@@ -1247,6 +1341,15 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		log.warn("[BF_GPU/Vulkan] traditional: no-depth opaque pipeline failed; prepass reuses the writing one")
 	} else {
 		VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth = opaque_no_depth
+	}
+
+	// Cull-back sibling for the single-sided opaque region when the depth prepass
+	// already filled depth and the shading pass must not write it again.
+	no_depth_back_desc := no_depth_desc
+	no_depth_back_desc.name      = "BF_GPU.Traditional.Opaque.NoDepth.CullBack"
+	no_depth_back_desc.cull_mode = {.FRONT}
+	if no_depth_back := vulkan_create_graphics_pipeline(&no_depth_back_desc); no_depth_back != nil {
+		VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back = no_depth_back
 	}
 
 	depth_frag_path := strings.clone_to_cstring(
@@ -1360,6 +1463,7 @@ traditional_shading_flags :: proc() -> u32 {
 	flags: u32 = 0
 	if MODULE_STATE_VALUE.settings.specular_antialiasing do flags |= TR_SHADING_SPECULAR_AA
 	if MODULE_STATE_VALUE.bindless_ab_bypass do flags |= TR_SHADING_BINDLESS_BYPASS
+	// Gates the shader's opt-in A2C path; only meaningful while multisampled.
 	if vulkan_traditional_msaa_active() do flags |= TR_SHADING_ALPHA_TO_COVERAGE
 	return flags
 }
@@ -1419,23 +1523,20 @@ vulkan_record_traditional_passes :: proc(
 	}
 
 	// Depth prepass over the opaque bucket: it fills depth so the shading pass
-	// can test LESS_OR_EQUAL and skip the depth write. Skipped for the wireframe
-	// view, whose lines are meant to stay visible through nearer surfaces.
+	// can test LESS_OR_EQUAL and reject hidden fragments before shading. Under
+	// MSAA it also discards opted-in A2C materials (see TraditionalDepth.frag),
+	// whose per-sample depth the shading pass writes instead.
 	prepass_pipeline, prepass_layout := vulkan_pipeline_vk(
 		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass,
 	)
-	// The prepass hard-discards alpha-tested fragments (no per-sample coverage:
-	// a depth-only pipeline has no colour attachment to source alpha-to-coverage
-	// from). Under MSAA a hard prepass would occlude background samples the
-	// coverage-masked shading pass leaves uncovered, so the shading pass writes
-	// per-sample depth itself instead.
 	prepass_active := MODULE_STATE_VALUE.settings.depth_prepass &&
-		!msaa &&
 		!use_wireframe &&
 		!render_probe_skip_geometry() &&
 		prepass_pipeline != {} &&
 		prepass_layout != {}
-	if prepass_active && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth != nil {
+	// Under MSAA the shading pass keeps writing depth (the A2C materials rely on
+	// it); single-sample can skip the write since the prepass already filled it.
+	if prepass_active && !msaa && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth != nil {
 		opaque_raw = VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth
 	}
 
@@ -1445,6 +1546,25 @@ vulkan_record_traditional_passes :: proc(
 		log.error("[BF_GPU/Vulkan] traditional: pipeline or layout is nil")
 		return false
 	}
+
+	// Single-sided opaque pipeline: hardware backface culling. Wireframe keeps
+	// the no-cull variant; a missing pipeline falls back to no-cull so the scene
+	// still renders correctly (just without the fragment saving).
+	opaque_back_raw := VULKAN_TRADITIONAL_STATE.pipeline_opaque_cull_back
+	if !traditional_backface_cull_enabled() {
+		opaque_back_raw = nil
+	} else if use_wireframe {
+		opaque_back_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_opaque
+	} else if prepass_active && !msaa && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back != nil {
+		opaque_back_raw = VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back
+	}
+	opaque_back_pipeline, _ := vulkan_pipeline_vk(opaque_back_raw)
+	if opaque_back_pipeline == {} do opaque_back_pipeline = opaque_pipeline
+
+	// Two opaque class draws (cull-back / no-cull) are only valid when compaction
+	// produced separate class regions. The sparse fallback draws the whole
+	// command array per call, so it must run once with the no-cull pipeline.
+	split_opaque := !MODULE_STATE_VALUE.gpu.cpu_visibility && indirect_count_compaction_active(frame_ctx)
 
 	render_viewport := vk.Viewport {
 		x        = 0.0,
@@ -1512,15 +1632,26 @@ vulkan_record_traditional_passes :: proc(
 		}
 		vk.CmdBeginRendering(cmd_buffer, &prepass_info)
 		vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, prepass_layout, 0, 3, fid)
-		if !vulkan_traditional_draw_pass(
-			cmd_buffer,
-			frame_ctx,
-			prepass_pipeline,
-			prepass_layout,
-			base_pc,
-			TR_PASS_OPAQUE,
-			0,
-		) {
+		// The prepass covers both opaque classes. The depth result is identical
+		// for a no-cull pass over closed meshes (front faces are nearer), so the
+		// prepass pipeline stays no-cull for both. The CPU bridge draws every
+		// command in one pass, so it must not be called twice.
+		prepass_ok := true
+		if !split_opaque {
+			prepass_ok = vulkan_traditional_draw_pass(
+				cmd_buffer, frame_ctx, prepass_pipeline, prepass_layout, base_pc,
+				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
+			)
+		} else {
+			prepass_ok = vulkan_traditional_draw_pass(
+				cmd_buffer, frame_ctx, prepass_pipeline, prepass_layout, base_pc,
+				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
+			) && vulkan_traditional_draw_pass(
+				cmd_buffer, frame_ctx, prepass_pipeline, prepass_layout, base_pc,
+				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE,
+			)
+		}
+		if !prepass_ok {
 			vk.CmdEndRendering(cmd_buffer)
 			log.error("[BF_GPU/Vulkan] traditional: depth prepass failed")
 			return false
@@ -1577,8 +1708,26 @@ vulkan_record_traditional_passes :: proc(
 	vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
 
 	// Opaque first: it is the only pass that can feed the sky's depth test.
+	// The compact list separates single-sided (cull back) from double-sided
+	// (no cull) opaque geometry; each region binds its own pipeline. The CPU
+	// bridge draws every command in one pass with the no-cull pipeline.
 	if !render_probe_skip_geometry() {
-		if !vulkan_traditional_draw_pass(cmd_buffer, frame_ctx, opaque_pipeline, layout, base_pc, TR_PASS_OPAQUE, 0) {
+		opaque_ok := true
+		if !split_opaque {
+			opaque_ok = vulkan_traditional_draw_pass(
+				cmd_buffer, frame_ctx, opaque_pipeline, layout, base_pc,
+				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
+			)
+		} else {
+			opaque_ok = vulkan_traditional_draw_pass(
+				cmd_buffer, frame_ctx, opaque_back_pipeline, layout, base_pc,
+				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
+			) && vulkan_traditional_draw_pass(
+				cmd_buffer, frame_ctx, opaque_pipeline, layout, base_pc,
+				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE,
+			)
+		}
+		if !opaque_ok {
 			vk.CmdEndRendering(cmd_buffer)
 			log.error("[BF_GPU/Vulkan] traditional: opaque dispatch failed")
 			return false
@@ -1604,7 +1753,7 @@ vulkan_record_traditional_passes :: proc(
 			layout,
 			base_pc,
 			TR_PASS_TRANSPARENT,
-			1,
+			COMPACT_CLASS_TRANSPARENT,
 		) {
 			vk.CmdEndRendering(cmd_buffer)
 			log.error("[BF_GPU/Vulkan] traditional: transparent dispatch failed")
@@ -1612,9 +1761,22 @@ vulkan_record_traditional_passes :: proc(
 		}
 	}
 
+	// Solid editor overlay mesh (the terrain surface) draws depth-tested first,
+	// so the chunk-bounds / layer grid lines pass on top of it.
+	terrain_mesh_record(cmd_buffer)
+
 	// Chunk-bounds overlay draws inside the same HDR scope. Depth testing is
 	// disabled by the line pipeline so bounds stay visible through geometry.
 	debug_record_lines(cmd_buffer)
+
+	// Particle billboards. Drawn after the transparent bucket so alpha particles
+	// layer over glass, and before the debug overlays so editor lines stay on
+	// top. Skipped under MSAA, whose multisampled targets the draw pipeline does
+	// not target.
+	if !render_probe_skip_geometry() && !debug_view_raw_geometry() {
+		vulkan_particles_record_draw(cmd_buffer, frame_ctx)
+		vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
+	}
 
 	// Selection outline, drawn inside the main scope so its mark pass depth-tests
 	// against the scene and is occluded by anything in front of the object.
@@ -1770,6 +1932,10 @@ vulkan_traditional_record_overdraw :: proc(
 		pc := base_pc
 		pc.debug_view = 0
 		_ = vulkan_traditional_draw_pass(cmd_buffer, frame_ctx, pipeline, layout, pc, 0, TR_DRAW_CLASS_ALL)
+
+		// The terrain surface is not part of the map draw pass, so replay it here
+		// with the step fragment to include the heightfield in the accumulation.
+		terrain_overdraw_record(cmd_buffer)
 
 		vk.CmdEndRendering(cmd_buffer)
 

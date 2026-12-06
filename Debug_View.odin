@@ -7,6 +7,7 @@
 
 package BF_GPU
 
+import "core:fmt"
 import "core:log"
 import "core:os"
 import "core:strconv"
@@ -41,6 +42,7 @@ DEBUG_VIEW_NAMES := [Debug_View]string {
 	.Meshlet          = "Meshlet",
 	.Bloom            = "Bloom",
 	.Custom           = "Custom",
+	.Unlit            = "Unlit",
 }
 
 debug_view_name :: proc(view: Debug_View) -> string {
@@ -139,7 +141,7 @@ debug_view_geometry_code :: proc() -> u32 {
 		case .Wireframe:
 			// Degrade to normal shading when the driver lacks fillModeNonSolid.
 			return debug_wireframe_pipeline_available() ? u32(MODULE_STATE_VALUE.debug.view) : 0
-		case .Normals, .Albedo, .Metallic, .Roughness, .LOD:
+		case .Normals, .Albedo, .Metallic, .Roughness, .LOD, .Unlit:
 			return u32(MODULE_STATE_VALUE.debug.view)
 		case:
 			return 0
@@ -155,7 +157,7 @@ debug_view_raw_geometry :: proc() -> bool {
 		#partial switch MODULE_STATE_VALUE.debug.view {
 		case .Wireframe:
 			return debug_wireframe_pipeline_available()
-		case .Normals, .Albedo, .Metallic, .Roughness, .LOD:
+		case .Normals, .Albedo, .Metallic, .Roughness, .LOD, .Unlit:
 			return true
 		case:
 			return false
@@ -202,6 +204,34 @@ debug_overdraw_active :: proc() -> bool {
 	return false
 }
 
+// terrain_wireframe_available reports whether the terrain surface has a line
+// pipeline. It is created lazily with the prototype surface pipeline.
+terrain_wireframe_available :: proc() -> bool {
+	when ODIN_DEBUG {
+		return DEBUG_STATE.terrain_wireframe_pipeline != nil
+	}
+	return false
+}
+
+// terrain_debug_code is the geometry ordinal the terrain surface shader branches
+// on. Wireframe degrades to lit shading when the line pipeline is unavailable;
+// the screen-space/complexity views are handled by the composite and leave the
+// surface lit.
+@(private)
+terrain_debug_code :: proc() -> u32 {
+	when ODIN_DEBUG {
+		#partial switch MODULE_STATE_VALUE.debug.view {
+		case .Wireframe:
+			return terrain_wireframe_available() ? 1 : 0
+		case .Normals, .Albedo, .Metallic, .Roughness, .Unlit:
+			return u32(MODULE_STATE_VALUE.debug.view)
+		case:
+			return 0
+		}
+	}
+	return 0
+}
+
 // Chunk-bounds line pass.
 
 DEBUG_LINE_MAX_VERTICES :: 16384
@@ -211,6 +241,13 @@ Debug_Line_Vertex :: struct {
 	position: [4]f32,
 	color:    [4]f32,
 }
+
+// The solid editor mesh (currently the terrain surface) shares the line vertex
+// layout and the line shaders; only the pipeline topology and depth state
+// differ. It gets its own, larger buffer so a heightfield is not capped by the
+// line budget.
+TERRAIN_MESH_MAX_VERTICES :: 131072
+TERRAIN_MESH_VERTEX_BYTES :: vk.DeviceSize(size_of(Debug_Line_Vertex) * TERRAIN_MESH_MAX_VERTICES)
 
 // PC_Debug_Lines mirrors Shaders/Passes/Debug/Line.vert; the vec4 line
 // vertices make the std430 array stride 32 bytes on both sides.
@@ -225,6 +262,214 @@ PC_Debug_Lines :: struct {
 
 #assert(size_of(PC_Debug_Lines) == 96)
 
+// PC_Terrain mirrors Shaders/Passes/Terrain/{Terrain.vert,Terrain.frag}. It is
+// the dedicated surface pipeline's push constant: the vertex stream, the camera,
+// and the material values the terrain bucket shades with.
+PC_Terrain :: struct {
+	vertex_buffer_addr: u64,
+	// The generated surface needs the eye for its specular term. These two
+	// fields reuse the old pad0/pad1 slots, so the block stays 128 bytes and the
+	// static Terrain shaders' layout is unchanged.
+	eye_xy:             [2]f32,
+	view_proj:          mth.Mat4,
+	vertex_count:       u32,
+	eye_z:              f32,
+	// debug_view reuses the old pad2 slot: low 32 bits hold the Core.Debug_View
+	// geometry ordinal the surface shader branches on (0 = lit). The shader side
+	// still calls it pad2 so the 128-byte layout and the generated fragments stay
+	// unchanged.
+	debug_view:         u64,
+	// Packed material to stay within the 128-byte guaranteed push-constant
+	// budget: xyz base colour, w grid spacing (m).
+	material0:          [4]f32,
+	// x grid strength, yzw sun direction (normalized).
+	material1:          [4]f32,
+}
+
+#assert(size_of(PC_Terrain) == 128)
+
+// Terrain material values. The level extension sets these from the authored
+// terrain (base colour, prototype grid); the surface pipeline reads them when
+// it records. Values only: the bucket selects the pipeline, so a material never
+// creates a variant.
+@(private)
+Terrain_Material :: struct {
+	lock:          sync.Mutex,
+	base_color:    [3]f32,
+	grid_spacing:  f32,
+	grid_strength: f32,
+}
+
+@(private)
+TERRAIN_MATERIAL := Terrain_Material {
+	base_color    = {0.94, 0.90, 0.62},
+	grid_spacing  = 2.0,
+	grid_strength = 0.35,
+}
+
+set_terrain_material :: proc(base_color: [3]f32, grid_spacing, grid_strength: f32) {
+	sync.mutex_lock(&TERRAIN_MATERIAL.lock)
+	TERRAIN_MATERIAL.base_color = base_color
+	TERRAIN_MATERIAL.grid_spacing = max(grid_spacing, 0.001)
+	TERRAIN_MATERIAL.grid_strength = clamp(grid_strength, 0, 1)
+	sync.mutex_unlock(&TERRAIN_MATERIAL.lock)
+}
+
+@(private)
+terrain_material_snapshot :: proc(out: ^Terrain_Material) {
+	sync.mutex_lock(&TERRAIN_MATERIAL.lock)
+	out.base_color = TERRAIN_MATERIAL.base_color
+	out.grid_spacing = TERRAIN_MATERIAL.grid_spacing
+	out.grid_strength = TERRAIN_MATERIAL.grid_strength
+	sync.mutex_unlock(&TERRAIN_MATERIAL.lock)
+}
+
+// The sun direction the prototype surface shades against; normalized from
+// (0.42, 0.78, 0.46).
+@(private)
+TERRAIN_SUN := [3]f32{0.4208, 0.7814, 0.4608}
+
+// Generated terrain shader state. The editor lowers a material graph to GLSL and
+// publishes it through the renderer service; the render thread consumes it in
+// terrain_mesh_record, writes it to the shader cache and rebuilds the Terrain
+// pipeline. A failed compile keeps the previous surface. A fixed buffer avoids
+// allocator ownership across the DLL/service boundary.
+TERRAIN_GENERATED_MAX :: 64 * 1024
+
+@(private)
+Terrain_Generated :: struct {
+	lock:          sync.Mutex,
+	pending:       bool,
+	// reset_pending asks the render thread to drop a generated graph shader and
+	// return to the prototype surface. It wins over a pending apply.
+	reset_pending: bool,
+	length:        int,
+	buffer:        [TERRAIN_GENERATED_MAX]u8,
+}
+
+@(private)
+TERRAIN_GENERATED := Terrain_Generated{}
+
+terrain_set_generated_source :: proc(source: string) -> bool {
+	if len(source) == 0 do return false
+	n := min(len(source), TERRAIN_GENERATED_MAX)
+	sync.mutex_lock(&TERRAIN_GENERATED.lock)
+	for i in 0 ..< n do TERRAIN_GENERATED.buffer[i] = source[i]
+	TERRAIN_GENERATED.length = n
+	TERRAIN_GENERATED.pending = true
+	TERRAIN_GENERATED.reset_pending = false
+	sync.mutex_unlock(&TERRAIN_GENERATED.lock)
+	return true
+}
+
+// terrain_use_prototype asks the render thread to switch the terrain surface
+// back to the built-in prototype shader after a graph material was applied.
+terrain_use_prototype :: proc() {
+	sync.mutex_lock(&TERRAIN_GENERATED.lock)
+	TERRAIN_GENERATED.reset_pending = true
+	TERRAIN_GENERATED.pending = false
+	sync.mutex_unlock(&TERRAIN_GENERATED.lock)
+}
+
+// compile_generated_glsl writes source to the OS temp directory under a
+// content-hashed name and compiles it through the same glslang seam as a
+// checked-in shader, so the runtime needs no second compiler path.
+@(private)
+compile_generated_glsl :: proc(source: string, stage: cstring, tag: string) -> rawptr {
+	dir, dir_err := os.temp_directory(context.temp_allocator)
+	if dir_err != nil do dir = "."
+	if dir == "" do dir = "."
+
+	hash := u64(14695981039346656037)
+	for i in 0 ..< len(source) {
+		hash = (hash ~ u64(source[i])) * 1099511628211
+	}
+	path := fmt.tprintf("%s/bf_%s_%016x.frag", dir, tag, hash)
+	if err := os.write_entire_file(path, transmute([]byte)source); err != nil {
+		log.errorf("[BF_GPU/Vulkan] terrain: could not write generated shader: %v", err)
+		return nil
+	}
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	return vulkan_backend_compile_shader_impl(cpath, stage)
+}
+
+// terrain_rebuild_generated replaces the terrain fragment with a compiled
+// generated one. It waits for the device before destroying the old pipeline so
+// in-flight frames cannot reference it.
+@(private)
+terrain_rebuild_generated :: proc(source: string) -> bool {
+	st := &DEBUG_STATE
+	if st.terrain_vertex_shader == nil do return false
+
+	frag := compile_generated_glsl(source, "fragment", "terrain")
+	if frag == nil do return false
+
+	formats := [1]vk.Format{POST_CHAIN_STATE.hdr.format}
+	desc := Graphics_Pipeline_Description {
+		name                   = "BF_GPU.Terrain.Generated",
+		vertex_shader          = st.terrain_vertex_shader,
+		fragment_shader        = frag,
+		push_constant_size     = u32(size_of(PC_Terrain)),
+		descriptor_set_layouts = vulkan_descriptor_pipeline_layouts(),
+		color_formats          = formats[:],
+		depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
+		depth_test             = true,
+		depth_write            = true,
+		cull_mode              = {},
+		front_face             = .CLOCKWISE,
+		samples                = vulkan_traditional_msaa_samples(),
+		blend_enable           = false,
+		line_list              = false,
+		uses_classic_sets      = true,
+	}
+
+	_ = vk.DeviceWaitIdle(VULKAN_STATE.device)
+	pipeline := vulkan_create_graphics_pipeline(&desc)
+	if pipeline == nil {
+		vulkan_backend_destroy_shader_impl(frag)
+		log.warn("[BF_GPU/Vulkan] terrain: generated pipeline build failed; keeping the current surface")
+		return false
+	}
+
+	if st.terrain_generated_pipeline != nil do vulkan_backend_destroy_pipeline_impl(st.terrain_generated_pipeline)
+	if st.terrain_generated_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
+	st.terrain_generated_pipeline = pipeline
+	st.terrain_generated_fragment = frag
+	st.terrain_generated = true
+	log.info("[BF_GPU/Vulkan] terrain: graph material applied")
+	return true
+}
+
+@(private)
+terrain_consume_generated :: proc() {
+	sync.mutex_lock(&TERRAIN_GENERATED.lock)
+	defer sync.mutex_unlock(&TERRAIN_GENERATED.lock)
+
+	st := &DEBUG_STATE
+	if TERRAIN_GENERATED.reset_pending {
+		TERRAIN_GENERATED.reset_pending = false
+		TERRAIN_GENERATED.pending = false
+		if st.terrain_generated {
+			_ = vk.DeviceWaitIdle(VULKAN_STATE.device)
+			if st.terrain_generated_pipeline != nil {
+				vulkan_backend_destroy_pipeline_impl(st.terrain_generated_pipeline)
+				st.terrain_generated_pipeline = nil
+			}
+			if st.terrain_generated_fragment != nil {
+				vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
+				st.terrain_generated_fragment = nil
+			}
+			st.terrain_generated = false
+			log.info("[BF_GPU/Vulkan] terrain: prototype material restored")
+		}
+		return
+	}
+	if !TERRAIN_GENERATED.pending do return
+	TERRAIN_GENERATED.pending = false
+	source := string(TERRAIN_GENERATED.buffer[:TERRAIN_GENERATED.length])
+	_ = terrain_rebuild_generated(source)
+}
+
 @(private)
 DEBUG_LINE_EDGES := [12][2]u8 {
 	{0, 1}, {1, 2}, {2, 3}, {3, 0},
@@ -236,6 +481,27 @@ DEBUG_LINE_EDGES := [12][2]u8 {
 Debug_GPU_State :: struct {
 	buffers:  [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	mapped:   [MAX_FRAMES_IN_FLIGHT]rawptr,
+
+	// Solid editor mesh (terrain): dedicated surface shaders, triangle topology
+	// and depth.
+	mesh_pipeline:           rawptr,
+	mesh_buffers:            [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	mesh_mapped:             [MAX_FRAMES_IN_FLIGHT]rawptr,
+	terrain_pipeline:        rawptr,
+	terrain_wireframe_pipeline: rawptr,
+	// Terrain replay into the additive overdraw target (Terrain.vert + a step
+	// fragment), so the heightfield contributes to the Overdraw view.
+	terrain_overdraw_pipeline: rawptr,
+	terrain_overdraw_shader:   rawptr,
+	terrain_vertex_shader:   rawptr,
+	terrain_fragment_shader: rawptr,
+	// Generated graph material, kept apart from the prototype so clearing the
+	// material can switch back without recompiling the prototype shader.
+	terrain_generated_pipeline: rawptr,
+	terrain_generated_fragment: rawptr,
+	// True when terrain_pipeline is the generated graph material, whose
+	// pipeline layout includes the bindless set (set 1).
+	terrain_generated:       bool,
 
 	pipeline:        rawptr,
 	vertex_shader:   rawptr,
@@ -291,6 +557,97 @@ overlay_lines_count :: proc() -> int {
 	n := OVERLAY_LINES.count
 	sync.mutex_unlock(&OVERLAY_LINES.lock)
 	return n
+}
+
+// Editor overlay mesh: a world-space triangle list (the terrain surface).
+// Same vertex layout as the lines; the recording thread copies it into the
+// solid buffer and draws it depth-tested inside the HDR scope.
+@(private)
+Overlay_Mesh_State :: struct {
+	lock:  sync.Mutex,
+	verts: [TERRAIN_MESH_MAX_VERTICES]Debug_Line_Vertex,
+	count: int,
+}
+
+@(private)
+OVERLAY_MESH: Overlay_Mesh_State
+
+overlay_mesh_set :: proc(vertices: [^]Core.Overlay_Line_Vertex, count: u32) -> bool {
+	if count > 0 && vertices == nil do return false
+	n := min(int(count), TERRAIN_MESH_MAX_VERTICES)
+	sync.mutex_lock(&OVERLAY_MESH.lock)
+	OVERLAY_MESH.count = n
+	for i in 0 ..< n {
+		v := vertices[i]
+		OVERLAY_MESH.verts[i] = Debug_Line_Vertex {
+			position = {v.position[0], v.position[1], v.position[2], 1.0},
+			color    = v.color,
+		}
+	}
+	sync.mutex_unlock(&OVERLAY_MESH.lock)
+	return true
+}
+
+overlay_mesh_clear :: proc() {
+	sync.mutex_lock(&OVERLAY_MESH.lock)
+	OVERLAY_MESH.count = 0
+	sync.mutex_unlock(&OVERLAY_MESH.lock)
+}
+
+@(private)
+overlay_mesh_count :: proc() -> int {
+	sync.mutex_lock(&OVERLAY_MESH.lock)
+	n := OVERLAY_MESH.count
+	sync.mutex_unlock(&OVERLAY_MESH.lock)
+	return n
+}
+
+// Scene clip: the sub-rect of the window (normalized 0..1, top-left origin)
+// that the 3D editor overlays may draw into. The editor sets it to the viewport
+// cell so world-space wireframes and the terrain do not bleed over the docked
+// panels, whatever the panel opacity. A zero size means the whole window.
+@(private)
+Scene_Clip_State :: struct {
+	lock: sync.Mutex,
+	rect: [4]f32,
+}
+
+@(private)
+SCENE_CLIP: Scene_Clip_State
+
+set_scene_clip :: proc(rect: [4]f32) {
+	r := rect
+	if !(r[2] > 0) || !(r[3] > 0) do r = {0, 0, 1, 1}
+	sync.mutex_lock(&SCENE_CLIP.lock)
+	SCENE_CLIP.rect = r
+	sync.mutex_unlock(&SCENE_CLIP.lock)
+
+	// The 3D pass renders at the clip resolution so the camera aspect and the
+	// post chain targets match the viewport cell instead of the whole window.
+	if extent := VULKAN_STATE.swapchain.extent; extent.width > 0 && extent.height > 0 {
+		clip := scene_clip_rect(extent)
+		if clip.extent.width > 0 && clip.extent.height > 0 {
+			renderer_set_viewport(f32(clip.extent.width), f32(clip.extent.height))
+		}
+	}
+}
+
+@(private)
+scene_clip_rect :: proc(extent: vk.Extent2D) -> vk.Rect2D {
+	sync.mutex_lock(&SCENE_CLIP.lock)
+	r := SCENE_CLIP.rect
+	sync.mutex_unlock(&SCENE_CLIP.lock)
+	if extent.width == 0 || extent.height == 0 do return {offset = {0, 0}, extent = extent}
+
+	x0 := clamp(int(r[0] * f32(extent.width)), 0, int(extent.width))
+	y0 := clamp(int(r[1] * f32(extent.height)), 0, int(extent.height))
+	x1 := clamp(int((r[0] + r[2]) * f32(extent.width)), 0, int(extent.width))
+	y1 := clamp(int((r[1] + r[3]) * f32(extent.height)), 0, int(extent.height))
+	if x1 <= x0 || y1 <= y0 do return {offset = {0, 0}, extent = extent}
+	return {
+		offset = {i32(x0), i32(y0)},
+		extent = {u32(x1 - x0), u32(y1 - y0)},
+	}
 }
 
 // vulkan_debug_init builds the chunk-bounds line pipeline and one mapped
@@ -352,6 +709,113 @@ vulkan_debug_init :: proc() -> bool {
 		st.vertex_shader   = vert
 		st.fragment_shader = frag
 
+		// The solid mesh shares the line shaders; only topology and depth differ.
+		mesh_desc := desc
+		mesh_desc.name       = "BF_GPU.Debug.Solid"
+		mesh_desc.depth_test = true
+		mesh_desc.depth_write = true
+		mesh_desc.line_list  = false
+		if mesh := vulkan_create_graphics_pipeline(&mesh_desc); mesh != nil {
+			st.mesh_pipeline = mesh
+		} else {
+			log.warn("[BF_GPU/Vulkan] debug: solid mesh pipeline build failed; terrain surface disabled")
+		}
+
+		// Dedicated terrain surface pipeline: a real material shader (prototype
+		// base colour + world-aligned grid) rather than the debug line shaders.
+		tvert := vulkan_backend_compile_shader_impl(
+			strings.clone_to_cstring("Passes/Terrain/Terrain.vert", context.temp_allocator),
+			strings.clone_to_cstring("vertex", context.temp_allocator),
+		)
+		tfrag := vulkan_backend_compile_shader_impl(
+			strings.clone_to_cstring("Passes/Terrain/Terrain.frag", context.temp_allocator),
+			strings.clone_to_cstring("fragment", context.temp_allocator),
+		)
+		if tvert != nil && tfrag != nil {
+			tdesc := Graphics_Pipeline_Description {
+				name                   = "BF_GPU.Terrain",
+				vertex_shader          = tvert,
+				fragment_shader        = tfrag,
+				push_constant_size     = u32(size_of(PC_Terrain)),
+				descriptor_set_layouts = nil,
+				color_formats          = formats[:],
+				depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
+				depth_test             = true,
+				depth_write            = true,
+				cull_mode              = {},
+				front_face             = .CLOCKWISE,
+				samples                = vulkan_traditional_msaa_samples(),
+				blend_enable           = false,
+				line_list              = false,
+				uses_classic_sets      = true,
+			}
+			if tp := vulkan_create_graphics_pipeline(&tdesc); tp != nil {
+				st.terrain_pipeline = tp
+				st.terrain_vertex_shader = tvert
+				st.terrain_fragment_shader = tfrag
+
+				// Wireframe terrain for the viewport Wireframe view. It shares the
+				// prototype shaders and only flips the raster fill mode; it is absent
+				// when the device lacks fillModeNonSolid and the view degrades to lit.
+				if VULKAN_STATE.fill_mode_non_solid_available {
+					wire := tdesc
+					wire.name         = "BF_GPU.Terrain.Wireframe"
+					wire.polygon_mode = .LINE
+					if wp := vulkan_create_graphics_pipeline(&wire); wp != nil {
+						st.terrain_wireframe_pipeline = wp
+					} else {
+						log.warn("[BF_GPU/Vulkan] terrain: wireframe pipeline failed")
+					}
+				}
+
+				// Terrain replay into the additive overdraw target, so the heightfield
+				// shows up in the Overdraw view. Optional: a failure only leaves the
+				// terrain out of the accumulation.
+				overdraw_format := POST_CHAIN_STATE.overdraw.format
+				if overdraw_format != .UNDEFINED && POST_CHAIN_STATE.overdraw.image != {} {
+					tofrag := vulkan_backend_compile_shader_impl(
+						strings.clone_to_cstring("Passes/Terrain/TerrainOverdraw.frag", context.temp_allocator),
+						strings.clone_to_cstring("fragment", context.temp_allocator),
+					)
+					if tofrag != nil {
+						overdraw_formats := [1]vk.Format{overdraw_format}
+						odesc := Graphics_Pipeline_Description {
+							name                   = "BF_GPU.Terrain.Overdraw",
+							vertex_shader          = tvert,
+							fragment_shader        = tofrag,
+							push_constant_size     = u32(size_of(PC_Terrain)),
+							descriptor_set_layouts = nil,
+							color_formats          = overdraw_formats[:],
+							depth_format           = .UNDEFINED,
+							depth_test             = false,
+							depth_write            = false,
+							cull_mode              = {},
+							front_face             = .CLOCKWISE,
+							samples                = 1,
+							blend_enable           = true,
+							blend_additive         = true,
+							uses_classic_sets      = true,
+						}
+						if op := vulkan_create_graphics_pipeline(&odesc); op != nil {
+							st.terrain_overdraw_pipeline = op
+							st.terrain_overdraw_shader = tofrag
+						} else {
+							vulkan_backend_destroy_shader_impl(tofrag)
+							log.warn("[BF_GPU/Vulkan] terrain: overdraw pipeline failed")
+						}
+					}
+				}
+			} else {
+				log.warn("[BF_GPU/Vulkan] terrain: surface pipeline build failed; using debug solid")
+				vulkan_backend_destroy_shader_impl(tfrag)
+				vulkan_backend_destroy_shader_impl(tvert)
+			}
+		} else {
+			if tvert != nil do vulkan_backend_destroy_shader_impl(tvert)
+			if tfrag != nil do vulkan_backend_destroy_shader_impl(tfrag)
+			log.warn("[BF_GPU/Vulkan] terrain: surface shader compile failed; using debug solid")
+		}
+
 		ok := true
 		for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
 			buf, created := vulkan_create_buffer(
@@ -371,6 +835,23 @@ vulkan_debug_init :: proc() -> bool {
 			}
 			st.buffers[slot] = buf
 			st.mapped[slot] = mapped
+
+			// The solid mesh buffer is optional: if it cannot be created the
+			// wireframe still works and the terrain surface is simply skipped.
+			mesh_buf, mesh_created := vulkan_create_buffer(
+				TERRAIN_MESH_VERTEX_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.CPU_TO_GPU,
+			)
+			if mesh_created {
+				mesh_mapped: rawptr
+				if vma.MapMemory(VULKAN_STATE.allocator, mesh_buf.allocation, &mesh_mapped) == .SUCCESS {
+					st.mesh_buffers[slot] = mesh_buf
+					st.mesh_mapped[slot] = mesh_mapped
+				} else {
+					vulkan_destroy_buffer_now(&mesh_buf)
+				}
+			}
 		}
 
 		if !ok {
@@ -395,6 +876,40 @@ vulkan_debug_shutdown :: proc() {
 			}
 			vulkan_destroy_buffer_now(&st.buffers[slot])
 		}
+		if st.mesh_buffers[slot].allocation != nil {
+			if st.mesh_mapped[slot] != nil {
+				vma.UnmapMemory(VULKAN_STATE.allocator, st.mesh_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.mesh_buffers[slot])
+		}
+	}
+	if st.terrain_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_pipeline)
+	}
+	if st.terrain_wireframe_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_wireframe_pipeline)
+	}
+	if st.terrain_overdraw_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_overdraw_pipeline)
+	}
+	if st.terrain_overdraw_shader != nil {
+		vulkan_backend_destroy_shader_impl(st.terrain_overdraw_shader)
+	}
+	if st.terrain_generated_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_pipeline)
+	}
+	if st.terrain_generated_fragment != nil {
+		vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
+	}
+	st.terrain_generated = false
+	if st.terrain_fragment_shader != nil {
+		vulkan_backend_destroy_shader_impl(st.terrain_fragment_shader)
+	}
+	if st.terrain_vertex_shader != nil {
+		vulkan_backend_destroy_shader_impl(st.terrain_vertex_shader)
+	}
+	if st.mesh_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.mesh_pipeline)
 	}
 	if st.pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.pipeline)
@@ -495,6 +1010,12 @@ debug_record_lines :: proc(cmd: vk.CommandBuffer) {
 		pipeline, layout := vulkan_pipeline_vk(st.pipeline)
 		if pipeline == {} || layout == {} do return
 
+		// The HDR target is already the viewport cell, so the overlay fills it;
+		// applying the window-normalised clip again would offset the lines.
+		extent := vulkan_traditional_render_extent()
+		scissor_rect := vk.Rect2D{offset = {0, 0}, extent = extent}
+		vk.CmdSetScissor(cmd, 0, 1, &scissor_rect)
+
 		vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
 		pc := PC_Debug_Lines {
 			vertex_buffer_addr = addr,
@@ -510,6 +1031,150 @@ debug_record_lines :: proc(cmd: vk.CommandBuffer) {
 			transmute([^]u8)&pc,
 		)
 		vk.CmdDraw(cmd, count, 1, 0, 0)
+
+		vk.CmdSetScissor(cmd, 0, 1, &scissor_rect)
+	}
+}
+
+// terrain_mesh_record draws the editor overlay triangle list (the terrain
+// surface) depth-tested inside the HDR scope. It runs before the debug line
+// pass so the grid drawn by those lines sits on top of the surface.
+terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
+	when ODIN_DEBUG {
+		if cmd == {} do return
+		st := &DEBUG_STATE
+		if !st.initialized || (st.mesh_pipeline == nil && st.terrain_pipeline == nil) do return
+		// Apply a pending graph-derived fragment before drawing this frame.
+		terrain_consume_generated()
+		if overlay_mesh_count() == 0 do return
+
+		slot := int(VULKAN_STATE.frame_index)
+		if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
+		if st.mesh_mapped[slot] == nil do return
+
+		gpu := &MODULE_STATE_VALUE.gpu
+		camera_index := int(gpu.frame_active_camera)
+		if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return
+		view_proj := gpu.cameras.data[camera_index].view_proj_vulkan
+
+		dst := cast([^]Debug_Line_Vertex)st.mesh_mapped[slot]
+		sync.mutex_lock(&OVERLAY_MESH.lock)
+		n := min(OVERLAY_MESH.count, TERRAIN_MESH_MAX_VERTICES)
+		for i in 0 ..< n do dst[i] = OVERLAY_MESH.verts[i]
+		sync.mutex_unlock(&OVERLAY_MESH.lock)
+		if n < 3 do return
+		_ = vma.FlushAllocation(
+			VULKAN_STATE.allocator,
+			st.mesh_buffers[slot].allocation,
+			0,
+			vk.DeviceSize(vk.WHOLE_SIZE),
+		)
+
+		// The 3D pass already renders at the viewport-cell resolution (the render
+		// extent *is* the clip), so the mesh fills it. Applying the window-normalised
+		// clip again would shrink and offset the surface inside the cell whenever
+		// the viewport resizes.
+		extent := vulkan_traditional_render_extent()
+		scissor_rect := vk.Rect2D{offset = {0, 0}, extent = extent}
+		vk.CmdSetScissor(cmd, 0, 1, &scissor_rect)
+
+		debug_code := terrain_debug_code()
+		use_wireframe := debug_code == 1 && st.terrain_wireframe_pipeline != nil
+		use_generated := !use_wireframe && st.terrain_generated && st.terrain_generated_pipeline != nil
+		active_pipeline := st.terrain_pipeline
+		if use_wireframe {
+			active_pipeline = st.terrain_wireframe_pipeline
+		} else if use_generated {
+			active_pipeline = st.terrain_generated_pipeline
+		}
+		if active_pipeline != nil {
+			pipeline, layout := vulkan_pipeline_vk(active_pipeline)
+			if pipeline == {} || layout == {} do return
+			vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+			// A generated material samples through the renderer's bindless arrays
+			// (set 1); the static terrain surface does not. Bind the shared
+			// persistent set before the push constants.
+			if use_generated {
+				sets := vulkan_descriptor_sets_get()
+				if sets.persistent[slot] != {} {
+					vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 1, 1, &sets.persistent[slot], 0, nil)
+				}
+			}
+			mat: Terrain_Material
+			terrain_material_snapshot(&mat)
+			eye := gpu.cameras.data[camera_index].eye
+			pc := PC_Terrain {
+				vertex_buffer_addr = u64(st.mesh_buffers[slot].device_address),
+				eye_xy             = {eye.x, eye.y},
+				view_proj          = view_proj,
+				vertex_count       = u32(n),
+				eye_z              = eye.z,
+				debug_view         = u64(debug_code),
+				material0          = {mat.base_color.x, mat.base_color.y, mat.base_color.z, mat.grid_spacing},
+				material1          = {mat.grid_strength, TERRAIN_SUN.x, TERRAIN_SUN.y, TERRAIN_SUN.z},
+			}
+			vk.CmdPushConstants(
+				cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)),
+				transmute([^]u8)&pc,
+			)
+		} else {
+			// Fallback when the surface shaders are unavailable: the old baked
+			// vertex-colour debug solid.
+			pipeline, layout := vulkan_pipeline_vk(st.mesh_pipeline)
+			if pipeline == {} || layout == {} do return
+			vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+			pc := PC_Debug_Lines {
+				vertex_buffer_addr = u64(st.mesh_buffers[slot].device_address),
+				view_proj          = view_proj,
+				vertex_count       = u32(n),
+			}
+			vk.CmdPushConstants(
+				cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Debug_Lines)),
+				transmute([^]u8)&pc,
+			)
+		}
+		vk.CmdDraw(cmd, u32(n), 1, 0, 0)
+
+		vk.CmdSetScissor(cmd, 0, 1, &scissor_rect)
+	}
+}
+
+// terrain_overdraw_record replays the terrain mesh into the additive overdraw
+// target so the heightfield contributes to the Overdraw view. The mesh buffer was
+// filled by terrain_mesh_record earlier in the same frame.
+@(private)
+terrain_overdraw_record :: proc(cmd: vk.CommandBuffer) {
+	when ODIN_DEBUG {
+		st := &DEBUG_STATE
+		if cmd == {} || st.terrain_overdraw_pipeline == nil do return
+		n := overlay_mesh_count()
+		if n < 3 do return
+
+		slot := int(VULKAN_STATE.frame_index)
+		if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
+		if st.mesh_buffers[slot].allocation == nil do return
+
+		gpu := &MODULE_STATE_VALUE.gpu
+		camera_index := int(gpu.frame_active_camera)
+		if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return
+		camera := &gpu.cameras.data[camera_index]
+
+		pipeline, layout := vulkan_pipeline_vk(st.terrain_overdraw_pipeline)
+		if pipeline == {} || layout == {} do return
+		vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+		pc := PC_Terrain {
+			vertex_buffer_addr = u64(st.mesh_buffers[slot].device_address),
+			eye_xy             = {camera.eye.x, camera.eye.y},
+			view_proj          = camera.view_proj_vulkan,
+			vertex_count       = u32(n),
+			eye_z              = camera.eye.z,
+			debug_view         = 0,
+		}
+		vk.CmdPushConstants(
+			cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)),
+			transmute([^]u8)&pc,
+		)
+		vk.CmdDraw(cmd, u32(n), 1, 0, 0)
 	}
 }
 

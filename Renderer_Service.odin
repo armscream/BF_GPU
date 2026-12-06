@@ -50,11 +50,14 @@ camera_world_from_desc :: proc(desc: ^Core.Camera_Desc) -> mth.Mat4 {
 	}
 }
 
-camera_component_from_desc :: proc(desc: ^Core.Camera_Desc, aspect: f32) -> ECS.Camera {
+camera_component_from_desc :: proc(desc: ^Core.Camera_Desc) -> ECS.Camera {
+	// aspect 0 means "track the live viewport". Baking the viewport ratio here
+	// would freeze it until the next camera update, so a window resize would
+	// stretch the scene until the camera moved.
 	out := ECS.Camera {
 		projection   = .Perspective,
 		fov_y        = desc.fov_y > 0 ? desc.fov_y : 1.0471976,
-		aspect       = desc.aspect > 0 ? desc.aspect : aspect,
+		aspect       = max(desc.aspect, 0),
 		near_plane   = desc.near_plane > 0 ? desc.near_plane : 0.1,
 		far_plane    = desc.far_plane > desc.near_plane ? desc.far_plane : 2000.0,
 		ortho_height = desc.ortho_height > 0 ? desc.ortho_height : 10.0,
@@ -121,16 +124,13 @@ renderer_service_camera_create :: proc(desc: ^Core.Camera_Desc) -> Core.Entity_H
 	camera, camera_err := ode.add_component(&s.world.builtin.camera, entity)
 	if transform_err != nil || camera_err != nil do return Core.ENTITY_HANDLE_INVALID
 
-	aspect: f32 = 16.0 / 9.0
-	if s.viewport_h > 0 do aspect = s.viewport_w / s.viewport_h
-
 	transform.local.position = {desc.position[0], desc.position[1], desc.position[2]}
 	transform.local.rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
 	transform.local.scale = {1, 1, 1}
 	transform.world = camera_world_from_desc(desc)
 	transform.previous_world = transform.world
 	transform.dirty = false
-	camera^ = camera_component_from_desc(desc, aspect)
+	camera^ = camera_component_from_desc(desc)
 
 	if desc.make_active {
 		active, active_err := ode.add_component(&s.world.builtin.camera_active, entity)
@@ -164,14 +164,11 @@ renderer_service_camera_update :: proc(handle: Core.Entity_Handle, desc: ^Core.C
 	camera := ode.table__get_component_by_entity(&s.world.builtin.camera, entity)
 	if transform == nil || camera == nil do return false
 
-	aspect: f32 = 16.0 / 9.0
-	if s.viewport_h > 0 do aspect = s.viewport_w / s.viewport_h
-
 	transform.local.position = {desc.position[0], desc.position[1], desc.position[2]}
 	transform.previous_world = transform.world
 	transform.world = camera_world_from_desc(desc)
 	transform.dirty = false
-	camera^ = camera_component_from_desc(desc, aspect)
+	camera^ = camera_component_from_desc(desc)
 	return true
 }
 
@@ -213,15 +210,12 @@ renderer_ensure_fallback_camera :: proc(state: ^Module_State) {
 	transform.previous_world = transform.world
 	transform.dirty = false
 
-	aspect: f32 = 16.0 / 9.0
-	if state.viewport_h > 0 do aspect = state.viewport_w / state.viewport_h
-
 	camera, camera_err := ode.add_component(&state.world.builtin.camera, entity)
 	if camera_err != nil || camera == nil {
 		fmt.printfln("[BF_GPU] fallback camera: camera component failed")
 		return
 	}
-	camera^ = camera_component_from_desc(&desc, aspect)
+	camera^ = camera_component_from_desc(&desc)
 
 	active, active_err := ode.add_component(&state.world.builtin.camera_active, entity)
 	if active_err != nil || active == nil {
@@ -289,6 +283,76 @@ renderer_service_set_viewport :: proc(w, h: f32) {
 	renderer_set_viewport(w, h)
 }
 
+particle_component_from_desc :: proc(desc: ^Core.Particle_Desc) -> ECS.Particle_Emitter {
+	return ECS.Particle_Emitter {
+		seed          = desc.seed,
+		enabled       = desc.enabled,
+		rate          = desc.rate,
+		lifetime      = desc.lifetime,
+		max_particles = desc.max_particles,
+		speed         = desc.speed,
+		spread        = desc.spread,
+		size          = desc.size,
+		color         = mth.Vec3{desc.color[0], desc.color[1], desc.color[2]},
+		gravity       = mth.Vec3{desc.gravity[0], desc.gravity[1], desc.gravity[2]},
+		drag          = desc.drag,
+		atlas_index   = desc.atlas_index,
+		blend         = ECS.Particle_Blend(desc.blend),
+	}
+}
+
+renderer_service_particle_create :: proc(desc: ^Core.Particle_Desc) -> Core.Entity_Handle {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || s.world == nil || desc == nil do return Core.ENTITY_HANDLE_INVALID
+
+	entity := ECS.entity_create(&s.world.entities)
+	if entity == ECS.ENTITY_INVALID do return Core.ENTITY_HANDLE_INVALID
+
+	transform, transform_err := ode.add_component(&s.world.builtin.transform, entity)
+	emitter, emitter_err := ode.add_component(&s.world.builtin.particle_emitter, entity)
+	if transform_err != nil || emitter_err != nil do return Core.ENTITY_HANDLE_INVALID
+
+	position := mth.Vec3{desc.position[0], desc.position[1], desc.position[2]}
+	transform.local.position = position
+	transform.local.rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
+	transform.local.scale = {1, 1, 1}
+	transform.world = mat4_from_trs(transform.local.position, transform.local.rotation, transform.local.scale)
+	transform.previous_world = transform.world
+	transform.dirty = false
+	emitter^ = particle_component_from_desc(desc)
+
+	_ = renderer_register_particle_emitter(entity)
+	return handle_from_entity(entity)
+}
+
+renderer_service_particle_destroy :: proc(handle: Core.Entity_Handle) -> bool {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || s.world == nil do return false
+	entity := entity_from_handle(handle)
+	if entity == ECS.ENTITY_INVALID do return false
+	_ = renderer_unregister_particle_emitter(entity)
+	target := entity
+	return ECS.world_destroy_entity(s.world, &target)
+}
+
+renderer_service_particle_update :: proc(handle: Core.Entity_Handle, desc: ^Core.Particle_Desc) -> bool {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || s.world == nil || desc == nil do return false
+	entity := entity_from_handle(handle)
+	if entity == ECS.ENTITY_INVALID do return false
+
+	transform := ode.table__get_component_by_entity(&s.world.builtin.transform, entity)
+	emitter := ode.table__get_component_by_entity(&s.world.builtin.particle_emitter, entity)
+	if transform == nil || emitter == nil do return false
+
+	transform.local.position = {desc.position[0], desc.position[1], desc.position[2]}
+	transform.world = mat4_from_trs(transform.local.position, transform.local.rotation, transform.local.scale)
+	transform.previous_world = transform.world
+	transform.dirty = false
+	emitter^ = particle_component_from_desc(desc)
+	return true
+}
+
 renderer_service_post_settings :: proc(out: ^Core.Renderer_Post_Settings) {
 	if out == nil do return
 	out^ = post_settings_to_core(MODULE_STATE_VALUE.settings.post)
@@ -339,6 +403,10 @@ graphics_settings_from_runtime :: proc(
 		vsync_mode         = vsync_mode_to_core(rt.vsync),
 		frame_limit        = rt.frame_rate_limit,
 		aa                 = Core.Anti_Aliasing_Mode(rt.post.aa),
+		cmaa2_extra_sharpness = rt.post.cmaa2_extra_sharpness,
+		cmaa2_geometry_edges = rt.post.cmaa2_geometry_edges,
+		cmaa2_geometry_threshold = rt.post.cmaa2_geometry_threshold,
+		cmaa2_edge_threshold = rt.post.cmaa2_edge_threshold,
 		upscaling          = .Off,
 		lod_bias           = rt.lod_bias,
 		lod_count          = rt.lod_count,
@@ -350,6 +418,9 @@ graphics_settings_from_runtime :: proc(
 		shadow_light_angular_deg = rt.shadow_light_angular_deg,
 		shadow_softness    = rt.shadow_softness,
 		shadow_blend_band  = rt.shadow_blend_band,
+		particles_enabled  = rt.particles_enabled,
+		particle_budget    = rt.particle_budget,
+		particle_quality   = rt.particle_quality,
 		ao_mode            = rt.post.ao_mode,
 		ao_radius          = rt.post.ao_radius,
 		ao_intensity       = rt.post.ao_intensity,
@@ -361,6 +432,14 @@ graphics_settings_from_runtime :: proc(
 		tonemap            = Core.Tonemap_Mode(rt.post.tonemap),
 		exposure_mode      = Core.Exposure_Mode(rt.post.exposure_mode),
 		exposure_ev        = rt.post.exposure_ev,
+		fog_density        = rt.post.fog_density,
+		fog_falloff        = rt.post.fog_falloff,
+		fog_base_height    = rt.post.fog_base_height,
+		fog_start          = rt.post.fog_start,
+		fog_max_distance   = rt.post.fog_max_distance,
+		fog_color          = rt.post.fog_color,
+		fog_sun_scatter    = rt.post.fog_sun_scatter,
+		fog_anisotropy     = rt.post.fog_anisotropy,
 		hiz_occlusion      = rt.hiz_occlusion,
 		frustum_culling    = rt.frustum_culling,
 		cone_culling       = rt.cone_culling,
@@ -397,6 +476,9 @@ graphics_settings_to_runtime :: proc(
 	rt.cone_culling        = gs.cone_culling
 	rt.morton_clustering   = gs.morton_clustering
 	rt.async_compute_cull  = gs.async_compute_cull
+	rt.particles_enabled   = gs.particles_enabled
+	rt.particle_budget     = gs.particle_budget
+	rt.particle_quality    = gs.particle_quality
 	rt.post = Post_Settings {
 		exposure_mode  = Exposure_Mode(gs.exposure_mode),
 		exposure_ev    = gs.exposure_ev,
@@ -410,6 +492,18 @@ graphics_settings_to_runtime :: proc(
 		gtao_slices    = gs.gtao_slices,
 		gtao_steps     = gs.gtao_steps,
 		aa             = Anti_Aliasing_Mode(gs.aa),
+		cmaa2_extra_sharpness = gs.cmaa2_extra_sharpness,
+		cmaa2_geometry_edges = gs.cmaa2_geometry_edges,
+		cmaa2_geometry_threshold = gs.cmaa2_geometry_threshold,
+		cmaa2_edge_threshold = gs.cmaa2_edge_threshold,
+		fog_density      = gs.fog_density,
+		fog_falloff      = gs.fog_falloff,
+		fog_base_height  = gs.fog_base_height,
+		fog_start        = gs.fog_start,
+		fog_max_distance = gs.fog_max_distance,
+		fog_color        = gs.fog_color,
+		fog_sun_scatter  = gs.fog_sun_scatter,
+		fog_anisotropy   = gs.fog_anisotropy,
 	}
 	return rt
 }
@@ -555,6 +649,67 @@ renderer_service_overlay_lines_clear :: proc() {
 	overlay_lines_clear()
 }
 
+renderer_service_overlay_mesh_set :: proc(
+	vertices: [^]Core.Overlay_Line_Vertex,
+	count: u32,
+) -> bool {
+	return overlay_mesh_set(vertices, count)
+}
+
+renderer_service_overlay_mesh_clear :: proc() {
+	overlay_mesh_clear()
+}
+
+renderer_service_set_scene_clip :: proc(rect: [4]f32) {
+	set_scene_clip(rect)
+}
+
+renderer_service_set_terrain_material :: proc(
+	base_color: [3]f32,
+	grid_spacing: f32,
+	grid_strength: f32,
+) {
+	set_terrain_material(base_color, grid_spacing, grid_strength)
+}
+
+renderer_service_set_terrain_shader_source :: proc(source: [^]u8, len: u32) -> bool {
+	if source == nil || len == 0 do return false
+	return terrain_set_generated_source(string(source[:len]))
+}
+
+renderer_service_terrain_use_prototype :: proc() {
+	terrain_use_prototype()
+}
+
+// renderer_service_texture_bindless_index resolves a texture source through the
+// shared asset DB and the GPU store. It queues the texture when it is not yet
+// resident, so the caller can retry after the loader catches up.
+renderer_service_texture_bindless_index :: proc(
+	path: [^]u8,
+	len: u32,
+	out_index: ^u32,
+) -> bool {
+	if path == nil || len == 0 || out_index == nil do return false
+	db := MODULE_STATE_VALUE.asset_db
+	if !Core.asset_db_is_valid(db) do return false
+
+	source := string(path[:len])
+	asset := Core.asset_find(db, .Texture, source)
+	if asset == Core.ASSET_INVALID {
+		asset = Core.asset_intern(db, .Texture, source)
+		if asset == Core.ASSET_INVALID do return false
+	}
+	_ = Core.asset_request(db, asset)
+
+	store := renderer_resource_store()
+	id := gpu_texture_find(store, asset)
+	texture := gpu_texture_get(store, id)
+	if texture == nil || texture.bindless_index == 0 do return false
+
+	out_index^ = texture.bindless_index
+	return true
+}
+
 new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_Service_ABI {
 	svc := new(Core.Renderer_Service_ABI, allocator)
 	svc.camera_create     = renderer_service_camera_create
@@ -565,6 +720,9 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.light_create      = renderer_service_light_create
 	svc.light_destroy     = renderer_service_light_destroy
 	svc.light_update      = renderer_service_light_update
+	svc.particle_create   = renderer_service_particle_create
+	svc.particle_destroy  = renderer_service_particle_destroy
+	svc.particle_update   = renderer_service_particle_update
 	svc.set_viewport      = renderer_service_set_viewport
 	svc.scene_bounds      = renderer_service_scene_bounds
 	svc.stats             = renderer_service_stats
@@ -583,6 +741,13 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.environment_source     = renderer_service_environment_source
 	svc.overlay_lines_set   = renderer_service_overlay_lines_set
 	svc.overlay_lines_clear = renderer_service_overlay_lines_clear
+	svc.overlay_mesh_set    = renderer_service_overlay_mesh_set
+	svc.overlay_mesh_clear  = renderer_service_overlay_mesh_clear
+	svc.set_scene_clip      = renderer_service_set_scene_clip
+	svc.set_terrain_material = renderer_service_set_terrain_material
+	svc.set_terrain_shader_source = renderer_service_set_terrain_shader_source
+	svc.terrain_use_prototype = renderer_service_terrain_use_prototype
+	svc.texture_bindless_index = renderer_service_texture_bindless_index
 	svc.instance           = cast(rawptr)svc
 	return svc
 }
