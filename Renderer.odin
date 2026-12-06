@@ -350,14 +350,22 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 	}
 	s.frame_ctx.frame_ctx.active_environment_index = s.environment.bindless
 
+	// GPU culling (frustum + Hi-Z occlusion + draw compaction + Morton) is the
+	// default on every adapter because it is the only path that performs depth
+	// (Hi-Z occlusion) culling. The CPU visibility bridge is frustum-only, so
+	// silently choosing it on integrated GPUs disabled depth culling entirely.
+	//
+	// BF_GPU_GPU_CULLING=1 still forces the GPU path. BF_GPU_CPU_VISIBILITY=1
+	// forces the bridge for parity / A-B testing. The bridge is chosen
+	// automatically only when the GPU culling pipeline failed to initialise.
 	gpu_culling_opt_in := os.get_env_alloc("BF_GPU_GPU_CULLING", context.temp_allocator) == "1"
-	// BF_GPU_CPU_VISIBILITY=1 forces the CPU bridge on any adapter. The
-	// parity readback needs both paths on the same device; without this the
-	// bridge is only reachable on integrated GPUs.
 	cpu_visibility_opt_in := os.get_env_alloc("BF_GPU_CPU_VISIBILITY", context.temp_allocator) == "1"
-	s.gpu.cpu_visibility = cpu_visibility_opt_in || (VULKAN_STATE.integrated_gpu && !gpu_culling_opt_in)
+	s.gpu.cpu_visibility = cpu_visibility_opt_in ||
+		(!gpu_culling_opt_in && !vulkan_culling_initialized())
 	if s.gpu.cpu_visibility {
-		log.info("[BF_GPU] using CPU visibility bridge (GPU culling opt-in: BF_GPU_GPU_CULLING=1)")
+		log.info("[BF_GPU] using CPU visibility bridge (frustum-only, no Hi-Z depth culling); set BF_GPU_CPU_VISIBILITY=0 or BF_GPU_GPU_CULLING=1 to use the GPU path")
+	} else {
+		log.infof("[BF_GPU] GPU visibility active (Hi-Z depth culling=%v)", s.settings.hiz_occlusion)
 	}
 
 	// Persistent buffer creation is the backend's job. Once the backend
