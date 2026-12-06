@@ -55,8 +55,10 @@ Gpu_Skin_Model :: struct {
 	is_skinned:            u32,
 }
 
-// Gpu_Skin_Clip mirrors SkinPalette.comp::GpuSkinClip. `frames` is 0 while the
-// clip is not resident; the pass then falls back to the rest pose.
+// Gpu_Skin_Clip mirrors SkinPalette.comp::GpuSkinClip. The pass treats a clip
+// as non-resident when `frame_count` is 0 (the host zeroes it while no frame
+// buffer is uploaded); such clips fall back to the rest pose. `frames` stays a
+// plain device address here and becomes a typed buffer reference in the shader.
 Gpu_Skin_Clip :: struct {
 	frames:      u64,
 	frame_count: u32,
@@ -426,9 +428,13 @@ gpu_skin_residency_step :: proc(backend: ^GPU_Backend, gpu: ^GPU_Scene) {
 				gpu_skin_clip_evict(gpu, &clip)
 			}
 			if clip.table_index < u32(len(gpu.skin_clip_table)) {
+				// Non-resident clips publish frame_count = 0 so the palette pass
+				// skips them without needing to null-test the address (the shader
+				// holds `frames` as a buffer reference, not a 64-bit integer).
+				frame_count: u32 = clip.resident ? clip.frame_count : 0
 				gpu.skin_clip_table[clip.table_index] = Gpu_Skin_Clip {
-					frames      = clip.frames,
-					frame_count = clip.frame_count,
+					frames      = clip.resident ? clip.frames : 0,
+					frame_count = frame_count,
 					sample_rate = clip.sample_rate,
 					loop        = clip.loop,
 				}

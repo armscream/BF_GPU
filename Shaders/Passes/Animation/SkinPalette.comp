@@ -1,6 +1,5 @@
 #version 460
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference2 : require
 
 // Batched, per-instance skinning palette builder.
 //
@@ -8,18 +7,49 @@
 // render slot and X covers 64 joints. Each invocation samples the instance's
 // up to four clip slots, blends their local TRS, walks the parent chain using
 // the same blended locals, applies the inverse bind, and writes a 3x4 palette
-// entry. Clips whose `frames` address is 0 are non-resident and fall back to
-// the rest pose.
+// entry. A clip is non-resident when `frame_count` is 0 (the host clears it
+// while no frame buffer is uploaded); such clips fall back to the rest pose.
+//
+// Every address is a typed buffer reference, so the shader never declares the
+// SPIR-V Int64 capability (shaderInt64 is absent on some integrated GPUs).
 
 #define SKIN_MAX_BLEND_CLIPS 4u
 
 layout(local_size_x = 64) in;
 
+// x = parent joint index (0xFFFFFFFF for a root)
+struct SkeletonJoint { uvec4 meta; };
+layout(buffer_reference, std430) readonly restrict buffer SkeletonJointBuffer { SkeletonJoint data[]; };
+
+struct SkeletonRest {
+    vec4 position;
+    vec4 rotation;
+    vec4 scale;
+};
+layout(buffer_reference, std430) readonly restrict buffer SkeletonRestBuffer { SkeletonRest data[]; };
+
+layout(buffer_reference, std430) readonly restrict buffer InverseBindBuffer { mat4 data[]; };
+
+struct GpuVertexSkinData {
+    uvec4 boneIndices;
+    vec4 boneWeights;
+};
+layout(buffer_reference, std430) readonly restrict buffer VertexSkinDataBuffer { GpuVertexSkinData data[]; };
+
+struct ClipFrame {
+    vec4 position;
+    vec4 rotation;
+    vec4 scale;
+};
+layout(buffer_reference, std430) readonly restrict buffer ClipFrameBuffer { ClipFrame data[]; };
+
+layout(buffer_reference, std430) restrict buffer SkinPaletteBuffer { mat3x4 data[]; };
+
 struct GpuSkinModel {
-    uint64_t skeleton_joints;
-    uint64_t skeleton_rest;
-    uint64_t skeleton_inverse_bind;
-    uint64_t skin_data;
+    SkeletonJointBuffer skeleton_joints;
+    SkeletonRestBuffer skeleton_rest;
+    InverseBindBuffer skeleton_inverse_bind;
+    VertexSkinDataBuffer skin_data;
     uint joint_count;
     uint clip_base;
     uint clip_count;
@@ -28,7 +58,7 @@ struct GpuSkinModel {
 layout(buffer_reference, std430) readonly restrict buffer SkinModelBuffer { GpuSkinModel data[]; };
 
 struct GpuSkinClip {
-    uint64_t frames;
+    ClipFrameBuffer frames;
     uint frame_count;
     float sample_rate;
     uint loop;
@@ -50,28 +80,6 @@ struct GpuSkinInstance {
     float pad0;
 };
 layout(buffer_reference, std430) readonly restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
-
-layout(buffer_reference, std430) restrict buffer SkinPaletteBuffer { mat3x4 data[]; };
-
-// x = parent joint index (0xFFFFFFFF for a root)
-struct SkeletonJoint { uvec4 meta; };
-layout(buffer_reference, std430) readonly restrict buffer SkeletonJointBuffer { SkeletonJoint data[]; };
-
-struct SkeletonRest {
-    vec4 position;
-    vec4 rotation;
-    vec4 scale;
-};
-layout(buffer_reference, std430) readonly restrict buffer SkeletonRestBuffer { SkeletonRest data[]; };
-
-layout(buffer_reference, std430) readonly restrict buffer InverseBindBuffer { mat4 data[]; };
-
-struct ClipFrame {
-    vec4 position;
-    vec4 rotation;
-    vec4 scale;
-};
-layout(buffer_reference, std430) readonly restrict buffer ClipFrameBuffer { ClipFrame data[]; };
 
 layout(push_constant) uniform PushConstants {
     SkinModelBuffer models;
@@ -105,11 +113,11 @@ mat4 trs(vec4 position, vec4 rotation, vec4 scale) {
 }
 
 uint parent_of(GpuSkinModel m, uint joint) {
-    return SkeletonJointBuffer(m.skeleton_joints).data[joint].meta.x;
+    return m.skeleton_joints.data[joint].meta.x;
 }
 
 mat4 rest_local(GpuSkinModel m, uint joint) {
-    SkeletonRest r = SkeletonRestBuffer(m.skeleton_rest).data[joint];
+    SkeletonRest r = m.skeleton_rest.data[joint];
     return trs(r.position, r.rotation, r.scale);
 }
 
@@ -126,7 +134,7 @@ mat4 blended_local(GpuSkinModel m, GpuSkinInstance inst, uint joint) {
         uint clip_index = inst.clip_index[slot];
         if (clip_index >= m.clip_count) continue;
         GpuSkinClip clip = pc.clips.data[m.clip_base + clip_index];
-        if (clip.frames == 0u || clip.frame_count == 0u) continue;
+        if (clip.frame_count == 0u) continue;
 
         // Continuous sample position in frames. Interpolate between the two
         // neighbouring frames so playback is smooth instead of snapping to the
@@ -161,8 +169,8 @@ mat4 blended_local(GpuSkinModel m, GpuSkinInstance inst, uint joint) {
 
         uint row0 = frame0 * m.joint_count + joint;
         uint row1 = frame1 * m.joint_count + joint;
-        ClipFrame a = ClipFrameBuffer(clip.frames).data[row0];
-        ClipFrame b = ClipFrameBuffer(clip.frames).data[row1];
+        ClipFrame a = clip.frames.data[row0];
+        ClipFrame b = clip.frames.data[row1];
 
         vec4 interp_position = mix(a.position, b.position, frac);
         vec4 interp_scale = mix(a.scale, b.scale, frac);
@@ -214,7 +222,7 @@ void main() {
         parent = parent_of(m, parent);
     }
 
-    mat4 inverse_bind = InverseBindBuffer(m.skeleton_inverse_bind).data[joint];
+    mat4 inverse_bind = m.skeleton_inverse_bind.data[joint];
     // Store the affine rows as columns so the 48-byte mat3x4 layout keeps the
     // translation (a 4th vec4 column would be 64 bytes under std430).
     pc.palette.data[inst.palette_base + joint] = mat3x4(transpose(global * inverse_bind));
