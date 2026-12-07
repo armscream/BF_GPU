@@ -301,7 +301,12 @@ void main() {
     vec3 n = normalize(inNormal);
     vec3 t, bt;
     build_tbn(n, inTangent, t, bt);
-    if (!gl_FrontFacing) {
+    // Cooked winding makes the camera-facing side the rasteriser's
+    // !gl_FrontFacing side, and its stored vertex normals already point
+    // toward the viewer. Only the away-facing side of a double-sided surface
+    // (gl_FrontFacing, rendered with culling disabled) needs its normal
+    // mirrored so the two-sided face lights toward the camera.
+    if (gl_FrontFacing) {
         n = -n;
         bt = -bt;
     }

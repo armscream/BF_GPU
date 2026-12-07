@@ -73,6 +73,10 @@ void bf_cull_body(FrameGlobalContext ctx) {
     // 4. Resolve Model allocation and addresses
     ModelAllocationInfo mAlloc = GET_MODEL_ALLOC_BY_ID(ctx.globalModelAllocationBufferAddr, modelIndex);
     GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelIndex);
+    // A streamed model becomes visible to the ECS before its GPU payload is
+    // uploaded. Culling a not-ready address table would read zero/garbage
+    // geometry addresses and fault the device, so skip it for this frame.
+    if (addrs.isReady == 0) return;
     
     uint sparseIdx = GET_SPARSE_INDEX(ctx.modelSparseMapBufferAddr, pureEntityId);
     ModelComponent modelComp = GET_MODEL_COMP(ctx.modelBufferAddr, sparseIdx);

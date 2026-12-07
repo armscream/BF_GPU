@@ -101,6 +101,7 @@ void bf_cull_body(FrameGlobalContext ctx) {
         
         ModelAllocationInfo mAlloc = GET_MODEL_ALLOC_BY_ID(ctx.globalModelAllocationBufferAddr, modelComp.modelIndex);
         GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
+        if (addrs.isReady == 0) continue;
 
         GpuMeshCollider localGlobalCollider = addrs.globalCollider;
 

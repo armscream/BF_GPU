@@ -1725,15 +1725,28 @@ loader_load_model :: proc(
 			count := int(entry.index_count)
 			if count == 0 do continue
 			src_off := int(entry.index_offset)
-			if src_off < 0 || src_off + count * index_stride > len(view.indices) do continue
+			if src_off < 0 || src_off + count * index_stride > len(view.indices) {
+				// Keep the destination cursor aligned with the LOD descriptor
+				// table even when a cooked range is malformed. The reserved
+				// range stays zero (degenerate triangles), so later LODs do
+				// not shift under their descriptors.
+				written += u32(count)
+				continue
+			}
 
 			dst := cast([^]u32)raw_data(index_blob[(int(slot.index_base) + int(written)) * 4:])
 			if index_stride == 2 {
 				src := cast([^]u16)raw_data(view.indices[src_off:])
-				for i in 0 ..< count do dst[i] = u32(i64(src[i]) + vertex_delta)
+				for i in 0 ..< count {
+					idx := u32(i64(src[i]) + vertex_delta)
+					dst[i] = idx < total_vertices ? idx : 0
+				}
 			} else {
 				src := cast([^]u32)raw_data(view.indices[src_off:])
-				for i in 0 ..< count do dst[i] = u32(i64(src[i]) + vertex_delta)
+				for i in 0 ..< count {
+					idx := u32(i64(src[i]) + vertex_delta)
+					dst[i] = idx < total_vertices ? idx : 0
+				}
 			}
 			if flip_winding && count >= 3 {
 				for t := 0; t + 2 < count; t += 3 {

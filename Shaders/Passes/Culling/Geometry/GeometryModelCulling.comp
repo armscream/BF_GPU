@@ -80,6 +80,9 @@ void bf_cull_body(FrameGlobalContext ctx)
     // 4. Resolve Model metadata and addresses
     ModelAllocationInfo mAlloc = GET_MODEL_ALLOC_BY_ID(ctx.globalModelAllocationBufferAddr, modelComp.modelIndex);
     GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
+    // Never touch geometry addresses for a model whose GPU payload has not
+    // uploaded yet; the streaming path can publish the ECS model index first.
+    if (addrs.isReady == 0) return;
     GpuMeshCollider localGlobalCollider = addrs.globalCollider;
     
     // Evaluate Animation frame collider if applicable

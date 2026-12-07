@@ -1488,10 +1488,10 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 
 	// Single-sided opaque with hardware culling of the away-facing side. The
 	// authored winding makes the camera-facing face the shader's `!gl_FrontFacing`
-	// side (the fragment flips its normal), so culling the away side is CULL_FRONT
-	// with the same frontFace as the no-cull pipeline. Double-sided materials stay
-	// on the no-cull pipeline above; the compact list separates them by class.
-	// Failure is non-fatal: the opaque pass falls back to no-cull.
+	// side, so culling the away side is CULL_FRONT with the same frontFace as the
+	// no-cull pipeline. Double-sided materials stay on the no-cull pipeline above;
+	// the compact list separates them by class. Failure is non-fatal: the opaque
+	// pass falls back to no-cull.
 	cull_back_desc := base
 	cull_back_desc.name      = "BF_GPU.Traditional.Opaque.CullBack"
 	cull_back_desc.cull_mode = {.FRONT}

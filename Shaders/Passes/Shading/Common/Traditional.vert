@@ -78,6 +78,18 @@ void main() {
         entityId = rawEntityData & ~(1u << 31); // Clear the culling bit mask
     }
 
+    // An instance slot that was never written (or was reclaimed by a mid-stream
+    // instance-range reassignment) holds INVALID_INDEX; masking bit 31 above
+    // leaves 0x7FFFFFFF, which would index the sparse maps far out of bounds and
+    // fault the device. Emit a degenerate vertex instead. Real entity ids never
+    // reach this value.
+    if (entityId == 0x7FFFFFFFu) {
+        gl_Position = vec4(0.0, 0.0, 0.0, 0.0);
+        outUV = vec2(0.0);
+        outId = uvec3(0u);
+        return;
+    }
+
     // 3. Fetch Model Component & Material Lookup
     uint modelDenseIndex = GET_SPARSE_INDEX(ctx.modelSparseMapBufferAddr, entityId);
     uint transformDenseIndex = GET_SPARSE_INDEX(ctx.transformSparseMapBufferAddr, entityId);
@@ -93,8 +105,35 @@ void main() {
     
     // 4. Fetch Model Addresses & Raw Vertex Data
     GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, desc.modelIndex);
+    // The culling passes skip a model whose payload has not uploaded; a draw can
+    // still slip through (e.g. the CPU visibility bridge) before the address
+    // table is ready, and reading geometry through a null device address would
+    // fault the device. Degenerate the vertex instead.
+    if (addrs.isReady == 0) {
+        gl_Position = vec4(0.0, 0.0, 0.0, 0.0);
+        outUV = vec2(0.0);
+        outId = uvec3(0u);
+        return;
+    }
 
+    // A draw can name a model that no longer matches its indirect command (a
+    // stale compact descriptor, a streaming race between the command list and
+    // the address table, ...). Bound every fetch against the buffer actually
+    // being dereferenced so a mismatch degenerates the triangle instead of
+    // reading past the model payload and losing the device.
+    if (gl_VertexIndex >= addrs.indexCount) {
+        gl_Position = vec4(0.0, 0.0, 0.0, 0.0);
+        outUV = vec2(0.0);
+        outId = uvec3(0u);
+        return;
+    }
     uint realVertexIndex = GET_INDEX(addrs.indices, gl_VertexIndex);
+    if (realVertexIndex >= addrs.vertexCount) {
+        gl_Position = vec4(0.0, 0.0, 0.0, 0.0);
+        outUV = vec2(0.0);
+        outId = uvec3(0u);
+        return;
+    }
     GpuVertexPosition v = GET_VERTEX_POS(addrs.vertexPositions, realVertexIndex);
     GpuVertexAttributes attr = GET_VERTEX_ATTR(addrs.vertexAttributes, realVertexIndex);
 

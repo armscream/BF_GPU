@@ -38,15 +38,17 @@ GPU_Resource_Class :: enum u8 {
 // Conservative initial capacity per class, sized so the first upload batch
 // fits without a regrow. Indexed by GPU_Resource_Class.
 //
-// Vertex/index are the streaming geometry arenas. Bistro fills them almost
-// exactly (64 MB / ~16 MB), and a grow mid-stream destroys the old buffer while
-// the previous frame may still reference it. Size them with headroom so a
-// Bistro-class map never grows during streaming.
+// Vertex/index are the streaming geometry arenas. A Bistro-class map fills
+// them almost exactly (~71 MB vertices / ~124 MB indices), and a grow
+// mid-stream destroys the old buffer while the previous frame may still
+// reference it. Size them with headroom so a Bistro-class map keeps every
+// payload inside the arena instead of spilling to thousands of per-asset
+// fallback buffers.
 @(private)
 gpu_default_arena_capacity :: proc(class: GPU_Resource_Class) -> u64 {
 	switch class {
 	case .Vertex:             return 128 * 1024 * 1024
-	case .Index:              return  32 * 1024 * 1024
+	case .Index:              return 160 * 1024 * 1024
 	case .Meshlet_Vertex:     return 16 * 1024 * 1024
 	case .Meshlet_Triangle:   return 16 * 1024 * 1024
 	case .Mesh_Descriptor:    return  8 * 1024 * 1024
