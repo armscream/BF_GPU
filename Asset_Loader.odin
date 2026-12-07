@@ -49,6 +49,9 @@ MATERIAL_RESIDENCY_GRACE_FRAMES :: u64(600)
 MATERIAL_EVICT_PER_STEP :: 4
 TEXTURE_RESIDENCY_GRACE_FRAMES :: u64(720)
 TEXTURE_EVICT_PER_STEP :: 8
+// Reduced-mip textures re-upload their full chain a few at a time; upgrades
+// bypass the byte budget, so cap them per step.
+TEXTURE_UPGRADE_PER_STEP :: 4
 // Usage scans walk every registered material / mesh; amortise them.
 RESIDENCY_SCAN_INTERVAL :: u64(15)
 
@@ -113,6 +116,9 @@ Asset_Loader :: struct {
 	retiring_payloads: [dynamic]Retiring_Model_Payload,
 	material_last_used: map[Core.Asset_ID]u64,
 	texture_last_used:  map[GPU_Texture_ID]u64,
+	// texture_upgrades marks textures uploaded with dropped top mips; they are
+	// re-read and replaced with the full chain on a later step.
+	texture_upgrades:   map[Core.Asset_ID]bool,
 	initialized:      bool,
 }
 
@@ -137,6 +143,7 @@ asset_loader_init :: proc(
 	loader.retiring_payloads = make([dynamic]Retiring_Model_Payload, 0, 32, allocator)
 	loader.material_last_used = make(map[Core.Asset_ID]u64, allocator)
 	loader.texture_last_used = make(map[GPU_Texture_ID]u64, allocator)
+	loader.texture_upgrades = make(map[Core.Asset_ID]bool, allocator)
 	loader.scratch_capacities = make([dynamic]u32, 0, 64, allocator)
 	atlas_env := os.get_env_alloc("BF_GPU_TEXTURE_ATLAS", context.temp_allocator)
 	loader.texture_atlas_enabled = !(atlas_env == "0" || atlas_env == "off" || atlas_env == "false")
@@ -158,6 +165,7 @@ asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
 	delete(loader.retiring_payloads)
 	delete(loader.material_last_used)
 	delete(loader.texture_last_used)
+	delete(loader.texture_upgrades)
 	delete(loader.failed_generation)
 	delete(loader.scratch_capacities)
 	loader^ = {}
@@ -171,6 +179,7 @@ asset_loader_reset :: proc(loader: ^Asset_Loader) {
 	clear(&loader.model_last_used)
 	clear(&loader.material_last_used)
 	clear(&loader.texture_last_used)
+	clear(&loader.texture_upgrades)
 	loader.pending_cache_valid = false
 	loader.arena_stats_reported = false
 }
@@ -208,6 +217,9 @@ Texture_Staging :: struct {
 	usage:      Image_Usage,
 	data:       []u8, // owned copy of the packed mip chain
 	file_bytes: u64,
+	// upgrading marks a staged texture that already has a reduced-mip copy on
+	// the GPU; its full chain uploads regardless of the step budget.
+	upgrading:  bool,
 }
 
 @(private)
@@ -556,10 +568,11 @@ asset_loader_step :: proc(
 	// instance set, replacing the old eager request-everything pass.
 	asset_residency_step(loader, store, backend, gpu, scene)
 
-	// Nothing queued: skip the three full record scans (and the upload batch)
-	// entirely. has_pending is O(1) once the cached answer matches the DB
-	// generation, so an idle scene pays almost nothing here.
-	if !asset_loader_has_pending(loader) do return 0
+	// Nothing queued and no reduced-mip upgrades waiting: skip the three full
+	// record scans (and the upload batch) entirely. has_pending is O(1) once the
+	// cached answer matches the DB generation, so an idle scene pays almost
+	// nothing here.
+	if !asset_loader_has_pending(loader) && len(loader.texture_upgrades) == 0 do return 0
 
 	// One submission for every upload this step performs, so a scene load does not
 	// flood the validation submission count with one submit per texture.
@@ -571,6 +584,18 @@ asset_loader_step :: proc(
 			if item.data != nil do delete(item.data, loader.allocator)
 		}
 		delete(texture_batch.items)
+	}
+
+	// Replace reduced-mip copies admitted under pressure in earlier steps before
+	// staging new work, so upgrades do not compete with first-time uploads.
+	if loader.texture_atlas_enabled {
+		if loader_stage_texture_upgrades(loader, store, &texture_batch) > 0 {
+			if upgraded := loader_flush_texture_batch(loader, store, backend, &texture_batch); upgraded > 0 {
+				loaded += upgraded
+				// The material pool still points at the replaced reduced copies.
+				_ = gpu_scene_refresh_material_textures(gpu, store)
+			}
+		}
 	}
 
 	// Pass 1: textures (leaf assets), then pack them into atlases before the
@@ -814,6 +839,25 @@ loader_load_texture :: proc(
 	return .Ready, u64(len(data))
 }
 
+// choose_reduced_mip_start returns the first mip level to upload so the tail of
+// the chain fits `budget_bytes`; 0 when the full chain already fits or cannot be
+// reduced further.
+@(private)
+choose_reduced_mip_start :: proc(view: ^formats.Btex_View, budget_bytes: u64) -> int {
+	mip_count := int(view.header.mip_count)
+	if mip_count <= 1 || budget_bytes == 0 do return 0
+	total: u64
+	for level in 0 ..< mip_count do total += u64(view.mips[level].size)
+	if total <= budget_bytes do return 0
+	for start in 1 ..< mip_count {
+		remaining: u64
+		for level in start ..< mip_count do remaining += u64(view.mips[level].size)
+		if remaining <= budget_bytes do return start
+	}
+	// Even the smallest mip exceeds the budget; keep a valid one-level chain.
+	return mip_count - 1
+}
+
 @(private)
 loader_stage_texture :: proc(
 	loader: ^Asset_Loader,
@@ -821,12 +865,15 @@ loader_stage_texture :: proc(
 	batch: ^Texture_Batch,
 	record: ^Core.Asset_Record,
 	budget: ^Loader_Budget,
+	force_full: bool = false,
 ) -> (result: Loader_Result, bytes: u64) {
 	// Snapshot identity: the upload path may intern, reallocating db.records.
 	record_id := record.id
 	record_source := record.source
 
-	if gpu_texture_find(store, record_id) != GPU_TEXTURE_INVALID {
+	// An upgrade re-stages over an already-registered reduced copy, so the
+	// "already loaded" short-circuit must not apply to it.
+	if !force_full && gpu_texture_find(store, record_id) != GPU_TEXTURE_INVALID {
 		return .Ready, 0
 	}
 	if batch == nil do return .Pending, 0
@@ -861,24 +908,87 @@ loader_stage_texture :: proc(
 		return .Failed, u64(len(data))
 	}
 
-	// Copy the mip chain: the parsed view points into `data`, which is released
-	// when this call returns and the batch outlives the pass.
-	chain := make([]u8, len(view.mip_chain), loader.allocator)
-	copy(chain, view.mip_chain)
+	// Drop top mip levels when the full chain cannot fit this step's remaining
+	// byte budget; the reduced copy uploads now and is queued for a full upgrade.
+	start_level := 0
+	if !force_full {
+		remaining: u64
+		if budget != nil && loader.budget_bytes > budget.bytes {
+			remaining = loader.budget_bytes - budget.bytes
+		}
+		start_level = choose_reduced_mip_start(&view, remaining)
+	}
+
+	width := view.header.width
+	height := view.header.height
+	mip_count := view.header.mip_count
+	chain: []u8
+	if start_level > 0 {
+		last := int(mip_count) - 1
+		start_offset := int(view.mips[start_level].offset)
+		end_offset := int(view.mips[last].offset) + int(view.mips[last].size)
+		width = view.mips[start_level].width
+		height = view.mips[start_level].height
+		mip_count -= u32(start_level)
+		chain = make([]u8, end_offset - start_offset, loader.allocator)
+		copy(chain, view.mip_chain[start_offset:end_offset])
+		loader.texture_upgrades[record_id] = true
+	} else {
+		// Copy the mip chain: the parsed view points into `data`, which is
+		// released when this call returns and the batch outlives the pass.
+		chain = make([]u8, len(view.mip_chain), loader.allocator)
+		copy(chain, view.mip_chain)
+	}
+
 	append(&batch.items, Texture_Staging {
 		asset      = record_id,
-		width      = view.header.width,
-		height     = view.header.height,
-		mip_count  = view.header.mip_count,
+		width      = width,
+		height     = height,
+		mip_count  = mip_count,
 		format     = format.?,
 		sampler    = btex_sampler(view.sampler),
 		usage      = {.Sampled, .Transfer_Dst},
 		data       = chain,
 		file_bytes = u64(len(data)),
+		upgrading  = force_full,
 	})
 	// Account the staged payload now so the pass budget also bounds the copy.
-	budget.bytes += u64(len(data))
+	if budget != nil do budget.bytes += u64(len(chain))
 	return .Pending, 0
+}
+
+// loader_stage_texture_upgrades queues full-chain re-uploads for textures that
+// were admitted with dropped top mips in earlier steps. Capped per step because
+// it deliberately bypasses the byte budget.
+@(private)
+loader_stage_texture_upgrades :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	batch: ^Texture_Batch,
+) -> int {
+	if len(loader.texture_upgrades) == 0 do return 0
+	assets: [dynamic]Core.Asset_ID
+	defer delete(assets)
+	for asset in loader.texture_upgrades do append(&assets, asset)
+
+	queued := 0
+	for asset in assets {
+		if queued >= TEXTURE_UPGRADE_PER_STEP do break
+		record := Core.asset_get(loader.db, asset)
+		if record == nil || record.state != .Ready || gpu_texture_find(store, asset) == GPU_TEXTURE_INVALID {
+			// No longer resident: drop the pending upgrade; a fresh request will
+			// stage it again.
+			delete_key(&loader.texture_upgrades, asset)
+			continue
+		}
+		result, _ := loader_stage_texture(loader, store, batch, record, nil, true)
+		if result == .Failed {
+			delete_key(&loader.texture_upgrades, asset)
+		} else {
+			queued += 1
+		}
+	}
+	return queued
 }
 
 // loader_flush_texture_batch packs the staged textures into atlases, marks the
@@ -928,7 +1038,13 @@ loader_flush_texture_batch :: proc(
 
 		if gpu_texture_find(store, item.asset) != GPU_TEXTURE_INVALID {
 			Core.asset_mark_ready(loader.db, item.asset)
+			// A full-chain upgrade supersedes the reduced copy; stop re-staging it.
+			if item.upgrading do delete_key(&loader.texture_upgrades, item.asset)
 			loaded += 1
+		} else if item.upgrading {
+			// A failed upgrade must not fail the asset: the reduced copy is still
+			// resident and valid. Drop the pending upgrade and keep what we have.
+			delete_key(&loader.texture_upgrades, item.asset)
 		} else {
 			source := ""
 			if record := Core.asset_get(loader.db, item.asset); record != nil do source = record.source
