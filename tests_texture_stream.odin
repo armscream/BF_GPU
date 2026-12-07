@@ -30,3 +30,101 @@ material_pack_flags_carries_virtual_texture :: proc(t: ^testing.T) {
 	plain := material_pack_flags(false, false, false, false, false)
 	testing.expect(t, plain & MATERIAL_FLAG_VIRTUAL_TEXTURE == 0)
 }
+
+@(test)
+vt_tile_copy_out_rgba8 :: proc(t: ^testing.T) {
+	chain := make([]u8, 8 * 8 * 4)
+	defer delete(chain)
+	for i in 0 ..< len(chain) do chain[i] = u8(i & 0xFF)
+
+	view := formats.Btex_View {
+		header = formats.BTEX_Header_Info {
+			width = 8, height = 8, mip_count = 1, format = formats.BTEX_FORMAT_RGBA8,
+		},
+		mips = []formats.BTEX_Mip_Entry{{width = 8, height = 8, offset = 0, size = 256}},
+		mip_chain = chain,
+	}
+
+	dst := make([]u8, 64)
+	defer delete(dst)
+	n := vt_tile_copy_out(&view, {mip = 0, x = 1, y = 0}, 4, dst)
+	testing.expect_value(t, n, u32(64))
+	// Tile x=1 covers texel columns 4..7; the row pitch is 32 bytes, so each
+	// tile row is bytes [16..32) of its source row.
+	for row in 0 ..< 4 {
+		for c in 0 ..< 16 {
+			testing.expect_value(t, dst[row * 16 + c], u8((row * 32 + 16 + c) & 0xFF))
+		}
+	}
+}
+
+@(test)
+vt_tile_storage_size_uses_format_blocks :: proc(t: ^testing.T) {
+	entry := formats.BTEX_Mip_Entry {width = 8, height = 8}
+	// An 8-texel page over an 8x8 mip is 2x2 BC7 blocks of 16 bytes each.
+	testing.expect_value(
+		t, vt_tile_storage_size(entry, formats.BTEX_FORMAT_BC7, {mip = 0, x = 0, y = 0}, 8), u32(64),
+	)
+	// A 4-texel page aligns to one block.
+	testing.expect_value(
+		t, vt_tile_storage_size(entry, formats.BTEX_FORMAT_BC7, {mip = 0, x = 1, y = 0}, 4), u32(16),
+	)
+}
+
+@(test)
+vt_pool_allocates_and_recycles :: proc(t: ^testing.T) {
+	pool: Vt_Tile_Pool
+	vt_pool_init(&pool, 4, context.allocator)
+	defer vt_pool_destroy(&pool)
+
+	a, ok_a := vt_pool_alloc(&pool)
+	testing.expect(t, ok_a)
+	testing.expect_value(t, a, u32(0))
+	b, ok_b := vt_pool_alloc(&pool)
+	testing.expect(t, ok_b)
+	testing.expect_value(t, b, u32(1))
+	testing.expect_value(t, vt_pool_used(&pool), u32(2))
+
+	vt_pool_free(&pool, a)
+	testing.expect_value(t, vt_pool_used(&pool), u32(1))
+	c, ok_c := vt_pool_alloc(&pool)
+	testing.expect(t, ok_c)
+	testing.expect_value(t, c, a)
+
+	_, ok_d := vt_pool_alloc(&pool)
+	_, ok_e := vt_pool_alloc(&pool)
+	_, ok_f := vt_pool_alloc(&pool)
+	testing.expect(t, ok_d)
+	testing.expect(t, ok_e)
+	testing.expect(t, !ok_f)
+}
+
+@(test)
+vt_requests_dedupe_cap_and_take :: proc(t: ^testing.T) {
+	q: Vt_Request_Queue
+	vt_requests_init(&q, 2, context.allocator)
+	defer vt_requests_destroy(&q)
+
+	a := Vt_Residency_Request {texture = 1, tile = {mip = 0, x = 0, y = 0}}
+	b := Vt_Residency_Request {texture = 1, tile = {mip = 0, x = 1, y = 0}}
+	c := Vt_Residency_Request {texture = 1, tile = {mip = 0, x = 2, y = 0}}
+	testing.expect(t, vt_requests_push(&q, a))
+	testing.expect(t, !vt_requests_push(&q, a))
+	testing.expect(t, vt_requests_push(&q, b))
+	testing.expect(t, !vt_requests_push(&q, c))
+
+	out := make([dynamic]Vt_Residency_Request, 0, 4, context.allocator)
+	defer delete(out)
+	n := vt_requests_take(&q, &out, 1)
+	testing.expect_value(t, n, u32(1))
+	testing.expect(t, out[0] == a)
+	testing.expect_value(t, len(q.entries), 1)
+
+	n2 := vt_requests_take(&q, &out, 4)
+	testing.expect_value(t, n2, u32(1))
+	testing.expect(t, out[1] == b)
+	testing.expect_value(t, len(q.entries), 0)
+
+	// A drained request may be enqueued again.
+	testing.expect(t, vt_requests_push(&q, a))
+}

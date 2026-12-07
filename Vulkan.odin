@@ -39,6 +39,9 @@ Vulkan_Queue_Family :: struct {
 	has_compute:  bool,
 	has_transfer: bool,
 	has_present:  bool,
+	// The graphics family supports VK_QUEUE_SPARSE_BINDING_BIT, so it can host
+	// vkQueueBindSparse for the virtual-texture tile pool.
+	has_sparse_binding: bool,
 }
 
 //* SWAPCHAIN
@@ -106,6 +109,9 @@ Vulkan_Context :: struct {
 	sparse_residency_image_2d_available: bool,
 	sparse_residency_aliased_available:  bool,
 	sparse_residency_available:          bool,
+	// The selected graphics queue family supports sparse binding; without it
+	// vkQueueBindSparse is invalid, so the gate above is cleared at selection.
+	sparse_binding_queue_available:      bool,
 	// Mirrors hostQueryReset; when false diagnostics use vkCmdResetQueryPool.
 	host_query_reset_available:   bool,
 	// Mirrors descriptorBindingSampledImageUpdateAfterBind, required by the
@@ -368,11 +374,11 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 		return false
 	}
 
-	// GPU particle simulation + billboard draw. Optional: without it, emitters
-	// are extracted but never simulated.
-	if !vulkan_particles_init() {
-		log.warn("[BF_GPU/Vulkan] particle pipelines unavailable; emitters will not render")
-	}
+	// Particle pipelines depend on the post-chain HDR target and the
+	// traditional depth format, but are only needed once an emitter exists.
+	// They are built lazily after the first presented frame (see
+	// renderer_deferred_pipelines_step) so a scene without particles does not
+	// pay for them at startup.
 
 	// Retained UI overlay (CalcUI draw lists submitted through BF_GPU.UI).
 	if !vulkan_ui_init() {
@@ -397,10 +403,10 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 	}
 
 	// GPU Morton clustering preprocessing (keygen, bitonic sort, chunk
-	// builder); the two Morton culling passes are in the table above.
-	if !vulkan_morton_init() {
-		log.warn("[BF_GPU/Vulkan] Morton clustering pipelines unavailable; BF_GPU_MORTON is a no-op")
-	}
+	// builder). These pipelines are expensive to create and are only useful
+	// once the clustered transform set is large enough for the auto-tuner to
+	// consider the path, so they are built after the first presented frame
+	// (see renderer_deferred_pipelines_step).
 
 	// No-op when VK_EXT_mesh_shader is unavailable or BF_GPU_Mesh has not
 	// registered a descriptor.
@@ -827,6 +833,18 @@ vulkan_device_is_suitable :: proc(device: vk.PhysicalDevice) -> bool {
 	if !vulkan_check_required_features(device, extensions) do return false
 
 	VULKAN_STATE.queues = queues
+	VULKAN_STATE.sparse_binding_queue_available = queues.has_sparse_binding
+	if VULKAN_STATE.sparse_residency_available {
+		if VULKAN_STATE.sparse_binding_queue_available {
+			log.info("[BF_GPU/Vulkan] virtual textures: hardware sparse path")
+		} else {
+			log.warn("[BF_GPU/Vulkan] virtual textures: graphics queue lacks sparse binding; falling back to full upload")
+			VULKAN_STATE.sparse_residency_available = false
+			VULKAN_STATE.sparse_binding_available = false
+			VULKAN_STATE.sparse_residency_image_2d_available = false
+			VULKAN_STATE.sparse_residency_aliased_available = false
+		}
+	}
 	return true
 }
 
@@ -970,11 +988,9 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []
 		VULKAN_STATE.sparse_binding_available && VULKAN_STATE.sparse_residency_image_2d_available
 	if VULKAN_STATE.sparse_residency_available {
 		log.infof(
-			"[BF_GPU/Vulkan] sparse residency available (image2D, aliased=%v); virtual textures use the hardware path",
+			"[BF_GPU/Vulkan] sparse residency features available (image2D, aliased=%v)",
 			VULKAN_STATE.sparse_residency_aliased_available,
 		)
-	} else {
-		log.info("[BF_GPU/Vulkan] sparse residency unavailable; virtual textures use the software fallback")
 	}
 
 	// 1.2 features the renderer wants when the driver offers them.
@@ -1511,6 +1527,7 @@ vulkan_find_queue_families :: proc(device: vk.PhysicalDevice) -> Vulkan_Queue_Fa
 			if !result.has_graphics {
 				result.graphics = family
 				result.has_graphics = true
+				result.has_sparse_binding = .SPARSE_BINDING in props.queueFlags
 			}
 			if !result.has_compute {
 				result.compute = family
