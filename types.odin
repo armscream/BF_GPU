@@ -31,6 +31,12 @@ GPU_Model :: struct {
 	meshes_count:  u32,
 	bounds:        mth.AABB,
 	flags:         u32,
+	// Host-only arena payload handles the model owns (positions, attributes,
+	// indices, metadata). The GPU reads only the device addresses in
+	// Gpu_Model_Addresses. Eviction destroys these; they are never uploaded or
+	// serialized, so GPU_Model's GPU-visible layout is unchanged.
+	payload_buffers: [4]Gpu_Buffer_Handle,
+	payload_count:   u8,
 }
 GPU_Mesh :: struct {
 	vertex_buffer:  u32,

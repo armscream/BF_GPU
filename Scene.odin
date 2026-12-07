@@ -918,7 +918,12 @@ gpu_scene_assign_instance_ranges :: proc(gpu: ^GPU_Scene, capacities: []u32) -> 
 	for i in 0..<len(gpu.model_allocations.data) {
 		capacity: u32 = ASSET_INSTANCE_CAPACITY
 		if i < len(capacities) do capacity = capacities[i]
-		if capacity == 0 do capacity = ASSET_INSTANCE_CAPACITY
+		if capacity == 0 {
+			// Evicted model: leave the allocation dead and assign no range. The
+			// cursor is not advanced, so its instance slots are reclaimed.
+			gpu.model_allocations.data[i].max_instances = 0
+			continue
+		}
 		gpu.model_allocations.data[i].max_instances = capacity
 
 		alloc := &gpu.model_allocations.data[i]
@@ -996,6 +1001,11 @@ gpu_scene_sync_instance_capacity :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) 
 
 	needs_resize := false
 	for i in 0..<model_count {
+		if gpu.model_allocations.data[i].max_instances == 0 {
+			// Evicted allocation: no live range and no reason to grow.
+			required[i] = 0
+			continue
+		}
 		want := gpu_scene_next_pow2(max(counts[i], ASSET_INSTANCE_CAPACITY))
 		if want > ASSET_INSTANCE_CAPACITY_MAX {
 			want = ASSET_INSTANCE_CAPACITY_MAX

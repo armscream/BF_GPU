@@ -1174,7 +1174,7 @@ asset_load_step :: proc(raw_ctx: rawptr) {
 	if s.backend == nil do return
 
 	asset_begin := time.tick_now()
-	_ = asset_loader_step(&s.asset_loader, &s.store, s.backend, &s.gpu, &s.settings)
+	_ = asset_loader_step(&s.asset_loader, &s.store, s.backend, &s.gpu, &s.settings, &s.scene)
 	s.asset_step_ms = time.duration_milliseconds(time.tick_since(asset_begin))
 }
 
@@ -1205,6 +1205,10 @@ render_submit_step :: proc(raw_ctx: rawptr) {
 	renderer_trace("submit")
 	submit_begin_ns := diag_begin_frame()
 	s.frame_skipped = false
+	//* The editor hides the viewport whenever a graph or another tool covers
+	//* its tab. The scene passes are skipped for the frame; the clear and the
+	//* retained UI overlay still record.
+	SCENE_HIDDEN = !scene_visible()
 
 	if s.backend == nil {
 		s.frame_skipped = true
@@ -1331,6 +1335,11 @@ SKIP_SKY: bool
 @(private)
 SKIP_SKY_INIT: bool
 
+// SCENE_HIDDEN is sampled once per frame in render_submit_step. While the
+// editor's viewport is covered, the viewport passes do no work.
+@(private)
+SCENE_HIDDEN: bool
+
 // env_flag caches whether `name` is set (non-empty) on first use.
 @(private)
 env_flag :: #force_inline proc(cached: ^bool, initialized: ^bool, name: string) -> bool {
@@ -1352,13 +1361,13 @@ render_probe_no_transfer_wait :: #force_inline proc() -> bool { return env_flag(
 @(private)
 render_probe_no_present :: #force_inline proc() -> bool { return env_flag(&NO_PRESENT, &NO_PRESENT_INIT, "BF_GPU_NO_PRESENT") }
 @(private)
-render_probe_skip_geometry :: #force_inline proc() -> bool { return env_flag(&SKIP_GEOMETRY, &SKIP_GEOMETRY_INIT, "BF_GPU_SKIP_GEOMETRY") }
+render_probe_skip_geometry :: #force_inline proc() -> bool { return SCENE_HIDDEN || env_flag(&SKIP_GEOMETRY, &SKIP_GEOMETRY_INIT, "BF_GPU_SKIP_GEOMETRY") }
 @(private)
-render_probe_skip_post :: #force_inline proc() -> bool { return env_flag(&SKIP_POST, &SKIP_POST_INIT, "BF_GPU_SKIP_POST") }
+render_probe_skip_post :: #force_inline proc() -> bool { return SCENE_HIDDEN || env_flag(&SKIP_POST, &SKIP_POST_INIT, "BF_GPU_SKIP_POST") }
 @(private)
-render_probe_skip_shadow :: #force_inline proc() -> bool { return env_flag(&SKIP_SHADOW, &SKIP_SHADOW_INIT, "BF_GPU_SKIP_SHADOW") }
+render_probe_skip_shadow :: #force_inline proc() -> bool { return SCENE_HIDDEN || env_flag(&SKIP_SHADOW, &SKIP_SHADOW_INIT, "BF_GPU_SKIP_SHADOW") }
 @(private)
-render_probe_skip_sky :: #force_inline proc() -> bool { return env_flag(&SKIP_SKY, &SKIP_SKY_INIT, "BF_GPU_SKIP_SKY") }
+render_probe_skip_sky :: #force_inline proc() -> bool { return SCENE_HIDDEN || env_flag(&SKIP_SKY, &SKIP_SKY_INIT, "BF_GPU_SKIP_SKY") }
 
 // frame_present_step runs at .PostRender and closes the CPU-side frame timer.
 // The actual GPU work was already submitted by .Render_Submit.

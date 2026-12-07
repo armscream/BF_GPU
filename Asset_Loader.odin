@@ -34,6 +34,21 @@ DEFAULT_ASSET_BUDGET_MS    :: f64(4.0)
 // in one frame, so cap the count to keep the upload ring and arenas bounded.
 LOADER_MODEL_STEP_CAP :: 64
 
+// Frames a model may go unreferenced before its GPU geometry is evicted. Long
+// enough that a camera turn does not thrash chunks that stay in the radius.
+MODEL_RESIDENCY_GRACE_FRAMES :: u64(600)
+// Models evicted per loader step; eviction frees buffers and touches tables.
+MODEL_EVICT_PER_STEP :: 8
+// Frames to hold an evicted payload before destroying it (covers in-flight
+// frames that still hold the old device addresses).
+MODEL_PAYLOAD_DESTROY_DELAY :: u64(4)
+
+// Retiring_Model_Payload is an evicted model's arena buffer awaiting destruction.
+Retiring_Model_Payload :: struct {
+	handle: Gpu_Buffer_Handle,
+	frame:  u64,
+}
+
 // One Gpu_Mesh_Allocation per supported LOD per (model, mesh).
 ASSET_LOD_SLOTS :: 4
 
@@ -80,6 +95,13 @@ Asset_Loader :: struct {
 	pending_cache_valid:      bool,
 	pending_cache:            bool,
 	pending_cache_generation: u64,
+	// Model residency: the frame each model asset was last referenced by a
+	// visible instance, and a retirement queue for arena payloads whose model
+	// was evicted. Buffers are freed a few frames late so an in-flight culling
+	// dispatch that still holds the old addresses cannot read freed geometry.
+	model_last_used:   map[Core.Asset_ID]u64,
+	residency_frame:   u64,
+	retiring_payloads: [dynamic]Retiring_Model_Payload,
 	initialized:      bool,
 }
 
@@ -100,6 +122,8 @@ asset_loader_init :: proc(
 	loader.budget_ms = budget_ms > 0 ? budget_ms : DEFAULT_ASSET_BUDGET_MS
 	loader.failed_generation = make(map[Core.Asset_ID]u32, allocator)
 	loader.bmesh_cache = make(map[string][]u8, allocator)
+	loader.model_last_used = make(map[Core.Asset_ID]u64, allocator)
+	loader.retiring_payloads = make([dynamic]Retiring_Model_Payload, 0, 32, allocator)
 	loader.scratch_capacities = make([dynamic]u32, 0, 64, allocator)
 	atlas_env := os.get_env_alloc("BF_GPU_TEXTURE_ATLAS", context.temp_allocator)
 	loader.texture_atlas_enabled = !(atlas_env == "0" || atlas_env == "off" || atlas_env == "false")
@@ -117,6 +141,8 @@ asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
 		delete(key, loader.allocator)
 	}
 	delete(loader.bmesh_cache)
+	delete(loader.model_last_used)
+	delete(loader.retiring_payloads)
 	delete(loader.failed_generation)
 	delete(loader.scratch_capacities)
 	loader^ = {}
@@ -127,6 +153,7 @@ asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
 asset_loader_reset :: proc(loader: ^Asset_Loader) {
 	if loader == nil do return
 	clear(&loader.failed_generation)
+	clear(&loader.model_last_used)
 	loader.pending_cache_valid = false
 	loader.arena_stats_reported = false
 }
@@ -178,6 +205,151 @@ budget_exhausted :: proc(b: ^Loader_Budget, limit_bytes: u64, limit_ms: f64) -> 
 	return false
 }
 
+// asset_residency_step drives GPU model residency from the visible instance set
+// that extraction produced this frame. Visible models are marked used and
+// requested when they have no GPU model yet; models unreferenced for the grace
+// window are evicted, which frees their arena geometry and instance range and
+// returns the asset record to Unloaded so a later request reloads it.
+@(private)
+asset_residency_step :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	backend: ^GPU_Backend,
+	gpu: ^GPU_Scene,
+	scene: ^Render_Scene,
+) {
+	if loader == nil || store == nil || backend == nil || gpu == nil || scene == nil do return
+	if !Core.asset_db_is_valid(loader.db) do return
+	loader.residency_frame += 1
+	frame := loader.residency_frame
+
+	// Destroy payloads whose retirement delay has elapsed. This is what keeps
+	// eviction safe: a frame still in flight may be reading the old addresses.
+	write := 0
+	for &retiring in loader.retiring_payloads {
+		if frame >= retiring.frame {
+			backend.destroy_buffer(retiring.handle)
+			continue
+		}
+		loader.retiring_payloads[write] = retiring
+		write += 1
+	}
+	resize(&loader.retiring_payloads, write)
+
+	// Mark and request every model referenced by a live visible instance.
+	for instance, slot in scene.instances {
+		if .Live not_in instance.flags do continue
+		if slot >= len(scene.origins) do continue
+		origin := &scene.origins[slot]
+		asset := origin.model.id
+		if asset == Core.ASSET_INVALID do continue
+		loader.model_last_used[asset] = frame
+		if gpu_model_find(store, asset) == GPU_MODEL_INVALID {
+			// Request once; a failed asset is not retried until its record
+			// changes, and re-requesting it every frame would bump the DB
+			// generation and thrash the loader.
+			if rec := Core.asset_get(loader.db, asset); rec != nil && rec.state != .Failed {
+				_ = Core.asset_request(loader.db, asset)
+			}
+		}
+		// A material override is a separate asset dependency.
+		if instance.gpu_material_override == GPU_MATERIAL_INVALID {
+			if override := origin.material_override.id;
+			   override != Core.ASSET_INVALID {
+				if rec := Core.asset_get(loader.db, override); rec != nil && rec.state != .Failed {
+					_ = Core.asset_request(loader.db, override)
+				}
+			}
+		}
+	}
+
+	// Collect candidates before mutating: deleting while iterating a map is
+	// not safe.
+	candidates: [dynamic]Core.Asset_ID
+	defer delete(candidates)
+	for asset, _ in store.model_by_asset {
+		last := loader.model_last_used[asset] // 0 when never referenced
+		if frame <= last + MODEL_RESIDENCY_GRACE_FRAMES do continue
+		append(&candidates, asset)
+	}
+	if len(candidates) == 0 do return
+
+	evicted := 0
+	for asset in candidates {
+		if evicted >= MODEL_EVICT_PER_STEP do break
+		if asset_evict_model(loader, store, backend, gpu, asset) do evicted += 1
+	}
+}
+
+// asset_evict_model deactivates a model on the GPU, retires its arena payloads
+// and unregisters its store entries. The model's allocation and mesh-allocation
+// slots stay in the dense tables (marked dead) so model ids stay aligned; a
+// later load appends a fresh allocation that reuses the released ranges.
+@(private)
+asset_evict_model :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	backend: ^GPU_Backend,
+	gpu: ^GPU_Scene,
+	asset: Core.Asset_ID,
+) -> bool {
+	model_id := gpu_model_find(store, asset)
+	if model_id == GPU_MODEL_INVALID do return false
+	model := gpu_model_get(store, model_id)
+	if model == nil do return false
+
+	// Deactivate first so no culling dispatch can emit draws for geometry that
+	// is about to be freed.
+	if int(model_id) < len(gpu.model_addresses.data) {
+		gpu.model_addresses.data[u32(model_id)].is_ready = 0
+		gpu_scene_mark_asset_dirty(gpu, .Model_Address)
+	}
+	alloc_index := int(model_id) - 1
+	if alloc_index >= 0 && alloc_index < len(gpu.model_allocations.data) {
+		alloc := &gpu.model_allocations.data[alloc_index]
+		// max_instances == 0 marks the allocation dead: the range assigner skips
+		// it, returning its instance slots to the cursor.
+		alloc.max_instances = 0
+		mesh_end := alloc.mesh_alloc_offset + alloc.mesh_alloc_count
+		for mi in int(alloc.mesh_alloc_offset)..<int(mesh_end) {
+			if mi >= len(gpu.mesh_allocations.data) do break
+			mesh_alloc := &gpu.mesh_allocations.data[mi]
+			mesh_alloc.active_types = {}
+			mesh_alloc.indirect_indices = {}
+			mesh_alloc.instance_offsets = {}
+		}
+		gpu_scene_mark_asset_dirty(gpu, .Global_Model_Allocation)
+		gpu_scene_mark_asset_dirty(gpu, .Global_Mesh_Allocation)
+		gpu_scene_mark_asset_dirty(gpu, .Global_Indirect_Command)
+	}
+
+	// Retire the arena geometry after the in-flight frames drain.
+	frame := loader.residency_frame + MODEL_PAYLOAD_DESTROY_DELAY
+	for i in 0 ..< int(model.payload_count) {
+		handle := model.payload_buffers[i]
+		if handle == Gpu_Buffer_Handle(0) do continue
+		append(&loader.retiring_payloads, Retiring_Model_Payload{handle = handle, frame = frame})
+	}
+
+	// Unregister the model's meshes. The mesh store is keyed by asset, so match
+	// the model's dense mesh id range.
+	mesh_first := u32(model.meshes_offset)
+	mesh_last := mesh_first + model.meshes_count
+	mesh_assets: [dynamic]Core.Asset_ID
+	defer delete(mesh_assets)
+	for mesh_asset, mesh_id in store.mesh_by_asset {
+		if u32(mesh_id) >= mesh_first && u32(mesh_id) < mesh_last {
+			append(&mesh_assets, mesh_asset)
+		}
+	}
+	for mesh_asset in mesh_assets do _ = gpu_mesh_unregister(store, mesh_asset)
+
+	_ = gpu_model_unregister(store, asset)
+	Core.asset_mark_unloaded(loader.db, asset)
+	delete_key(&loader.model_last_used, asset)
+	return true
+}
+
 // asset_loader_step processes queued assets in dependency order. Returns the
 // number of assets that reached Ready this step.
 asset_loader_step :: proc(
@@ -186,6 +358,7 @@ asset_loader_step :: proc(
 	backend: ^GPU_Backend,
 	gpu: ^GPU_Scene,
 	settings: ^GPU_Runtime_Settings,
+	scene: ^Render_Scene = nil,
 ) -> int {
 	if loader == nil || !loader.initialized do return 0
 	if !Core.asset_db_is_valid(loader.db) do return 0
@@ -200,6 +373,10 @@ asset_loader_step :: proc(
 	// Skin clip residency follows the instance table the scene update built this
 	// frame: referenced clips upload, unreferenced ones age out and unload.
 	gpu_skin_residency_step(backend, gpu)
+
+	// Model residency drives asset requests and eviction from the visible
+	// instance set, replacing the old eager request-everything pass.
+	asset_residency_step(loader, store, backend, gpu, scene)
 
 	// Nothing queued: skip the three full record scans (and the upload batch)
 	// entirely. has_pending is O(1) once the cached answer matches the DB
@@ -1489,6 +1666,10 @@ loader_load_model :: proc(
 		bounds        = mth.AABB{min = global_min, max = global_max},
 		flags         = model_flags,
 	}
+	// Own the arena payloads so eviction can free them. A zero handle is a
+	// zero-size payload and destroy_buffer treats it as a no-op.
+	model.payload_buffers = {pos_buffer, attr_buffer, index_buffer, meta_buffer}
+	model.payload_count   = 4
 	model_id := gpu_model_register(store, record_id, model)
 	if model_id == GPU_MODEL_INVALID {
 		loader_fail(loader, record_id, record_source, "model registration failed")
