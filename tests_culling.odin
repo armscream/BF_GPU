@@ -8,7 +8,9 @@ package BF_GPU
 
 import "core:testing"
 import "core:math"
+import "core:mem"
 import mth "../../Core/BF_Math"
+import formats "../../Shared/Asset_Formats"
 import ECS "../BF_ECS"
 
 @(test)
@@ -55,6 +57,25 @@ light_ref_pack_masks_overflowing_index :: proc(t: ^testing.T) {
 	ref := gpu_light_ref_pack(.Spot, GPU_LIGHT_REF_INDEX_MASK + 5)
 	testing.expect_value(t, gpu_light_ref_index(ref), u32(4))
 	testing.expect_value(t, u32(ref) >> GPU_LIGHT_REF_TYPE_SHIFT, u32(ECS.Light_Type.Spot))
+}
+
+@(test)
+culling_reset_count_covers_every_indirect_command_slot :: proc(t: ^testing.T) {
+	// The reset pass clears instanceCount on each slot. It must be bounded by
+	// the resident command slots, never by the live instance count: a scene
+	// with one instance and many (mesh, lod) commands would otherwise leave
+	// most slots unreset, and their instanceCount would grow every frame.
+	gpu: GPU_Scene
+	defer delete(gpu.indirect_commands)
+	gpu.indirect_commands = make([dynamic]GPU_Indirect_Command, 0, 4)
+	for _ in 0 ..< 304 do append(&gpu.indirect_commands, GPU_Indirect_Command{})
+	gpu.frame_indirect_cmd_count = 1 // one live instance
+
+	testing.expect_value(t, culling_reset_dispatch_count(&gpu), u32(304))
+
+	// An empty command list still needs one thread to publish the zero draw count.
+	clear(&gpu.indirect_commands)
+	testing.expect_value(t, culling_reset_dispatch_count(&gpu), u32(1))
 }
 
 @(test)
@@ -107,21 +128,37 @@ clustered_light_grid_and_pools_size_consistently :: proc(t: ^testing.T) {
 }
 
 @(test)
-lod_select_from_screen_error_prefers_error_budget :: proc(t: ^testing.T) {
-	errors := []f32{0.0, 0.05, 0.5, 1.0}
+forward_plus_light_budget_clamps_dense_scenes :: proc(t: ^testing.T) {
+	// Sparse scenes keep the historical factor; dense scenes grow the pool up to
+	// the ceiling, and every cluster is clamped to the same budget the host sizes
+	// the buffer with.
+	testing.expect_value(t, forward_plus_cluster_light_budget(
+		0, FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR, FORWARD_PLUS_CLUSTER_POINT_LIST_MAX,
+	), FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR)
+	testing.expect_value(t, forward_plus_cluster_light_budget(
+		20, FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR, FORWARD_PLUS_CLUSTER_POINT_LIST_MAX,
+	), u32(20))
+	testing.expect_value(t, forward_plus_cluster_light_budget(
+		96, FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR, FORWARD_PLUS_CLUSTER_POINT_LIST_MAX,
+	), FORWARD_PLUS_CLUSTER_POINT_LIST_MAX)
+	testing.expect(t, FORWARD_PLUS_CLUSTER_POINT_LIST_MAX >= FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR)
+	testing.expect(t, FORWARD_PLUS_CLUSTER_SPOT_LIST_MAX >= FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR)
+}
 
-	// 100 px over a 10-unit radius is 10 px per world unit. Only LOD 1
-	// (0.05 * 10 = 0.5 px) fits the one-pixel budget.
+@(test)
+lod_select_from_screen_error_prefers_error_budget :: proc(t: ^testing.T) {
+	// Cooked target_error is meshopt's relative deviation (fraction of extent).
+	errors := []f32{0.0, 0.01, 0.03, 0.06}
+
+	// 100 px: LOD 1's 1% deviation is ~1 px, coarser levels exceed the budget.
 	testing.expect_value(t, lod_select_from_screen_error(errors, 100.0, 10.0, 0.0, 4), u32(1))
 
-	// Half the pixels doubles the budget in world units: LOD 2 (0.5 * 10 =
-	// 5 px) no longer fits, so LOD 1 remains the choice.
-	testing.expect_value(t, lod_select_from_screen_error(errors, 100.0, 10.0, 1.0, 4), u32(1))
+	// lod_bias = 1 halves the allowed error, so even LOD 1 (1 px) no longer
+	// fits and the base LOD is kept.
+	testing.expect_value(t, lod_select_from_screen_error(errors, 100.0, 10.0, 1.0, 4), u32(0))
 
-	// A smaller projected footprint admits coarser levels: at 10 px / 10
-	// units the budget is 1 px per unit, so LOD 3 (1.0) is the coarsest
-	// acceptable level.
-	testing.expect_value(t, lod_select_from_screen_error(errors, 10.0, 10.0, 0.0, 4), u32(3))
+	// A small footprint admits the coarsest level: 16 px * 6% < 1 px.
+	testing.expect_value(t, lod_select_from_screen_error(errors, 16.0, 10.0, 0.0, 4), u32(3))
 }
 
 @(test)
@@ -223,10 +260,10 @@ hiz_camera_cut_detection :: proc(t: ^testing.T) {
 	slot.camera_snapshot_valid = false
 
 	camera := Gpu_Camera {
-		view   = mth.MAT4_IDENTITY,
-		proj   = mth.MAT4_IDENTITY,
-		eye    = {0, 0, 0, 1},
-		params = {0.1, 1000, 0, 0},
+		view        = mth.MAT4_IDENTITY,
+		proj_vulkan = mth.MAT4_IDENTITY,
+		eye         = {0, 0, 0, 1},
+		params      = {0.1, 1000, 0, 0},
 	}
 
 	// No snapshot / cleared pyramid is always valid.
@@ -240,14 +277,46 @@ hiz_camera_cut_detection :: proc(t: ^testing.T) {
 	camera.eye = {0, 0, 0, 1}
 
 	// A projection / resize change invalidates it too.
-	camera.proj[0] = 2.0
+	camera.proj_vulkan[0] = 2.0
 	testing.expect(t, !vulkan_hiz_camera_matches(&camera))
-	camera.proj[0] = 1.0
+	camera.proj_vulkan[0] = 1.0
 
 	// A large turn invalidates it.
 	camera.view[8] = 1.0
 	camera.view[10] = 0.0
 	testing.expect(t, !vulkan_hiz_camera_matches(&camera))
+}
+
+// culling_dynamic_fallback names the case where chunks own the statics but
+// Morton cannot cover the dynamic subset, so the direct model pass must render
+// the dynamics instead of leaving them unowned.
+@(test)
+culling_dynamic_fallback_requires_uncovered_dynamic_subset :: proc(t: ^testing.T) {
+	// Morton active: it owns the dynamics, no fallback needed.
+	testing.expect(t, !culling_dynamic_fallback(true, 8, 100))
+	// Chunked, Morton inactive, dynamics present: fallback owns them.
+	testing.expect(t, culling_dynamic_fallback(false, 8, 100))
+	// Chunked but every instance is static: nothing to fall back to.
+	testing.expect(t, !culling_dynamic_fallback(false, 8, 0))
+	// Chunkless: the plain model pass already covers every transform.
+	testing.expect(t, !culling_dynamic_fallback(false, 0, 100))
+	testing.expect(t, !culling_dynamic_fallback(false, 0, 0))
+}
+
+// The per-cascade shadow cull toggle is off unless the env opts in, and its
+// push-constant block must stay inside the 128-byte minimum.
+@(test)
+shadow_cascade_cull_parse_and_pc_layout :: proc(t: ^testing.T) {
+	testing.expect(t, !shadow_cascade_cull_parse(""))
+	testing.expect(t, !shadow_cascade_cull_parse("0"))
+	testing.expect(t, !shadow_cascade_cull_parse("off"))
+	testing.expect(t, !shadow_cascade_cull_parse("false"))
+	testing.expect(t, shadow_cascade_cull_parse("1"))
+	testing.expect(t, shadow_cascade_cull_parse("on"))
+
+	testing.expect(t, size_of(PC_Traditional_Meshlet_Pass) <= 128)
+	// 6 u64 addresses + 4 u32 = 64 bytes, std430-aligned.
+	testing.expect_value(t, size_of(PC_Shadow_Cascade_Cull), 64)
 }
 
 @(test)
@@ -275,6 +344,47 @@ morton_split_clusters_dynamic_or_everything :: proc(t: ^testing.T) {
 	testing.expect(t, !vulkan_morton_dynamic_only())
 	testing.expect_value(t, vulkan_morton_cluster_count(), u32(100))
 	testing.expect_value(t, vulkan_morton_sort_count(), u32(128))
+
+	// A chunked scene far larger than the sort buffer still clusters its small
+	// dynamic subset; the total transform count must not disable the path.
+	gpu.frame_all_transforms = 20000
+	gpu.frame_static_transforms = 19900
+	gpu.frame_static_chunk_count = 1
+	testing.expect_value(t, vulkan_morton_cluster_count(), u32(100))
+
+	old_init := VULKAN_MORTON_STATE.initialized
+	old_morton := MODULE_STATE_VALUE.settings.morton_clustering
+	VULKAN_MORTON_STATE.initialized = true
+	MODULE_STATE_VALUE.settings.morton_clustering = true
+	testing.expect(t, vulkan_morton_active())
+	// A chunkless scene over the cap cannot be covered and stays inactive.
+	gpu.frame_static_chunk_count = 0
+	gpu.frame_static_transforms = 0
+	testing.expect(t, !vulkan_morton_active())
+	VULKAN_MORTON_STATE.initialized = old_init
+	MODULE_STATE_VALUE.settings.morton_clustering = old_morton
+}
+
+@(test)
+morton_mode_from_env_parses_auto :: proc(t: ^testing.T) {
+	testing.expect_value(t, morton_mode_from_env(""), Morton_Env_Mode{enabled = true, auto = true})
+	testing.expect_value(t, morton_mode_from_env("auto"), Morton_Env_Mode{enabled = true, auto = true})
+	testing.expect_value(t, morton_mode_from_env("1"), Morton_Env_Mode{enabled = true, auto = false})
+	testing.expect_value(t, morton_mode_from_env("on"), Morton_Env_Mode{enabled = true, auto = false})
+	testing.expect_value(t, morton_mode_from_env("0"), Morton_Env_Mode{enabled = false, auto = false})
+	testing.expect_value(t, morton_mode_from_env("off"), Morton_Env_Mode{enabled = false, auto = false})
+}
+
+// The auto-selector only keeps Morton when the measured culling window is
+// cheaper by the deadband, and never when the direct pass is too cheap to
+// matter or a sample is missing.
+@(test)
+morton_autotune_choose_requires_measured_gain :: proc(t: ^testing.T) {
+	testing.expect(t, !morton_autotune_choose(MORTON_AUTOTUNE_MIN_CULL_NS - 1, 1))
+	testing.expect(t, !morton_autotune_choose(1_000_000, 980_000))
+	testing.expect(t, morton_autotune_choose(1_000_000, 900_000))
+	testing.expect(t, !morton_autotune_choose(0, 900_000))
+	testing.expect(t, !morton_autotune_choose(1_000_000, 0))
 }
 
 @(test)
@@ -391,8 +501,8 @@ shadow_quality_maps_to_cascades_and_pcss_taps :: proc(t: ^testing.T) {
 	testing.expect_value(t, shadow_cascade_count_for_taps(9), u32(4))
 	testing.expect_value(t, shadow_pcss_taps_for_quality(0), u32(0))
 	testing.expect_value(t, shadow_pcss_taps_for_quality(1), u32(8))
-	testing.expect_value(t, shadow_pcss_taps_for_quality(4), u32(16))
-	testing.expect_value(t, shadow_pcss_taps_for_quality(9), u32(24))
+	testing.expect_value(t, shadow_pcss_taps_for_quality(4), u32(12))
+	testing.expect_value(t, shadow_pcss_taps_for_quality(9), u32(16))
 }
 
 @(test)
@@ -553,22 +663,23 @@ cpu_bridge_cache_key_invalidates_on_camera_and_scene_changes :: proc(t: ^testing
 
 @(test)
 compact_draw_regions_split_by_material_class :: proc(t: ^testing.T) {
-	// The compact command list is split into two equal regions, one per
-	// Render_Material_Class. The compaction push constant and the draw offsets
-	// both derive from compact_draw_class_capacity, so a mismatch would let the
-	// opaque pass read the transparent region (or run past the buffer).
-	testing.expect_value(t, COMPACT_DRAW_CLASS_COUNT, u32(2))
+	// The compact command list is split into equal regions, one per compact
+	// class (opaque cull-back, opaque no-cull, transparent). The compaction push
+	// constant and the draw offsets both derive from compact_draw_class_capacity,
+	// so a mismatch would let a pass read another class's region (or run past the
+	// buffer).
+	testing.expect_value(t, COMPACT_DRAW_CLASS_COUNT, u32(3))
 	testing.expect_value(t, size_of(Gpu_Draw_Group), 20) // command + class + descriptor
 	testing.expect_value(t, size_of(PC_Draw_Compaction), 48)
 
 	total := u64(2048)
 	class_capacity := compact_draw_class_capacity(total)
-	testing.expect_value(t, class_capacity, u64(1024))
+	testing.expect_value(t, class_capacity, u64(682))
 	testing.expect_value(t, compact_draw_class_region(total, 0), u64(0))
-	testing.expect_value(t, compact_draw_class_region(total, 1), u64(1024))
+	testing.expect_value(t, compact_draw_class_region(total, 1), u64(682))
 	// An out-of-range class clamps to the last region instead of indexing past
 	// the buffer.
-	testing.expect_value(t, compact_draw_class_region(total, 9), u64(1024))
+	testing.expect_value(t, compact_draw_class_region(total, 9), u64(1364))
 
 	// gl_DrawID restarts at zero for each class's indirect draw, so the shader
 	// adds the class region base to it. The host-side base must match the
@@ -577,10 +688,47 @@ compact_draw_regions_split_by_material_class :: proc(t: ^testing.T) {
 		testing.expect_value(t, compact_descriptor_class_base(total, class), u32(compact_draw_class_region(total, class)))
 	}
 	testing.expect_value(t, compact_descriptor_class_base(total, 0), u32(0))
-	testing.expect_value(t, compact_descriptor_class_base(total, 1), u32(1024))
+	testing.expect_value(t, compact_descriptor_class_base(total, 1), u32(682))
 
 	for class in u32(0) ..< COMPACT_DRAW_CLASS_COUNT {
 		offset := compact_draw_class_region(total, class)
 		testing.expect(t, offset + class_capacity <= total)
 	}
+}
+
+@(test)
+winding_flip_matches_triangle_normal_orientation :: proc(t: ^testing.T) {
+	// Two triangles in the z=0 plane, wound opposite ways, with stored normals
+	// pointing +Z. Only the clockwise one winds against its normals and must be
+	// flipped so a single hardware cull side stays correct.
+	pos := [3]Gpu_Vertex_Position {
+		{packed = {0, 0}},         // (0, 0, 0)
+		{packed = {1 << 16, 0}},   // (1, 0, 0): x in the high half of packed[0]
+		{packed = {1, 0}},         // (0, 1, 0): y in the low half of packed[0]
+	}
+	// Octahedral nx=ny=128 decodes to a near-unit +Z normal; tangent/uv are 0.
+	attr := [3]Gpu_Vertex_Attributes {
+		{packed = {0x00008080, 0}},
+		{packed = {0x00008080, 0}},
+		{packed = {0x00008080, 0}},
+	}
+	dequant := formats.Gpu_Mesh_Dequant {
+		position_scale = {65535, 65535, 65535, 0},
+		position_bias  = {0, 0, 0, 0},
+	}
+	view := formats.Bmesh_View {
+		info           = {index_format = 0},
+		gpu_positions  = mem.slice_to_bytes(pos[:]),
+		gpu_attributes = mem.slice_to_bytes(attr[:]),
+		has_dequant    = true,
+	}
+	lods := [1]formats.BMESH_LOD_Entry{{index_offset = 0, index_count = 3}}
+
+	ccw := [3]u16{0, 1, 2}
+	view.indices = mem.slice_to_bytes(ccw[:])
+	testing.expect(t, !submesh_winding_flip(&view, dequant, lods[:]))
+
+	cw := [3]u16{0, 2, 1}
+	view.indices = mem.slice_to_bytes(cw[:])
+	testing.expect(t, submesh_winding_flip(&view, dequant, lods[:]))
 }

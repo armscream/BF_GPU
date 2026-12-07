@@ -42,9 +42,12 @@ Gpu_Buffer_Usage_Flag :: enum u8 {
 CHUNK_SIZE :: 32
 
 // LOD bin thresholds, copied from Shaders/Includes/Utils/CullingUtils.glsl.
-LOD_THRESHOLD_0 :: 512.0
-LOD_THRESHOLD_1 :: 256.0
-LOD_THRESHOLD_2 :: 128.0
+// These only drive the fallback used by assets that carry no cooked error
+// data; keeping them low avoids the old behaviour of dropping a half-screen
+// object to LOD 1.
+LOD_THRESHOLD_0 :: 256.0
+LOD_THRESHOLD_1 :: 128.0
+LOD_THRESHOLD_2 :: 64.0
 LOD_BUCKET_COUNT :: 4
 
 // Mirrors IsModelSimpleEnoughForFastPath.
@@ -102,9 +105,16 @@ force_lod0_enabled :: proc() -> bool {
 // Mirrors CalculateLodFromScreenError in CullingUtils.glsl. Picks the coarsest
 // level whose target_error projects within LOD_MAX_SCREEN_ERROR_PIXELS; falls
 // back to the screen-size selector when the asset carries no error data.
+//
+// `geometric_errors` are meshopt's *relative* deviations (fraction of the mesh
+// extent), not model-space distances. The projected diameter is the mesh
+// footprint in pixels, so the approximate on-screen error is
+// `error * screen_size_px`. `local_radius` only guards degenerate inputs; the
+// old `error * screen_size / radius` form assumed a fixed 2-unit extent, which
+// over-simplified large architecture (most of Bistro).
 lod_select_from_screen_error :: #force_inline proc(
 	geometric_errors: []f32,
-	screen_size_px, world_radius, lod_bias: f32,
+	screen_size_px, local_radius, lod_bias: f32,
 	lod_count: u32,
 ) -> u32 {
 	count := lod_count
@@ -112,11 +122,10 @@ lod_select_from_screen_error :: #force_inline proc(
 	if count > LOD_BUCKET_COUNT do count = LOD_BUCKET_COUNT
 
 	// Behind the near plane / degenerate collider: keep the base LOD.
-	if world_radius <= 0.0 || screen_size_px <= 0.0 || screen_size_px >= 0.5 * 100000.0 {
+	if local_radius <= 0.0 || screen_size_px <= 0.0 || screen_size_px >= 0.5 * 100000.0 {
 		return 0
 	}
 
-	pixels_per_unit := screen_size_px / world_radius
 	allowed := LOD_MAX_SCREEN_ERROR_PIXELS
 	if lod_bias != 0.0 {
 		allowed *= f32(math.pow(2.0, f64(-lod_bias)))
@@ -128,7 +137,8 @@ lod_select_from_screen_error :: #force_inline proc(
 		error: f32 = 0
 		if int(l) < len(geometric_errors) do error = geometric_errors[l]
 		if error > 0.0 do has_error = true
-		if error*pixels_per_unit <= allowed do best = l
+		// Relative error -> approximate pixel displacement.
+		if error*screen_size_px <= allowed do best = l
 	}
 
 	if !has_error {
@@ -376,10 +386,10 @@ Gpu_Draw_Group :: struct {
 	instance_offset:   u32,
 	instance_capacity: u32,
 	descriptor_index:  u32,
-	// Render_Material_Class of the mesh the command belongs to. The
-	// compaction pass writes the command into the class's region of the
-	// compact list so the opaque and transparent passes stop rasterizing
-	// each other's geometry.
+	// Compact class of the mesh the command belongs to (see COMPACT_CLASS_* in
+	// Gpu_Types.odin). The compaction pass writes the command into this class's
+	// region of the compact list: opaque single-sided (cull back), opaque
+	// double-sided (no cull) and transparent each get their own region.
 	material_class:    u32,
 }
 
@@ -529,6 +539,9 @@ Gpu_Material :: struct {
 MATERIAL_FLAG_DOUBLE_SIDED :: 1 << 0
 MATERIAL_FLAG_TRANSPARENT  :: 1 << 1
 MATERIAL_FLAG_ALPHA_TESTED :: 1 << 2
+// Opt-in per material: use per-sample alpha-to-coverage under MSAA instead of
+// the hard 0.5 discard. Does not affect the render-type bucket.
+MATERIAL_FLAG_ALPHA_TO_COVERAGE :: 1 << 3
 
 // Maps the (transparent, alpha_tested, double_sided) flags into the 0..7
 // shader-side slot.
@@ -588,6 +601,50 @@ Gpu_Spot_Light :: struct {
 #assert(size_of(Gpu_Point_Light) == 64)
 #assert(size_of(Gpu_Spot_Light) == 64)
 
+// GPU particle emitter. Mirrors Particle.glsl::GpuParticleEmitter.
+Gpu_Particle_Emitter :: struct {
+	// xyz: world position. w: initial speed.
+	position_speed:  mth.Vec4,
+	// x: spawn rate (particles/second). y: lifetime (seconds).
+	// z: emission cone half-angle (radians). w: base size (metres).
+	params:          mth.Vec4,
+	// rgb: linear colour. a: base alpha.
+	colour:          mth.Vec4,
+	// xyz: gravity (m/s²). w: linear drag (1/s).
+	gravity_drag:    mth.Vec4,
+	// x/y: seed low/high. z: authored max particles. w: blend in the low
+	// byte, atlas index in the high 16 bits.
+	misc:            [4]u32,
+}
+
+// One compacted render instance. Mirrors Particle.glsl::GpuParticleInstance.
+Gpu_Particle_Instance :: struct {
+	// xyz: world position. w: size.
+	position_size: mth.Vec4,
+	// rgb: linear colour. a: alpha after the age fade.
+	colour:        mth.Vec4,
+	// xy: atlas uv min. zw: atlas uv max (0..1 when no atlas).
+	uv:            mth.Vec4,
+}
+
+// Non-indexed indirect draw command. Mirrors VkDrawIndirectCommand and
+// Particle.glsl::ParticleDrawCommand.
+Gpu_Particle_Draw_Command :: struct {
+	vertex_count:   u32,
+	instance_count: u32,
+	first_vertex:   u32,
+	first_instance: u32,
+}
+
+#assert(size_of(Gpu_Particle_Emitter) == 80)
+#assert(size_of(Gpu_Particle_Instance) == 48)
+#assert(size_of(Gpu_Particle_Draw_Command) == 16)
+
+// Mirrors Particle.glsl. The indirect buffer has one command per bucket.
+PARTICLE_BUCKET_ADDITIVE :: u32(0)
+PARTICLE_BUCKET_ALPHA    :: u32(1)
+PARTICLE_BUCKET_COUNT    :: u32(2)
+
 // One entry of the entity -> light lookup. The type lives in the top two bits
 // so a single sparse map covers all three light pools.
 Gpu_Light_Ref :: distinct u32
@@ -612,11 +669,29 @@ FORWARD_PLUS_CLUSTER_SLICES :: u32(16)
 // allocation, not any one cluster.
 FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR :: u32(8)
 FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR  :: u32(4)
+// Upper bound on the per-cluster budget. The pool is sized
+// cluster_count * budget and every cluster is clamped to that budget in pool
+// order, so a dense scene can never overrun the global list and the stored set
+// no longer depends on the atomic reservation order.
+FORWARD_PLUS_CLUSTER_POINT_LIST_MAX :: u32(32)
+FORWARD_PLUS_CLUSTER_SPOT_LIST_MAX  :: u32(32)
 
-// The compact draw list is split into one region per Render_Material_Class so
-// the opaque and transparent passes stop rasterizing each other's geometry.
-// Mirrors COMPACT_DRAW_CLASS_COUNT in DrawCompaction.comp.
-COMPACT_DRAW_CLASS_COUNT :: u32(2)
+forward_plus_cluster_light_budget :: #force_inline proc(
+	light_count, factor, max_budget: u32,
+) -> u32 {
+	return min(max(light_count, factor), max_budget)
+}
+
+// The compact draw list is split into one region per compact class so the
+// opaque and transparent passes stop rasterizing each other's geometry, and
+// the opaque pass can bind a backface-culling pipeline for single-sided
+// materials while double-sided ones keep the no-cull pipeline. The class is
+// encoded per mesh in Gpu_Mesh_Allocation.material_class. Mirrors
+// COMPACT_DRAW_CLASS_COUNT in DrawCompaction.comp.
+COMPACT_DRAW_CLASS_COUNT :: u32(3)
+COMPACT_CLASS_OPAQUE_BACK :: u32(0) // opaque, single-sided (hardware cull back)
+COMPACT_CLASS_OPAQUE_NONE :: u32(1) // opaque, double-sided (no cull)
+COMPACT_CLASS_TRANSPARENT :: u32(2) // transparent (no cull)
 
 // Mirrors Light.glsl::ForwardPlusClusterRange; offsets index the global
 // point / spot light lists.
@@ -899,9 +974,39 @@ Gpu_Frame_Global_Context :: struct {
 	// pools; not read by the Stage 6 shading path (which indexes the pools
 	// directly), but it is the stable lookup point/spot shadow passes need.
 	light_sparse_map_buffer_addr: u64,
+
+	// Height fog / aerial perspective. The composite integrates the exponential
+	// density analytically along the view ray. Kept as individual scalars so the
+	// std430 offsets match the GLSL struct without padding traps.
+	fog_density:      f32,
+	fog_falloff:      f32,
+	fog_base_height:  f32,
+	fog_start:        f32,
+	fog_max_distance: f32,
+	fog_sun_scatter:  f32,
+	fog_anisotropy:   f32,
+	fog_pad:          f32,
+	fog_color_r:      f32,
+	fog_color_g:      f32,
+	fog_color_b:      f32,
+	fog_color_pad:    f32,
+
+	// GPU particles (Stage 22).
+	particle_emitter_buffer_addr:  u64,
+	particle_instance_buffer_addr: u64,
+	particle_indirect_buffer_addr: u64,
+	particle_emitter_count:        u32,
+	particle_budget:               u32,
+	particle_time:                 f32,
+	particle_dt:                   f32,
+
+	// Host-written chunk-local -> render-slot mapping. Static_Chunk_Data's
+	// first_entity_index indexes this list, so a chunk that reuses render slots
+	// out of order still resolves the right transform / model / link.
+	static_chunk_instance_index_buffer_addr: u64,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1352)
+#assert(size_of(Gpu_Frame_Global_Context) == 1448)
 // Task payload. Mirrors Payload/TaskPayload.glsl; carried through task/mesh
 // shader stages when MeshShaders == true.
 Gpu_Task_Payload :: struct {
@@ -918,6 +1023,20 @@ Gpu_Task_Payload :: struct {
 PC_Frame_Context_Only :: struct {
 	frame_global_context_buffer_addr: u64,
 }
+
+// Push constant for the two-level Forward+ light cull (Stage 9c). Mirrors
+// PushConstants/LightCullingPC.glsl: the frame-context address, the three
+// module-owned tile-list addresses, the per-tile cap and the pass mode.
+PC_Light_Culling :: struct {
+	frame_global_context_buffer_addr: u64,
+	tile_point_indices_addr:          u64,
+	tile_spot_indices_addr:           u64,
+	tile_counts_addr:                 u64,
+	tile_light_cap:                   u32,
+	mode:                             u32,
+}
+
+#assert(size_of(PC_Light_Culling) == 40)
 
 // Push constant for every geometry culling compute shader (static-chunk,
 // static-model, morton-model, dynamic-model, mesh, morton-chunk). Layout
@@ -1124,7 +1243,28 @@ GPU_Runtime_Settings :: struct {
 	// Per-step cooked asset read budget; 0 keeps the loader default.
 	asset_upload_budget_bytes: u64,
 	asset_upload_budget_ms:    f64,
+	// GPU particle emitters. Budget is the total live-instance cap across both
+	// blend buckets; quality scales each emitter's authored cap.
+	particles_enabled: bool,
+	particle_budget:   u32,
+	particle_quality:  u32,
 	post: Post_Settings,
+}
+
+// PARTICLE_INSTANCE_CAPACITY is the combined additive+alpha instance pool size
+// per frame slot. The host budget is clamped to half of it because each bucket
+// owns a contiguous `budget` region.
+PARTICLE_INSTANCE_CAPACITY :: 32768
+PARTICLE_BUDGET_MAX :: PARTICLE_INSTANCE_CAPACITY / 2
+PARTICLE_QUALITY_MAX :: 2
+
+particle_budget_sanitize :: proc(budget: u32) -> u32 {
+	if budget == 0 do return 4096
+	return min(budget, PARTICLE_BUDGET_MAX)
+}
+
+particle_quality_sanitize :: proc(quality: u32) -> u32 {
+	return min(quality, PARTICLE_QUALITY_MAX)
 }
 
 GPU_Sort_Extension :: enum u8 {
@@ -1179,8 +1319,8 @@ shadow_pcss_taps_for_quality :: proc(taps: u32) -> u32 {
 	switch taps {
 	case 0: return 0
 	case 1: return 8
-	case 4: return 16
-	case:  return 24
+	case 4: return 12
+	case:  return 16
 	}
 }
 

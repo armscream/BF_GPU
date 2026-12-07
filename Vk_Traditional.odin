@@ -208,17 +208,16 @@ TRADITIONAL_BACKFACE_CULL_ENV_INIT: bool
 TRADITIONAL_BACKFACE_CULL: bool
 
 // traditional_backface_cull_enabled reports whether hardware culling of the
-// away-facing side is requested. It is opt-in (BF_GPU_BACKFACE_CULL=1) because
-// cooked assets in this project mix screen-space winding conventions, so a
-// single global cull side is only correct once import normalises winding. When
-// off, single-sided opaque geometry uses the no-cull pipeline (the fragment
-// shader still flips backface normals).
+// away-facing side is used. On by default: the asset loader normalises every
+// submesh's winding to its vertex normals, so one global cull side is correct
+// for all assets. Set BF_GPU_BACKFACE_CULL=0 to fall back to the no-cull
+// pipeline (the fragment shader still flips backface normals).
 @(private)
 traditional_backface_cull_enabled :: proc() -> bool {
 	if !TRADITIONAL_BACKFACE_CULL_ENV_INIT {
 		TRADITIONAL_BACKFACE_CULL_ENV_INIT = true
 		env := os.get_env_alloc("BF_GPU_BACKFACE_CULL", context.temp_allocator)
-		TRADITIONAL_BACKFACE_CULL = env == "1" || env == "on" || env == "true"
+		TRADITIONAL_BACKFACE_CULL = !(env == "0" || env == "off" || env == "false")
 	}
 	return TRADITIONAL_BACKFACE_CULL
 }

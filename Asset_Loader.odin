@@ -18,6 +18,7 @@ import "core:math"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:strings"
 import "core:time"
 import "../../Core"
 import mth "../../Core/BF_Math"
@@ -28,6 +29,10 @@ import formats "../../Shared/Asset_Formats"
 // texture per frame and stretches a stalled map load into minutes.
 DEFAULT_ASSET_BUDGET_BYTES :: u64(32 * 1024 * 1024)
 DEFAULT_ASSET_BUDGET_MS    :: f64(4.0)
+
+// Models finished per loader step. A large map can queue much of its geometry
+// in one frame, so cap the count to keep the upload ring and arenas bounded.
+LOADER_MODEL_STEP_CAP :: 64
 
 // One Gpu_Mesh_Allocation per supported LOD per (model, mesh).
 ASSET_LOD_SLOTS :: 4
@@ -63,6 +68,11 @@ Asset_Loader :: struct {
 	// texture_atlas_enabled selects the texture2DArray packing path; disabled by
 	// BF_GPU_TEXTURE_ATLAS=0 falls back to one VkImage per texture.
 	texture_atlas_enabled: bool,
+	// bmesh_cache shares one decoded .bmesh allocation across every .bmodel
+	// that references it. Without it a map whose models all point at one large
+	// .bmesh re-reads and retains a full copy per model (Bistro: thousands of
+	// models * 267 MB), which exhausts memory during streaming.
+	bmesh_cache:       map[string][]u8,
 	initialized:      bool,
 }
 
@@ -82,6 +92,7 @@ asset_loader_init :: proc(
 	loader.budget_bytes = budget_bytes > 0 ? budget_bytes : DEFAULT_ASSET_BUDGET_BYTES
 	loader.budget_ms = budget_ms > 0 ? budget_ms : DEFAULT_ASSET_BUDGET_MS
 	loader.failed_generation = make(map[Core.Asset_ID]u32, allocator)
+	loader.bmesh_cache = make(map[string][]u8, allocator)
 	loader.scratch_capacities = make([dynamic]u32, 0, 64, allocator)
 	atlas_env := os.get_env_alloc("BF_GPU_TEXTURE_ATLAS", context.temp_allocator)
 	loader.texture_atlas_enabled = !(atlas_env == "0" || atlas_env == "off" || atlas_env == "false")
@@ -94,6 +105,11 @@ asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
 	if loader.node_buffer != Gpu_Buffer_Handle(0) && backend != nil && backend.destroy_buffer != nil {
 		backend.destroy_buffer(loader.node_buffer)
 	}
+	for key, data in loader.bmesh_cache {
+		delete(data, loader.allocator)
+		delete(key, loader.allocator)
+	}
+	delete(loader.bmesh_cache)
 	delete(loader.failed_generation)
 	delete(loader.scratch_capacities)
 	loader^ = {}
@@ -197,8 +213,8 @@ asset_loader_step :: proc(
 	}
 	// Pass 2: materials (texture deps are now registered).
 	loaded += loader_pass(loader, store, backend, gpu, settings, .Material, &budget)
-	// Pass 3: models (packed geometry).
-	loaded += loader_pass(loader, store, backend, gpu, settings, .Model, &budget)
+	// Pass 3: models (packed geometry), capped per step.
+	loaded += loader_pass(loader, store, backend, gpu, settings, .Model, &budget, nil, LOADER_MODEL_STEP_CAP)
 
 	if upload_batch && backend.flush_upload_batch != nil {
 		_ = backend.flush_upload_batch()
@@ -221,6 +237,7 @@ loader_pass :: proc(
 	type: Core.Asset_Type,
 	budget: ^Loader_Budget,
 	texture_batch: ^Texture_Batch = nil,
+	item_cap: u32 = 0,
 ) -> int {
 	db := loader.db
 	loaded := 0
@@ -272,6 +289,7 @@ loader_pass :: proc(
 			budget.bytes += size
 			Core.asset_mark_ready(db, record_id)
 			loaded += 1
+			if item_cap > 0 && uint(loaded) >= uint(item_cap) do return loaded
 		case .Pending:
 			// Leave the record Queued so the next step retries it. Do not
 			// memoize: the dependency may land on the very next pass.
@@ -333,6 +351,27 @@ read_asset_file :: proc(loader: ^Asset_Loader, source: string) -> (out_data: []u
 		return nil, "", false
 	}
 	return file_data, resolved, true
+}
+
+// loader_read_bmesh returns the shared bytes for a .bmesh, reading and caching
+// the file on first use. The returned slice is owned by the loader; callers
+// must not free it. `newly_read` is true only on the first read, so the
+// streaming budget charges the shared payload once instead of once per model.
+@(private)
+loader_read_bmesh :: proc(
+	loader: ^Asset_Loader,
+	source: string,
+) -> (data: []u8, ok: bool, newly_read: bool) {
+	resolved, path_ok := asset_root_path(loader, source)
+	if !path_ok do return nil, false, false
+	defer delete(resolved, loader.allocator)
+
+	if cached, found := loader.bmesh_cache[resolved]; found do return cached, true, false
+
+	file_data, err := os.read_entire_file(resolved, loader.allocator)
+	if err != nil do return nil, false, false
+	loader.bmesh_cache[strings.clone(resolved, loader.allocator)] = file_data
+	return file_data, true, true
 }
 
 // -------------------------------
@@ -736,10 +775,15 @@ loader_load_material :: proc(
 			emissive_intensity  = material.emissive_strength,
 			metalness           = material.metallic_factor,
 			roughness           = material.roughness_factor,
-			ao_strength         = material.occlusion_strength,
+			// The shader derives AO from the metallic-roughness texture's red
+			// channel only when the material actually authored an occlusion map.
+			// glTF's metallic-roughness R is otherwise unused (often 0), and
+			// treating it as AO zeroed all HDR/skylight ambient for Sponza.
+			ao_strength         = texture_refs[material_index][formats.BMAT_SLOT_OCCLUSION].id != 0 ? material.occlusion_strength : 0,
 			double_sided        = material.double_sided != 0,
 			transparent         = material.transparent != 0,
 			alpha_tested        = material.alpha_tested != 0,
+			alpha_to_coverage   = material.alpha_to_coverage != 0,
 			base_colour_texture = texture_refs[material_index][formats.BMAT_SLOT_BASE_COLOR],
 			normal_texture      = texture_refs[material_index][formats.BMAT_SLOT_NORMAL],
 			orm_texture         = texture_refs[material_index][formats.BMAT_SLOT_METALLIC_ROUGHNESS],
@@ -844,6 +888,96 @@ model_slot_bind_submesh :: proc(slot: ^Model_Slot) {
 	}
 }
 
+// Winding normalisation.
+//
+// Cooked assets in this project do not share one screen-space winding
+// convention: some exporters emit clockwise-outward triangles. Hardware
+// backface culling keeps a single side, so it is only correct once every
+// submesh winds the same way relative to its stored vertex normals. These
+// helpers decode the compact GPU records and decide, once per submesh, whether
+// the whole index stream must be reversed. The decision is made from LOD0 and
+// applied to every LOD, which keeps the levels consistent.
+@(private)
+WINDING_UNORM16_SCALE :: f32(1.0 / 65535.0)
+
+@(private)
+decode_packed_position :: #force_inline proc(
+	v: Gpu_Vertex_Position,
+	dq: formats.Gpu_Mesh_Dequant,
+) -> [3]f32 {
+	return {
+		f32(v.packed[0] >> 16) * WINDING_UNORM16_SCALE * dq.position_scale.x + dq.position_bias.x,
+		f32(v.packed[0] & 0xFFFF) * WINDING_UNORM16_SCALE * dq.position_scale.y + dq.position_bias.y,
+		f32(v.packed[1] >> 16) * WINDING_UNORM16_SCALE * dq.position_scale.z + dq.position_bias.z,
+	}
+}
+
+// decode_oct_normal mirrors decodeGpuNormal in Mesh.glsl so the sign test uses
+// exactly the normals the fragment shader shades with.
+@(private)
+decode_oct_normal :: #force_inline proc(v: Gpu_Vertex_Attributes) -> [3]f32 {
+	nx := f32(v.packed[0] & 0xFF) * (2.0 / 255.0) - 1.0
+	ny := f32((v.packed[0] >> 8) & 0xFF) * (2.0 / 255.0) - 1.0
+	n := [3]f32{nx, ny, 1.0 - abs(nx) - abs(ny)}
+	l := mth.vec3_len(n)
+	if l > 1e-6 do return {n[0] / l, n[1] / l, n[2] / l}
+	return {0, 0, 1}
+}
+
+// submesh_winding_flip reports whether the submesh's LOD0 triangles wind
+// against their vertex normals. Reversing the index order of each triangle
+// then aligns the mesh with the cull convention the pipeline expects.
+@(private)
+submesh_winding_flip :: proc(
+	view: ^formats.Bmesh_View,
+	dequant: formats.Gpu_Mesh_Dequant,
+	lods: []formats.BMESH_LOD_Entry,
+) -> bool {
+	if !view.has_dequant || len(lods) == 0 do return false
+	entry := lods[0]
+	if entry.index_count < 3 do return false
+
+	pos_count := len(view.gpu_positions) / size_of(Gpu_Vertex_Position)
+	attr_count := len(view.gpu_attributes) / size_of(Gpu_Vertex_Attributes)
+	stride := int(formats.bmesh_index_stride(view))
+	if pos_count == 0 || attr_count == 0 do return false
+	if int(entry.index_offset) + int(entry.index_count) * stride > len(view.indices) do return false
+
+	pos := cast([^]Gpu_Vertex_Position)raw_data(view.gpu_positions)
+	attr := cast([^]Gpu_Vertex_Attributes)raw_data(view.gpu_attributes)
+	src_bytes := view.indices[int(entry.index_offset):]
+	tri_count := int(entry.index_count) / 3
+
+	agree := 0
+	disagree := 0
+	for t in 0 ..< tri_count {
+		base := t * 3
+		i0, i1, i2: int
+		if stride == 2 {
+			src := cast([^]u16)raw_data(src_bytes)
+			i0, i1, i2 = int(src[base]), int(src[base + 1]), int(src[base + 2])
+		} else {
+			src := cast([^]u32)raw_data(src_bytes)
+			i0, i1, i2 = int(src[base]), int(src[base + 1]), int(src[base + 2])
+		}
+		if max(i0, max(i1, i2)) >= pos_count do continue
+		if max(i0, max(i1, i2)) >= attr_count do continue
+
+		p0 := decode_packed_position(pos[i0], dequant)
+		p1 := decode_packed_position(pos[i1], dequant)
+		p2 := decode_packed_position(pos[i2], dequant)
+		face := mth.vec3_cross(mth.vec3_sub(p1, p0), mth.vec3_sub(p2, p0))
+		if mth.vec3_len(face) <= 1e-12 do continue
+
+		n := decode_oct_normal(attr[i0]) + decode_oct_normal(attr[i1]) + decode_oct_normal(attr[i2])
+		d := face[0] * n[0] + face[1] * n[1] + face[2] * n[2]
+		if d > 0.0 do agree += 1
+		else if d < 0.0 do disagree += 1
+	}
+
+	return disagree > agree
+}
+
 @(private)
 loader_load_model :: proc(
 	loader: ^Asset_Loader,
@@ -882,8 +1016,13 @@ loader_load_model :: proc(
 	total_bytes := u64(len(model_bytes))
 
 	view, bmodel_parsed := formats.bmodel_view_parse(model_bytes, loader.allocator)
+	// The view owns copies that `defer` destroys when this block exits; the
+	// skeleton source points into model_bytes, so capture it here before the
+	// skin loader runs later.
+	skel_source: string
 	if bmodel_parsed {
 		defer formats.bmodel_view_destroy(&view)
+		skel_source = formats.bmodel_skeleton_source(&view, 0)
 		if len(view.models) == 0 {
 			loader_fail(loader, record_id, record_source, "empty .bmodel")
 			return .Failed, total_bytes
@@ -895,13 +1034,14 @@ loader_load_model :: proc(
 
 		for entry in view.meshes[model.mesh_offset:][:model.mesh_count] {
 			source := formats.bmodel_mesh_source(&view, entry)
-			mesh_bytes, mesh_path, mesh_ok := read_asset_file(loader, source)
+			mesh_bytes, mesh_ok, mesh_new := loader_read_bmesh(loader, source)
 			if !mesh_ok {
 				loader_fail(loader, record_id, record_source, "could not read a referenced .bmesh")
 				return .Failed, total_bytes
 			}
-			delete(mesh_path, loader.allocator)
-			total_bytes += u64(len(mesh_bytes))
+			// Charge the shared .bmesh only when it is first read. Charging it per
+			// model throttled a large map to one model per frame.
+			if mesh_new do total_bytes += u64(len(mesh_bytes))
 
 			mesh_view, mesh_parsed := formats.bmesh_view_parse(mesh_bytes, loader.allocator)
 			if !mesh_parsed {
@@ -1016,13 +1156,11 @@ loader_load_model :: proc(
 	// Skinned model: ingest the rig and matching clip before the geometry
 	// payloads are queued, so the skin table entry is appended exactly once.
 	skin_model_index := Gpu_SKIN_MODEL_ROOT
-	if bmodel_parsed {
-		if skel_source := formats.bmodel_skeleton_source(&view, 0); len(skel_source) > 0 {
-			skin_model_index, _ = loader_load_skin(
-				loader, backend, gpu, record_source,
-				skel_source, slots[:], total_vertices,
-			)
-		}
+	if len(skel_source) > 0 {
+		skin_model_index, _ = loader_load_skin(
+			loader, backend, gpu, record_source,
+			skel_source, slots[:], total_vertices,
+		)
 	}
 
 	pos_bytes := int(total_vertices) * size_of(Gpu_Vertex_Position)
@@ -1090,6 +1228,7 @@ loader_load_model :: proc(
 		// indices and expanded to 32 bits (the GPU index buffer is uint[]).
 		index_stride := int(formats.bmesh_index_stride(view))
 		vertex_delta := i64(slot.vertex_base) - i64(sub.vertex_offset)
+		flip_winding := submesh_winding_flip(view, slot.submesh_dequant, slot.lods)
 		written: u32 = 0
 		for lod_i in 0 ..< int(slot.lod_count) {
 			if lod_i >= len(slot.lods) do break
@@ -1106,6 +1245,11 @@ loader_load_model :: proc(
 			} else {
 				src := cast([^]u32)raw_data(view.indices[src_off:])
 				for i in 0 ..< count do dst[i] = u32(i64(src[i]) + vertex_delta)
+			}
+			if flip_winding && count >= 3 {
+				for t := 0; t + 2 < count; t += 3 {
+					dst[t + 1], dst[t + 2] = dst[t + 2], dst[t + 1]
+				}
 			}
 			written += u32(count)
 		}
@@ -1516,7 +1660,10 @@ loader_ensure_node_buffer :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend, 
 // -------------------------------
 
 // Seed size of the global instance index buffer; grows by powers of two.
-INSTANCE_INDEX_INITIAL_CAPACITY :: 4096
+// Sized for a Bistro-class map: every command reserves ASSET_INSTANCE_CAPACITY
+// (32) instance slots, so ~12k commands need ~385k entries. Pre-sizing avoids
+// a mid-stream resize that would invalidate the other frame slot's address.
+INSTANCE_INDEX_INITIAL_CAPACITY :: 1_048_576
 
 // loader_build_allocations appends one model allocation, four mesh-allocation
 // slots per mesh, and one traditional indirect command per active (mesh, lod).
@@ -1564,11 +1711,17 @@ loader_build_allocations :: proc(
 		material_dense := gpu_material_dense_index(gpu, material_id)
 		register_material_lookup(gpu, global_mesh_id, material_dense)
 
-		// The culling chain picks the command through the material render type, so
-		// the whole allocation belongs to one class (compaction splits on it).
-		material_class: u32 = 0
+		// Compact class the GPU draw-group table forwards to DrawCompaction: 0 =
+		// opaque single-sided (cull back), 1 = opaque double-sided (no cull),
+		// 2 = transparent (no cull). The whole allocation shares one command, so
+		// cull mode is carried here rather than per matType.
+		material_class: u32 = COMPACT_CLASS_OPAQUE_BACK
 		if material := gpu_material_get(store, material_id); material != nil {
-			if material.flags & MATERIAL_FLAG_TRANSPARENT != 0 do material_class = 1
+			if material.flags & MATERIAL_FLAG_TRANSPARENT != 0 {
+				material_class = COMPACT_CLASS_TRANSPARENT
+			} else if material.flags & MATERIAL_FLAG_DOUBLE_SIDED != 0 {
+				material_class = COMPACT_CLASS_OPAQUE_NONE
+			}
 		}
 
 		// Host-only mirror of the cook data the CPU bridge needs to repeat the GPU
