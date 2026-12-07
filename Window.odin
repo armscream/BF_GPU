@@ -143,6 +143,10 @@ Window_State :: struct {
 	file_dialogs: File_Dialog_State,
 
 	initialized:    bool,
+	// revealed is set once the first frame is ready to present. The window is
+	// created hidden so the OS never shows an unrendered black surface while
+	// device, pipeline and editor UI setup run.
+	revealed:       bool,
 }
 
 @(private)
@@ -193,6 +197,12 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 	}
 
 	window_flags := sdl.WindowFlags(sdl.WINDOW_VULKAN | sdl.WINDOW_RESIZABLE)
+	when ODIN_OS == .Windows {
+		// Keep the window unmapped until the first frame is ready (see
+		// window_show_once); setup takes seconds on an integrated GPU and a
+		// visible hollow window reads as a hang.
+		window_flags |= sdl.WINDOW_HIDDEN
+	}
 	when #config(BF_GPU_WINDOW_ON_TOP, false) {
 		window_flags |= sdl.WINDOW_ALWAYS_ON_TOP
 	}
@@ -203,12 +213,7 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 		return false
 	}
 	st.window_id = u64(sdl.GetWindowID(st.window))
-
-	// Make sure the window is mapped and in front of the editor / terminal
-	// that launched the engine; an unmapped or occluded surface cannot hand
-	// out swapchain images.
-	_ = sdl.ShowWindow(st.window)
-	_ = sdl.RaiseWindow(st.window)
+	st.revealed = false
 
 	// SDL3 delivers no SDL_EVENT_TEXT_INPUT until text input is started, which
 	// would leave every CalcUI text field read-only. Start it for the lifetime
@@ -263,6 +268,20 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 
 	log.infof("[BF_GPU] window created (%dx%d) + Input_Backend registered", st.width, st.height)
 	return true
+}
+
+// window_show_once maps the window onto the desktop the first time it is
+// called. On Windows the window is created hidden; the first frame calls this
+// so the user sees the finished UI instead of a black surface while Vulkan
+// pipelines and the editor tree are built.
+window_show_once :: proc() {
+	st := &WINDOW_STATE_VALUE
+	if st.window == nil || st.revealed do return
+	// Capture runs are off-screen verification; they must not pop a window.
+	if capture_enabled() do return
+	st.revealed = true
+	_ = sdl.ShowWindow(st.window)
+	_ = sdl.RaiseWindow(st.window)
 }
 
 // sdl3_pump_sdl_events is the engine platform pump: drains SDL once per frame

@@ -166,18 +166,23 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		{constantID = COMPUTE_WORKGROUP_SPEC_ID, offset = 0, size = size_of(u32)},
 	}
 
+	shaders: [Culling_Pass.COUNT]rawptr
+	descs:   [Culling_Pass.COUNT]Compute_Pipeline_Description
+	results: [Culling_Pass.COUNT]rawptr
+
 	for pass in Culling_Pass {
-		if pass == .COUNT {break}
+		if pass == .COUNT do break
 		path := CULLING_SHADER_PATHS[pass]
 		cpath := strings.clone_to_cstring(path, context.temp_allocator)
 
 		shader := vulkan_backend_compile_shader_impl(cpath, "compute")
 		if shader == nil {
 			log.errorf("[BF_GPU/Vulkan] culling: failed to compile shader %s", path)
+			vulkan_culling_build_cleanup(shaders[:], results[:])
 			return false
 		}
-
-		descriptor := Compute_Pipeline_Description {
+		shaders[pass] = shader
+		descs[pass] = Compute_Pipeline_Description {
 			name                   = path,
 			compute_shader         = shader,
 			push_constant_size     = push_constant_size,
@@ -186,22 +191,50 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 			specialization_data    = rawptr(&workgroup),
 			specialization_size    = size_of(u32),
 		}
-		pipeline := vulkan_create_compute_pipeline(&descriptor)
-		if pipeline == nil {
-			log.errorf("[BF_GPU/Vulkan] culling: failed to build pipeline for %s", path)
-			vulkan_backend_destroy_shader_impl(shader)
+	}
+
+	cache_data, _ := vulkan_load_pipeline_cache_file()
+	defer if cache_data != nil do delete(cache_data)
+
+	shared := Parallel_Build_Shared {
+		compute    = descs[:],
+		results    = results[:],
+		cache_data = cache_data,
+	}
+	parallel_build_run(&shared)
+
+	for pass in Culling_Pass {
+		if pass == .COUNT do break
+		if results[pass] == nil {
+			log.errorf("[BF_GPU/Vulkan] culling: failed to build pipeline for %s", CULLING_SHADER_PATHS[pass])
+			vulkan_culling_build_cleanup(shaders[:], results[:])
 			return false
 		}
+	}
 
+	for pass in Culling_Pass {
+		if pass == .COUNT do break
 		VULKAN_CULLING_STATE.pipelines[pass] = Culling_Pipeline_Entry {
 			pass     = pass,
-			pipeline = pipeline,
-			shader   = shader,
-			name     = path,
+			pipeline = results[pass],
+			shader   = shaders[pass],
+			name     = CULLING_SHADER_PATHS[pass],
 		}
 	}
 
 	return true
+}
+
+// vulkan_culling_build_cleanup releases the partial batch after a failed
+// parallel build. Pipelines and shaders are not yet in VULKAN_CULLING_STATE.
+@(private)
+vulkan_culling_build_cleanup :: proc(shaders: []rawptr, pipelines: []rawptr) {
+	for i in 0 ..< len(pipelines) {
+		if pipelines[i] != nil do vulkan_backend_destroy_pipeline_impl(pipelines[i])
+	}
+	for i in 0 ..< len(shaders) {
+		if shaders[i] != nil do vulkan_backend_destroy_shader_impl(shaders[i])
+	}
 }
 
 @(private)

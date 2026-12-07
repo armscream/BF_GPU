@@ -58,6 +58,12 @@ Vulkan_Traditional_State :: struct {
 	pipeline_wireframe_transparent: rawptr,
 	pipeline_overdraw:              rawptr,
 	overdraw_shader:                rawptr,
+	// Lazy-variant build outcomes. A failed build is not retried until the
+	// pipelines are torn down (AA switch or shutdown), so a missing capability
+	// cannot warn every frame.
+	outline_failed:   bool,
+	wireframe_failed: bool,
+	overdraw_failed:  bool,
 
 	// 1x1x6 cube bound to the environment slot when nothing is baked; the shader
 	// then takes its procedural fallback path.
@@ -390,6 +396,9 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	state.outline_mark_shader            = nil
 	state.outline_composite_vertex       = nil
 	state.outline_composite_fragment     = nil
+	state.outline_failed                = false
+	state.wireframe_failed              = false
+	state.overdraw_failed               = false
 }
 
 // vulkan_traditional_set_msaa_samples switches the geometry sample count at
@@ -1143,14 +1152,40 @@ vulkan_traditional_prepare_frame_sets :: proc(slot: int) {
 
 // Pipeline construction.
 
+// vulkan_traditional_release_outline_shaders releases the shader modules the
+// selection-outline pipelines own; safe after a partial build.
+@(private)
+vulkan_traditional_release_outline_shaders :: proc() {
+	state := &VULKAN_TRADITIONAL_STATE
+	for s in ([]rawptr{
+		state.outline_mark_shader,
+		state.outline_composite_vertex,
+		state.outline_composite_fragment,
+	}) {
+		if s != nil do vulkan_backend_destroy_shader_impl(s)
+	}
+	state.outline_mark_shader        = nil
+	state.outline_composite_vertex   = nil
+	state.outline_composite_fragment = nil
+}
+
 // vulkan_traditional_build_outline_pipelines builds the two pipelines the
 // selection outline needs: a stencil mark pass that re-draws the selected
 // entity (expanded, then normal) without writing colour, and a fullscreen
 // composite that paints the ring where the stencil survived.
+//
+// Built lazily on the first selection (see renderer_deferred_pipelines_step).
+// Returns false after a failure and latches `outline_failed` so the frame loop
+// does not retry the compile.
 @(private)
-vulkan_traditional_build_outline_pipelines :: proc(base: Graphics_Pipeline_Description) {
+vulkan_traditional_build_outline_pipelines :: proc() -> bool {
 	state := &VULKAN_TRADITIONAL_STATE
-	if state.depth_image_view == {} do return
+	if state.pipeline_outline_mark != nil && state.pipeline_outline_composite != nil do return true
+	if state.outline_failed do return false
+	if state.vertex_shader == nil || state.depth_image_view == {} {
+		state.outline_failed = true
+		return false
+	}
 
 	mark_path := strings.clone_to_cstring(
 		"Passes/Shading/Traditional/OutlineMark.frag",
@@ -1171,33 +1206,48 @@ vulkan_traditional_build_outline_pipelines :: proc(base: Graphics_Pipeline_Descr
 	   state.outline_composite_vertex == nil ||
 	   state.outline_composite_fragment == nil {
 		log.warn("[BF_GPU/Vulkan] traditional: outline shaders unavailable; selection outline disabled")
-		return
+		vulkan_traditional_release_outline_shaders()
+		state.outline_failed = true
+		return false
 	}
 
-	mark_desc := base
-	mark_desc.name                 = "BF_GPU.Traditional.OutlineMark"
-	mark_desc.fragment_shader      = state.outline_mark_shader
-	mark_desc.depth_format         = state.depth_format
-	// Depth-test against the scene so occluded parts of the silhouette are not
-	// marked; do not write depth.
-	mark_desc.depth_test           = true
-	mark_desc.depth_write          = false
-	mark_desc.no_color_write       = true
-	mark_desc.blend_enable         = false
-	// The outline marks write only stencil; their colour alpha is not a
-	// coverage signal, so keep alpha-to-coverage off.
-	mark_desc.alpha_to_coverage    = false
-	mark_desc.stencil_test         = true
-	mark_desc.stencil_compare      = .ALWAYS
-	mark_desc.stencil_pass_op      = .REPLACE
-	mark_desc.stencil_fail_op      = .KEEP
-	mark_desc.stencil_depth_fail_op = .KEEP
-	mark_desc.stencil_compare_mask = 0xFF
-	mark_desc.stencil_write_mask   = 0xFF
+	color_formats := [1]vk.Format{POST_CHAIN_STATE.hdr.format}
+	set_layouts := vulkan_descriptor_pipeline_layouts()
+	depth_format := state.depth_format
+	samples := vulkan_traditional_msaa_samples()
+
+	mark_desc := Graphics_Pipeline_Description {
+		name                   = "BF_GPU.Traditional.OutlineMark",
+		vertex_shader          = state.vertex_shader,
+		fragment_shader        = state.outline_mark_shader,
+		push_constant_size     = TR_PC_BYTE_SIZE,
+		descriptor_set_layouts = set_layouts,
+		color_formats          = color_formats[:],
+		depth_format           = depth_format,
+		// Depth-test against the scene so occluded parts of the silhouette are not
+		// marked; do not write depth.
+		depth_test             = true,
+		depth_write            = false,
+		cull_mode              = {},
+		front_face             = .CLOCKWISE,
+		samples                = samples,
+		alpha_to_coverage      = false,
+		blend_enable           = false,
+		no_color_write         = true,
+		stencil_test           = true,
+		stencil_compare        = .ALWAYS,
+		stencil_pass_op        = .REPLACE,
+		stencil_fail_op        = .KEEP,
+		stencil_depth_fail_op  = .KEEP,
+		stencil_compare_mask   = 0xFF,
+		stencil_write_mask     = 0xFF,
+	}
 	mark := vulkan_create_graphics_pipeline(&mark_desc)
 	if mark == nil {
 		log.warn("[BF_GPU/Vulkan] traditional: outline mark pipeline failed")
-		return
+		vulkan_traditional_release_outline_shaders()
+		state.outline_failed = true
+		return false
 	}
 	state.pipeline_outline_mark = mark
 
@@ -1207,13 +1257,13 @@ vulkan_traditional_build_outline_pipelines :: proc(base: Graphics_Pipeline_Descr
 		fragment_shader        = state.outline_composite_fragment,
 		push_constant_size     = 0,
 		descriptor_set_layouts = nil,
-		color_formats          = base.color_formats,
-		depth_format           = state.depth_format,
+		color_formats          = color_formats[:],
+		depth_format           = depth_format,
 		depth_test             = false,
 		depth_write            = false,
 		cull_mode              = {},
 		front_face             = .CLOCKWISE,
-		samples                = base.samples,
+		samples                = samples,
 		blend_enable           = false,
 		uses_classic_sets      = true,
 		stencil_test           = true,
@@ -1227,17 +1277,147 @@ vulkan_traditional_build_outline_pipelines :: proc(base: Graphics_Pipeline_Descr
 	composite := vulkan_create_graphics_pipeline(&composite_desc)
 	if composite == nil {
 		log.warn("[BF_GPU/Vulkan] traditional: outline composite pipeline failed")
-		return
+		vulkan_backend_destroy_pipeline_impl(mark)
+		state.pipeline_outline_mark = nil
+		vulkan_traditional_release_outline_shaders()
+		state.outline_failed = true
+		return false
 	}
 	state.pipeline_outline_composite = composite
 	log.info("[BF_GPU/Vulkan] traditional: selection outline pipelines built")
+	return true
 }
 
-// vulkan_traditional_build_pipeline compiles the vert + frag shaders
-// and builds the graphics pipeline. The pipeline layout borrows the
-// descriptor set 0/1/2 layouts from vulkan_descriptor_pipeline_layouts
-// and exposes one push constant range for PC_Traditional_Meshlet_Pass.
+// vulkan_traditional_build_wireframe_pipelines builds the fillModeNonSolid
+// variants on demand when the Wireframe debug view is selected.
+@(private)
+vulkan_traditional_build_wireframe_pipelines :: proc() -> bool {
+	when ODIN_DEBUG {
+		state := &VULKAN_TRADITIONAL_STATE
+		if state.pipeline_wireframe_opaque != nil && state.pipeline_wireframe_transparent != nil do return true
+		if state.wireframe_failed do return false
+		if !VULKAN_STATE.fill_mode_non_solid_available do return false
+		if state.vertex_shader == nil || state.fragment_shader == nil {
+			state.wireframe_failed = true
+			return false
+		}
+
+		color_formats := [1]vk.Format{POST_CHAIN_STATE.hdr.format}
+		set_layouts := vulkan_descriptor_pipeline_layouts()
+		samples := vulkan_traditional_msaa_samples()
+		base := Graphics_Pipeline_Description {
+			vertex_shader          = state.vertex_shader,
+			fragment_shader        = state.fragment_shader,
+			push_constant_size     = TR_PC_BYTE_SIZE,
+			descriptor_set_layouts = set_layouts,
+			color_formats          = color_formats[:],
+			depth_format           = state.depth_format,
+			depth_test             = true,
+			depth_write            = true,
+			cull_mode              = {},
+			front_face             = .CLOCKWISE,
+			samples                = samples,
+			alpha_to_coverage      = state.msaa_samples > 1,
+			blend_enable           = false,
+			polygon_mode           = .LINE,
+		}
+
+		wire_opaque_desc := base
+		wire_opaque_desc.name = "BF_GPU.Traditional.Opaque.Wireframe"
+		wire_opaque := vulkan_create_graphics_pipeline(&wire_opaque_desc)
+		if wire_opaque == nil {
+			log.warn("[BF_GPU/Vulkan] traditional: wireframe opaque pipeline failed")
+			state.wireframe_failed = true
+			return false
+		}
+
+		wire_trans_desc := base
+		wire_trans_desc.name              = "BF_GPU.Traditional.Transparent.Wireframe"
+		wire_trans_desc.depth_write       = false
+		wire_trans_desc.blend_enable      = true
+		wire_trans_desc.alpha_to_coverage = false
+		wire_trans := vulkan_create_graphics_pipeline(&wire_trans_desc)
+		if wire_trans == nil {
+			log.warn("[BF_GPU/Vulkan] traditional: wireframe transparent pipeline failed")
+			vulkan_backend_destroy_pipeline_impl(wire_opaque)
+			state.wireframe_failed = true
+			return false
+		}
+
+		state.pipeline_wireframe_opaque      = wire_opaque
+		state.pipeline_wireframe_transparent = wire_trans
+		return true
+	}
+	return false
+}
+
+// vulkan_traditional_build_overdraw_pipeline builds the additive overdraw
+// variant on demand when the Overdraw debug view is selected.
+@(private)
+vulkan_traditional_build_overdraw_pipeline :: proc() -> bool {
+	when ODIN_DEBUG {
+		state := &VULKAN_TRADITIONAL_STATE
+		if state.pipeline_overdraw != nil do return true
+		if state.overdraw_failed do return false
+		if state.vertex_shader == nil do return false
+
+		overdraw_format := POST_CHAIN_STATE.overdraw.format
+		if overdraw_format == .UNDEFINED || POST_CHAIN_STATE.overdraw.image == {} do return false
+
+		overdraw_path := strings.clone_to_cstring("Passes/Debug/Overdraw.frag", context.temp_allocator)
+		overdraw_frag := vulkan_backend_compile_shader_impl(overdraw_path, "fragment")
+		if overdraw_frag == nil {
+			state.overdraw_failed = true
+			return false
+		}
+
+		overdraw_formats := [1]vk.Format{overdraw_format}
+		overdraw_desc := Graphics_Pipeline_Description {
+			name                   = "BF_GPU.Traditional.Overdraw",
+			vertex_shader          = state.vertex_shader,
+			fragment_shader        = overdraw_frag,
+			push_constant_size     = TR_PC_BYTE_SIZE,
+			descriptor_set_layouts = vulkan_descriptor_pipeline_layouts(),
+			color_formats          = overdraw_formats[:],
+			depth_format           = .UNDEFINED,
+			depth_test             = false,
+			depth_write            = false,
+			cull_mode              = {},
+			front_face             = .CLOCKWISE,
+			samples                = 1,
+			blend_enable           = true,
+			blend_additive         = true,
+		}
+		overdraw_pipeline := vulkan_create_graphics_pipeline(&overdraw_desc)
+		if overdraw_pipeline == nil {
+			log.warn("[BF_GPU/Vulkan] traditional: overdraw pipeline failed")
+			vulkan_backend_destroy_shader_impl(overdraw_frag)
+			state.overdraw_failed = true
+			return false
+		}
+
+		state.pipeline_overdraw = overdraw_pipeline
+		state.overdraw_shader  = overdraw_frag
+		return true
+	}
+	return false
+}
+
+// Indices in the parallel base-pipeline batch.
+@(private) TR_BUILD_OPAQUE               :: 0
+@(private) TR_BUILD_CULL_BACK            :: 1
+@(private) TR_BUILD_TRANSPARENT          :: 2
+@(private) TR_BUILD_NO_DEPTH             :: 3
+@(private) TR_BUILD_NO_DEPTH_CULL_BACK   :: 4
+@(private) TR_BUILD_DEPTH_PREPASS        :: 5
+@(private) TR_BUILD_JOB_COUNT            :: 6
+
+// vulkan_traditional_build_pipeline compiles the vert + frag shaders and builds
+// the base graphics pipelines in parallel. The outline / wireframe / overdraw
+// variants are built lazily on demand (see
+// vulkan_traditional_build_outline_pipelines and friends).
 vulkan_traditional_build_pipeline :: proc() -> bool {
+	state := &VULKAN_TRADITIONAL_STATE
 	vertex_path := strings.clone_to_cstring(
 		"Passes/Shading/Common/Traditional.vert",
 	)
@@ -1258,45 +1438,53 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		return false
 	}
 
+	depth_frag: rawptr
+	depth_fresh: bool
+	depth_frag_path := strings.clone_to_cstring(
+		"Passes/Shading/Traditional/TraditionalDepth.frag",
+		context.temp_allocator,
+	)
+	depth_frag = vulkan_backend_compile_shader_impl(depth_frag_path, "fragment")
+	if depth_frag == nil {
+		log.warn("[BF_GPU/Vulkan] traditional: depth prepass shader unavailable; prepass disabled")
+	} else {
+		depth_fresh = true
+	}
+
 	layouts := vulkan_descriptor_pipeline_layouts()
-	// The traditional graphics pipeline consumes all three descriptor
-	// sets (frame + persistent + per-pass). The descriptor module owns
-	// every layout; we only borrow references in the pipeline layout.
 	set_layouts := layouts
-
 	push_constant_size := TR_PC_BYTE_SIZE
+	depth_format := state.depth_format
+	hdr_formats := [1]vk.Format{POST_CHAIN_STATE.hdr.format}
+	samples := vulkan_traditional_msaa_samples()
 
-	depth_format     := VULKAN_TRADITIONAL_STATE.depth_format
+	descs:   [TR_BUILD_JOB_COUNT]Graphics_Pipeline_Description
+	results: [TR_BUILD_JOB_COUNT]rawptr
+	job_count := 5
+	if depth_fresh do job_count = TR_BUILD_JOB_COUNT
 
-	descriptor := Graphics_Pipeline_Description {
-		name                = "BF_GPU.Traditional.Opaque",
-		vertex_shader       = vert,
-		fragment_shader     = frag,
-		push_constant_size  = push_constant_size,
+	base := Graphics_Pipeline_Description {
+		name                   = "BF_GPU.Traditional.Opaque",
+		vertex_shader          = vert,
+		fragment_shader        = frag,
+		push_constant_size     = push_constant_size,
 		descriptor_set_layouts = set_layouts,
 		// The shading pipelines render into the scene-referred HDR target, not
 		// the swapchain; the composite owns the swapchain format.
-		color_formats       = []vk.Format{POST_CHAIN_STATE.hdr.format},
-		depth_format        = depth_format,
-		depth_test = true,
-		depth_write = true,
-		cull_mode = {},
-		front_face          = .CLOCKWISE,
-		samples             = vulkan_traditional_msaa_samples(),
+		color_formats          = hdr_formats[:],
+		depth_format           = depth_format,
+		depth_test             = true,
+		depth_write            = true,
+		cull_mode              = {},
+		front_face             = .CLOCKWISE,
+		samples                = samples,
 		// Enabled whenever the pass is multisampled. Individual materials opt in
 		// via MATERIAL_FLAG_ALPHA_TO_COVERAGE; a non-opted fragment writes alpha
 		// 1.0 so coverage is unaffected. Ignored at samples == 1.
-		alpha_to_coverage   = VULKAN_TRADITIONAL_STATE.msaa_samples > 1,
-		blend_enable        = false,
+		alpha_to_coverage      = state.msaa_samples > 1,
+		blend_enable           = false,
 	}
-
-	opaque := vulkan_create_graphics_pipeline(&descriptor)
-	if opaque == nil {
-		log.error("[BF_GPU/Vulkan] traditional: opaque vkCreateGraphicsPipelines failed")
-		vulkan_backend_destroy_shader_impl(vert)
-		vulkan_backend_destroy_shader_impl(frag)
-		return false
-	}
+	descs[TR_BUILD_OPAQUE] = base
 
 	// Single-sided opaque with hardware culling of the away-facing side. The
 	// authored winding makes the camera-facing face the shader's `!gl_FrontFacing`
@@ -1304,62 +1492,34 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	// with the same frontFace as the no-cull pipeline. Double-sided materials stay
 	// on the no-cull pipeline above; the compact list separates them by class.
 	// Failure is non-fatal: the opaque pass falls back to no-cull.
-	cull_back_desc := descriptor
+	cull_back_desc := base
 	cull_back_desc.name      = "BF_GPU.Traditional.Opaque.CullBack"
 	cull_back_desc.cull_mode = {.FRONT}
-	if cull_back := vulkan_create_graphics_pipeline(&cull_back_desc); cull_back != nil {
-		VULKAN_TRADITIONAL_STATE.pipeline_opaque_cull_back = cull_back
-	} else {
-		log.warn("[BF_GPU/Vulkan] traditional: cull-back opaque pipeline failed; single-sided uses no cull")
-	}
+	descs[TR_BUILD_CULL_BACK] = cull_back_desc
 
-	transparent_desc := descriptor
-	transparent_desc.name         = "BF_GPU.Traditional.Transparent"
-	transparent_desc.depth_write  = false
-	transparent_desc.blend_enable = true
+	transparent_desc := base
+	transparent_desc.name              = "BF_GPU.Traditional.Transparent"
+	transparent_desc.depth_write       = false
+	transparent_desc.blend_enable      = true
 	// Blended transparency must not be coverage-masked.
 	transparent_desc.alpha_to_coverage = false
-	transparent := vulkan_create_graphics_pipeline(&transparent_desc)
-	if transparent == nil {
-		log.error("[BF_GPU/Vulkan] traditional: transparent vkCreateGraphicsPipelines failed")
-		vulkan_backend_destroy_pipeline_impl(opaque)
-		vulkan_backend_destroy_shader_impl(vert)
-		vulkan_backend_destroy_shader_impl(frag)
-		return false
-	}
-
-	// Selection outline pipelines. Failure is non-fatal: the scene still renders.
-	vulkan_traditional_build_outline_pipelines(descriptor)
+	descs[TR_BUILD_TRANSPARENT] = transparent_desc
 
 	// Depth prepass. Non-fatal: without it the shading pass keeps writing depth.
-	no_depth_desc := descriptor
+	no_depth_desc := base
 	no_depth_desc.name        = "BF_GPU.Traditional.Opaque.NoDepth"
 	no_depth_desc.depth_write = false
-	opaque_no_depth := vulkan_create_graphics_pipeline(&no_depth_desc)
-	if opaque_no_depth == nil {
-		log.warn("[BF_GPU/Vulkan] traditional: no-depth opaque pipeline failed; prepass reuses the writing one")
-	} else {
-		VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth = opaque_no_depth
-	}
+	descs[TR_BUILD_NO_DEPTH] = no_depth_desc
 
 	// Cull-back sibling for the single-sided opaque region when the depth prepass
 	// already filled depth and the shading pass must not write it again.
 	no_depth_back_desc := no_depth_desc
 	no_depth_back_desc.name      = "BF_GPU.Traditional.Opaque.NoDepth.CullBack"
 	no_depth_back_desc.cull_mode = {.FRONT}
-	if no_depth_back := vulkan_create_graphics_pipeline(&no_depth_back_desc); no_depth_back != nil {
-		VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back = no_depth_back
-	}
+	descs[TR_BUILD_NO_DEPTH_CULL_BACK] = no_depth_back_desc
 
-	depth_frag_path := strings.clone_to_cstring(
-		"Passes/Shading/Traditional/TraditionalDepth.frag",
-		context.temp_allocator,
-	)
-	depth_frag := vulkan_backend_compile_shader_impl(depth_frag_path, "fragment")
-	if depth_frag == nil {
-		log.warn("[BF_GPU/Vulkan] traditional: depth prepass shader unavailable; prepass disabled")
-	} else {
-		depth_desc := Graphics_Pipeline_Description {
+	if depth_fresh {
+		descs[TR_BUILD_DEPTH_PREPASS] = Graphics_Pipeline_Description {
 			name                   = "BF_GPU.Traditional.DepthPrepass",
 			vertex_shader          = vert,
 			fragment_shader        = depth_frag,
@@ -1371,84 +1531,54 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 			depth_write            = true,
 			cull_mode              = {},
 			front_face             = .CLOCKWISE,
-			samples                = vulkan_traditional_msaa_samples(),
+			samples                = samples,
 			blend_enable           = false,
 		}
-		depth_prepass := vulkan_create_graphics_pipeline(&depth_desc)
-		if depth_prepass == nil {
+	}
+
+	cache_data, _ := vulkan_load_pipeline_cache_file()
+	defer if cache_data != nil do delete(cache_data)
+
+	shared := Parallel_Build_Shared {
+		graphics   = descs[:job_count],
+		results    = results[:job_count],
+		cache_data = cache_data,
+	}
+	parallel_build_run(&shared)
+
+	state.vertex_shader                        = vert
+	state.fragment_shader                      = frag
+	state.pipeline_opaque                      = results[TR_BUILD_OPAQUE]
+	state.pipeline_opaque_cull_back            = results[TR_BUILD_CULL_BACK]
+	state.pipeline_transparent                 = results[TR_BUILD_TRANSPARENT]
+	state.pipeline_opaque_no_depth             = results[TR_BUILD_NO_DEPTH]
+	state.pipeline_opaque_no_depth_cull_back   = results[TR_BUILD_NO_DEPTH_CULL_BACK]
+	if depth_fresh {
+		state.pipeline_depth_prepass = results[TR_BUILD_DEPTH_PREPASS]
+		if state.pipeline_depth_prepass != nil {
+			state.depth_prepass_shader = depth_frag
+		} else {
 			log.warn("[BF_GPU/Vulkan] traditional: depth prepass pipeline failed; prepass disabled")
 			vulkan_backend_destroy_shader_impl(depth_frag)
-		} else {
-			VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass = depth_prepass
-			VULKAN_TRADITIONAL_STATE.depth_prepass_shader   = depth_frag
 		}
 	}
 
-	// Debug pipelines. Failures are non-fatal: the corresponding view simply
-	// degrades to normal shading.
-	when ODIN_DEBUG {
-		if VULKAN_STATE.fill_mode_non_solid_available {
-			wire_opaque_desc := descriptor
-			wire_opaque_desc.name         = "BF_GPU.Traditional.Opaque.Wireframe"
-			wire_opaque_desc.polygon_mode = .LINE
-			wire_opaque := vulkan_create_graphics_pipeline(&wire_opaque_desc)
-			if wire_opaque == nil {
-				log.warn("[BF_GPU/Vulkan] traditional: wireframe opaque pipeline failed")
-			} else {
-				VULKAN_TRADITIONAL_STATE.pipeline_wireframe_opaque = wire_opaque
-			}
-
-			wire_trans_desc := transparent_desc
-			wire_trans_desc.name         = "BF_GPU.Traditional.Transparent.Wireframe"
-			wire_trans_desc.polygon_mode = .LINE
-			wire_trans := vulkan_create_graphics_pipeline(&wire_trans_desc)
-			if wire_trans == nil {
-				log.warn("[BF_GPU/Vulkan] traditional: wireframe transparent pipeline failed")
-			} else {
-				VULKAN_TRADITIONAL_STATE.pipeline_wireframe_transparent = wire_trans
-			}
-		} else {
-			log.info("[BF_GPU/Vulkan] fillModeNonSolid unavailable; wireframe view disabled")
-		}
-
-		overdraw_format := POST_CHAIN_STATE.overdraw.format
-		if overdraw_format != .UNDEFINED && POST_CHAIN_STATE.overdraw.image != {} {
-			overdraw_path := strings.clone_to_cstring("Passes/Debug/Overdraw.frag", context.temp_allocator)
-			overdraw_frag := vulkan_backend_compile_shader_impl(overdraw_path, "fragment")
-			if overdraw_frag != nil {
-				overdraw_formats := [1]vk.Format{overdraw_format}
-				overdraw_desc := Graphics_Pipeline_Description {
-					name                   = "BF_GPU.Traditional.Overdraw",
-					vertex_shader          = vert,
-					fragment_shader        = overdraw_frag,
-					push_constant_size     = TR_PC_BYTE_SIZE,
-					descriptor_set_layouts = set_layouts,
-					color_formats          = overdraw_formats[:],
-					depth_format           = .UNDEFINED,
-					depth_test             = false,
-					depth_write            = false,
-					cull_mode              = {},
-					front_face             = .CLOCKWISE,
-					samples                = 1,
-					blend_enable           = true,
-					blend_additive         = true,
-				}
-				overdraw_pipeline := vulkan_create_graphics_pipeline(&overdraw_desc)
-				if overdraw_pipeline == nil {
-					log.warn("[BF_GPU/Vulkan] traditional: overdraw pipeline failed")
-					vulkan_backend_destroy_shader_impl(overdraw_frag)
-				} else {
-					VULKAN_TRADITIONAL_STATE.pipeline_overdraw = overdraw_pipeline
-					VULKAN_TRADITIONAL_STATE.overdraw_shader  = overdraw_frag
-				}
-			}
-		}
+	if results[TR_BUILD_OPAQUE] == nil {
+		log.error("[BF_GPU/Vulkan] traditional: opaque vkCreateGraphicsPipelines failed")
+		vulkan_traditional_destroy_pipelines()
+		return false
 	}
-
-	VULKAN_TRADITIONAL_STATE.vertex_shader        = vert
-	VULKAN_TRADITIONAL_STATE.fragment_shader      = frag
-	VULKAN_TRADITIONAL_STATE.pipeline_opaque      = opaque
-	VULKAN_TRADITIONAL_STATE.pipeline_transparent = transparent
+	if results[TR_BUILD_TRANSPARENT] == nil {
+		log.error("[BF_GPU/Vulkan] traditional: transparent vkCreateGraphicsPipelines failed")
+		vulkan_traditional_destroy_pipelines()
+		return false
+	}
+	if results[TR_BUILD_CULL_BACK] == nil {
+		log.warn("[BF_GPU/Vulkan] traditional: cull-back opaque pipeline failed; single-sided uses no cull")
+	}
+	if results[TR_BUILD_NO_DEPTH] == nil {
+		log.warn("[BF_GPU/Vulkan] traditional: no-depth opaque pipeline failed; prepass reuses the writing one")
+	}
 
 	log.info("[BF_GPU/Vulkan] traditional graphics pipelines built (opaque + transparent)")
 	return true

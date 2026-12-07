@@ -62,6 +62,17 @@ VULKAN_SHADER_NEXT_ID: u64 = 1
 @(private)
 VULKAN_PIPELINE_CACHE: vk.PipelineCache
 
+// Pipeline creation can run on several threads at once. Each worker creates its
+// own cache (seeded from the persisted blob) so vkCreate*Pipelines never has to
+// share an externally-synchronised cache object; the caches are merged back into
+// VULKAN_PIPELINE_CACHE after the workers join. The TLS flag distinguishes
+// "this thread owns a local cache" from "use the global cache", because a null
+// VkPipelineCache is itself a valid cache handle.
+@(private, thread_local)
+VULKAN_PIPELINE_CACHE_TLS_SET: bool
+@(private, thread_local)
+VULKAN_PIPELINE_CACHE_TLS: vk.PipelineCache
+
 @(private)
 VULKAN_PIPELINE_CACHE_FILE: string = "bin/shader_cache/pipeline.cache"
 
@@ -167,7 +178,47 @@ vulkan_pipeline_cache_shutdown :: proc() {
 }
 
 vulkan_pipeline_cache_get :: proc() -> vk.PipelineCache {
+	if VULKAN_PIPELINE_CACHE_TLS_SET do return VULKAN_PIPELINE_CACHE_TLS
 	return VULKAN_PIPELINE_CACHE
+}
+
+// vulkan_pipeline_cache_create_local builds a worker-private cache seeded from
+// `initial_data` (the persisted blob). A null handle is valid: the worker then
+// simply compiles without a cache instead of sharing the main one.
+vulkan_pipeline_cache_create_local :: proc(initial_data: []byte) -> vk.PipelineCache {
+	if VULKAN_STATE.device == nil do return {}
+
+	create_info := vk.PipelineCacheCreateInfo {
+		sType           = .PIPELINE_CACHE_CREATE_INFO,
+		initialDataSize = len(initial_data),
+		pInitialData    = raw_data(initial_data) if len(initial_data) > 0 else nil,
+	}
+	cache: vk.PipelineCache
+	if vk.CreatePipelineCache(VULKAN_STATE.device, &create_info, nil, &cache) != .SUCCESS {
+		return {}
+	}
+	return cache
+}
+
+// vulkan_pipeline_cache_merge_sources folds worker caches into the main cache
+// and destroys them. Call after every worker has joined.
+vulkan_pipeline_cache_merge_sources :: proc(sources: []vk.PipelineCache) {
+	if VULKAN_STATE.device == nil do return
+
+	live: [16]vk.PipelineCache
+	count := 0
+	for cache in sources {
+		if cache == {} do continue
+		if count >= len(live) do break
+		live[count] = cache
+		count += 1
+	}
+	if count > 0 && VULKAN_PIPELINE_CACHE != {} {
+		_ = vk.MergePipelineCaches(VULKAN_STATE.device, VULKAN_PIPELINE_CACHE, u32(count), &live[0])
+	}
+	for i in 0 ..< count {
+		vk.DestroyPipelineCache(VULKAN_STATE.device, live[i], nil)
+	}
 }
 
 vulkan_load_pipeline_cache_file :: proc() -> ([]byte, int) {

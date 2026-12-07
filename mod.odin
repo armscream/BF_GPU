@@ -531,6 +531,11 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 		renderer_get_settings().depth_prepass,
 		renderer_get_settings().static_shadow_cache,
 	)
+	// Normally window_show_once runs from the first frame's pre-frame hook. If
+	// BF_DAG is unavailable that hook never fires, so reveal here instead.
+	if MODULE_STATE_VALUE.gpu_complete == Core.EXTERNAL_NODE_HANDLE_INVALID {
+		window_show_once()
+	}
 	return true
 }
 

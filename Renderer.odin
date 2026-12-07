@@ -466,6 +466,10 @@ renderer_shutdown :: proc() {
 // tests_gpu_completion.odin can simulate a frame's begin_frame.
 gpu_completion_pre_frame_hook :: proc(runtime_raw: rawptr, user_data: rawptr) {
 	_ = runtime_raw
+	// begin_frame runs after every module is activated, so this is the first
+	// point where the editor UI and renderer pipelines are both ready. Reveal
+	// the window here; the frame about to be recorded is the one the user sees.
+	window_show_once()
 	state := cast(^Module_State)user_data
 	if state == nil || state.scheduler == nil do return
 	if state.gpu_complete == Core.EXTERNAL_NODE_HANDLE_INVALID do return
@@ -1369,12 +1373,79 @@ render_probe_skip_shadow :: #force_inline proc() -> bool { return SCENE_HIDDEN |
 @(private)
 render_probe_skip_sky :: #force_inline proc() -> bool { return SCENE_HIDDEN || env_flag(&SKIP_SKY, &SKIP_SKY_INIT, "BF_GPU_SKIP_SKY") }
 
+// renderer_deferred_pipelines_step builds optional pipeline groups after the
+// first frame has been presented. Morphological sort, particle and traditional
+// debug/selection variants are expensive driver compiles and are unused in most
+// editor scenes, so paying for them during module activation only delays the
+// window. One group is built per call: a cold compile can take seconds and
+// should not stall two unrelated subsystems in the same frame.
+@(private)
+renderer_deferred_pipelines_step :: proc() {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized do return
+
+	if !vulkan_particles_initialized() && s.settings.particles_enabled &&
+	   len(s.gpu.particle_emitters) > 0 {
+		if !vulkan_particles_init() {
+			log.warn("[BF_GPU] deferred particle pipeline init failed")
+		}
+		return
+	}
+
+	if !vulkan_morton_initialized() && s.settings.morton_clustering && !s.gpu.cpu_visibility {
+		count := vulkan_morton_cluster_count()
+		// Forced mode must honour even a small cluster set; auto mode only
+		// pays for the sort when there is enough work for it to be measured.
+		needed := count > 0
+		if s.settings.morton_auto {
+			needed = count >= MORTON_AUTOTUNE_MIN_CLUSTERS
+		}
+		if needed {
+			if !vulkan_morton_init() {
+				log.warn("[BF_GPU] deferred Morton pipeline init failed")
+			}
+			return
+		}
+	}
+
+	if VULKAN_TRADITIONAL_STATE.selection_outline_count > 0 &&
+	   VULKAN_TRADITIONAL_STATE.pipeline_outline_mark == nil &&
+	   !VULKAN_TRADITIONAL_STATE.outline_failed {
+		if !vulkan_traditional_build_outline_pipelines() {
+			log.warn("[BF_GPU] deferred selection outline pipeline init failed")
+		}
+		return
+	}
+
+	when ODIN_DEBUG {
+		if MODULE_STATE_VALUE.debug.view == .Wireframe &&
+		   !debug_wireframe_pipeline_available() &&
+		   !VULKAN_TRADITIONAL_STATE.wireframe_failed {
+			if !vulkan_traditional_build_wireframe_pipelines() {
+				log.warn("[BF_GPU] deferred wireframe pipeline init failed")
+			}
+			return
+		}
+		if MODULE_STATE_VALUE.debug.view == .Overdraw &&
+		   VULKAN_TRADITIONAL_STATE.pipeline_overdraw == nil &&
+		   !VULKAN_TRADITIONAL_STATE.overdraw_failed {
+			if !vulkan_traditional_build_overdraw_pipeline() {
+				log.warn("[BF_GPU] deferred overdraw pipeline init failed")
+			}
+			return
+		}
+	}
+}
+
 // frame_present_step runs at .PostRender and closes the CPU-side frame timer.
 // The actual GPU work was already submitted by .Render_Submit.
 frame_present_step :: proc(raw_ctx: rawptr) {
 	_ = raw_ctx
 	s := &MODULE_STATE_VALUE
 	if !s.initialized do return
+	// The first presented frame is on screen: build any optional pipeline
+	// groups the scene now needs without delaying startup.
+	if !s.frame_skipped do renderer_deferred_pipelines_step()
 	renderer_trace("present")
 	if RENDERER_STAGE_TRACE {
 		fmt.printfln(

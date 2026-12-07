@@ -12,6 +12,7 @@ package BF_GPU
 
 import "core:log"
 import "core:mem"
+import "core:sync"
 import vk "vendor:vulkan"
 
 @(private)
@@ -36,6 +37,13 @@ Vulkan_Pipeline_Map :: map[u64]^Vulkan_Pipeline
 
 @(private)
 VULKAN_PIPELINE_MAP: Vulkan_Pipeline_Map
+
+// Pipeline creation runs on worker threads during init, so every mutation of
+// the map, the id counter and the audit counters is guarded. The (expensive)
+// vkCreate*Pipelines call itself stays outside the lock; each worker uses a
+// private cache (see Vk_Shader.odin) so the driver is never asked to share one.
+@(private)
+VULKAN_PIPELINE_MUTEX: sync.Mutex
 
 // Pipeline audit: the renderer's identity is (domain, pipeline,
 // material_class, cull_mode), so a scene builds a handful of pipelines. These
@@ -444,11 +452,14 @@ vulkan_create_graphics_pipeline :: proc(d: ^Graphics_Pipeline_Description) -> ra
 	}
 
 	key := pipeline_key(d)
+	sync.mutex_lock(&VULKAN_PIPELINE_MUTEX)
 	if entry, found := VULKAN_PIPELINE_MAP[key]; found && entry != nil {
 		PIPELINE_AUDIT.cache_hits += 1
+		sync.mutex_unlock(&VULKAN_PIPELINE_MUTEX)
 		return rawptr(entry)
 	}
 	PIPELINE_AUDIT.cache_misses += 1
+	sync.mutex_unlock(&VULKAN_PIPELINE_MUTEX)
 
 	stages: Pipeline_Stage_Flags = {}
 	push_stages: vk.ShaderStageFlags = {}
@@ -490,7 +501,6 @@ vulkan_create_graphics_pipeline :: proc(d: ^Graphics_Pipeline_Description) -> ra
 
 	entry := new(Vulkan_Pipeline)
 	entry^ = Vulkan_Pipeline {
-		handle         = Pipeline_Handle(VULKAN_PIPELINE_NEXT_ID),
 		pipeline       = pipeline,
 		layout         = layout,
 		stages         = stages,
@@ -499,12 +509,23 @@ vulkan_create_graphics_pipeline :: proc(d: ^Graphics_Pipeline_Description) -> ra
 		task_shader    = d.task_shader,
 		mesh_shader    = d.mesh_shader,
 	}
+
+	sync.mutex_lock(&VULKAN_PIPELINE_MUTEX)
+	// A sibling worker may have built the same key while this one compiled.
+	if existing, found := VULKAN_PIPELINE_MAP[key]; found && existing != nil {
+		sync.mutex_unlock(&VULKAN_PIPELINE_MUTEX)
+		vulkan_destroy_pipeline_native(entry)
+		free(entry)
+		return rawptr(existing)
+	}
+	entry.handle = Pipeline_Handle(VULKAN_PIPELINE_NEXT_ID)
 	VULKAN_PIPELINE_NEXT_ID += 1
 	VULKAN_PIPELINE_MAP[key] = entry
 	PIPELINE_AUDIT.graphics_built += 1
 	PIPELINE_AUDIT.active_graphics += 1
 	pipeline_audit_note_raster(pipeline_audit_raster_key(d))
 	pipeline_audit_note_shader(pipeline_audit_shader_mask(d))
+	sync.mutex_unlock(&VULKAN_PIPELINE_MUTEX)
 
 	log.infof(
 		"[BF_GPU/Vulkan] graphics pipeline %q built (stages=%v, handle=%d)",
@@ -789,11 +810,14 @@ vulkan_create_compute_pipeline :: proc(d: ^Compute_Pipeline_Description) -> rawp
 	}
 
 	key := pipeline_key_compute(d)
+	sync.mutex_lock(&VULKAN_PIPELINE_MUTEX)
 	if entry, found := VULKAN_PIPELINE_MAP[key]; found && entry != nil {
 		PIPELINE_AUDIT.cache_hits += 1
+		sync.mutex_unlock(&VULKAN_PIPELINE_MUTEX)
 		return rawptr(entry)
 	}
 	PIPELINE_AUDIT.cache_misses += 1
+	sync.mutex_unlock(&VULKAN_PIPELINE_MUTEX)
 
 	layout, layout_ok := vulkan_create_pipeline_layout(
 		d.descriptor_set_layouts,
@@ -824,17 +848,27 @@ vulkan_create_compute_pipeline :: proc(d: ^Compute_Pipeline_Description) -> rawp
 
 	entry := new(Vulkan_Pipeline)
 	entry^ = Vulkan_Pipeline {
-		handle         = Pipeline_Handle(VULKAN_PIPELINE_NEXT_ID),
 		pipeline       = pipeline,
 		layout         = layout,
 		stages         = {.Compute},
 		compute_shader = d.compute_shader,
 	}
+
+	sync.mutex_lock(&VULKAN_PIPELINE_MUTEX)
+	// A sibling worker may have built the same key while this one compiled.
+	if existing, found := VULKAN_PIPELINE_MAP[key]; found && existing != nil {
+		sync.mutex_unlock(&VULKAN_PIPELINE_MUTEX)
+		vulkan_destroy_pipeline_native(entry)
+		free(entry)
+		return rawptr(existing)
+	}
+	entry.handle = Pipeline_Handle(VULKAN_PIPELINE_NEXT_ID)
 	VULKAN_PIPELINE_NEXT_ID += 1
 	VULKAN_PIPELINE_MAP[key] = entry
 	PIPELINE_AUDIT.compute_built += 1
 	PIPELINE_AUDIT.active_compute += 1
 	pipeline_audit_note_shader(1 << 4)
+	sync.mutex_unlock(&VULKAN_PIPELINE_MUTEX)
 
 	log.infof(
 		"[BF_GPU/Vulkan] compute pipeline %q built (handle=%d)",
@@ -938,6 +972,7 @@ vulkan_backend_destroy_pipeline_impl :: proc(p: rawptr) {
 	// The map is keyed by descriptor hash, so walk it to find this entry.
 	removed_key: u64
 	removed := false
+	sync.mutex_lock(&VULKAN_PIPELINE_MUTEX)
 	for k, v in VULKAN_PIPELINE_MAP {
 		if v == entry {
 			removed_key = k
@@ -954,6 +989,7 @@ vulkan_backend_destroy_pipeline_impl :: proc(p: rawptr) {
 			PIPELINE_AUDIT.active_graphics -= 1
 		}
 	}
+	sync.mutex_unlock(&VULKAN_PIPELINE_MUTEX)
 
 	if VULKAN_STATE.device != nil {
 		vulkan_destroy_pipeline_native(entry)
