@@ -239,6 +239,11 @@ Gpu_Buffer_Kind :: enum {
 	Direction_Light_Pool,
 	Point_Light_Pool,
 	Spot_Light_Pool,
+	// GPU particles (Stage 22): the host-written emitter pool and the
+	// GPU-written instance/indirect buffers the simulation owns.
+	Particle_Emitter_Pool,
+	Particle_Instance,
+	Particle_Indirect,
 	Light_Sparse_Map,
 	Forward_Plus_Cluster_Range,
 	Forward_Plus_Cluster_Point_Indices,
@@ -266,6 +271,11 @@ Gpu_Buffer_Kind :: enum {
 	// composite reads. Both are GPU-only and seeded by the post chain.
 	Exposure_Histogram,
 	Exposure_State,
+
+	// Host-written chunk-local -> render-slot mapping. Static_Chunk_Data's
+	// first_entity_index indexes this list, so a chunk that reuses render slots
+	// out of order still resolves the right transform / model / link.
+	Static_Chunk_Instance_Index,
 
 	COUNT,
 }
@@ -403,6 +413,10 @@ gctx_buffer_addrs := []Gpu_Buffer_Kind {
 	.Skin_Instance,
 	.Skin_Instance_Sparse_Map,
 	.Skin_Palette,
+	.Particle_Emitter_Pool,
+	.Particle_Instance,
+	.Particle_Indirect,
+	.Static_Chunk_Instance_Index,
 }
 
 // Copies every buffer device address into the matching
@@ -461,6 +475,10 @@ refresh_frame_addresses :: proc(state: ^Frame_Context_State) {
 		case 45: fc.skin_instance_buffer_addr = addr
 		case 46: fc.skin_instance_sparse_map_buffer_addr = addr
 		case 47: fc.skin_palette_buffer_addr = addr
+		case 48: fc.particle_emitter_buffer_addr = addr
+		case 49: fc.particle_instance_buffer_addr = addr
+		case 50: fc.particle_indirect_buffer_addr = addr
+		case 51: fc.static_chunk_instance_index_buffer_addr = addr
 		}
 	}
 }

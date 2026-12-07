@@ -87,6 +87,12 @@ render_record_skin :: proc(rec: ^Frame_Recorder) -> bool {
 }
 
 @(private)
+render_record_particles :: proc(rec: ^Frame_Recorder) -> bool {
+	if rec.ctx == nil do return true
+	return vulkan_particles_record_sim(frame_recorder_command_buffer(rec), rec.ctx)
+}
+
+@(private)
 render_record_anim_blend :: proc(rec: ^Frame_Recorder) -> bool {
 	if rec.ctx == nil || rec.gpu == nil do return true
 	return vulkan_anim_record(frame_recorder_command_buffer(rec), rec.ctx, rec.gpu)
@@ -214,6 +220,7 @@ render_pass_upload :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		.Point_Light_Pool,
 		.Spot_Light_Pool,
 		.Light_Sparse_Map,
+		.Particle_Emitter_Pool,
 		.Forward_Plus_Cluster_Range,
 		.Forward_Plus_Cluster_Point_Indices,
 		.Forward_Plus_Cluster_Spot_Indices,
@@ -400,6 +407,26 @@ render_pass_skin :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	return pass
 }
 
+// render_pass_particles resets the two buckets and runs the emitter simulation
+// in the leading compute segment. The Traditional pass consumes the compacted
+// instances and indirect commands it publishes.
+render_pass_particles :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
+	pass := Frame_Pass_Desc {
+		name       = "BF_GPU.Particles",
+		phase      = .Frame,
+		queue      = .Compute,
+		sync_after = .Compute_To_Graphics,
+		record     = render_record_particles,
+	}
+
+	stage: vk.PipelineStageFlags2 = {.COMPUTE_SHADER}
+	render_declare_buffer(&pass, ctx, .Frame_Global_Context, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Particle_Emitter_Pool, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Particle_Instance, true, stage, {.SHADER_WRITE})
+	render_declare_buffer(&pass, ctx, .Particle_Indirect, true, stage, {.SHADER_WRITE})
+	return pass
+}
+
 // render_pass_shadow renders the directional shadow map before the shading
 // pass samples it.
 render_pass_shadow :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
@@ -504,6 +531,10 @@ render_pass_traditional :: proc(ctx: ^Frame_Context_State, image_index: u32) -> 
 		.Forward_Plus_Cluster_Range,
 		.Forward_Plus_Cluster_Point_Indices,
 		.Forward_Plus_Cluster_Spot_Indices,
+		// Particle simulation output: the draw reads the instance buffer through
+		// the frame context and the indirect commands through CmdDrawIndirect.
+		.Particle_Instance,
+		.Particle_Indirect,
 		// Traditional.vert resolves the per-entity skin instance, model and
 		// blended palette written by the compute pass.
 		.Skin_Model,

@@ -52,6 +52,7 @@ seed_previous_frame :: proc(scene: ^Render_Scene, chunk_id: ECS.Chunk_ID) {
 		last_seen_frame = 0,
 		gpu_model       = GPU_Model_ID(1),
 	})
+	append(&scene.origins, Render_Instance_Origin{})
 	append(&scene.transforms, Render_Transform{})
 	append(&scene.spatial, Render_Spatial_Metadata{})
 	scene.live_count = 1
@@ -126,7 +127,7 @@ unchanged_chunk_replays_previous_instances_without_change_sets :: proc(t: ^testi
 	// A replayed chunk reserves no staging capacity.
 	testing.expect_value(t, plan.chunks[0].capacity, u32(0))
 
-	for stripe in 0 ..< EXTRACTION_STRIPES do extraction_stripe(&scene, &src, &plan, u32(stripe))
+	extraction_stage(&scene, &src, &plan)
 
 	stats := extraction_merge(&scene, &src, &plan)
 	testing.expect_value(t, stats.chunks_skipped, u32(1))
@@ -256,6 +257,7 @@ unchanged_chunks_replay_at_scale_without_change_sets :: proc(t: ^testing.T) {
 				last_seen_frame = 0,
 				gpu_model       = GPU_Model_ID(1),
 			})
+			append(&scene.origins, Render_Instance_Origin{})
 			append(&scene.transforms, Render_Transform{})
 			append(&scene.spatial, Render_Spatial_Metadata{})
 			append(&scene.prev_chunk_instances, slot)
@@ -285,7 +287,7 @@ unchanged_chunks_replay_at_scale_without_change_sets :: proc(t: ^testing.T) {
 	// Nothing was staged, so the staging cursor stays at zero.
 	testing.expect_value(t, plan.staging_count, u32(0))
 
-	for stripe in 0 ..< EXTRACTION_STRIPES do extraction_stripe(&scene, &src, &plan, u32(stripe))
+	extraction_stage(&scene, &src, &plan)
 
 	stats := extraction_merge(&scene, &src, &plan)
 	testing.expect_value(t, stats.chunks_skipped, u32(CHUNKS))

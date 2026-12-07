@@ -144,7 +144,8 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 	#partial switch kind {
 	case .Global_Instance_Index,
 	     .Camera_Visible_Index, .Model_Visible_Index,
-	     .Static_Chunk_Visible_Index, .Static_Chunk_Count, .Model_Count:
+	     .Static_Chunk_Visible_Index, .Static_Chunk_Count, .Model_Count,
+	     .Static_Chunk_Instance_Index:
 		return .Visibility
 	case .Global_Indirect_Command, .Global_Draw_Count,
 	     .Global_Compact_Indirect_Command, .Global_Compact_Indirect_Command_Descriptor,
@@ -177,6 +178,7 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 		return .Static
 	case .Camera_Pool, .Camera_Sparse_Map, .Scene_AABB, .Frame_Global_Context,
 	     .Direction_Light_Pool, .Point_Light_Pool, .Spot_Light_Pool, .Light_Sparse_Map,
+	     .Particle_Emitter_Pool, .Particle_Instance, .Particle_Indirect,
 	     .Forward_Plus_Cluster_Range, .Forward_Plus_Cluster_Point_Indices,
 	     .Forward_Plus_Cluster_Spot_Indices, .Forward_Plus_Overflow_Count,
 	     .Forward_Plus_Cluster_Total_Count, .Skin_Palette:
@@ -326,6 +328,7 @@ Cpu_Bridge_Key :: struct {
 	lod_count:            u32,
 	force_lod0:           bool,
 	changes:              int,
+	transform_epoch:      u64,
 	instance_count:       int,
 	chunk_count:          int,
 	chunk_instance_count: int,
@@ -360,6 +363,7 @@ Cpu_Mesh_World :: struct {
 // scales stay valid.
 Cpu_Bridge_Data_Key :: struct {
 	changes:              int,
+	transform_epoch:      u64,
 	instance_count:       int,
 	chunk_count:          int,
 	chunk_instance_count: int,
@@ -410,6 +414,9 @@ GPU_Scene :: struct {
 	directional_lights:          [dynamic]Gpu_Directional_Light,
 	point_lights:                [dynamic]Gpu_Point_Light,
 	spot_lights:                 [dynamic]Gpu_Spot_Light,
+	// Particle emitters are frame state: rebuilt from Render_Scene and uploaded
+	// as a dense pool the simulation reads.
+	particle_emitters:           [dynamic]Gpu_Particle_Emitter,
 	// Entity -> packed Gpu_Light_Ref. Rebuilt every frame.
 	light_sparse_map:            [dynamic]u32,
 	frame_direction_light_count: u32,
@@ -554,6 +561,12 @@ GPU_Scene :: struct {
 
 DEFAULT_POOL_CAPACITY :: 1024
 DEFAULT_SPARSE_CAPACITY :: 65_536
+// Streaming pools seed large so a Bistro-class map (thousands of models,
+// ~20k mesh/LOD allocations, ~14k indirect commands) never reallocates a
+// buffer while the asset loader is appending. The GPU layout table mirrors
+// these floors; a resize invalidates the other frame slot's device address.
+STREAM_POOL_CAPACITY    :: 16_384
+STREAM_COMMAND_CAPACITY :: 65_536
 
 gpu_scene_init :: proc(
 	gpu: ^GPU_Scene,
@@ -574,28 +587,29 @@ gpu_scene_init :: proc(
 	gpu.frame_main_camera_entity = INVALID_INDEX
 	gpu.frame_active_camera_entity = INVALID_INDEX
 
-	gpu.transforms.data = make([dynamic]Gpu_Transform_Component, 0, DEFAULT_POOL_CAPACITY, allocator)
-	gpu.models.data = make([dynamic]Gpu_Model_Component, 0, DEFAULT_POOL_CAPACITY, allocator)
-	gpu.culling = make([dynamic]GPU_Culling_Instance, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.transforms.data = make([dynamic]Gpu_Transform_Component, 0, STREAM_POOL_CAPACITY, allocator)
+	gpu.models.data = make([dynamic]Gpu_Model_Component, 0, STREAM_POOL_CAPACITY, allocator)
+	gpu.culling = make([dynamic]GPU_Culling_Instance, 0, STREAM_POOL_CAPACITY, allocator)
 
 	gpu.cameras.data = make([dynamic]Gpu_Camera, 0, 16, allocator)
 	gpu.directional_lights = make([dynamic]Gpu_Directional_Light, 0, 64, allocator)
 	gpu.point_lights = make([dynamic]Gpu_Point_Light, 0, 256, allocator)
 	gpu.spot_lights = make([dynamic]Gpu_Spot_Light, 0, 256, allocator)
+	gpu.particle_emitters = make([dynamic]Gpu_Particle_Emitter, 0, 32, allocator)
 	gpu.light_sparse_map = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.materials.data = make([dynamic]Gpu_Material, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.material_dense = make(map[GPU_Material_ID]u32, allocator)
-	gpu.material_lookup.data = make([dynamic]u32, 0, DEFAULT_POOL_CAPACITY, allocator)
-	gpu.pipeline_lookup.data = make([dynamic]u32, 0, DEFAULT_POOL_CAPACITY, allocator)
-	gpu.model_allocations.data = make([dynamic]Gpu_Model_Allocation, 0, DEFAULT_POOL_CAPACITY, allocator)
-	gpu.mesh_allocations.data = make([dynamic]Gpu_Mesh_Allocation, 0, DEFAULT_POOL_CAPACITY * 4, allocator)
-	gpu.mesh_colliders = make([dynamic]Gpu_Mesh_Collider, 0, DEFAULT_POOL_CAPACITY, allocator)
-	gpu.mesh_lod_errors = make([dynamic][ASSET_LOD_SLOTS]f32, 0, DEFAULT_POOL_CAPACITY * 4, allocator)
+	gpu.material_lookup.data = make([dynamic]u32, 0, STREAM_COMMAND_CAPACITY, allocator)
+	gpu.pipeline_lookup.data = make([dynamic]u32, 0, STREAM_COMMAND_CAPACITY, allocator)
+	gpu.model_allocations.data = make([dynamic]Gpu_Model_Allocation, 0, STREAM_POOL_CAPACITY, allocator)
+	gpu.mesh_allocations.data = make([dynamic]Gpu_Mesh_Allocation, 0, STREAM_COMMAND_CAPACITY, allocator)
+	gpu.mesh_colliders = make([dynamic]Gpu_Mesh_Collider, 0, STREAM_POOL_CAPACITY, allocator)
+	gpu.mesh_lod_errors = make([dynamic][ASSET_LOD_SLOTS]f32, 0, STREAM_COMMAND_CAPACITY, allocator)
 	gpu.cpu_bridge_structure.slot_generation = make([dynamic]u32, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.cpu_bridge_structure.slot_scale = make([dynamic]f32, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.cpu_bridge_structure.mesh_world = make([dynamic]Cpu_Mesh_World, 0, DEFAULT_POOL_CAPACITY, allocator)
-	gpu.draw_descriptors.data = make([dynamic]Gpu_Mesh_Draw_Descriptor, 0, DEFAULT_POOL_CAPACITY * 4, allocator)
-	gpu.model_addresses.data = make([dynamic]Gpu_Model_Addresses, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.draw_descriptors.data = make([dynamic]Gpu_Mesh_Draw_Descriptor, 0, STREAM_COMMAND_CAPACITY, allocator)
+	gpu.model_addresses.data = make([dynamic]Gpu_Model_Addresses, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.skin_models = make([dynamic]Gpu_Skin_Model, 0, 16, allocator)
 	gpu.skin_model_clips = make([dynamic]Skin_Model_Clips, 0, 16, allocator)
 	gpu.skin_clip_table = make([dynamic]Gpu_Skin_Clip, 0, 32, allocator)
@@ -609,18 +623,18 @@ gpu_scene_init :: proc(
 	gpu.retiring_skin_clip_buffers = make([dynamic]Retiring_Skin_Buffer, 0, 16, allocator)
 	gpu.skin_epoch = time.tick_now()
 	gpu.skin_epoch_ready = true
-	gpu.transform_model_links = make([dynamic]Gpu_Transform_Model_Link, 0, DEFAULT_POOL_CAPACITY, allocator)
-	gpu.indirect_commands = make([dynamic]GPU_Indirect_Command, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.transform_model_links = make([dynamic]Gpu_Transform_Model_Link, 0, STREAM_POOL_CAPACITY, allocator)
+	gpu.indirect_commands = make([dynamic]GPU_Indirect_Command, 0, STREAM_COMMAND_CAPACITY, allocator)
 	gpu.instance_indices = make([dynamic]u32, 0, INSTANCE_INDEX_INITIAL_CAPACITY, allocator)
 	gpu.instance_groups = make([dynamic]u32, 0, INSTANCE_INDEX_INITIAL_CAPACITY, allocator)
-	gpu.pending_asset_uploads = make([dynamic]Pending_Asset_Upload, 0, 16, allocator)
+	gpu.pending_asset_uploads = make([dynamic]Pending_Asset_Upload, 0, 8192, allocator)
 	gpu.static_chunks = make([dynamic]Gpu_Static_Chunk, 0, 64, allocator)
-	gpu.chunk_instances = make([dynamic]u32, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.chunk_instances = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
 
 	gpu.sparse.transforms.entity_to_dense = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
-	gpu.sparse.transforms.dense_to_entity = make([dynamic]u32, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.sparse.transforms.dense_to_entity = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.sparse.models.entity_to_dense = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
-	gpu.sparse.models.dense_to_entity = make([dynamic]u32, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.sparse.models.dense_to_entity = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.sparse.cameras.entity_to_dense = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.sparse.cameras.dense_to_entity = make([dynamic]u32, 0, 16, allocator)
 
@@ -637,6 +651,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.directional_lights)
 	delete(gpu.point_lights)
 	delete(gpu.spot_lights)
+	delete(gpu.particle_emitters)
 	delete(gpu.light_sparse_map)
 	delete(gpu.materials.data)
 	delete(gpu.material_dense)
@@ -827,6 +842,7 @@ gpu_scene_update :: proc(
 	// 3. Frame state: cameras and the frame-global counters.
 	gpu_scene_update_cameras(gpu, scene)
 	gpu_scene_update_lights(gpu, scene)
+	gpu_scene_update_particles(gpu, scene)
 	counts_begin := time.tick_now()
 	if geometry_dirty {
 		gpu_scene_update_counts(gpu, scene, store)
@@ -1084,6 +1100,7 @@ cpu_bridge_key :: proc(
 		lod_count            = lod_count,
 		force_lod0           = force_lod0,
 		changes              = len(scene.added) + len(scene.updated) + len(scene.removed),
+		transform_epoch      = scene.transform_epoch,
 		instance_count       = len(scene.instances),
 		chunk_count          = len(scene.chunks),
 		chunk_instance_count = len(scene.chunk_instances),
@@ -1204,6 +1221,7 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	structure := &gpu.cpu_bridge_structure
 	data := Cpu_Bridge_Data_Key {
 		changes              = key.changes,
+		transform_epoch      = key.transform_epoch,
 		instance_count       = key.instance_count,
 		chunk_count          = key.chunk_count,
 		chunk_instance_count = key.chunk_instance_count,
@@ -1330,10 +1348,12 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 				// camera-only rebuild reuses it. Falls back to the instance bounds.
 				world_center := instance_bounds.centre
 				world_radius := instance_bounds.radius
+				lod_local_radius := world_radius
 				has_collider := false
 				collider_index := collider_base + int(mesh_i)
 				if collider_index < len(gpu.mesh_colliders) {
 					local := gpu.mesh_colliders[collider_index]
+					lod_local_radius = local.radius
 					cache_index := slot_i * CPU_BRIDGE_MESH_CAP + int(mesh_i)
 					cacheable := int(mesh_i) < CPU_BRIDGE_MESH_CAP && cache_index < len(structure.mesh_world)
 					if cacheable && structure.mesh_world[cache_index].generation == structure.generation {
@@ -1371,7 +1391,7 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 					lod = lod_select_from_screen_error(
 						errors[:],
 						screen_size,
-						world_radius,
+						lod_local_radius,
 						gpu.settings.lod_bias,
 						lod_count,
 					)
@@ -1759,6 +1779,52 @@ gpu_scene_update_lights :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.frame_direction_light_count = u32(len(gpu.directional_lights))
 	gpu.frame_point_light_count = u32(len(gpu.point_lights))
 	gpu.frame_spot_light_count = u32(len(gpu.spot_lights))
+}
+
+// Rebuilds the particle emitter pool from Render_Scene.particles. Quality scales
+// the authored per-emitter cap; the budget clamp happens in the shader's atomic
+// append, so emitters never need a host-side share of the budget.
+@(private = "file")
+gpu_scene_update_particles :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
+	clear(&gpu.particle_emitters)
+	if !gpu.settings.particles_enabled do return
+
+	for particle in scene.particles {
+		if particle.size <= 0 do continue
+		count := particle_active_count(
+			particle.rate,
+			particle.lifetime,
+			min(particle.max_particles, PARTICLE_BUDGET_MAX),
+			gpu.settings.particle_quality,
+		)
+		if count == 0 do continue
+
+		append(
+			&gpu.particle_emitters,
+			Gpu_Particle_Emitter {
+				position_speed = mth.Vec4{
+					particle.position[0], particle.position[1], particle.position[2],
+					particle.speed,
+				},
+				params = mth.Vec4{
+					particle.rate, particle.lifetime, particle.spread, particle.size,
+				},
+				colour = mth.Vec4{
+					particle.colour[0], particle.colour[1], particle.colour[2], 1.0,
+				},
+				gravity_drag = mth.Vec4{
+					particle.gravity[0], particle.gravity[1], particle.gravity[2],
+					particle.drag,
+				},
+				misc = {
+					u32(particle.seed & 0xFFFFFFFF),
+					u32(particle.seed >> 32),
+					count,
+					u32(particle.blend) | (particle.atlas_index << 8),
+				},
+			},
+		)
+	}
 }
 
 @(private = "file")
@@ -2155,9 +2221,11 @@ Culling_Gpu_Stats :: struct {
 	spot_light_max_per_tile: u32,
 	// LOD selection histogram; matches CULLING_STAT_LOD_* in Culling.glsl.
 	lod_selected:           [LOD_BUCKET_COUNT]u32,
+	// Stage 9c: columns whose admitted list exceeded the per-tile cap.
+	tile_light_overflow:    u32,
 }
 
-#assert(size_of(Culling_Gpu_Stats) == 108)
+#assert(size_of(Culling_Gpu_Stats) == 112)
 
 // Host-facing summary derived from the GPU light counters. Candidates are the
 // scene light counts; the rest are GPU-produced.
@@ -2171,6 +2239,7 @@ Light_Culling_Stats :: struct {
 	max_point_per_tile:  u32,
 	max_spot_per_tile:   u32,
 	tile_count:          u32,
+	tile_light_overflow: u32,
 }
 
 light_culling_stats_from_gpu :: proc(
@@ -2187,6 +2256,7 @@ light_culling_stats_from_gpu :: proc(
 		max_point_per_tile = gpu_stats.point_light_max_per_tile,
 		max_spot_per_tile = gpu_stats.spot_light_max_per_tile,
 		tile_count = gpu_stats.tile_count,
+		tile_light_overflow = gpu_stats.tile_light_overflow,
 	}
 }
 

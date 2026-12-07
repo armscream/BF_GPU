@@ -81,6 +81,7 @@ Extraction_Bindings :: struct {
 	camera:            Component_Access,
 	camera_active:     Component_Access,
 	light:             Component_Access,
+	particle_emitter:  Component_Access,
 	bound:             bool,
 }
 
@@ -98,6 +99,7 @@ extraction_bindings_resolve :: proc(bindings: ^Extraction_Bindings, world: ^ECS.
 	bindings.camera = component_access_bind(ECS.Camera, world)
 	bindings.camera_active = component_access_bind(ECS.Camera_Active, world)
 	bindings.light = component_access_bind(ECS.Light, world)
+	bindings.particle_emitter = component_access_bind(ECS.Particle_Emitter, world)
 
 	bindings.bound =
 		component_access_valid(bindings.transform) && component_access_valid(bindings.render_model)
@@ -127,6 +129,8 @@ Extraction_Source :: struct {
 	// Lights are likewise renderer-owned (registration list), so a fixture
 	// with no Render_Model still reaches extraction. See Renderer.odin.
 	lights:        []ECS.Entity,
+	// Particle emitters are renderer-owned for the same reason.
+	particles:     []ECS.Entity,
 	main_camera:   ECS.Entity,
 	active_camera: ECS.Entity,
 	viewport_w:    f32,
@@ -159,6 +163,7 @@ Extraction_Stats :: struct {
 	chunks_skipped:     u32,
 	cameras:            u32,
 	lights:             u32,
+	particles:          u32,
 	skipped_not_renderable: u32,
 	skipped_hidden:     u32,
 	pending_assets:     u32,
@@ -701,6 +706,41 @@ extraction_parallel_chunk :: proc(user: rawptr, begin, end, worker_id: int) {
 	}
 }
 
+// merge_chunk_bounds fits a chunk's culling AABB to the union of its member
+// instances' world bounds. The ECS chunk bounds are the spatial grid cell, not
+// the models assigned to it; a model whose origin lands in a cell can extend
+// past that cell, so culling on the cell hid geometry that straddled a cell
+// edge (visible popping at the viewport border). Runs inside the single-threaded
+// merge, after the instance list is final, so it cannot race the loader.
+@(private)
+merge_chunk_bounds :: proc(
+	scene: ^Render_Scene,
+	first, count: u32,
+	fallback: mth.AABB,
+) -> mth.AABB {
+	lo := fallback.min
+	hi := fallback.max
+	seeded := false
+	f := int(first)
+	n := int(count)
+	if n > 0 && f >= 0 && f + n <= len(scene.chunk_instances) {
+		for i in f ..< f + n {
+			slot := int(scene.chunk_instances[i])
+			if slot < 0 || slot >= len(scene.spatial) do continue
+			b := scene.spatial[slot].bounds
+			if !seeded {
+				lo = b.min
+				hi = b.max
+				seeded = true
+			} else {
+				lo = mth.Vec3{min(lo.x, b.min.x), min(lo.y, b.min.y), min(lo.z, b.min.z)}
+				hi = mth.Vec3{max(hi.x, b.max.x), max(hi.y, b.max.y), max(hi.z, b.max.z)}
+			}
+		}
+	}
+	return mth.AABB{min = lo, max = hi}
+}
+
 // extraction_merge applies staged records in canonical chunk order, making slot
 // assignment deterministic regardless of how the parallel pass was scheduled.
 extraction_merge :: proc(
@@ -722,11 +762,12 @@ extraction_merge :: proc(
 					scene.instances[slot].last_seen_frame = scene.frame_index
 				}
 			}
+			count := u32(len(scene.chunk_instances)) - first
 			append(&scene.chunks, Render_Chunk {
 				id             = chunk.id,
-				bounds         = chunk.bounds,
+				bounds         = merge_chunk_bounds(scene, first, count, chunk.bounds),
 				first_instance = first,
-				instance_count = u32(len(scene.chunk_instances)) - first,
+				instance_count = count,
 			})
 			stats.chunks_visited      += 1
 			stats.chunks_skipped      += 1
@@ -766,11 +807,12 @@ extraction_merge :: proc(
 		}
 
 		if chunk.emit {
+			count := u32(len(scene.chunk_instances)) - first
 			append(&scene.chunks, Render_Chunk {
 				id             = chunk.id,
-				bounds         = chunk.bounds,
+				bounds         = merge_chunk_bounds(scene, first, count, chunk.bounds),
 				first_instance = first,
-				instance_count = u32(len(scene.chunk_instances)) - first,
+				instance_count = count,
 			})
 			// Commit the version this walk consumed. A chunk that produced no
 			// instances still caches its version, so the next frame replays
@@ -785,6 +827,7 @@ extraction_merge :: proc(
 
 	extract_cameras(scene, src, &stats)
 	extract_lights(scene, src, &stats)
+	extract_particles(scene, src, &stats)
 	return stats
 }
 
@@ -917,7 +960,7 @@ extract_entity_stage :: proc(
 	if !is_new && !transform.dirty {
 		world_clean := transform.world
 		if !mat4_is_zero(world_clean) &&
-		   extract_entity_unchanged(scene, bindings, entity, model, world_clean, chunk, slot, previous, previous_origin) {
+		   extract_entity_unchanged(scene, bindings, entity, model, world_clean, chunk, slot, previous, previous_origin, src.store) {
 			out.flags = previous.flags
 			out.model = previous_origin.model
 			out.gpu_model = previous.gpu_model
@@ -1009,6 +1052,9 @@ extract_entity_stage :: proc(
 	out.world = world
 
 	//* SPATIAL METADATA
+	// A degenerate point bound makes the GPU culling chain (zero-pixel / frustum /
+	// Hi-Z) drop an instance unpredictably as it moves, so a model part can blink
+	// out. Fall back to the model's local AABB transformed by the instance world.
 	bounds: mth.AABB
 	if spatial_bounds := component_access_get(
 		ECS.Spatial_Bounds,
@@ -1016,9 +1062,10 @@ extract_entity_stage :: proc(
 		entity,
 	); spatial_bounds != nil {
 		bounds = spatial_bounds.world
+	} else if id := u32(gpu_model);
+	   src.store != nil && id != 0 && int(id) < len(src.store.models) {
+		bounds = extract_aabb_transform(src.store.models[id].bounds, world)
 	} else {
-		// No authored bounds: fall back to a degenerate box at the transform origin;
-		// GPU culling treats it as a point.
 		origin := mth.Vec3{world[12], world[13], world[14]}
 		bounds = mth.AABB {
 			min = origin,
@@ -1042,6 +1089,32 @@ extract_entity_stage :: proc(
 	return
 }
 
+// extract_aabb_transform returns the world-space AABB of a local box under `m`.
+// The eight corners are the exact bounds for any rotation.
+@(private = "file")
+extract_aabb_transform :: proc(local: mth.AABB, m: mth.Mat4) -> mth.AABB {
+	corners := [8]mth.Vec3 {
+		mth.mat4_transform_point(m, {local.min.x, local.min.y, local.min.z}),
+		mth.mat4_transform_point(m, {local.max.x, local.min.y, local.min.z}),
+		mth.mat4_transform_point(m, {local.min.x, local.max.y, local.min.z}),
+		mth.mat4_transform_point(m, {local.max.x, local.max.y, local.min.z}),
+		mth.mat4_transform_point(m, {local.min.x, local.min.y, local.max.z}),
+		mth.mat4_transform_point(m, {local.max.x, local.min.y, local.max.z}),
+		mth.mat4_transform_point(m, {local.min.x, local.max.y, local.max.z}),
+		mth.mat4_transform_point(m, {local.max.x, local.max.y, local.max.z}),
+	}
+	out := mth.AABB{min = corners[0], max = corners[0]}
+	for c in corners[1:] {
+		out.min.x = min(out.min.x, c.x)
+		out.min.y = min(out.min.y, c.y)
+		out.min.z = min(out.min.z, c.z)
+		out.max.x = max(out.max.x, c.x)
+		out.max.y = max(out.max.y, c.y)
+		out.max.z = max(out.max.z, c.z)
+	}
+	return out
+}
+
 // extract_entity_unchanged is the read-only fast path. It re-reads the optional
 // components that can change without a dirty transform and returns false the
 // moment any of them differs from the stored slot.
@@ -1056,6 +1129,7 @@ extract_entity_unchanged :: proc(
 	slot: u32,
 	previous: ^Render_Instance,
 	origin: ^Render_Instance_Origin,
+	store: ^GPU_Resource_Store,
 ) -> bool {
 	if previous == nil || .Live not_in previous.flags do return false
 	if previous.gpu_model == GPU_MODEL_INVALID do return false
@@ -1088,9 +1162,17 @@ extract_entity_unchanged :: proc(
 	); spatial_bounds != nil {
 		if scene.spatial[slot].bounds != spatial_bounds.world do return false
 	} else {
-		origin := mth.Vec3{world[12], world[13], world[14]}
-		stored := &scene.spatial[slot].bounds
-		if stored.min != origin || stored.max != origin do return false
+		// Bounds are derived from the model's local AABB and the (unchanged) world,
+		// so compare against the same derivation the full path stores.
+		derived: mth.AABB
+		if id := u32(previous.gpu_model);
+		   store != nil && id != 0 && int(id) < len(store.models) {
+			derived = extract_aabb_transform(store.models[id].bounds, world)
+		} else {
+			o := mth.Vec3{world[12], world[13], world[14]}
+			derived = mth.AABB{min = o, max = o}
+		}
+		if scene.spatial[slot].bounds != derived do return false
 	}
 	return true
 }
@@ -1120,6 +1202,13 @@ extract_entity_apply :: proc(scene: ^Render_Scene, staged: Staged_Entity) -> Ren
 	origin.chunk = staged.chunk
 	instance.flags = staged.flags
 
+	// Any world change must invalidate the CPU bridge's per-mesh world collider
+	// cache. Counting change-set entries is not enough: a steady drag keeps the
+	// same instances in `updated`, so the count stays constant while transforms
+	// keep moving.
+	if scene.transforms[slot].world != staged.world {
+		scene.transform_epoch += 1
+	}
 	scene.transforms[slot].world = staged.world
 	scene.spatial[slot].bounds = staged.bounds
 	scene.spatial[slot].lod = 0
@@ -1228,13 +1317,16 @@ render_scene_sweep :: proc(scene: ^Render_Scene) -> u32 {
 	return removed
 }
 
-// extract_lights walks the renderer-owned light registry (a light fixture needs
-// neither a Render_Model nor a chunk).
+// extract_lights walks every ECS light component. Map-streamed lights are
+// ordinary entities with a Transform + Light and neither a Render_Model nor a
+// chunk, so the table is the source of truth; engine_light_create entities live
+// in the same table and are covered by the same walk.
 @(private = "file")
 extract_lights :: proc(scene: ^Render_Scene, src: ^Extraction_Source, stats: ^Extraction_Stats) {
 	if !component_access_valid(src.bindings.light) do return
 
-	for entity in src.lights {
+	light_entities := ECS.component_table_entities_typed(ECS.Light, src.bindings.light.table)
+	for entity in light_entities {
 		if entity == ECS.ENTITY_INVALID do continue
 		if !ECS.world_entity_is_alive(src.world, entity) do continue
 
@@ -1249,6 +1341,60 @@ extract_lights :: proc(scene: ^Render_Scene, src: ^Extraction_Source, stats: ^Ex
 		}
 
 		extract_render_light(scene, &src.bindings, entity, world, stats)
+	}
+}
+
+// extract_particles walks the renderer-owned emitter registry. Emitters need a
+// Transform but no Render_Model, so they bypass the instance path entirely.
+@(private = "file")
+extract_particles :: proc(scene: ^Render_Scene, src: ^Extraction_Source, stats: ^Extraction_Stats) {
+	if !component_access_valid(src.bindings.particle_emitter) do return
+
+	for entity in src.particles {
+		if entity == ECS.ENTITY_INVALID do continue
+		if !ECS.world_entity_is_alive(src.world, entity) do continue
+
+		emitter := component_access_get(
+			ECS.Particle_Emitter,
+			src.bindings.particle_emitter,
+			entity,
+		)
+		if emitter == nil || !emitter.enabled do continue
+
+		transform := component_access_get(ECS.Transform, src.bindings.transform, entity)
+		if transform == nil do continue
+
+		world := transform.world
+		if transform.dirty || mat4_is_zero(world) {
+			world = mat4_from_trs(transform.local.position, transform.local.rotation, transform.local.scale)
+			transform.world = world
+			transform.dirty = false
+		}
+
+		index := u32(len(scene.particles))
+		append(
+			&scene.particles,
+			Render_Particle {
+				entity = entity,
+				system = emitter.system,
+				transform_index = INVALID_INDEX,
+				emitter_index = index,
+				position = mth.Vec3{world[12], world[13], world[14]},
+				seed = emitter.seed,
+				rate = max(emitter.rate, 0),
+				lifetime = max(emitter.lifetime, 0.05),
+				max_particles = emitter.max_particles,
+				speed = max(emitter.speed, 0),
+				spread = clamp(emitter.spread, 0, math.PI),
+				size = max(emitter.size, 0),
+				colour = emitter.color,
+				gravity = emitter.gravity,
+				drag = max(emitter.drag, 0),
+				atlas_index = emitter.atlas_index,
+				blend = emitter.blend,
+			},
+		)
+		stats.particles += 1
 	}
 }
 

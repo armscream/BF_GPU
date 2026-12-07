@@ -10,7 +10,10 @@
 
 package BF_GPU
 
+import "core:fmt"
 import "core:mem"
+import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -187,6 +190,107 @@ gpu_skin_default_playback :: proc(now: f32) -> Skin_Playback {
 	}
 }
 
+// Capture harness: BF_SKIN_CLIP, BF_SKIN_RATE, BF_SKIN_TIME,
+// BF_SKIN_BLEND=<a>,<b>,<wa> and BF_SKIN_FREEZE=<seconds> override the default
+// playback for every skinned entity, so a cook can be exercised at fixed clip
+// indices, rates, blend weights and sampled times without a gameplay caller.
+// FREEZE re-anchors the clock every frame, so a capture lands on the same pose
+// however long the run took. Unset in normal runs.
+@(private)
+SKIN_TEST_READ: bool
+@(private)
+SKIN_TEST_ACTIVE: bool
+@(private)
+Skin_Test :: struct {
+	clip:        u32,
+	rate:        f32,
+	time:        f32,
+	blend:       bool,
+	blend_a:     u32,
+	blend_b:     u32,
+	blend_w:     f32,
+	freeze:      bool,
+	freeze_time: f32,
+}
+
+@(private)
+SKIN_TEST: Skin_Test
+
+@(private)
+skin_test_parse_blend :: proc(value: string) -> (a, b: u32, w: f32, ok: bool) {
+	parts := strings.split(value, ",", context.temp_allocator)
+	defer delete(parts, context.temp_allocator)
+	if len(parts) < 3 do return 0, 0, 0, false
+	av, aok := strconv.parse_uint(strings.trim_space(parts[0]), 10)
+	bv, bok := strconv.parse_uint(strings.trim_space(parts[1]), 10)
+	wv, wok := strconv.parse_f32(strings.trim_space(parts[2]))
+	if !aok || !bok || !wok do return 0, 0, 0, false
+	return u32(av), u32(bv), clamp(wv, 0, 1), true
+}
+
+@(private)
+skin_test_read :: proc() -> ^Skin_Test {
+	if !SKIN_TEST_READ {
+		SKIN_TEST_READ = true
+		SKIN_TEST.rate = 1
+		if raw := os.get_env_alloc("BF_SKIN_CLIP", context.temp_allocator); len(raw) > 0 {
+			if v, ok := strconv.parse_uint(raw, 10); ok {
+				SKIN_TEST.clip = u32(v)
+				SKIN_TEST_ACTIVE = true
+			}
+		}
+		if raw := os.get_env_alloc("BF_SKIN_RATE", context.temp_allocator); len(raw) > 0 {
+			if v, ok := strconv.parse_f32(raw); ok {
+				SKIN_TEST.rate = v
+				SKIN_TEST_ACTIVE = true
+			}
+		}
+		if raw := os.get_env_alloc("BF_SKIN_TIME", context.temp_allocator); len(raw) > 0 {
+			if v, ok := strconv.parse_f32(raw); ok {
+				SKIN_TEST.time = v
+				SKIN_TEST_ACTIVE = true
+			}
+		}
+		if raw := os.get_env_alloc("BF_SKIN_BLEND", context.temp_allocator); len(raw) > 0 {
+			if a, b, w, ok := skin_test_parse_blend(raw); ok {
+				SKIN_TEST.blend = true
+				SKIN_TEST.blend_a = a
+				SKIN_TEST.blend_b = b
+				SKIN_TEST.blend_w = w
+				SKIN_TEST_ACTIVE = true
+			}
+		}
+		if raw := os.get_env_alloc("BF_SKIN_FREEZE", context.temp_allocator); len(raw) > 0 {
+			if v, ok := strconv.parse_f32(raw); ok {
+				SKIN_TEST.freeze = true
+				SKIN_TEST.freeze_time = v
+				SKIN_TEST_ACTIVE = true
+			}
+		}
+	}
+	return &SKIN_TEST
+}
+
+@(private)
+skin_apply_test_playback :: proc(pb: ^Skin_Playback, now: f32) {
+	t := skin_test_read()
+	if !SKIN_TEST_ACTIVE do return
+	start := now - t.time
+	pb.clip_index = {t.clip, 0, 0, 0}
+	pb.weight = {1, 0, 0, 0}
+	pb.start = {start, start, start, start}
+	pb.play_rate = t.rate
+	if t.blend {
+		pb.clip_index = {t.blend_a, t.blend_b, 0, 0}
+		pb.weight = {t.blend_w, 1 - t.blend_w, 0, 0}
+	}
+}
+
+@(private)
+SKIN_CLIP_LOG_DONE: bool
+@(private)
+SKIN_PACK_LOG_DONE: bool
+
 @(private)
 gpu_skin_playback_get :: proc(gpu: ^GPU_Scene, entity: Entity) -> Skin_Playback {
 	key := u32(entity.ix)
@@ -341,11 +445,32 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		pb, found := gpu.skin_playbacks[entity_index]
 		if !found {
 			pb = gpu_skin_default_playback(now)
+			skin_apply_test_playback(&pb, now)
+			gpu.skin_playbacks[entity_index] = pb
+		}
+		// Freeze mode re-anchors the playback every frame so a capture lands on
+		// the same sampled pose regardless of the wall time to reach it.
+		if t := skin_test_read(); SKIN_TEST_ACTIVE && t.freeze {
+			skin_apply_test_playback(&pb, now)
+			pb.play_rate = 1
+			for b in 0 ..< SKIN_MAX_BLEND_CLIPS {
+				if pb.weight[b] > 0 do pb.start[b] = now - t.freeze_time
+			}
 			gpu.skin_playbacks[entity_index] = pb
 		}
 		inst.play_rate = pb.play_rate
 
 		clip_count := gpu.skin_models[skin_index].clip_count
+		if !SKIN_CLIP_LOG_DONE && clip_count > 0 {
+			SKIN_CLIP_LOG_DONE = true
+			fmt.printfln("[BF_GPU] skin clips: %d", clip_count)
+			for i in 0 ..< clip_count {
+				fmt.printfln(
+					"[BF_GPU]   %d %q",
+					i, gpu_skin_clip_name(gpu, skin_index, u32(i)),
+				)
+			}
+		}
 		inst.clip_count = 0
 		for blend in 0 ..< SKIN_MAX_BLEND_CLIPS {
 			if pb.weight[blend] <= 0 do continue
@@ -363,6 +488,15 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 					clips[clip_index].last_used = gpu.skin_frame
 				}
 			}
+		}
+		if !SKIN_PACK_LOG_DONE && SKIN_TEST_ACTIVE {
+			SKIN_PACK_LOG_DONE = true
+			fmt.printfln(
+				"[BF_GPU] skin pack: mode=%d count=%d rate=%.3f now=%.3f slot0=[c=%d w=%.3f s=%.3f] slot1=[c=%d w=%.3f s=%.3f]",
+				pb.mode, inst.clip_count, inst.play_rate, now,
+				inst.clip_index[0], inst.clip_weight[0], inst.clip_start[0],
+				inst.clip_index[1], inst.clip_weight[1], inst.clip_start[1],
+			)
 		}
 		// The GPU blend pass overwrites the packed slots for blend modes; the
 		// direct slots above remain the fallback when the pass is unavailable.

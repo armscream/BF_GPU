@@ -106,22 +106,30 @@ render_instance_index :: #force_inline proc(id: Render_Instance_ID) -> u32 {
 	return u32(id) - 1
 }
 
+// Hot per-slot state read by every draw-key derivation and visibility scan.
+// Cold bookkeeping (source asset refs, chunk id, override slot) lives in the
+// parallel Render_Instance_Origin array so this stays cache-dense.
 Render_Instance :: struct {
 	entity:                  Entity,
-	// Source asset identity; never written back into the ECS.
-	model:                   Asset_Ref,
-	material_override:       Asset_Ref,
 	// Renderer-owned GPU identities resolved from the asset ids.
 	gpu_model:               GPU_Model_ID,
 	gpu_material_override:   GPU_Material_ID,
 	transform_index:         u32,
-	material_override_index: u32,
-	material_override_slot:  u16,
 	spatial_index:           u32,
-	chunk:                   Chunk_ID,
 	flags:                   Render_Instance_Flags,
 	// Frame in which extraction last saw this entity; used to retire slots.
 	last_seen_frame:         u64,
+}
+
+// Cold per-slot bookkeeping: source identities and chunk ownership. Read only
+// when resolving or changing an asset, never on the per-draw path.
+Render_Instance_Origin :: struct {
+	// Source asset identity; never written back into the ECS.
+	model:                   Asset_Ref,
+	material_override:       Asset_Ref,
+	material_override_index: u32,
+	material_override_slot:  u16,
+	chunk:                   Chunk_ID,
 }
 Render_Instance_Flags :: bit_set[Render_Instance_Flag]
 Render_Instance_Flag :: enum u8 {
@@ -164,11 +172,18 @@ Render_Spatial_Metadata :: struct {
 }
 Render_Scene :: struct {
 	allocator:            runtime.Allocator,
-	// instances / transforms / spatial are parallel: slot i describes the same
-	// instance in all three.
+	// instances / origins / transforms / spatial are parallel: slot i describes
+	// the same instance in all of them.
 	instances:            [dynamic]Render_Instance,
+	origins:              [dynamic]Render_Instance_Origin,
 	transforms:           [dynamic]Render_Transform,
 	spatial:              [dynamic]Render_Spatial_Metadata,
+	// transform_epoch bumps whenever any instance's world matrix changes. The
+	// CPU visibility bridge folds it into its cache key: the per-instance change
+	// count alone collides during a steady drag (the same N instances update each
+	// frame), which froze per-mesh culling at the drag-start positions and made
+	// parts of a moving model vanish or reappear.
+	transform_epoch:      u64,
 	lights:               [dynamic]Render_Light,
 	cameras:              [dynamic]Render_Camera,
 	particles:            [dynamic]Render_Particle,
@@ -181,8 +196,10 @@ Render_Scene :: struct {
 	// re-reading every entity.
 	prev_chunks:          [dynamic]Render_Chunk,
 	prev_chunk_instances: [dynamic]u32,
-	// Stable entity -> slot mapping plus the retired-slot free list.
-	entity_to_instance:   map[ECS.Entity]Render_Instance_ID,
+	// Stable entity -> slot mapping plus the retired-slot free list. The map is
+	// dense by entity_id.ix (RENDER_INSTANCE_INVALID == empty) so per-entity
+	// lookup is O(1) without hashing on the extraction hot path.
+	entity_to_instance:   []Render_Instance_ID,
 	free_slots:           [dynamic]u32,
 	// Per-frame change sets consumed by the GPU_Scene update path.
 	added:                [dynamic]Render_Instance_ID,
@@ -233,6 +250,21 @@ Render_Particle :: struct {
 	transform_index: u32,
 	emitter_index:   u32,
 	flags:           u32,
+	// Emitter parameters resolved at extraction time. Emitters are few, so the
+	// whole struct is copied rather than referenced.
+	position:        mth.Vec3,
+	seed:            u64,
+	rate:            f32,
+	lifetime:        f32,
+	max_particles:   u32,
+	speed:           f32,
+	spread:          f32,
+	size:            f32,
+	colour:          mth.Vec3,
+	gravity:         mth.Vec3,
+	drag:            f32,
+	atlas_index:     u32,
+	blend:           ECS.Particle_Blend,
 }
 
 // GEOMETRY_BUCKET_COUNT is the default bucket set for Render_Bucket_Key, not a

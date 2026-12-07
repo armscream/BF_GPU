@@ -55,6 +55,7 @@ Cooked_Material_Asset :: struct {
 	double_sided:       bool,
 	transparent:        bool,
 	alpha_tested:       bool,
+	alpha_to_coverage:  bool,
 	base_colour_texture: Asset_Ref,
 	normal_texture:      Asset_Ref,
 	orm_texture:         Asset_Ref,
@@ -462,7 +463,7 @@ gpu_asset_sync_material_slot :: proc(
 		texture_normal      = resolve_texture_ref(store, cooked.normal_texture),
 		texture_orm         = resolve_texture_ref(store, cooked.orm_texture),
 		texture_emissive    = resolve_texture_ref(store, cooked.emissive_texture),
-		flags = material_pack_flags(cooked.double_sided, cooked.transparent, cooked.alpha_tested),
+		flags = material_pack_flags(cooked.double_sided, cooked.transparent, cooked.alpha_tested, cooked.alpha_to_coverage),
 	}
 	return gpu_material_register_slot(store, asset, index, name, gpu_mat)
 }
@@ -477,12 +478,14 @@ resolve_texture_ref :: proc(store: ^GPU_Resource_Store, ref: Asset_Ref) -> GPU_T
 }
 
 
-// Packs (double_sided, transparent, alpha_tested) into Gpu_Material.flags.
-material_pack_flags :: proc(double_sided, transparent, alpha_tested: bool) -> u32 {
+// Packs (double_sided, transparent, alpha_tested, alpha_to_coverage) into
+// Gpu_Material.flags.
+material_pack_flags :: proc(double_sided, transparent, alpha_tested, alpha_to_coverage: bool) -> u32 {
 	f: u32 = 0
-	if double_sided do f |= MATERIAL_FLAG_DOUBLE_SIDED
-	if transparent  do f |= MATERIAL_FLAG_TRANSPARENT
-	if alpha_tested do f |= MATERIAL_FLAG_ALPHA_TESTED
+	if double_sided       do f |= MATERIAL_FLAG_DOUBLE_SIDED
+	if transparent        do f |= MATERIAL_FLAG_TRANSPARENT
+	if alpha_tested       do f |= MATERIAL_FLAG_ALPHA_TESTED
+	if alpha_to_coverage  do f |= MATERIAL_FLAG_ALPHA_TO_COVERAGE
 	return f
 }
 

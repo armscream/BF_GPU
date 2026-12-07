@@ -3,7 +3,7 @@
 
 #ifndef __cplusplus
     #extension GL_EXT_buffer_reference2 : require
-    #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+    #extension GL_EXT_buffer_reference_uvec2 : require
     #extension GL_EXT_shader_8bit_storage : require
     #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
     #extension GL_ARB_shader_draw_parameters : require
@@ -30,18 +30,28 @@
     #define NDC_TO_UV(ndc) ((ndc) * 0.5 + 0.5)
 
     // Set 1: bindless resource arrays. textures are texture2D; cubes are
-    // textureCube (the descriptor view must be a cube view). The sampler
-    // array is the last binding so it can carry a variable descriptor count.
+    // textureCube (the descriptor view must be a cube view). Material textures
+    // live in texture2DArray atlases. The sampler array is the last binding so
+    // it can carry a variable descriptor count.
     layout(set = 1, binding = 3) uniform texture2D bfTextures[];
     layout(set = 1, binding = 4) uniform textureCube bfCubeTextures[];
-    layout(set = 1, binding = 5) uniform sampler bfSamplers[];
+    layout(set = 1, binding = 5) uniform texture2DArray bfTextureArrays[];
+    layout(set = 1, binding = 6) uniform sampler bfSamplers[];
 
     layout(buffer_reference, std430) readonly buffer SparseMapBuffer { 
         uint data[]; 
     };
 
-    #define GET_SPARSE_INDEX(addr, entityId) SparseMapBuffer(addr).data[entityId]
-    #define HAS_COMPONENT(addr, entityId) (SparseMapBuffer(addr).data[entityId] != INVALID_INDEX)
+    #define GET_SPARSE_INDEX(addr, entityId) (addr).data[entityId]
+    #define HAS_COMPONENT(addr, entityId) ((addr).data[entityId] != INVALID_INDEX)
+
+    // Optional buffer references are 0 when the host skipped the allocation.
+    // glslang does not implement GL_EXT_null_pointer, so the pointer cannot be
+    // compared to null directly. GL_EXT_buffer_reference_uvec2 reinterprets the
+    // 64-bit address as two 32-bit words, which tests the value without pulling
+    // in the Int64 capability that UHD-class iGPUs do not expose.
+    bool bf_buffer_present(uvec2 addr) { return any(notEqual(addr, uvec2(0u))); }
+    #define BF_BUFFER_PRESENT(ref) bf_buffer_present(uvec2(ref))
 #endif
 
 #endif

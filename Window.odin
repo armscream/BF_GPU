@@ -210,6 +210,13 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 	_ = sdl.ShowWindow(st.window)
 	_ = sdl.RaiseWindow(st.window)
 
+	// SDL3 delivers no SDL_EVENT_TEXT_INPUT until text input is started, which
+	// would leave every CalcUI text field read-only. Start it for the lifetime
+	// of the window; CalcUI uses the candidate area to position the IME.
+	if !sdl.StartTextInput(st.window) {
+		log.warnf("[BF_GPU] SDL_StartTextInput failed: %s", sdl.GetError())
+	}
+
 	// Surface creation is deferred until the Vulkan instance exists.
 	st.surface = 0
 
@@ -356,6 +363,7 @@ window_destroy :: proc(st: ^Window_State) {
 	st.popups = nil
 
 	if st.window != nil {
+		_ = sdl.StopTextInput(st.window)
 		sdl.DestroyWindow(st.window)
 		st.window = nil
 	}
@@ -885,7 +893,9 @@ win_drain_sdl_events :: proc() {
 			win_input_enqueue(INPUT.Raw_Input_Event{kind = .Quit})
 			win_ui_event_enqueue(Core.UI_Input_Event{kind = .Quit, window_id = st.window_id})
 			log.info("[BF_GPU] SDL_EVENT_QUIT -> engine_state.quit_requested = true")
-		case .WINDOW_RESIZED, .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_DISPLAY_SCALE_CHANGED:
+		case .WINDOW_RESIZED, .WINDOW_MAXIMIZED, .WINDOW_RESTORED,
+		     .WINDOW_ENTER_FULLSCREEN, .WINDOW_LEAVE_FULLSCREEN,
+		     .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_DISPLAY_SCALE_CHANGED:
 			popup, _ := win_source_window(st, ev.window.windowID)
 			if popup != nil {
 				// A float's size follows CalcUI's float rect, so never resize the

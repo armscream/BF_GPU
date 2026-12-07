@@ -256,6 +256,7 @@ Renderer_Diagnostics :: struct {
 		spot_max_per_tile:  Stage_Timing,
 		point_overflow:   Stage_Timing,
 		spot_overflow:    Stage_Timing,
+		tile_light_overflow: Stage_Timing,
 	},
 	// Post-processing chain: CPU-side snapshot of the active settings.
 	post: struct {
@@ -575,11 +576,35 @@ diag_take_gpu_wait_ns :: proc(frame_index: u64, wait_ns: u64) {
 	}
 }
 
+// LAST_PRESENTED_FRAME_NS caches the most recent real (submitted/presented)
+// frame duration so skipped frames can carry it forward.
+@(private)
+LAST_PRESENTED_FRAME_NS: u64
+
 // diag_record_frame_finish writes the end-of-frame wall time into
 // cpu.total_frame.
 diag_record_frame_finish :: proc(frame_index: u64, begin_ns: i64) {
 	if !DIAGNOSTICS_STATE.initialized do return
 	diag_finish_stage(&DIAGNOSTICS_STATE.cpu.total_frame, frame_index, begin_ns)
+	idx := u32(frame_index % u64(DIAG_FRAME_HISTORY))
+	LAST_PRESENTED_FRAME_NS = DIAGNOSTICS_STATE.cpu.total_frame.ns[idx]
+}
+
+// diag_record_frame_skipped records a skipped frame without poisoning the
+// throughput ring. A skipped frame did no GPU work, so timing it yields a
+// near-zero total and an fps spike; carrying the last real frame keeps the
+// latest value and the p50 window representative.
+diag_record_frame_skipped :: proc(frame_index: u64) {
+	if !DIAGNOSTICS_STATE.initialized do return
+	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
+	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
+	stage := &DIAGNOSTICS_STATE.cpu.total_frame
+	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
+	stage.ns[ring_index] = LAST_PRESENTED_FRAME_NS
+	stage.index = ring_index
+	if u64(stage.filled) < frame_index + 1 {
+		stage.filled = min(u32(frame_index + 1), u32(DIAG_FRAME_HISTORY))
+	}
 }
 
 // diag_record_extraction folds the Extraction_Stats into the visible-count and
@@ -647,6 +672,7 @@ diag_record_gpu_scene :: proc(frame_index: u64, gpu: ^GPU_Scene) {
 	diag_record_scalar(&d.lights.spot_max_per_tile,  frame_index, u64(light_stats.max_spot_per_tile))
 	diag_record_scalar(&d.lights.point_overflow,     frame_index, u64(light_stats.point_overflow))
 	diag_record_scalar(&d.lights.spot_overflow,      frame_index, u64(light_stats.spot_overflow))
+	diag_record_scalar(&d.lights.tile_light_overflow, frame_index, u64(light_stats.tile_light_overflow))
 	// Hierarchical culling counters: one candidate / culled pair per level.
 	stats := &gpu.frame_culling
 	diag_record_scalar(&d.culling.chunk_candidates,    frame_index, u64(stats.chunk_candidates))
@@ -1314,11 +1340,12 @@ renderer_diagnostics_json_string :: proc(allocator := context.allocator) -> stri
 	strings.write_string(&sb, "\"lights\":")
 	wf(&sb, "{\"directional\":%d,\"point\":%d,\"spot\":%d,\"tiles\":%d," +
 		"\"point_refs\":%d,\"spot_refs\":%d,\"point_max_per_tile\":%d,\"spot_max_per_tile\":%d," +
-		"\"point_overflow\":%d,\"spot_overflow\":%d},",
+		"\"point_overflow\":%d,\"spot_overflow\":%d,\"tile_light_overflow\":%d},",
 		val_at(d.lights.directional), val_at(d.lights.point), val_at(d.lights.spot),
 		val_at(d.lights.tile_count), val_at(d.lights.point_refs), val_at(d.lights.spot_refs),
 		val_at(d.lights.point_max_per_tile), val_at(d.lights.spot_max_per_tile),
-		val_at(d.lights.point_overflow), val_at(d.lights.spot_overflow))
+		val_at(d.lights.point_overflow), val_at(d.lights.spot_overflow),
+		val_at(d.lights.tile_light_overflow))
 	strings.write_string(&sb, "\"post\":")
 	wf(&sb, "{\"exposure_mode\":%d,\"exposure\":%.4f,\"tonemap\":%d,\"bloom\":%d,\"ao_mode\":%d,\"aa\":%d},",
 		d.post.exposure_mode, f64(d.post.exposure), d.post.tonemap,
@@ -1850,7 +1877,7 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 	)
 	appendf(&sb,
 		"Lights - dir=%d point=%d spot=%d tiles=%d tile_refs=point:%d spot:%d" +
-			" max/tile=point:%d spot:%d overflow=point:%d spot:%d\n",
+			" max/tile=point:%d spot:%d overflow=point:%d spot:%d tile_overflow=%d\n",
 		val_at(d.lights.directional),
 		val_at(d.lights.point),
 		val_at(d.lights.spot),
@@ -1861,6 +1888,7 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 		val_at(d.lights.spot_max_per_tile),
 		val_at(d.lights.point_overflow),
 		val_at(d.lights.spot_overflow),
+		val_at(d.lights.tile_light_overflow),
 	)
 	appendf(&sb,
 		"Post - exposure_mode=%d exposure=%.4f tonemap=%d bloom=%v ao=%d aa=%d\n",
@@ -2695,7 +2723,7 @@ vulkan_diag_create_debug_messenger :: proc() -> bool {
 
 	create_info := vk.DebugUtilsMessengerCreateInfoEXT {
 		sType = .DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
-		messageSeverity     = {(.VERBOSE), (.INFO), (.WARNING), (.ERROR)},
+		messageSeverity     = {(.WARNING), (.ERROR)},
 		messageType         = {(.GENERAL), (.VALIDATION), (.PERFORMANCE)},
 		pfnUserCallback     = vulkan_diag_debug_callback,
 		pUserData           = nil,
@@ -2860,16 +2888,16 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 		vk.DeviceWaitIdle(VULKAN_STATE.device)
 		pslot := VULKAN_STATE.frame_index * u32(Timer_Slot.COUNT)
 		kinds := [7][2]u64{}
+		// DeviceWaitIdle above already completed every submission, so nothing here
+		// needs WAIT; asking for it would block forever on a reset-only slot.
 		for i in 0 ..< int(Timer_Slot.COUNT) {
-			d: [2]u64
-			flags: vk.QueryResultFlags = {}
-			if i == 0 || i == 1 || i == 3 || i == 5 do flags = {.WAIT}
-			r := vk.GetQueryPoolResults(
-				VULKAN_STATE.device, pool, pslot + u32(i), 1, 8, &d[0],
-				8, flags,
+			d: [2]u64 = {}
+			vk.GetQueryPoolResults(
+				VULKAN_STATE.device, pool, pslot + u32(i), 1, size_of(d), &d[0],
+				2 * size_of(u64), {._64, .WITH_AVAILABILITY},
 			)
 			kinds[i][0] = d[0]
-			_ = r
+			kinds[i][1] = d[1]
 		}
 		begin_t := kinds[0][0]
 		fmt.eprintfln("[QPROF] f=%d up=%.2f(av%d) cull=%.2f(av%d) trad=%.2f(av%d) sub=%.2f(av%d) total=%.2f",
@@ -2893,7 +2921,10 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 	has:    [int(Timer_Slot.COUNT)]bool
 	first_result: vk.Result = .SUCCESS
 	for i in 0 ..< int(Timer_Slot.COUNT) {
-		d: [2]u64
+		// The 64-bit flag is required: without it the layout is a 32-bit value
+		// followed by the 32-bit availability word, and reading availability at
+		// offset 8 reports every timestamp as unavailable (seen on Intel UHD).
+		d: [2]u64 = {}
 		r := vk.GetQueryPoolResults(
 			VULKAN_STATE.device,
 			pool,
@@ -2902,7 +2933,7 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 			size_of(d),
 			&d[0],
 			2 * size_of(u64),
-			{.WITH_AVAILABILITY},
+			{._64, .WITH_AVAILABILITY},
 		)
 		if i == 0 do first_result = r
 		if r == .SUCCESS && d[1] != 0 {
@@ -2971,6 +3002,12 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 	trad_ns    := delta(&values, &has, int(DIAG_TIMER_TRADITIONAL_END_IDX), period)
 	mesh_ns    := delta(&values, &has, int(DIAG_TIMER_MESHLET_END_IDX),     period)
 	submit_ns  := delta(&values, &has, int(DIAG_TIMER_SUBMIT_END_IDX),      period)
+
+	// This slot's previous submission is MAX_FRAMES_IN_FLIGHT frames old; pair
+	// the culling time with the Morton decision that produced it.
+	if has[int(DIAG_TIMER_CULLING_END_IDX)] && frame_index >= u64(MAX_FRAMES_IN_FLIGHT) {
+		vulkan_morton_autotune_sample(frame_index - u64(MAX_FRAMES_IN_FLIGHT), culling_ns)
+	}
 	present_ns := u64(0)
 	total_ns: u64
 	if has[int(DIAG_TIMER_BEGIN_IDX)] && has[int(DIAG_TIMER_SUBMIT_END_IDX)] {

@@ -435,6 +435,10 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 			bloom          = true,
 			bloom_strength = BLOOM_STRENGTH_DEFAULT,
 			aa             = .Off,
+			cmaa2_extra_sharpness = false,
+			cmaa2_geometry_edges = false,
+			cmaa2_geometry_threshold = 0.02,
+			cmaa2_edge_threshold = 0.05,
 		}
 		settings = &fallback
 	}
@@ -445,10 +449,10 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 
 	// Translate Renderer_Settings into GPU_Runtime_Settings. Mesh-shader support
 	// is auto-detected from the BF_GPU_Mesh extension, not a project setting.
-	// Morton clustering is the default dynamic path; BF_GPU_MORTON=0 keeps the
-	// direct transform->model path as an A/B escape hatch.
-	morton_env := os.get_env_alloc("BF_GPU_MORTON", context.temp_allocator)
-	morton_enabled := !(morton_env == "0" || morton_env == "off" || morton_env == "false")
+	// Morton: BF_GPU_MORTON=0/off/false disables it, =1/on/true forces it, and
+	// empty/auto measures both the Morton and direct culling paths and keeps
+	// Morton only when it wins (the default).
+	morton_mode := morton_mode_from_env(string(os.get_env_alloc("BF_GPU_MORTON", context.temp_allocator)))
 
 	gpu_settings := GPU_Runtime_Settings {
 		mesh_shaders       = detect_mesh_shaders_extension(ctx),
@@ -460,7 +464,8 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 		// with no culling work to overlap; BF_GPU_ASYNC_COMPUTE overrides for A/B.
 		async_compute_cull = settings.async_compute_cull,
 		gpu_sort_extension = .None,
-		morton_clustering  = morton_enabled,
+		morton_clustering  = morton_mode.enabled,
+		morton_auto        = morton_mode.auto,
 		lod_count          = DEFAULT_GPU_LOD_COUNT,
 		lod_bias           = settings.lod_bias,
 		render_scale       = settings.render_scale,
@@ -489,7 +494,22 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 			gtao_slices    = settings.gtao_slices,
 			gtao_steps     = settings.gtao_steps,
 			aa             = Anti_Aliasing_Mode(settings.aa),
+			cmaa2_extra_sharpness = settings.cmaa2_extra_sharpness,
+			cmaa2_geometry_edges = settings.cmaa2_geometry_edges,
+			cmaa2_geometry_threshold = settings.cmaa2_geometry_threshold,
+			cmaa2_edge_threshold = settings.cmaa2_edge_threshold,
+			fog_density      = settings.fog_density,
+			fog_falloff      = settings.fog_falloff,
+			fog_base_height  = settings.fog_base_height,
+			fog_start        = settings.fog_start,
+			fog_max_distance = settings.fog_max_distance,
+			fog_color        = settings.fog_color,
+			fog_sun_scatter  = settings.fog_sun_scatter,
+			fog_anisotropy   = settings.fog_anisotropy,
 		}),
+		particles_enabled = settings.particles_enabled,
+		particle_budget   = settings.particle_budget,
+		particle_quality  = settings.particle_quality,
 	}
 	renderer_apply_settings(gpu_settings)
 

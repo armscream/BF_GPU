@@ -47,6 +47,15 @@ VULKAN_IMAGE_VIEW_NEXT_ID:   u64 = 1
 @(private)
 VULKAN_SAMPLER_NEXT_ID:      u64 = 1
 
+// Image allocations come from per-memory-type VMA pools. Dedicated image blocks
+// then stop interleaving with transient buffer blocks, so freed image memory is
+// reused by other images instead of fragmenting the general allocator. One pool
+// per memory type because depth/stencil or block-compressed formats can select a
+// different heap than colour targets. Entries are created lazily and cleared in
+// vulkan_image_pools_shutdown.
+@(private)
+IMAGE_POOLS: [32]vma.Pool
+
 // Format translation. Returns .UNDEFINED when the host-side enum has no
 // equivalent; the create path turns that into a validation failure.
 
@@ -280,6 +289,43 @@ vulkan_validate_buffer_alignment :: proc(size: u64, stride: u32) -> cstring {
 // Creation. Public entry points live in Vulkan.odin.
 // ---------------------------------------------------------------------------
 
+// vulkan_image_pool_for returns the pool for the image's memory type, creating
+// it on first use. Returns nil (caller falls back to the default allocator
+// pools) when the memory type cannot be resolved or the pool cannot be created.
+@(private)
+vulkan_image_pool_for :: proc(create_info: vk.ImageCreateInfo, alloc_info: vma.AllocationCreateInfo) -> vma.Pool {
+	if VULKAN_STATE.allocator == nil do return nil
+	mem_type: u32
+	if vma.FindMemoryTypeIndexForImageInfo(VULKAN_STATE.allocator, create_info, alloc_info, &mem_type) != .SUCCESS {
+		return nil
+	}
+	if int(mem_type) >= len(IMAGE_POOLS) do return nil
+	if IMAGE_POOLS[mem_type] != nil do return IMAGE_POOLS[mem_type]
+
+	// blockSize 0 keeps VMA's automatic block sizing and still allows dedicated
+	// allocations for resources that require them.
+	pool_info := vma.PoolCreateInfo {memoryTypeIndex = mem_type}
+	pool: vma.Pool
+	if vma.CreatePool(VULKAN_STATE.allocator, pool_info, &pool) != .SUCCESS {
+		return nil
+	}
+	IMAGE_POOLS[mem_type] = pool
+	return pool
+}
+
+// vulkan_image_pools_shutdown releases the image pools. Must run after every
+// image has been destroyed and before the VMA allocator goes away.
+vulkan_image_pools_shutdown :: proc() {
+	if VULKAN_STATE.allocator == nil {
+		IMAGE_POOLS = {}
+		return
+	}
+	for pool in IMAGE_POOLS {
+		if pool != nil do vma.DestroyPool(VULKAN_STATE.allocator, pool)
+	}
+	IMAGE_POOLS = {}
+}
+
 vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 	msg := vulkan_validate_image_description(desc)
 	if msg != "" {
@@ -322,8 +368,13 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 	}
 
 	alloc_info := vma.AllocationCreateInfo {
-		usage         = .GPU_ONLY,
+		// AUTO_PREFER_DEVICE keeps device-local first but allows UMA / ReBAR to
+		// place the image in host-visible device memory instead of a second heap.
+		usage         = .AUTO_PREFER_DEVICE,
 		requiredFlags = {},
+	}
+	if pool := vulkan_image_pool_for(create_info, alloc_info); pool != nil {
+		alloc_info.pool = pool
 	}
 
 	result: Vulkan_Image
@@ -368,9 +419,14 @@ ImageViewCreateInfo_Full :: struct {
 	samples:          vk.SampleCountFlags,
 }
 
+// vulkan_create_image_view_for_image builds a view from a description.
+// aspect_override picks a single aspect for combined depth/stencil formats;
+// sampled descriptors must use a DEPTH-only view, while the attachment view
+// keeps DEPTH|STENCIL. Zero derives the aspect from the format.
 vulkan_create_image_view_for_image :: proc(
 	image: ^Vulkan_Image,
 	desc: Image_View_Description,
+	aspect_override: vk.ImageAspectFlags = {},
 ) -> (vk.ImageView, bool) {
 	msg := vulkan_validate_image_view_description(desc)
 	if msg != "" {
@@ -379,7 +435,8 @@ vulkan_create_image_view_for_image :: proc(
 		return {}, false
 	}
 	view_format := image_format_to_vk(desc.format)
-	aspect := image_aspect_mask(desc.format)
+	aspect := aspect_override
+	if aspect == {} do aspect = image_aspect_mask(desc.format)
 	create_info := ImageViewCreateInfo_Full {
 		sType    = .IMAGE_VIEW_CREATE_INFO,
 		image    = image.image,
@@ -577,6 +634,7 @@ vulkan_samples_to_vk :: proc(samples: u32) -> vk.SampleCountFlags {
 // vulkan_image_barrier records one single-image layout transition. It expresses
 // the common case only: queue-family ownership is always IGNORED, and the
 // subresource defaults cover a single-mip, single-layer color image.
+@(private)
 vulkan_image_barrier :: proc(
 	cmd: vk.CommandBuffer,
 	image: vk.Image,

@@ -37,16 +37,21 @@ GPU_Resource_Class :: enum u8 {
 
 // Conservative initial capacity per class, sized so the first upload batch
 // fits without a regrow. Indexed by GPU_Resource_Class.
+//
+// Vertex/index are the streaming geometry arenas. Bistro fills them almost
+// exactly (64 MB / ~16 MB), and a grow mid-stream destroys the old buffer while
+// the previous frame may still reference it. Size them with headroom so a
+// Bistro-class map never grows during streaming.
 @(private)
 gpu_default_arena_capacity :: proc(class: GPU_Resource_Class) -> u64 {
 	switch class {
-	case .Vertex:             return 64 * 1024 * 1024
-	case .Index:              return 16 * 1024 * 1024
+	case .Vertex:             return 128 * 1024 * 1024
+	case .Index:              return  32 * 1024 * 1024
 	case .Meshlet_Vertex:     return 16 * 1024 * 1024
 	case .Meshlet_Triangle:   return 16 * 1024 * 1024
-	case .Mesh_Descriptor:    return  4 * 1024 * 1024
-	case .Mesh_Collider:      return  4 * 1024 * 1024
-	case .Lod_Descriptor:     return  2 * 1024 * 1024
+	case .Mesh_Descriptor:    return  8 * 1024 * 1024
+	case .Mesh_Collider:      return  8 * 1024 * 1024
+	case .Lod_Descriptor:     return  4 * 1024 * 1024
 	case .Meshlet_Descriptor: return  8 * 1024 * 1024
 	case .Meshlet_Draw_Desc:  return  2 * 1024 * 1024
 	case .Meshlet_Collider:   return  4 * 1024 * 1024
@@ -111,8 +116,9 @@ GPU_ARENAS: [GPU_Resource_Class.COUNT]GPU_Arena
 @(private)
 GPU_ARENAS_INITIALIZED: bool
 
-// Initialises every arena with its default capacity. No-op when already
-// initialised; the Vulkan device + VMA allocator must be live.
+// Marks the registry ready. Arenas are created on first use by
+// gpu_arena_ensure so a project only pays for the classes its assets route to
+// (the eager table reserved ~145 MiB, over half of it for unused classes).
 @(private)
 gpu_arena_init_all :: proc() -> bool {
 	if GPU_ARENAS_INITIALIZED do return true
@@ -120,18 +126,7 @@ gpu_arena_init_all :: proc() -> bool {
 		log.error("[BF_GPU/Arena] init_all called before Vulkan ready")
 		return false
 	}
-
-	for class in GPU_Resource_Class {
-		if class == .COUNT {break}
-		arena := &GPU_ARENAS[class]
-		if !gpu_arena_init(arena, class, gpu_default_arena_capacity(class)) {
-			log.errorf("[BF_GPU/Arena] failed to initialise class %v", class)
-			gpu_arena_shutdown_all()
-			return false
-		}
-	}
 	GPU_ARENAS_INITIALIZED = true
-	log.infof("[BF_GPU/Arena] initialised %d persistent arenas", int(GPU_Resource_Class.COUNT))
 	return true
 }
 
@@ -364,6 +359,16 @@ gpu_arena_for_class :: #force_inline proc(class: GPU_Resource_Class) -> ^GPU_Are
 	return &GPU_ARENAS[class]
 }
 
+// Creates `class` on first use. Returns nil when Vulkan is not ready or the
+// backing buffer cannot be created; callers fall back to per-asset buffers.
+gpu_arena_ensure :: proc(class: GPU_Resource_Class) -> ^GPU_Arena {
+	if class == .COUNT || class == .Other do return nil
+	arena := &GPU_ARENAS[class]
+	if arena.initialized do return arena
+	if !gpu_arena_init(arena, class, gpu_default_arena_capacity(class)) do return nil
+	return arena
+}
+
 // Grows the arena by allocating a new buffer and copying live contents into it
 // through the upload ring. Live suballocations keep their offsets; only the
 // buffer + device address change.
@@ -522,6 +527,7 @@ gpu_scene_byte_count :: proc(gpu: ^GPU_Scene) -> GPU_Pool_Bytes {
 // count the underlying dynamic-array backing store.
 Render_Pool_Bytes :: struct {
 	instances:      uint,
+	origins:        uint,
 	transforms:     uint,
 	spatial:        uint,
 	lights:         uint,
@@ -536,7 +542,7 @@ Render_Pool_Bytes :: struct {
 
 @(require_results)
 total_render_pool_bytes :: #force_inline proc(b: Render_Pool_Bytes) -> uint {
-	return b.instances + b.transforms + b.spatial +
+	return b.instances + b.origins + b.transforms + b.spatial +
 	       b.lights + b.cameras + b.particles + b.chunks +
 	       b.chunk_instances + b.change_sets + b.entity_map + b.free_slots;
 }
@@ -545,6 +551,7 @@ render_scene_byte_count :: proc(scene: ^Render_Scene) -> Render_Pool_Bytes {
 	b: Render_Pool_Bytes
 	if !render_scene_is_valid(scene) do return b
 	b.instances        = uint(len(scene.instances))    * uint(size_of(Render_Instance))
+	b.origins          = uint(len(scene.origins))      * uint(size_of(Render_Instance_Origin))
 	b.transforms       = uint(len(scene.transforms))   * uint(size_of(Render_Transform))
 	b.spatial          = uint(len(scene.spatial))      * uint(size_of(Render_Spatial_Metadata))
 	b.lights           = uint(len(scene.lights))       * uint(size_of(Render_Light))
@@ -554,8 +561,8 @@ render_scene_byte_count :: proc(scene: ^Render_Scene) -> Render_Pool_Bytes {
 	b.chunk_instances  = uint(len(scene.chunk_instances)) * uint(size_of(u32))
 	b.change_sets      = (uint(len(scene.added))   + uint(len(scene.updated)) +
 	                     uint(len(scene.removed))) * uint(size_of(u32))
-	// Approximated as (entries * (Entity + id)), close enough for graphing.
-	b.entity_map       = uint(len(scene.entity_to_instance)) * uint(size_of(ECS.Entity) + size_of(Render_Instance_ID))
+	// Dense by entity_id.ix; entries hold a slot id (or RENDER_INSTANCE_INVALID).
+	b.entity_map       = uint(len(scene.entity_to_instance)) * uint(size_of(Render_Instance_ID))
 	b.free_slots       = uint(len(scene.free_slots))   * uint(size_of(u32))
 	return b
 }

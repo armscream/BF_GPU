@@ -54,22 +54,20 @@ draw_group_key_hash :: proc(k: Draw_Group_Key) -> u64 {
 // Draw group.
 // ---------------------------------------------------------------------------
 
-// Draw_Group is one indirect draw command's worth of state. `instances`
-// stores raw Render_Scene slot indices so the upload path can consume the
-// group as a flat u32 append.
+// Draw_Group is one indirect draw command's worth of state. The instance slots
+// live in the set's flat `instances` array at [instance_offset, +instance_count)
+// so the per-frame partition owns a single contiguous list instead of one
+// allocation per group.
 Draw_Group :: struct {
-	key:            Draw_Group_Key,
-	instances:      [dynamic]u32,
-	instance_count: u32,
+	key:             Draw_Group_Key,
+	instance_count:  u32,
+	instance_offset: u32,
 	// Stable index into Draw_Group_Set.groups for the current frame.
-	group_index: u32,
+	group_index:     u32,
 }
 
-draw_group_destroy :: proc(g: ^Draw_Group) {
-	if g == nil do return
-	delete(g.instances)
-	g^ = {}
-}
+// Sentinel used by the two-pass build for slots that do not join a group.
+DRAW_GROUP_INVALID :: ~u32(0)
 
 // ---------------------------------------------------------------------------
 // Draw group set.
@@ -77,17 +75,20 @@ draw_group_destroy :: proc(g: ^Draw_Group) {
 
 // Draw_Group_Set is the per-frame partition. `groups` is the canonical order
 // draw commands emit in; `by_key` merges instances sharing a key in O(1).
+// `instances` is the flat, per-group contiguous slot list (SoA) and the two
+// scratch arrays are reused across builds so a rebuild is allocation-free.
 Draw_Group_Set :: struct {
-	allocator: runtime.Allocator,
-	groups:    [dynamic]Draw_Group,
-	by_key:    map[u64]u32,
-	// Recycled per-group instance arrays: clear() moves buffers here with len 0
-	// and build() pops one per new group, so a rebuilding frame does not
-	// delete + re-allocate every group's instance list.
-	free_instances: [dynamic][dynamic]u32,
+	allocator:      runtime.Allocator,
+	groups:         [dynamic]Draw_Group,
+	by_key:         map[u64]u32,
+	instances:      [dynamic]u32,
+	// slot_groups maps a Render_Scene slot to its group during the build; the
+	// cursors give the scatter pass one write position per group.
+	slot_groups:    [dynamic]u32,
+	group_cursors:  [dynamic]u32,
 	// Per-command table consumed by the GPU compaction pass. One row per
 	// loader-built candidate command slot.
-	table:     [dynamic]Gpu_Draw_Group,
+	table:          [dynamic]Gpu_Draw_Group,
 }
 
 DRAW_GROUP_SET_DEFAULT_CAPACITY :: 64
@@ -97,21 +98,19 @@ draw_group_set_init :: proc(set: ^Draw_Group_Set, allocator := context.allocator
 	set.allocator = allocator
 	set.groups = make([dynamic]Draw_Group, 0, DRAW_GROUP_SET_DEFAULT_CAPACITY, allocator)
 	set.by_key = make(map[u64]u32, allocator)
-	set.free_instances = make([dynamic][dynamic]u32, 0, DRAW_GROUP_SET_DEFAULT_CAPACITY, allocator)
+	set.instances = make([dynamic]u32, 0, DRAW_GROUP_SET_DEFAULT_CAPACITY * 16, allocator)
+	set.slot_groups = make([dynamic]u32, 0, DRAW_GROUP_SET_DEFAULT_CAPACITY * 16, allocator)
+	set.group_cursors = make([dynamic]u32, 0, DRAW_GROUP_SET_DEFAULT_CAPACITY, allocator)
 	set.table = make([dynamic]Gpu_Draw_Group, 0, DRAW_GROUP_SET_DEFAULT_CAPACITY, allocator)
 }
 
 draw_group_set_destroy :: proc(set: ^Draw_Group_Set) {
 	if set == nil || set.allocator.procedure == nil do return
-	for &g in set.groups {
-		draw_group_destroy(&g)
-	}
-	for &instances in set.free_instances {
-		delete(instances)
-	}
 	delete(set.groups)
 	delete(set.by_key)
-	delete(set.free_instances)
+	delete(set.instances)
+	delete(set.slot_groups)
+	delete(set.group_cursors)
 	delete(set.table)
 	set^ = {}
 }
@@ -120,17 +119,12 @@ draw_group_set_is_valid :: #force_inline proc(set: ^Draw_Group_Set) -> bool {
 	return set != nil && set.allocator.procedure != nil
 }
 
-// draw_group_set_clear empties the set without releasing allocations. Each
-// group's instance array is returned to `free_instances` for reuse.
+// draw_group_set_clear empties the set without releasing allocations.
 draw_group_set_clear :: proc(set: ^Draw_Group_Set) {
 	if !draw_group_set_is_valid(set) do return
-	for &g in set.groups {
-		clear(&g.instances)
-		g.instance_count = 0
-		append(&set.free_instances, g.instances)
-	}
 	clear(&set.groups)
 	clear(&set.by_key)
+	clear(&set.instances)
 	clear(&set.table)
 }
 
@@ -145,7 +139,7 @@ draw_group_set_clear :: proc(set: ^Draw_Group_Set) {
 draw_group_key_compute :: proc(
 	store: ^GPU_Resource_Store,
 	gpu: ^GPU_Scene,
-	instance: Render_Instance,
+	instance: ^Render_Instance,
 ) -> (
 	key: Draw_Group_Key,
 	ok: bool,
@@ -198,38 +192,53 @@ draw_group_set_build :: proc(
 
 	if len(scene.instances) == 0 do return
 
-	for instance, slot in scene.instances {
+	// Pass 1: assign each contributing slot a group and count it. Group
+	// insertion order follows first occurrence, keeping emission deterministic.
+	slot_groups := &set.slot_groups
+	resize(slot_groups, len(scene.instances))
+	for &gi in slot_groups do gi = DRAW_GROUP_INVALID
+
+	for slot in 0 ..< len(scene.instances) {
+		instance := &scene.instances[slot]
 		if .Live not_in instance.flags do continue
 		key, ok := draw_group_key_compute(store, gpu, instance)
 		if !ok do continue
 
 		hash := draw_group_key_hash(key)
-		if existing_index, found := set.by_key[hash]; found {
-			existing := &set.groups[existing_index]
-			// Re-check equality: a hash collision could pair distinct keys.
-			if draw_group_key_equal(existing.key, key) {
-				append(&existing.instances, u32(slot))
-				existing.instance_count += 1
-				continue
-			}
-		}
-
-		group_index := u32(len(set.groups))
-		instances: [dynamic]u32
-		if len(set.free_instances) > 0 {
-			instances = pop(&set.free_instances)
+		group_index: u32
+		if existing, found := set.by_key[hash]; found && draw_group_key_equal(set.groups[existing].key, key) {
+			group_index = existing
 		} else {
-			instances = make([dynamic]u32, 0, 16, set.allocator)
+			// Re-check equality: a hash collision could pair distinct keys.
+			group_index = u32(len(set.groups))
+			append(&set.groups, Draw_Group {
+				key         = key,
+				group_index = group_index,
+			})
+			set.by_key[hash] = group_index
 		}
-		new_group := Draw_Group {
-			key           = key,
-			instances     = instances,
-			instance_count = 1,
-			group_index   = group_index,
-		}
-		append(&new_group.instances, u32(slot))
-		append(&set.groups, new_group)
-		set.by_key[hash] = group_index
+		set.groups[group_index].instance_count += 1
+		slot_groups[slot] = group_index
+	}
+
+	// Prefix-sum the group sizes into instance offsets, then scatter the slots
+	// into one flat array; within-group order follows ascending scene slot.
+	total: u32 = 0
+	for &g in set.groups {
+		g.instance_offset = total
+		total += g.instance_count
+	}
+	resize(&set.instances, int(total))
+
+	cursors := &set.group_cursors
+	resize(cursors, len(set.groups))
+	for &g in set.groups do cursors[g.group_index] = g.instance_offset
+	for slot in 0 ..< len(scene.instances) {
+		gi := slot_groups[slot]
+		if gi == DRAW_GROUP_INVALID do continue
+		pos := cursors[gi]
+		set.instances[pos] = u32(slot)
+		cursors[gi] = pos + 1
 	}
 }
 
@@ -326,9 +335,7 @@ draw_group_set_total_count :: #force_inline proc(set: ^Draw_Group_Set) -> u32 {
 draw_group_set_byte_count :: proc(set: ^Draw_Group_Set) -> uint {
 	if !draw_group_set_is_valid(set) do return 0
 	bytes: uint = uint(len(set.groups)) * uint(size_of(Draw_Group))
-	for &g in set.groups {
-		bytes += uint(len(g.instances)) * uint(size_of(u32))
-	}
+	bytes += uint(len(set.instances)) * uint(size_of(u32))
 	bytes += uint(len(set.by_key)) * (uint(size_of(u64)) + uint(size_of(u32)))
 	bytes += uint(len(set.table)) * uint(size_of(Gpu_Draw_Group))
 	return bytes

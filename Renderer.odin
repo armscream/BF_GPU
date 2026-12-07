@@ -16,6 +16,7 @@ import "core:time"
 import "../../Core"
 import mth "../../Core/BF_Math"
 import ECS "../BF_ECS"
+import formats "../../Shared/Asset_Formats"
 
 Module_State :: struct {
 	allocator:   runtime.Allocator,
@@ -32,6 +33,7 @@ Module_State :: struct {
 	// cameras / lights and which camera is active; extraction never guesses.
 	cameras:     [dynamic]ECS.Entity,
 	lights:      [dynamic]ECS.Entity,
+	particles:   [dynamic]ECS.Entity,
 	stats:       Extraction_Stats,
 	// Extraction staging shared by the Plan / Stripe / Merge DAG systems. The
 	// plan and staging arrays persist so a steady frame does not reallocate.
@@ -194,6 +196,8 @@ sanitize_gpu_settings :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Set
 	out.shadow_softness = shadow_softness_sanitize(settings.shadow_softness)
 	out.shadow_blend_band = shadow_blend_band_sanitize(settings.shadow_blend_band)
 	out.post            = post_settings_sanitize(settings.post)
+	out.particle_budget  = particle_budget_sanitize(settings.particle_budget)
+	out.particle_quality = particle_quality_sanitize(settings.particle_quality)
 	if out.frame_rate_limit > 1000 do out.frame_rate_limit = 1000
 	if out.lod_count == 0 do out.lod_count = DEFAULT_GPU_LOD_COUNT
 	return out
@@ -227,8 +231,26 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 			s.settings.post.ao_mode = .GTAO
 		}
 	}
+	if env := os.get_env_alloc("BF_GPU_FOG", context.temp_allocator); len(env) > 0 {
+		switch {
+		case env == "0" || env == "off" || env == "false":
+			s.settings.post.fog_density = 0.0
+		case:
+			if value, ok := strconv.parse_f32(env); ok {
+				s.settings.post.fog_density = value
+			}
+		}
+	}
 	if env := os.get_env_alloc("BF_GPU_SHADOW_CACHE", context.temp_allocator); len(env) > 0 {
 		s.settings.static_shadow_cache = !(env == "0" || env == "off" || env == "false")
+	}
+	if env := os.get_env_alloc("BF_GPU_PARTICLES", context.temp_allocator); len(env) > 0 {
+		s.settings.particles_enabled = !(env == "0" || env == "off" || env == "false")
+	}
+	if env := os.get_env_alloc("BF_GPU_PARTICLE_BUDGET", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_uint(env); ok {
+			s.settings.particle_budget = particle_budget_sanitize(u32(value))
+		}
 	}
 	s.debug = renderer_debug_settings_from_env()
 	s.viewport_w = 1920.0
@@ -250,6 +272,7 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 	)
 	s.cameras = make([dynamic]ECS.Entity, 0, 8, allocator)
 	s.lights = make([dynamic]ECS.Entity, 0, 16, allocator)
+	s.particles = make([dynamic]ECS.Entity, 0, 16, allocator)
 
 	// Look up the BF_ECS world service so scene extraction has something
 	// to walk. If BF_ECS is not loaded the renderer still initialises
@@ -414,6 +437,7 @@ renderer_shutdown :: proc() {
 	gpu_environment_destroy(s.backend, &s.environment)
 	delete(s.cameras)
 	delete(s.lights)
+	delete(s.particles)
 	gpu_scene_destroy(&s.gpu)
 	render_scene_destroy(&s.scene)
 	extraction_plan_destroy(&s.extract_plan)
@@ -570,6 +594,28 @@ renderer_unregister_light :: proc(entity: ECS.Entity) -> bool {
 	return false
 }
 
+renderer_register_particle_emitter :: proc(entity: ECS.Entity) -> bool {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized || entity == ECS.ENTITY_INVALID do return false
+	for existing in s.particles {
+		if existing == entity do return true
+	}
+	append(&s.particles, entity)
+	return true
+}
+
+renderer_unregister_particle_emitter :: proc(entity: ECS.Entity) -> bool {
+	s := &MODULE_STATE_VALUE
+	if !s.initialized do return false
+	for existing, index in s.particles {
+		if existing == entity {
+			ordered_remove(&s.particles, index)
+			return true
+		}
+	}
+	return false
+}
+
 // The camera the frame is rendered from. Registers the entity if needed.
 renderer_set_active_camera :: proc(entity: ECS.Entity) -> bool {
 	s := &MODULE_STATE_VALUE
@@ -601,28 +647,142 @@ renderer_active_camera :: proc() -> ECS.Entity {
 	return MODULE_STATE_VALUE.scene.active_camera_entity
 }
 
+@(private)
+BOUNDS_DEBUG_STATE: i8 = -1
+@(private)
+BOUNDS_DEBUG_EARLY_DONE: bool
+@(private)
+BOUNDS_DEBUG_SETTLED_DONE: bool
+
+@(private)
+bounds_debug_enabled :: proc() -> bool {
+	if BOUNDS_DEBUG_STATE < 0 {
+		value := os.get_env_alloc("BF_GPU_DEBUG_BOUNDS", context.temp_allocator)
+		BOUNDS_DEBUG_STATE = (len(value) > 0 && value != "0") ? 1 : 0
+	}
+	return BOUNDS_DEBUG_STATE != 0
+}
+
+// bounds_debug_dump prints one early and one settled snapshot of what the scene
+// bounds pass sees, so a camera that frames the wrong extent can be traced to
+// an unresolved instance, a spatial box or a stale store without a debugger.
+@(private)
+bounds_debug_dump :: proc(s: ^Module_State, tag: string, lo, hi: mth.Vec3) {
+	live, unresolved: u32
+	for instance in s.scene.instances {
+		if .Live not_in instance.flags do continue
+		live += 1
+		if instance.gpu_model == GPU_MODEL_INVALID do unresolved += 1
+	}
+	fmt.printfln(
+		"[BF_GPU] bounds %s: live=%d unresolved=%d pending=%d store_rev=%d lo=%v hi=%v",
+		tag, live, unresolved, s.stats.pending_assets, s.store.revision, lo, hi,
+	)
+	shown: u32
+	for instance, i in s.scene.instances {
+		if .Live not_in instance.flags do continue
+		if shown >= 8 do break
+		shown += 1
+		asset := Asset_ID(0)
+		if int(i) < len(s.scene.origins) do asset = s.scene.origins[i].model.id
+		model_id := instance.gpu_model
+		if model_id == GPU_MODEL_INVALID && int(i) < len(s.scene.origins) {
+			model_id = gpu_model_find(&s.store, asset)
+		}
+		model := gpu_model_get(&s.store, model_id)
+		spatial := mth.AABB{}
+		if int(instance.spatial_index) < len(s.scene.spatial) {
+			spatial = s.scene.spatial[instance.spatial_index].bounds
+		}
+		model_min, model_max := mth.Vec3{}, mth.Vec3{}
+		model_flags: u32
+		if model != nil {
+			model_min = model.bounds.min
+			model_max = model.bounds.max
+			model_flags = model.flags
+		}
+		world_min, world_max := mth.Vec3{}, mth.Vec3{}
+		world: mth.Mat4
+		if int(instance.transform_index) < len(s.scene.transforms) {
+			world = s.scene.transforms[instance.transform_index].world
+		}
+		if model != nil {
+			box := aabb_transform(model.bounds, world)
+			world_min = box.min
+			world_max = box.max
+		}
+		sx := mth.vec3_len([3]f32{world[0], world[1], world[2]})
+		sy := mth.vec3_len([3]f32{world[4], world[5], world[6]})
+		sz := mth.vec3_len([3]f32{world[8], world[9], world[10]})
+		fmt.printfln(
+			"[BF_GPU]  i=%d asset=%v gpu_model=%v flags=%v model_flags=%v pos=%v scale=(%.4f,%.4f,%.4f) spatial=[%v..%v] model=[%v..%v] world_box=[%v..%v]",
+			i, asset, model_id, instance.flags, model_flags,
+			mth.Vec3{world[12], world[13], world[14]}, sx, sy, sz,
+			spatial.min, spatial.max, model_min, model_max, world_min, world_max,
+		)
+	}
+}
+
 renderer_update_scene_bounds :: proc(s: ^Module_State) {
 	if s == nil do return
 	lo := mth.Vec3{1e30, 1e30, 1e30}
 	hi := mth.Vec3{-1e30, -1e30, -1e30}
 	found := false
-	for instance in s.scene.instances {
+	for instance, i in s.scene.instances {
 		if .Live not_in instance.flags do continue
 		idx := instance.transform_index
 		if int(idx) >= len(s.scene.transforms) do continue
 		world := s.scene.transforms[idx].world
 
-		model := gpu_model_get(&s.store, instance.gpu_model)
+		// Union the world-space spatial bounds the culling chain tests with the
+		// model's own local bounds. A skinned map entity can carry a small or
+		// point spatial box (the armature origin) while its mesh spans the full
+		// character, so neither source alone frames the scene.
+		included := false
+		if int(instance.spatial_index) < len(s.scene.spatial) {
+			box := s.scene.spatial[instance.spatial_index].bounds
+			if box.min != box.max {
+				for axis in 0 ..< 3 {
+					lo[axis] = min(lo[axis], box.min[axis])
+					hi[axis] = max(hi[axis], box.max[axis])
+				}
+				included = true
+			}
+		}
+
+		// Extraction resolves `gpu_model` from the store, but the store can land a
+		// frame after the CPU mirror. Fall back to the source asset id so framing
+		// never depends on that race.
+		model_id := instance.gpu_model
+		if model_id == GPU_MODEL_INVALID && int(i) < len(s.scene.origins) {
+			model_id = gpu_model_find(&s.store, s.scene.origins[i].model.id)
+		}
+		model := gpu_model_get(&s.store, model_id)
 		has_bounds := model != nil &&
 			(model.bounds.min != (mth.Vec3{}) || model.bounds.max != (mth.Vec3{}))
-
 		if has_bounds {
 			box := aabb_transform(model.bounds, world)
 			for axis in 0 ..< 3 {
 				lo[axis] = min(lo[axis], box.min[axis])
 				hi[axis] = max(hi[axis], box.max[axis])
 			}
-		} else {
+			// Skinned payloads bake the node transform into the cooked mesh but keep
+			// the skeleton in its source units, so the palette maps model space back
+			// through the instance transform. The world-transformed AABB can then be
+			// orders of magnitude smaller than the rendered character. Include the
+			// model extent anchored at the instance origin so framing never locks
+			// onto a sliver. Static models trust the world transform alone.
+			if model.flags & formats.BMODEL_FLAG_SKINNED != 0 {
+				origin := mth.Vec3{world[12], world[13], world[14]}
+				for axis in 0 ..< 3 {
+					lo[axis] = min(lo[axis], origin[axis] + model.bounds.min[axis])
+					hi[axis] = max(hi[axis], origin[axis] + model.bounds.max[axis])
+				}
+			}
+			included = true
+		}
+
+		if !included {
 			p := mth.Vec3{world[12], world[13], world[14]}
 			for axis in 0 ..< 3 {
 				lo[axis] = min(lo[axis], p[axis])
@@ -635,6 +795,15 @@ renderer_update_scene_bounds :: proc(s: ^Module_State) {
 	if found {
 		s.scene_bounds_min = lo
 		s.scene_bounds_max = hi
+		if bounds_debug_enabled() {
+			if !BOUNDS_DEBUG_EARLY_DONE {
+				BOUNDS_DEBUG_EARLY_DONE = true
+				bounds_debug_dump(s, "early", lo, hi)
+			} else if s.stats.pending_assets == 0 && !BOUNDS_DEBUG_SETTLED_DONE {
+				BOUNDS_DEBUG_SETTLED_DONE = true
+				bounds_debug_dump(s, "settled", lo, hi)
+			}
+		}
 	}
 }
 
@@ -700,6 +869,7 @@ scene_extract_plan_step :: proc(raw_ctx: rawptr) {
 	s.source.store = &s.store
 	s.source.cameras = s.cameras[:]
 	s.source.lights = s.lights[:]
+	s.source.particles = s.particles[:]
 	s.source.viewport_w = s.viewport_w
 	s.source.viewport_h = s.viewport_h
 
@@ -786,10 +956,12 @@ render_cull_trace :: proc(s: ^Module_State) {
 	mode := "cpu-bridge"
 	if !s.gpu.cpu_visibility do mode = "gpu"
 	fmt.printfln(
-		"[BF_GPU/CULL] frame=%d mode=%s morton=%v warp=%v async=%v all_tf=%d static_tf=%d models=%d chunks=%d groups=%d draws=%d(%v) | chunk %d/%d model %d/%d mesh %d/%d hiz(c=%d m=%d s=%d) lod=[%d,%d,%d,%d]",
+		"[BF_GPU/CULL] frame=%d mode=%s morton=%v(auto=%v use=%v) warp=%v async=%v all_tf=%d static_tf=%d models=%d chunks=%d groups=%d draws=%d(%v) | chunk %d/%d model %d/%d mesh %d/%d hiz(c=%d m=%d s=%d) lod=[%d,%d,%d,%d]",
 		s.frame_ctx.frame_idx,
 		mode,
 		vulkan_morton_active(),
+		vulkan_morton_autotune_active(),
+		vulkan_morton_autotune_use_morton(),
 		vulkan_morton_warp_active(),
 		vulkan_async_compute_active(),
 		s.gpu.frame_all_transforms,
@@ -821,6 +993,18 @@ render_upload_scene_step :: proc(raw_ctx: rawptr) {
 	if s.aa_switch_pending {
 		s.aa_switch_pending = false
 		vulkan_apply_pending_aa_mode()
+	}
+
+	// The scene clip can change the render extent when the viewport cell is
+	// resized. Rebuild the extent-bound targets before the upload captures any
+	// handle for this frame.
+	if POST_CHAIN_STATE.initialized {
+		target := vulkan_traditional_render_extent()
+		current := POST_CHAIN_STATE.render_extent
+		if target.width != current.width || target.height != current.height {
+			vulkan_traditional_recreate_depth_attachment()
+			vulkan_hiz_recreate()
+		}
 	}
 
 	renderer_trace("upload")
@@ -911,6 +1095,16 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		s.gpu.frame_spot_light_count,
 	)
 
+	// Particle simulation inputs. Time is frame-indexed at 60 Hz so a capture at
+	// a fixed frame number is deterministic regardless of wall-clock timing.
+	{
+		fc := &s.frame_ctx.frame_ctx
+		fc.particle_emitter_count = u32(len(s.gpu.particle_emitters))
+		fc.particle_budget        = s.settings.particle_budget
+		fc.particle_time          = f32(s.frame_ctx.frame_idx) / 60.0
+		fc.particle_dt            = 1.0 / 60.0
+	}
+
 	if !hiz_camera_valid {
 		fc := &s.frame_ctx.frame_ctx
 		fc.enable_chunk_occlusion_culling      = 0
@@ -946,6 +1140,19 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	s.frame_ctx.frame_ctx.sun_radiance_x = s.environment.sun_radiance[0]
 	s.frame_ctx.frame_ctx.sun_radiance_y = s.environment.sun_radiance[1]
 	s.frame_ctx.frame_ctx.sun_radiance_z = s.environment.sun_radiance[2]
+
+	fc := &s.frame_ctx.frame_ctx
+	post := s.settings.post
+	fc.fog_density      = post.fog_density
+	fc.fog_falloff      = post.fog_falloff
+	fc.fog_base_height  = post.fog_base_height
+	fc.fog_start        = post.fog_start
+	fc.fog_max_distance = post.fog_max_distance
+	fc.fog_sun_scatter  = post.fog_sun_scatter
+	fc.fog_anisotropy   = post.fog_anisotropy
+	fc.fog_color_r      = post.fog_color[0]
+	fc.fog_color_g      = post.fog_color[1]
+	fc.fog_color_b      = post.fog_color[2]
 
 	diag_record_gpu_scene(s.frame_ctx.frame_idx, &s.gpu)
 	when ODIN_DEBUG {
@@ -1362,6 +1569,14 @@ renderer_apply_settings :: proc(settings: GPU_Runtime_Settings) {
 	}
 	if env := os.get_env_alloc("BF_GPU_SPECULAR_AA", context.temp_allocator); len(env) > 0 {
 		sanitized.specular_antialiasing = !(env == "0" || env == "off" || env == "false")
+	}
+	if env := os.get_env_alloc("BF_GPU_PARTICLES", context.temp_allocator); len(env) > 0 {
+		sanitized.particles_enabled = !(env == "0" || env == "off" || env == "false")
+	}
+	if env := os.get_env_alloc("BF_GPU_PARTICLE_BUDGET", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_uint(env); ok {
+			sanitized.particle_budget = particle_budget_sanitize(u32(value))
+		}
 	}
 	sanitized = renderer_a_b_overrides(sanitized)
 

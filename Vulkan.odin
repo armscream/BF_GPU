@@ -360,6 +360,12 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 		return false
 	}
 
+	// GPU particle simulation + billboard draw. Optional: without it, emitters
+	// are extracted but never simulated.
+	if !vulkan_particles_init() {
+		log.warn("[BF_GPU/Vulkan] particle pipelines unavailable; emitters will not render")
+	}
+
 	// Retained UI overlay (CalcUI draw lists submitted through BF_GPU.UI).
 	if !vulkan_ui_init() {
 		log.warn("[BF_GPU/Vulkan] UI overlay unavailable; BF_UI frames will not be drawn")
@@ -437,6 +443,7 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 		vulkan_debug_shutdown()
 	}
 	vulkan_traditional_shutdown()
+	vulkan_particles_shutdown()
 	vulkan_meshlet_shutdown()
 	vulkan_ui_shutdown()
 	// Descriptor model first, so the descriptors it nulls still point at

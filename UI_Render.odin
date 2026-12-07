@@ -1114,7 +1114,7 @@ vulkan_ui_prepare_uploads :: proc(
 		gpu, fresh := ui_ensure_texture(upload.id, tex.width, tex.height)
 		if gpu.image.image == {} do continue
 
-		staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(
+		staging, staging_alloc, staging_ok := vulkan_create_asset_staging_buffer(
 			raw_data(upload.pixels),
 			u64(len(upload.pixels)),
 		)
@@ -1161,7 +1161,7 @@ vulkan_ui_prepare_async :: proc(cpu: ^GPU_UI_State) -> bool {
 
 	if !vulkan_asset_transfer_end(cmd, slot) {
 		for entry in staged {
-			vma.DestroyBuffer(VULKAN_STATE.allocator, entry.buffer, entry.allocation)
+			vulkan_destroy_staging_buffer(entry.buffer, entry.allocation)
 		}
 		ui_reset_initialized(&staged)
 		return false
@@ -1200,14 +1200,14 @@ vulkan_ui_prepare_blocking :: proc(cpu: ^GPU_UI_State) -> bool {
 
 	if !vulkan_end_command_buffer(cmd) || !vulkan_submit_graphics_and_wait(cmd) {
 		for entry in staged {
-			vma.DestroyBuffer(VULKAN_STATE.allocator, entry.buffer, entry.allocation)
+			vulkan_destroy_staging_buffer(entry.buffer, entry.allocation)
 		}
 		ui_reset_initialized(&staged)
 		return false
 	}
 
 	for entry in staged {
-		vma.DestroyBuffer(VULKAN_STATE.allocator, entry.buffer, entry.allocation)
+		vulkan_destroy_staging_buffer(entry.buffer, entry.allocation)
 	}
 	ui_clear_pending(cpu)
 	return true

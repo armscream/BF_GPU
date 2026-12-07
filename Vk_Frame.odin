@@ -403,6 +403,12 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_skin(ctx)) do return false
 	}
 
+	// GPU particles: reset the buckets and simulate emitters in the leading
+	// compute segment. The traditional pass draws the compacted instances.
+	if gpu != nil && ctx != nil && len(gpu.particle_emitters) > 0 && vulkan_particles_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_particles(ctx)) do return false
+	}
+
 	// Directional shadow map. Rendered before the shading pass that samples
 	// it. Skipped while the traditional geometry target is not ready.
 	if vulkan_traditional_geometry_ready() && !render_probe_skip_shadow() {

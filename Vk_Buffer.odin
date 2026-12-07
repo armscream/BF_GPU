@@ -61,36 +61,43 @@ vulkan_buffer_layout_init :: proc() {
 	// dynamic-literal assignment doesn't leak the previous hash map.
 	clear(&VULKAN_BUFFER_LAYOUT)
 	VULKAN_BUFFER_LAYOUT = {
-		.Global_Instance_Index                  = {capacity = 4096, stride = 4},
-		.Global_Indirect_Command                = {capacity = 1024, stride = size_of(GPU_Indirect_Command)},
-		.Global_Indirect_Command_Descriptor     = {capacity = 1024, stride = size_of(Gpu_Mesh_Draw_Descriptor)},
+		// Streaming pools are pre-sized to the same floors as Scene.odin's
+		// STREAM_* constants. Growing these mid-stream reallocates the GPU
+		// buffer and invalidates the other frame slot's device address.
+		.Global_Instance_Index                  = {capacity = 1_048_576, stride = 4},
+		.Global_Indirect_Command                = {capacity = 65_536, stride = size_of(GPU_Indirect_Command)},
+		.Global_Indirect_Command_Descriptor     = {capacity = 65_536, stride = size_of(Gpu_Mesh_Draw_Descriptor)},
 		.Global_Draw_Count                      = {capacity = 1,    stride = 4},
 
-		.Global_Model_Allocation                = {capacity = 1024, stride = size_of(Gpu_Model_Allocation)},
-		.Global_Mesh_Allocation                 = {capacity = 4096, stride = size_of(Gpu_Mesh_Allocation)},
+		.Global_Model_Allocation                = {capacity = 16_384, stride = size_of(Gpu_Model_Allocation)},
+		.Global_Mesh_Allocation                 = {capacity = 65_536, stride = size_of(Gpu_Mesh_Allocation)},
 
-		.Global_Compact_Indirect_Command        = {capacity = 2048, stride = size_of(GPU_Indirect_Command)},
-		.Global_Compact_Indirect_Command_Descriptor = {capacity = 2048, stride = 4},
+		.Global_Compact_Indirect_Command        = {capacity = 65_536, stride = size_of(GPU_Indirect_Command)},
+		.Global_Compact_Indirect_Command_Descriptor = {capacity = 65_536, stride = 4},
 		.Global_Compact_Draw_Count              = {capacity = u64(COMPACT_DRAW_CLASS_COUNT), stride = 4},
-		.Global_Draw_Group                      = {capacity = 1024, stride = size_of(Gpu_Draw_Group)},
+		// One draw group per (mesh, material, lod, raster, pipeline, domain); a
+		// Bistro-class map has ~19k. The old 4096 floor resized mid-stream, which
+		// corrupts in-flight GPU state (driver crash inside nvoglv64).
+		.Global_Draw_Group                      = {capacity = 65_536, stride = size_of(Gpu_Draw_Group)},
 
 		.Camera_Visible_Index                  = {capacity = 64,   stride = 4},
 		.Camera_Pool                            = {capacity = 16,   stride = size_of(Gpu_Camera)},
 		.Camera_Sparse_Map                      = {capacity = 4096, stride = 4},
 
-		.Transform_Pool                        = {capacity = 4096, stride = size_of(Gpu_Transform_Component)},
-		.Transform_Sparse_Map                   = {capacity = 4096, stride = 4},
-		.Transform_Model_Link                   = {capacity = 4096, stride = size_of(Gpu_Transform_Model_Link)},
+		.Transform_Pool                        = {capacity = 16_384, stride = size_of(Gpu_Transform_Component)},
+		.Transform_Sparse_Map                   = {capacity = 65_536, stride = 4},
+		.Transform_Model_Link                   = {capacity = 16_384, stride = size_of(Gpu_Transform_Model_Link)},
 
 		.Static_Chunk_Data                      = {capacity = 256,  stride = size_of(Gpu_Static_Chunk)},
 		.Static_Chunk_Visible_Index             = {capacity = 256,  stride = 4},
 		.Static_Chunk_Count                     = {capacity = 1,    stride = 4},
+		.Static_Chunk_Instance_Index            = {capacity = 65_536, stride = 4},
 
-		.Model_Address                         = {capacity = 1024, stride = size_of(Gpu_Model_Addresses)},
-		.Model_Pool                             = {capacity = 4096, stride = size_of(Gpu_Model_Component)},
-		.Model_Sparse_Map                       = {capacity = 4096, stride = 4},
+		.Model_Address                         = {capacity = 16_384, stride = size_of(Gpu_Model_Addresses)},
+		.Model_Pool                             = {capacity = 16_384, stride = size_of(Gpu_Model_Component)},
+		.Model_Sparse_Map                       = {capacity = 65_536, stride = 4},
 		.Model_Count                           = {capacity = 1,    stride = 4},
-		.Model_Visible_Index                    = {capacity = 4096, stride = 4},
+		.Model_Visible_Index                    = {capacity = 16_384, stride = 4},
 
 		.Animation_Address                     = {capacity = 64,   stride = size_of(Gpu_Animation_Addresses)},
 		.Animation_Pool                         = {capacity = 64,   stride = size_of(Gpu_Animation_Component)},
@@ -110,9 +117,12 @@ vulkan_buffer_layout_init :: proc() {
 		.Anim_State_Input                       = {capacity = 4096, stride = size_of(Gpu_Anim_State_Input)},
 		.Anim_Runtime_State                     = {capacity = 4096, stride = size_of(Gpu_Anim_Runtime_State)},
 
-		.Material_Pool                          = {capacity = 1024, stride = size_of(Gpu_Material)},
-		.Material_Lookup                        = {capacity = 4096, stride = 4},
-		.Pipeline_Lookup                        = {capacity = 4096, stride = 4},
+		// Material / pipeline lookup get one entry per (model, mesh). A Bistro-class
+		// map has ~21k meshes, so the old 4096 floor resized mid-stream around the
+		// 600th model.
+		.Material_Pool                          = {capacity = 4096, stride = size_of(Gpu_Material)},
+		.Material_Lookup                        = {capacity = 65_536, stride = 4},
+		.Pipeline_Lookup                        = {capacity = 65_536, stride = 4},
 
 		// Forward+ lights (Stage 6). The 64-byte light structs keep the
 		// std430 array stride 16-byte aligned.
@@ -120,6 +130,11 @@ vulkan_buffer_layout_init :: proc() {
 		.Point_Light_Pool                       = {capacity = 256,  stride = size_of(Gpu_Point_Light)},
 		.Spot_Light_Pool                        = {capacity = 256,  stride = size_of(Gpu_Spot_Light)},
 		.Light_Sparse_Map                       = {capacity = 4096, stride = 4},
+		// GPU particles (Stage 22). The emitter pool is host-uploaded; the
+		// instance/indirect buffers are GPU-written by the simulation pass.
+		.Particle_Emitter_Pool                  = {capacity = 64, stride = size_of(Gpu_Particle_Emitter)},
+		.Particle_Instance                      = {capacity = PARTICLE_INSTANCE_CAPACITY, stride = size_of(Gpu_Particle_Instance)},
+		.Particle_Indirect                      = {capacity = 2, stride = size_of(Gpu_Particle_Draw_Command)},
 		// Clustered Forward+ (Stage 9b). Range entries are one per
 		// (tile, depth slice); the index pools are sized by the per-cluster
 		// factors so a dense cluster can draw on more than its share of the
@@ -133,14 +148,14 @@ vulkan_buffer_layout_init :: proc() {
 
 		.Scene_AABB                             = {capacity = 1,    stride = size_of(Gpu_Scene_AABB)},
 
-		.Morton_Keys                            = {capacity = 4096, stride = 8}, // uvec2 (key, dense index)
+		.Morton_Keys                            = {capacity = 65_536, stride = 8}, // uvec2 (key, dense index)
 		.Morton_Values                          = {capacity = 1,    stride = 4}, // compaction counter
 		.Morton_Chunk_Data                      = {capacity = 128,  stride = size_of(Gpu_Static_Chunk)},
 		.Morton_Chunk_Indirect_Dispatch         = {capacity = 1,    stride = 12},
 		.Morton_Chunk_Indirect_Draw             = {capacity = 128,  stride = size_of(GPU_Indirect_Command)},
 		.Morton_Chunk_Visible_Indirect_Dispatch = {capacity = 1,    stride = 12},
 		.Morton_Chunk_Visible_Index             = {capacity = 128,  stride = 4},
-		.Morton_Chunk_Transforms_Index          = {capacity = 4096, stride = 4},
+		.Morton_Chunk_Transforms_Index          = {capacity = 65_536, stride = 4},
 
 		.Frame_Global_Context                   = {capacity = 1, stride = size_of(Gpu_Frame_Global_Context)},
 
@@ -275,7 +290,8 @@ vulkan_persistent_buffer_usage :: proc(kind: Gpu_Buffer_Kind) -> vk.BufferUsageF
 	     .Morton_Chunk_Indirect_Draw,
 	     .Morton_Chunk_Visible_Indirect_Dispatch,
 	     .Static_Chunk_Count,
-	     .Model_Count:
+	     .Model_Count,
+	     .Particle_Indirect:
 		usage += {.INDIRECT_BUFFER}
 	case:
 	}
@@ -970,6 +986,17 @@ vulkan_upload_scene :: proc(
 			size_of(Gpu_Spot_Light),
 		)
 	}
+	if len(gpu.particle_emitters) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Particle_Emitter_Pool,
+			raw_data(gpu.particle_emitters),
+			u32(len(gpu.particle_emitters)),
+			size_of(Gpu_Particle_Emitter),
+		)
+	}
 	if len(gpu.light_sparse_map) > 0 {
 		ok &= vulkan_record_pool_upload(
 			cmd_buffer,
@@ -1001,6 +1028,18 @@ vulkan_upload_scene :: proc(
 		.Static_Chunk_Count,
 		u32(len(gpu.static_chunks)),
 	)
+	// Chunk-local -> render-slot list the static-model culling pass reads.
+	if len(gpu.chunk_instances) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Static_Chunk_Instance_Index,
+			raw_data(gpu.chunk_instances),
+			u32(len(gpu.chunk_instances)),
+			4,
+		)
+	}
 	ok &= vulkan_record_scalar_upload(
 		cmd_buffer,
 		frame,
@@ -1421,16 +1460,29 @@ vulkan_upload_scene :: proc(
 			cluster_count,
 			size_of(Gpu_Cluster_Light_Range),
 		)
+		// The pool is sized to the same per-cluster budget the shader clamps
+		// to, so total demand never exceeds the buffer and the over-budget
+		// result is deterministic rather than atomic-order dependent.
+		point_budget := forward_plus_cluster_light_budget(
+			frame.frame_ctx.point_light_count,
+			FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR,
+			FORWARD_PLUS_CLUSTER_POINT_LIST_MAX,
+		)
+		spot_budget := forward_plus_cluster_light_budget(
+			frame.frame_ctx.spot_light_count,
+			FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR,
+			FORWARD_PLUS_CLUSTER_SPOT_LIST_MAX,
+		)
 		ok &= vulkan_pool_reserve(
 			cmd_buffer, frame, gpu,
 			.Forward_Plus_Cluster_Point_Indices,
-			cluster_count * FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR,
+			cluster_count * point_budget,
 			4,
 		)
 		ok &= vulkan_pool_reserve(
 			cmd_buffer, frame, gpu,
 			.Forward_Plus_Cluster_Spot_Indices,
-			cluster_count * FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR,
+			cluster_count * spot_budget,
 			4,
 		)
 	}
