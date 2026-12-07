@@ -664,6 +664,10 @@ renderer_service_set_scene_clip :: proc(rect: [4]f32) {
 	set_scene_clip(rect)
 }
 
+renderer_service_set_viewport_visible :: proc(visible: bool) {
+	set_scene_visible(visible)
+}
+
 renderer_service_set_terrain_material :: proc(
 	base_color: [3]f32,
 	grid_spacing: f32,
@@ -744,6 +748,7 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.overlay_mesh_set    = renderer_service_overlay_mesh_set
 	svc.overlay_mesh_clear  = renderer_service_overlay_mesh_clear
 	svc.set_scene_clip      = renderer_service_set_scene_clip
+	svc.set_viewport_visible = renderer_service_set_viewport_visible
 	svc.set_terrain_material = renderer_service_set_terrain_material
 	svc.set_terrain_shader_source = renderer_service_set_terrain_shader_source
 	svc.terrain_use_prototype = renderer_service_terrain_use_prototype

@@ -363,7 +363,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	// follows it. Gate on the static configuration, not on the current
 	// transform count: the upload pass changes that count, and the build /
 	// culling decision must be sampled after the upload (inside the bodies).
-	if gpu != nil && ctx != nil && !gpu.cpu_visibility &&
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && !gpu.cpu_visibility &&
 	   vulkan_culling_initialized() && vulkan_morton_enabled() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_morton(ctx)) do return false
 	}
@@ -371,41 +371,41 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	// GPU culling: reset indirect commands, run the static-chunk ->
 	// static-model -> mesh chain, and finish with the compute -> graphics
 	// barrier the recorder inserts from the pass's sync_after.
-	if gpu != nil && ctx != nil && vulkan_culling_initialized() {
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && vulkan_culling_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx)) do return false
 	}
 
 	// Draw compaction: turn the sparse candidate commands into the dense
 	// list the indirect-count draws consume. Skipped on the CPU visibility
 	// path, which draws its per-command list directly.
-	if gpu != nil && ctx != nil && !gpu.cpu_visibility && vulkan_compaction_initialized() {
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && !gpu.cpu_visibility && vulkan_compaction_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_compaction(ctx)) do return false
 	}
 
 	// Animation blend resolution: turn each slot's authored blend program into
 	// the packed clip slots the palette pass samples. Runs before the palette
 	// pass in the same compute segment.
-	if gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_anim_initialized() {
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_anim_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_anim_blend(ctx)) do return false
 	}
 
 	// State machine resolution: advances the carried per-slot state and
 	// overwrites the blend pass's direct fallback for state-driven slots. Must
 	// follow the blend pass and precede the palette pass.
-	if gpu != nil && ctx != nil && len(gpu.anim_graphs) > 0 && vulkan_anim_sm_initialized() {
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.anim_graphs) > 0 && vulkan_anim_sm_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_anim_state(ctx)) do return false
 	}
 
 	// Batched skinning palettes. Runs in the leading compute segment, before
 	// the shadow / shading passes that sample the palette through the vertex
 	// shader.
-	if gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_skin_initialized() {
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_skin_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_skin(ctx)) do return false
 	}
 
 	// GPU particles: reset the buckets and simulate emitters in the leading
 	// compute segment. The traditional pass draws the compacted instances.
-	if gpu != nil && ctx != nil && len(gpu.particle_emitters) > 0 && vulkan_particles_initialized() {
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.particle_emitters) > 0 && vulkan_particles_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_particles(ctx)) do return false
 	}
 
@@ -419,7 +419,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	// the per-tile point / spot index lists the traditional fragment shader
 	// reads, so it must run before the shading pass. BF_GPU_LIGHT_TILES=0 skips
 	// the dispatch for A/B testing (the shading pass then disables the loops).
-	if gpu != nil && ctx != nil && MODULE_STATE_VALUE.light_tiles && vulkan_light_culling_initialized() {
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && MODULE_STATE_VALUE.light_tiles && vulkan_light_culling_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_light_culling(ctx)) do return false
 	}
 
@@ -434,7 +434,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	// Post chain: exposure / AO / bloom / composite / FXAA. Runs after the
 	// geometry pass and before Hi-Z, which rebuilds the depth pyramid the next
 	// frame culls against.
-	if gpu != nil && ctx != nil && vulkan_post_chain_initialized() {
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && vulkan_post_chain_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, post_chain_pass_decl(ctx, image_index)) do return false
 	}
 
@@ -442,14 +442,14 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	// traditional pass wrote, including capture mode and frames where the
 	// traditional record fell back to a clear. Next frame's culling chain
 	// samples it; skipped only when the CPU visibility bridge owns culling.
-	if gpu != nil && !gpu.cpu_visibility && vulkan_hiz_initialized() {
+	if !SCENE_HIDDEN && gpu != nil && !gpu.cpu_visibility && vulkan_hiz_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_hiz(ctx)) do return false
 	}
 
 	// Meshlet (task + mesh shader) pass. Runs after the traditional pass when
 	// BF_GPU_Mesh is attached AND VK_EXT_mesh_shader is supported; otherwise
 	// it is permanently a no-op.
-	if vulkan_meshlet_initialized() {
+	if !SCENE_HIDDEN && vulkan_meshlet_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_meshlet(ctx, image_index)) do return false
 	}
 

@@ -9,6 +9,7 @@ package BF_GPU
 
 import "core:fmt"
 import "core:log"
+import "core:math"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -608,12 +609,27 @@ overlay_mesh_count :: proc() -> int {
 // panels, whatever the panel opacity. A zero size means the whole window.
 @(private)
 Scene_Clip_State :: struct {
-	lock: sync.Mutex,
-	rect: [4]f32,
+	lock:    sync.Mutex,
+	rect:    [4]f32,
+	// visible is false while another tab or tool covers the viewport cell.
+	visible: bool,
 }
 
 @(private)
-SCENE_CLIP: Scene_Clip_State
+SCENE_CLIP: Scene_Clip_State = {visible = true}
+
+set_scene_visible :: proc(visible: bool) {
+	sync.mutex_lock(&SCENE_CLIP.lock)
+	SCENE_CLIP.visible = visible
+	sync.mutex_unlock(&SCENE_CLIP.lock)
+}
+
+scene_visible :: proc() -> bool {
+	sync.mutex_lock(&SCENE_CLIP.lock)
+	visible := SCENE_CLIP.visible
+	sync.mutex_unlock(&SCENE_CLIP.lock)
+	return visible
+}
 
 set_scene_clip :: proc(rect: [4]f32) {
 	r := rect
@@ -639,10 +655,13 @@ scene_clip_rect :: proc(extent: vk.Extent2D) -> vk.Rect2D {
 	sync.mutex_unlock(&SCENE_CLIP.lock)
 	if extent.width == 0 || extent.height == 0 do return {offset = {0, 0}, extent = extent}
 
-	x0 := clamp(int(r[0] * f32(extent.width)), 0, int(extent.width))
-	y0 := clamp(int(r[1] * f32(extent.height)), 0, int(extent.height))
-	x1 := clamp(int((r[0] + r[2]) * f32(extent.width)), 0, int(extent.width))
-	y1 := clamp(int((r[1] + r[3]) * f32(extent.height)), 0, int(extent.height))
+	//* Floor the start and ceil the end. Truncating both leaves the last
+	//* physical row/column of the cell uncovered, which shows as a black seam
+	//* that jitters as the dock sizes change.
+	x0 := clamp(int(math.floor_f32(r[0] * f32(extent.width))), 0, int(extent.width))
+	y0 := clamp(int(math.floor_f32(r[1] * f32(extent.height))), 0, int(extent.height))
+	x1 := clamp(int(math.ceil_f32((r[0] + r[2]) * f32(extent.width))), 0, int(extent.width))
+	y1 := clamp(int(math.ceil_f32((r[1] + r[3]) * f32(extent.height))), 0, int(extent.height))
 	if x1 <= x0 || y1 <= y0 do return {offset = {0, 0}, extent = extent}
 	return {
 		offset = {i32(x0), i32(y0)},

@@ -63,7 +63,22 @@ void main() {
         vec4 radii = clamp_corner_radii(v_corners, half_size);
         float d = rounded_box(v_local, half_size, radii);
 
-        		if (kind > 4.5) {
+            if (kind > 5.5) {
+                //* A capsule: distance to the segment stored as a half vector
+                //* from the centre. Round caps and the SDF edge give wires a
+                //* crisp outline without the square joint rectangles.
+                float half_width = max(v_shape.y, 0.5);
+                vec2 h = vec2(v_shape.z, v_shape.w);
+                vec2 ba = 2.0 * h;
+                float denom = max(dot(ba, ba), 0.000001);
+                float t = clamp(dot(v_local + h, ba) / denom, 0.0, 1.0);
+                vec2 nearest = -h + ba * t;
+                float dist = length(v_local - nearest) - half_width;
+                float aa = max(fwidth(dist), 0.0001);
+                float cover = 1.0 - smoothstep(-aa, aa, dist);
+                rgb = v_colour.rgb;
+                alpha = v_colour.a * cover;
+            } else if (kind > 4.5) {
             			//* A float window has no scene behind it: DWM composites the
             			//* window blur, so the shader only writes the panel tint at the
             			//* theme's glass alpha and leaves the backdrop untouched.

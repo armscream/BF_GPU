@@ -107,6 +107,12 @@ render_record_anim_state :: proc(rec: ^Frame_Recorder) -> bool {
 @(private)
 render_record_traditional :: proc(rec: ^Frame_Recorder) -> bool {
 	if rec.frame == nil do return false
+	//* A hidden viewport needs no scene pass: clear the swapchain and let the
+	//* retained UI overlay paint over it.
+	if SCENE_HIDDEN {
+		vulkan_record_clear_pass(rec.frame, rec.image_index)
+		return true
+	}
 	if vulkan_traditional_initialized() {
 		return vulkan_record_traditional_passes(
 			frame_recorder_command_buffer(rec),
