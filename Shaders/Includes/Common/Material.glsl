@@ -39,13 +39,22 @@ layout(buffer_reference, std430) readonly restrict buffer MaterialLookupBuffer {
 
 #define INVALID_SAMPLER_INDEX 0xFF
 
-#define GET_MATERIAL(addr, idx)         MaterialBuffer(addr).data[idx]
-#define GET_MATERIAL_INDEX(addr, idx)   MaterialLookupBuffer(addr).data[idx]
+#define GET_MATERIAL(addr, idx)         (addr).data[idx]
+#define GET_MATERIAL_INDEX(addr, idx)   (addr).data[idx]
 
 #define HAS_VALID_TEXTURE(texIdx) ((texIdx) != INVALID_INDEX)
 
 #define UNPACK_TEXTURE_ID(packedVal)  ((packedVal) & 0x00FFFFFF)
 #define UNPACK_SAMPLER_ID(packedVal)  ((packedVal) >> 24)
+
+// Texture-array atlas packing: bit 23 marks an atlas entry, bits 0..13 hold the
+// atlas slot and bits 14..21 the layer (at most 256 layers per atlas). A flat
+// 2D bindless index (<= 8191) leaves bit 23 clear, so the sampler shim can pick
+// the array path without a separate flag. The sampler stays in the top byte.
+#define PACKED_IS_ATLAS(packedVal)     (((packedVal) & 0x00800000u) != 0u)
+#define UNPACK_ATLAS_ID(packedVal)     ((packedVal) & 0x3FFFu)
+#define UNPACK_LAYER_ID(packedVal)     (((packedVal) >> 14u) & 0xFFu)
+#define PACK_ATLAS_LAYER(atlas, layer) (0x00800000u | (((layer) & 0xFFu) << 14u) | ((atlas) & 0x3FFFu))
 
 // Material texture fetch. A traditional indirect command is one (model, mesh,
 // lod) slot, so every fragment in a draw resolves the same material; the index
@@ -54,11 +63,35 @@ layout(buffer_reference, std430) readonly restrict buffer MaterialLookupBuffer {
 // the same either way on the reference iGPU (measured A/B: identical frame
 // time). If a draw ever mixes materials, this must be restructured rather than
 // silently qualified.
-#define SAMPLE_MATERIAL_TEXTURE(packedVal, uv) texture(sampler2D(bfTextures[nonuniformEXT(UNPACK_TEXTURE_ID(packedVal))], bfSamplers[nonuniformEXT(UNPACK_SAMPLER_ID(packedVal))]), uv)
+#define SAMPLE_MATERIAL_TEXTURE(packedVal, uv) sample_material_texture((packedVal), (uv))
+
+// A plain `?:` would let the compiler evaluate both texture fetches; an if
+// keeps the branch explicit. Every fragment in a draw resolves the same
+// material, so the branch is uniformly taken.
+vec4 sample_material_texture(uint packedVal, vec2 uv) {
+    uint samplerIndex = UNPACK_SAMPLER_ID(packedVal);
+    if (PACKED_IS_ATLAS(packedVal)) {
+        return texture(
+            sampler2DArray(
+                bfTextureArrays[nonuniformEXT(UNPACK_ATLAS_ID(packedVal))],
+                bfSamplers[nonuniformEXT(samplerIndex)]),
+            vec3(uv, float(UNPACK_LAYER_ID(packedVal))));
+    }
+    return texture(
+        sampler2D(
+            bfTextures[nonuniformEXT(packedVal & 0x00FFFFFFu)],
+            bfSamplers[nonuniformEXT(samplerIndex)]),
+        uv);
+}
 
 #define IS_DOUBLE_SIDED(mat)    HAS_FLAG((mat).packedFlags, 0)
 #define IS_TRANSPARENT(mat)     HAS_FLAG((mat).packedFlags, 1)
 #define IS_ALPHA_TESTED(mat)    HAS_FLAG((mat).packedFlags, 2)
+// Opt-in per material: use per-sample alpha-to-coverage under MSAA instead of
+// the hard 0.5 discard. Only takes effect when the geometry pass is
+// multisampled; the opaque pipeline enables A2C unconditionally, but a
+// non-opted material writes alpha 1.0 so coverage is unaffected.
+#define IS_ALPHA_TO_COVERAGE(mat) HAS_FLAG((mat).packedFlags, 3)
 
 #define HAS_ALBEDO_TEX(mat)             HAS_VALID_TEXTURE((mat).albedoTexture)
 #define HAS_NORMAL_TEX(mat)             HAS_VALID_TEXTURE((mat).normalTexture)

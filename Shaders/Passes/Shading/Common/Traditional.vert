@@ -219,7 +219,10 @@ void main() {
     // The shadow pass reuses this shader with the cascade's light view-projection.
     mat4 viewProj = camera.viewProjVulkan;
     if (pc.renderMode == 1u) {
-        viewProj = GET_SHADOW_CASCADE(pc.shadowCascadeBufferAddr).viewProj[pc.shadowCascadeIndex];
+        // Load only the selected cascade's matrix straight from the buffer
+        // reference; GET_SHADOW_CASCADE would copy the whole 368-byte cascade
+        // table into registers on every vertex.
+        viewProj = (pc.shadowCascadeBufferAddr).data.viewProj[pc.shadowCascadeIndex];
     }
     gl_Position = viewProj * worldPos;
 

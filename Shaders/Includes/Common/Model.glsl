@@ -25,7 +25,7 @@ struct ModelComponent {
 layout(buffer_reference, scalar) readonly restrict buffer ModelComponentBuffer { ModelComponent data[]; };
 layout(buffer_reference, std430) readonly restrict buffer InstanceBuffer       { uint data[]; };
 
-#define GET_MODEL_COMP(addr, idx)       ModelComponentBuffer(addr).data[idx]
-#define GET_INSTANCE(addr, idx)         InstanceBuffer(addr).data[idx]
+#define GET_MODEL_COMP(addr, idx)       (addr).data[idx]
+#define GET_INSTANCE(addr, idx)         (addr).data[idx]
 
 #endif

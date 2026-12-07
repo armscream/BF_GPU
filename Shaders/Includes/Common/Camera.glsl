@@ -17,8 +17,8 @@ layout(buffer_reference, std430) readonly restrict buffer CameraPool {
     CameraComponent data[]; 
 };
 
-#define GET_CAMERA_POOL(addr)   CameraPool(addr)
-#define GET_CAMERA(addr, idx)   CameraPool(addr).data[idx]
+#define GET_CAMERA_POOL(addr)   (addr)
+#define GET_CAMERA(addr, idx)   (addr).data[idx]
 
 #define GET_CAMERA_NEAR(cam)    ((cam).params.x)
 #define GET_CAMERA_FAR(cam)     ((cam).params.y)

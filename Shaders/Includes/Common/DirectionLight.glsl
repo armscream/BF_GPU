@@ -34,10 +34,10 @@ layout(buffer_reference, std430) readonly restrict buffer DirectionLightShadowCo
 layout(buffer_reference, std430) readonly restrict buffer DirectionVisibleLightBuffer { uint data[]; };
 layout(buffer_reference, std430) readonly restrict buffer DirectionVisibleShadowLightBuffer { uint data[]; };
 
-#define GET_DIRECTION_LIGHT(addr, idx)                 DirectionLightDataBuffer(addr).data[idx]
-#define GET_DIRECTION_LIGHT_SHADOW(addr, idx)          DirectionLightShadowDataBuffer(addr).data[idx]
-#define GET_DIRECTION_LIGHT_SHADOW_COLLIDER(addr, idx) DirectionLightShadowColliderDataBuffer(addr).data[idx]
-#define GET_DIRECTION_VISIBLE_LIGHT(addr, idx)         DirectionVisibleLightBuffer(addr).data[idx]
-#define GET_DIRECTION_VISIBLE_SHADOW_LIGHT(addr, idx)  DirectionVisibleShadowLightBuffer(addr).data[idx]
+#define GET_DIRECTION_LIGHT(addr, idx)                 (addr).data[idx]
+#define GET_DIRECTION_LIGHT_SHADOW(addr, idx)          (addr).data[idx]
+#define GET_DIRECTION_LIGHT_SHADOW_COLLIDER(addr, idx) (addr).data[idx]
+#define GET_DIRECTION_VISIBLE_LIGHT(addr, idx)         (addr).data[idx]
+#define GET_DIRECTION_VISIBLE_SHADOW_LIGHT(addr, idx)  (addr).data[idx]
 
 #endif
