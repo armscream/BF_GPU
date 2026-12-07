@@ -12,6 +12,7 @@
 #include "DirectionLight.glsl"
 #include "IndirectCommand.glsl"
 #include "Light.glsl"
+#include "Particle.glsl"
 #include "Material.glsl"
 #include "Mesh.glsl"
 #include "Model.glsl"
@@ -274,9 +275,39 @@ struct FrameGlobalContext {
     // (index layout in Culling.glsl). Zero when unavailable.
     CullingStatsBuffer cullingStatsBufferAddr;
 
-    // Entity -> packed light reference (type in the top two bits, pool index in
-    // the low 30). Zero until the host uploads the light sparse map.
-    uvec2 lightSparseMapBufferAddr;
+    	// Entity -> packed light reference (type in the top two bits, pool index in
+    	// the low 30). Zero until the host uploads the light sparse map.
+    	uvec2 lightSparseMapBufferAddr;
+
+    	// Height fog / aerial perspective (Stage 21). Scalars are individually
+    	// aligned floats to mirror the host struct exactly.
+    	float fogDensity;
+    	float fogFalloff;
+    	float fogBaseHeight;
+    	float fogStart;
+    	float fogMaxDistance;
+    	float fogSunScatter;
+    	float fogAnisotropy;
+    	float fogPad;
+	float fogColorR;
+	float fogColorG;
+	float fogColorB;
+	float fogColorPad;
+
+	// GPU particles (Stage 22). The simulation writes the instance and indirect
+	// buffers; the billboard draw reads them through these references.
+	ParticleEmitterPool particleEmitterBufferAddr;
+	ParticleInstanceBuffer particleInstanceBufferAddr;
+	ParticleIndirectBuffer particleIndirectBufferAddr;
+	uint particleEmitterCount;
+	uint particleBudget;
+	float particleTime;
+	float particleDt;
+
+	// Host-written chunk-local -> render-slot mapping. Static_Chunk_Data's
+	// firstEntityIndex indexes this list, so a chunk that reuses render slots
+	// out of order still resolves the right transform / model / link.
+	ChunkTransformIndicesBuffer staticChunkInstanceIndexBufferAddr;
 };
 
 #ifndef __cplusplus

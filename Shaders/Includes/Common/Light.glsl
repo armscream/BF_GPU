@@ -50,6 +50,10 @@ struct GpuSpotLight {
 #define FORWARD_PLUS_CLUSTER_SLICES                  16u
 #define FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR       8u
 #define FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR        4u
+// Per-cluster budget ceiling; mirrors FORWARD_PLUS_CLUSTER_*_LIST_MAX in
+// Gpu_Types.odin. The host sizes the pool to the same budget.
+#define FORWARD_PLUS_CLUSTER_POINT_LIST_MAX          32u
+#define FORWARD_PLUS_CLUSTER_SPOT_LIST_MAX           32u
 
 struct ForwardPlusClusterRange {
     uint pointOffset;
@@ -66,14 +70,25 @@ layout(buffer_reference, std430) restrict buffer ForwardPlusClusterRangeBuffer {
 layout(buffer_reference, std430) restrict buffer ForwardPlusLightIndexBuffer   { uint data[]; };
 layout(buffer_reference, std430) restrict buffer ForwardPlusOverflowBuffer     { uint data[]; };
 
-#define GET_DIRECTIONAL_LIGHT(addr, idx) DirectionalLightPool(addr).data[idx]
-#define GET_POINT_LIGHT(addr, idx)       PointLightPool(addr).data[idx]
-#define GET_SPOT_LIGHT(addr, idx)        SpotLightPool(addr).data[idx]
+// Stage 9c tile prefilter lists. One index list per light type plus two
+// counters per tile (point at 2*tile, spot at 2*tile+1). A counter equal to
+// TILE_LIGHT_OVERFLOW makes the per-cluster pass fall back to the full pool.
+layout(buffer_reference, std430) restrict buffer ForwardPlusTileIndexBuffer   { uint data[]; };
+layout(buffer_reference, std430) restrict buffer ForwardPlusTileCountBuffer   { uint data[]; };
 
-#define GET_CLUSTER_RANGE(addr, idx)     ForwardPlusClusterRangeBuffer(addr).data[idx]
-#define GET_CLUSTER_POINT_INDEX(addr, idx) ForwardPlusLightIndexBuffer(addr).data[idx]
-#define GET_CLUSTER_SPOT_INDEX(addr, idx)  ForwardPlusLightIndexBuffer(addr).data[idx]
-#define GET_FORWARD_PLUS_OVERFLOW(addr)   ForwardPlusOverflowBuffer(addr).data[0]
+#define GET_DIRECTIONAL_LIGHT(addr, idx) (addr).data[idx]
+#define GET_POINT_LIGHT(addr, idx)       (addr).data[idx]
+#define GET_SPOT_LIGHT(addr, idx)        (addr).data[idx]
+
+#define GET_CLUSTER_RANGE(addr, idx)     (addr).data[idx]
+#define GET_CLUSTER_POINT_INDEX(addr, idx) (addr).data[idx]
+#define GET_CLUSTER_SPOT_INDEX(addr, idx)  (addr).data[idx]
+#define GET_FORWARD_PLUS_OVERFLOW(addr)   (addr).data[0]
+
+#define GET_TILE_POINT_INDEX(addr, idx)   (addr).data[idx]
+#define GET_TILE_SPOT_INDEX(addr, idx)    (addr).data[idx]
+#define GET_TILE_POINT_COUNT(addr, tile)  (addr).data[(tile) * 2u]
+#define GET_TILE_SPOT_COUNT(addr, tile)   (addr).data[(tile) * 2u + 1u]
 
 // Slice for a view-space depth (positive distance along the camera forward
 // axis) under the exponential depth partition used by the culling pass.

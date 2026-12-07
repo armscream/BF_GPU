@@ -2,8 +2,8 @@
 #define BF_GPU_INCLUDES_UTILS_MORTON_UTILS_GLSL
 
 // Mirrors MORTON_MAX_TRANSFORMS in Vk_Morton.odin. The sorted payload lives in
-// the keys buffer as one packed u64 per slot; the compaction counter lives in
-// the separate values buffer at MORTON_COUNTER_INDEX (slot 0).
+// the keys buffer as one uvec2 (key, dense index) per slot; the compaction
+// counter lives in the separate values buffer at MORTON_COUNTER_INDEX (slot 0).
 #define MORTON_MAX_TRANSFORMS 4096
 #define MORTON_COUNTER_INDEX  0
 
@@ -31,8 +31,8 @@ uint PackMorton32(uint sizeBin, uint morton27) {
     return (sizeBin << 27) | (morton27 & 0x07FFFFFFu);
 }
 
-uint64_t PackMorton64(uint sizeBin, uint morton27, uint denseIndex) {
-    return (uint64_t(sizeBin) << 60) | (uint64_t(morton27) << 32) | uint64_t(denseIndex);
+uvec2 PackMorton64(uint sizeBin, uint morton27, uint denseIndex) {
+    return uvec2((sizeBin << 28) | (morton27 & 0x07FFFFFFu), denseIndex);
 }
 
 #endif

@@ -14,12 +14,15 @@
 // compare-exchange stage; larger ones use the global-memory network (one
 // dispatch per stage).
 //
-// Default-on: BF_GPU_MORTON=0 disables it. Static instances stay on the BF_ECS
-// chunk path; the generator clusters only the dynamic subset when chunk
-// membership exists and every transform in a chunkless scene.
+// BF_GPU_MORTON=0 disables it and =1 forces it; empty/auto measures both the
+// Morton and direct paths and keeps Morton only when it is measurably faster.
+// Static instances stay on the BF_ECS chunk path; the generator clusters only
+// the dynamic subset when chunk membership exists and every transform in a
+// chunkless scene.
 
 package BF_GPU
 
+import "core:fmt"
 import "core:log"
 import "core:os"
 import "core:strings"
@@ -82,6 +85,10 @@ Vulkan_Morton_State :: struct {
 	warp_enabled:              bool,
 	builder_pipeline:     rawptr,
 	builder_shader:       rawptr,
+
+	// Per-frame choice between the Morton and direct model paths. Populated only
+	// in auto mode (BF_GPU_MORTON empty/auto); forced on/off ignores it.
+	autotune: Morton_Auto_State,
 }
 
 @(private)
@@ -129,12 +136,270 @@ vulkan_morton_sort_count :: proc() -> u32 {
 }
 
 // vulkan_morton_active reports whether the culling chain should take the
-// GPU-built chunk path this frame.
+// GPU-built chunk path this frame. Only the clustered set must fit the fixed
+// Morton buffers: a chunked scene can own far more static instances than the
+// sort covers while clustering a small dynamic subset.
+//
+// Forced modes (BF_GPU_MORTON=1/0) ignore the measurement. In auto mode the
+// answer comes from `autotune.current`, which the per-frame tuner updates from
+// measured GPU culling time; it starts direct and only switches once the
+// Morton window is measurably cheaper.
 vulkan_morton_active :: proc() -> bool {
 	if !vulkan_morton_enabled() do return false
-	all := u32(MODULE_STATE_VALUE.gpu.frame_all_transforms)
-	if all == 0 || all > MORTON_MAX_TRANSFORMS do return false
-	return vulkan_morton_cluster_count() > 0
+	count := vulkan_morton_cluster_count()
+	if count == 0 || count > MORTON_MAX_TRANSFORMS do return false
+	if !MODULE_STATE_VALUE.settings.morton_auto do return true
+	return VULKAN_MORTON_STATE.autotune.current
+}
+
+// ---------------------------------------------------------------------------
+// Morton auto-selection
+// ---------------------------------------------------------------------------
+//
+// Morton and the direct model walk produce the same visible set, but their GPU
+// cost depends on the scene: the sort/chunk-build only pays when the chunk
+// rejection removes more model tests than the sort costs. Transform counts do
+// not predict occlusion, so instead of guessing the renderer measures both
+// paths over short windows and keeps Morton only when it is measurably faster.
+//
+// The decision is sticky until the scene signature changes (a step change in
+// clustered transforms, chunk count or the static/dynamic split). The tuner
+// needs GPU culling timestamps; when they are unavailable
+// (BF_GPU_GPU_TIMERS=0 or a driver without timestamps) no samples arrive and
+// the conservative direct path is kept.
+
+MORTON_AUTOTUNE_WARMUP_FRAMES :: u32(10)
+MORTON_AUTOTUNE_SAMPLE_FRAMES :: u32(45)
+MORTON_AUTOTUNE_GAIN_PCT      :: f32(5.0)
+// Below this many clustered transforms the sort cannot beat a direct walk.
+MORTON_AUTOTUNE_MIN_CLUSTERS  :: u32(512)
+// A culling pass cheaper than this cannot pay for the extra bookkeeping.
+MORTON_AUTOTUNE_MIN_CULL_NS   :: u64(500_000)
+MORTON_AUTOTUNE_FRAME_RING    :: u32(32)
+
+// Morton_Env_Mode is the BF_GPU_MORTON interpretation used at startup.
+// enabled=false disables the path; auto=true measures both paths and keeps
+// Morton only when it wins.
+Morton_Env_Mode :: struct {
+	enabled: bool,
+	auto:    bool,
+}
+
+morton_mode_from_env :: proc(env: string) -> Morton_Env_Mode {
+	switch env {
+	case "0", "off", "false":
+		return {enabled = false, auto = false}
+	case "1", "on", "true":
+		return {enabled = true, auto = false}
+	}
+	return {enabled = true, auto = true}
+}
+
+Morton_Auto_Phase :: enum u8 {
+	Direct,
+	Morton,
+	Settled,
+}
+
+Morton_Auto_Frame :: struct {
+	valid:      bool,
+	phase:      Morton_Auto_Phase,
+	generation: u32,
+}
+
+// Morton_Scene_Signature is a coarse fingerprint of the culling workload. Only
+// changes large enough to invalidate the measured comparison (an order-of-
+// magnitude shift in clustered transforms or chunk count) restart tuning;
+// model streaming moves `frame_model_count` every frame and must not reset it.
+Morton_Scene_Signature :: struct {
+	cluster_bucket: u32,
+	chunk_bucket:   u32,
+	dynamic_only:   bool,
+}
+
+MORTON_AUTOTUNE_SIGNATURE_CLUSTER_STEP :: u32(256)
+MORTON_AUTOTUNE_SIGNATURE_CHUNK_STEP   :: u32(16)
+
+Morton_Auto_State :: struct {
+	phase:            Morton_Auto_Phase,
+	frames_in_phase:  u32,
+	generation:       u32,
+	direct_ns:        [MORTON_AUTOTUNE_SAMPLE_FRAMES]u64,
+	direct_count:     u32,
+	morton_ns:        [MORTON_AUTOTUNE_SAMPLE_FRAMES]u64,
+	morton_count:     u32,
+	use_morton:       bool,
+	current:          bool,
+	signature:        Morton_Scene_Signature,
+	signature_valid:  bool,
+	reported:         bool,
+	frames:           [MORTON_AUTOTUNE_FRAME_RING]Morton_Auto_Frame,
+}
+
+vulkan_morton_autotune_active :: proc() -> bool {
+	return MODULE_STATE_VALUE.settings.morton_auto && vulkan_morton_enabled()
+}
+
+vulkan_morton_autotune_use_morton :: proc() -> bool {
+	return VULKAN_MORTON_STATE.autotune.use_morton
+}
+
+@(private)
+morton_autotune_restart :: proc(st: ^Morton_Auto_State) {
+	st.phase = .Direct
+	st.frames_in_phase = 0
+	st.direct_count = 0
+	st.morton_count = 0
+	st.use_morton = false
+	st.current = false
+	st.generation += 1
+}
+
+// morton_autotune_choose is the decision rule: Morton must beat the direct
+// path by at least MORTON_AUTOTUNE_GAIN_PCT, and the direct pass must be
+// expensive enough for either path's culling time to matter.
+//
+// Package-visible so tests_culling can pin the rule.
+morton_autotune_choose :: proc(direct_ns, morton_ns: u64) -> bool {
+	if direct_ns == 0 || morton_ns == 0 do return false
+	if direct_ns < MORTON_AUTOTUNE_MIN_CULL_NS do return false
+	gain := f64(MORTON_AUTOTUNE_GAIN_PCT) * 0.01
+	return f64(morton_ns) < f64(direct_ns) * (1.0 - gain)
+}
+
+@(private)
+morton_autotune_median :: proc(values: []u64, count: u32) -> u64 {
+	n := int(min(count, u32(len(values))))
+	if n == 0 do return 0
+	tmp: [MORTON_AUTOTUNE_SAMPLE_FRAMES]u64
+	for i in 0 ..< n do tmp[i] = values[i]
+	for i in 1 ..< n {
+		v := tmp[i]
+		j := i
+		for j > 0 && tmp[j - 1] > v {
+			tmp[j] = tmp[j - 1]
+			j -= 1
+		}
+		tmp[j] = v
+	}
+	return tmp[n / 2]
+}
+
+@(private)
+morton_autotune_decide :: proc(st: ^Morton_Auto_State) {
+	direct := morton_autotune_median(st.direct_ns[:], st.direct_count)
+	morton := morton_autotune_median(st.morton_ns[:], st.morton_count)
+	st.use_morton = morton_autotune_choose(direct, morton)
+	fmt.printfln(
+		"[BF_GPU/MORTON] autotune: direct=%.2fms morton=%.2fms samples=%d/%d -> morton=%v",
+		f64(direct) / 1.0e6, f64(morton) / 1.0e6,
+		st.direct_count, st.morton_count, st.use_morton,
+	)
+}
+
+// vulkan_morton_autotune_begin_frame advances the tuning state and latches this
+// frame's path. Called once per frame before any pass reads
+// vulkan_morton_active().
+vulkan_morton_autotune_begin_frame :: proc(frame_index: u64) {
+	st := &VULKAN_MORTON_STATE.autotune
+	gpu := &MODULE_STATE_VALUE.gpu
+
+	if !MODULE_STATE_VALUE.settings.morton_auto {
+		if !st.reported {
+			st.reported = true
+			fmt.printfln("[BF_GPU/MORTON] forced: enabled=%v clusters=%d",
+				vulkan_morton_enabled(), vulkan_morton_cluster_count())
+		}
+		st.current = vulkan_morton_enabled()
+		return
+	}
+
+	if !st.reported {
+		st.reported = true
+		fmt.printfln(
+			"[BF_GPU/MORTON] autotune online: enabled=%v cpu_bridge=%v clusters=%d",
+			vulkan_morton_enabled(), gpu.cpu_visibility, vulkan_morton_cluster_count(),
+		)
+	}
+
+	count := vulkan_morton_cluster_count()
+	if gpu.cpu_visibility || count < MORTON_AUTOTUNE_MIN_CLUSTERS || count > u32(MORTON_MAX_TRANSFORMS) {
+		// No GPU culling to measure, or too little work for the sort to pay.
+		st.phase = .Settled
+		st.use_morton = false
+		st.current = false
+		st.signature_valid = false
+		return
+	}
+
+	sig := Morton_Scene_Signature {
+		cluster_bucket = count / MORTON_AUTOTUNE_SIGNATURE_CLUSTER_STEP,
+		chunk_bucket   = (vulkan_culling_no_chunks() ? 0 : u32(gpu.frame_static_chunk_count)) / MORTON_AUTOTUNE_SIGNATURE_CHUNK_STEP,
+		dynamic_only   = vulkan_morton_dynamic_only(),
+	}
+	if !st.signature_valid || st.signature != sig {
+		st.signature = sig
+		st.signature_valid = true
+		morton_autotune_restart(st)
+	}
+
+	switch st.phase {
+	case .Direct:
+		st.current = false
+		st.frames_in_phase += 1
+		if st.frames_in_phase >= MORTON_AUTOTUNE_WARMUP_FRAMES + MORTON_AUTOTUNE_SAMPLE_FRAMES {
+			st.phase = .Morton
+			st.frames_in_phase = 0
+			st.generation += 1
+			fmt.printfln("[BF_GPU/MORTON] autotune: direct window done (%d samples), measuring Morton", st.direct_count)
+		}
+	case .Morton:
+		st.current = true
+		st.frames_in_phase += 1
+		if st.frames_in_phase >= MORTON_AUTOTUNE_WARMUP_FRAMES + MORTON_AUTOTUNE_SAMPLE_FRAMES {
+			morton_autotune_decide(st)
+			st.phase = .Settled
+		}
+	case .Settled:
+		st.current = st.use_morton
+	}
+
+	if st.phase == .Direct || st.phase == .Morton {
+		slot := u32(frame_index % u64(MORTON_AUTOTUNE_FRAME_RING))
+		st.frames[slot] = Morton_Auto_Frame {
+			valid      = st.frames_in_phase > MORTON_AUTOTUNE_WARMUP_FRAMES,
+			phase      = st.phase,
+			generation = st.generation,
+		}
+	}
+}
+
+// vulkan_morton_autotune_sample feeds one completed frame's GPU culling time
+// into the window that produced it. `frame_index` is the frame whose timestamp
+// was read back, not the frame being recorded.
+vulkan_morton_autotune_sample :: proc(frame_index: u64, culling_ns: u64) {
+	if culling_ns == 0 do return
+	if !MODULE_STATE_VALUE.settings.morton_auto do return
+
+	st := &VULKAN_MORTON_STATE.autotune
+	slot := u32(frame_index % u64(MORTON_AUTOTUNE_FRAME_RING))
+	frame := st.frames[slot]
+	if !frame.valid || frame.generation != st.generation do return
+	st.frames[slot].valid = false
+
+	switch frame.phase {
+	case .Direct:
+		if st.direct_count < MORTON_AUTOTUNE_SAMPLE_FRAMES {
+			st.direct_ns[st.direct_count] = culling_ns
+			st.direct_count += 1
+		}
+	case .Morton:
+		if st.morton_count < MORTON_AUTOTUNE_SAMPLE_FRAMES {
+			st.morton_ns[st.morton_count] = culling_ns
+			st.morton_count += 1
+		}
+	case .Settled:
+	}
 }
 
 // vulkan_morton_shared_capacity resolves the largest sort the single-workgroup
@@ -464,9 +729,8 @@ vulkan_morton_build :: proc(
 	if frame == nil do return false
 
 	all_count := u32(frame.frame_ctx.all_transform_count)
-	if all_count == 0 || all_count > MORTON_MAX_TRANSFORMS do return true
 	cluster_count := vulkan_morton_cluster_count()
-	if cluster_count == 0 do return true
+	if all_count == 0 || cluster_count == 0 || cluster_count > MORTON_MAX_TRANSFORMS do return true
 	dynamic_only := vulkan_morton_dynamic_only() ? u32(1) : u32(0)
 
 	sort_count := vulkan_morton_next_pow2(cluster_count)
@@ -476,7 +740,7 @@ vulkan_morton_build :: proc(
 	// 0. Clear the sort range to the maximum packed sentinel and reset the
 	//    compaction counter. The generator only writes the slots it claimed, so
 	//    unwritten entries stay at the end of the sorted array. Each slot is one
-	//    packed u64 (key in the high 32 bits, dense index in the low 32).
+	//    uvec2 (key, dense index), sorted lexicographically.
 	chunk_pc := PC_Chunk_Builder {
 		frame_global_context_buffer_addr = ctx_addr,
 		sort_count                       = sort_count,

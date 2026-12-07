@@ -1,10 +1,12 @@
 #ifndef BF_GPU_INCLUDES_PC_CHUNK_BUILDER_PC_GLSL
+#include "../Common/FrameGlobalContext.glsl"
+
 #define BF_GPU_INCLUDES_PC_CHUNK_BUILDER_PC_GLSL
 
 #include "../SharedGpuTypes.glsl"
 
 struct ChunkBuilderPC {
-    uint64_t frameGlobalContextBufferAddr;
+    FrameContextBuffer frameGlobalContextBufferAddr;
     // Power-of-two element count the Morton key generator pads to. The sort
     // runs over this many entries; the chunk builder only consumes the live
     // prefix.

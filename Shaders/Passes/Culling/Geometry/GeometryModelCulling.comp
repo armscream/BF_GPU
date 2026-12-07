@@ -17,6 +17,7 @@
 #include "../../../Includes/Common/Animation.glsl"
 #include "../../../Includes/Common/Material.glsl"
 #include "../../../Includes/Common/Culling.glsl"
+#include "../../../Includes/Utils/CullingStatsShared.glsl"
 #include "../../../Includes/Utils/CullingMath.glsl"
 #include "../../../Includes/Utils/Occlusion.glsl"
 #include "../../../Includes/Utils/CullingUtils.glsl"
@@ -42,10 +43,8 @@ layout(coalescing_node_amdx) out node_type GeometryWorkGraphMeshCullingNode;
 layout(location = 0) out MeshCullingPayload payloadOut;
 #endif
 
-void main() 
+void bf_cull_body(FrameGlobalContext ctx)
 {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-
     // Resolve dense index for non-static (dynamic/stream) entities
     uint offset = ctx.staticTransformCount * ctx.enableGeometryBvhCulling;
     uint transformDenseIndex = gl_GlobalInvocationID.x + offset;
@@ -66,6 +65,11 @@ void main()
     // pre-reserved, so a live instance with an unresolved model can still be 0.
     if (modelComp.modelIndex == INVALID_INDEX || modelComp.modelIndex == 0u) return;
 
+    // When the dynamic split is active the BF_ECS chunk path owns static models,
+    // so this direct pass emits only dynamic models and no instance is processed
+    // by both systems. Mirrors the static-model pass' complementary filter.
+    if (pc.dynamicSplit != 0 && (modelComp.flags & GPU_INSTANCE_FLAG_STATIC) != 0) return;
+
     CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_CANDIDATES);
 
     // 3. Resolve Transform and Main Camera data
@@ -79,7 +83,7 @@ void main()
     GpuMeshCollider localGlobalCollider = addrs.globalCollider;
     
     // Evaluate Animation frame collider if applicable
-    if(ctx.animationSparseMapBufferAddr != 0) {
+    if(BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
         uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, entityId);
         if (animSparseIndex != INVALID_INDEX) {
             AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
@@ -129,7 +133,7 @@ void main()
                 addrs.lodDescriptors,
                 m,
                 screenSizePixels,
-                worldCollider.radius,
+                localGlobalCollider.radius,
                 pc.lodBias,
                 lodCount
             );
@@ -152,13 +156,11 @@ void main()
 
                 // Append instance to the appropriate indirect draw command using atomic additions
                 if (pipeIdx == PIPELINE_MESHLET) {
-                    uint64_t meshletBaseAddr = meshlet_indirect_base(
-                        ctx.globalIndirectCommandBufferAddr,
-                        ctx.globalTraditionalCommandsCount
-                    );
-                    slotIndex = atomicAdd(GET_MESHLET_CMD(meshletBaseAddr, indirectIdx).groupCountX, 1);
+                    slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
+                        ctx.globalIndirectCommandBufferAddr, ctx.globalTraditionalCommandsCount, indirectIdx), 1);
                 } else {
-                    slotIndex = atomicAdd(GET_TRADITIONAL_CMD(ctx.globalIndirectCommandBufferAddr, indirectIdx).instanceCount, 1);
+                    slotIndex = atomicAdd(GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(
+                        ctx.globalIndirectCommandBufferAddr, indirectIdx), 1);
                 }
 
                 // Write Instance ID (and encode full visibility flag in the MSB)
@@ -169,7 +171,7 @@ void main()
                 // publish the draw itself: the first instance to land in a
                 // bucket increments the GPU-resident draw count, otherwise
                 // vkCmdDrawIndexedIndirectCount executes zero draws.
-                if (pipeIdx != PIPELINE_MESHLET && slotIndex == 0u && ctx.globalDrawCountBufferAddr != 0u) {
+                if (pipeIdx != PIPELINE_MESHLET && slotIndex == 0u && BF_BUFFER_PRESENT(ctx.globalDrawCountBufferAddr)) {
                     atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr), 1u);
                 }
             }
@@ -207,4 +209,11 @@ void main()
             GET_VISIBLE_MODEL(ctx.modelVisibleIndexBufferAddr, finalIndex) = outData;
         }
     #endif
+}
+
+void main() {
+    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    bf_cull_stats_reset();
+    bf_cull_body(ctx);
+    bf_cull_stats_flush(ctx.cullingStatsBufferAddr);
 }

@@ -16,6 +16,7 @@
 #include "../../../Includes/Common/Mesh.glsl"
 #include "../../../Includes/Common/Material.glsl"
 #include "../../../Includes/Common/Culling.glsl"
+#include "../../../Includes/Utils/CullingStatsShared.glsl"
 #include "../../../Includes/Utils/CullingMath.glsl"
 #include "../../../Includes/Utils/Occlusion.glsl"
 #include "../../../Includes/Common/StaticChunk.glsl"
@@ -45,8 +46,7 @@ layout(coalescing_node_amdx) out node_type GeometryWorkGraphMeshCullingNode;
 layout(location = 1) out MeshCullingPayload payloadOut;
 #endif
 
-void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+void bf_cull_body(FrameGlobalContext ctx) {
 
     #ifdef ENABLE_WORK_GRAPH
         uint rawChunkId = payloadIn.rawChunkPayload;
@@ -75,8 +75,13 @@ void main() {
     // 3. Collaborative processing of all entities within the chunk
     for (uint i = gl_LocalInvocationID.x; i < chunk.entityCount; i += gl_WorkGroupSize.x) 
     {     
-        // Resolve dense entity index directly from the chunk
-        uint denseIndex = chunk.firstEntityIndex + i;
+        // Resolve the render slot through the chunk-local instance list. Render
+        // slots are not guaranteed to be contiguous within a chunk (a map
+        // switch reuses freed slots), so the raw chunk offset is not a slot.
+        uint denseIndex = GET_STATIC_CHUNK_INSTANCE(
+            ctx.staticChunkInstanceIndexBufferAddr,
+            chunk.firstEntityIndex + i
+        );
         TransformModelLink link = GET_TRANSFORM_MODEL_LINK(ctx.transformModelLinkBufferAddr, denseIndex);
         if (link.modelDenseIndex == INVALID_INDEX) continue;
         uint entityId = link.entityIndex;
@@ -100,7 +105,7 @@ void main() {
         GpuMeshCollider localGlobalCollider = addrs.globalCollider;
 
         // Evaluate Animation frame collider if applicable
-        if(ctx.animationSparseMapBufferAddr != 0) {
+        if(BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
             uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, entityId);
             if (animSparseIndex != INVALID_INDEX) {
                 AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
@@ -148,7 +153,7 @@ void main() {
                     addrs.lodDescriptors,
                     m,
                     screenSizePixels,
-                    worldCollider.radius,
+                    localGlobalCollider.radius,
                     pc.lodBias,
                     lodCount
                 );
@@ -176,13 +181,11 @@ void main() {
                     // VkDrawMeshTasksIndirectCommandEXT (12 bytes / slot) at
                     // byte offset (traditionalCount * 20).
                     if (pipeIdx == PIPELINE_MESHLET) {
-                        uint64_t meshletBaseAddr = meshlet_indirect_base(
-                            ctx.globalIndirectCommandBufferAddr,
-                            ctx.globalTraditionalCommandsCount
-                        );
-                        slotIndex = atomicAdd(GET_VK_MESH_TASKS_CMD(meshletBaseAddr, indirectIdx).groupCountX, 1);
+                        slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
+                            ctx.globalIndirectCommandBufferAddr, ctx.globalTraditionalCommandsCount, indirectIdx), 1);
                     } else {
-                        slotIndex = atomicAdd(GET_VK_DRAW_INDEXED_CMD(ctx.globalIndirectCommandBufferAddr, indirectIdx).instanceCount, 1);
+                        slotIndex = atomicAdd(GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(
+                            ctx.globalIndirectCommandBufferAddr, indirectIdx), 1);
                     }
 
                     // The fast path bypasses the mesh-culling pass, so it
@@ -190,7 +193,7 @@ void main() {
                     // instance to land in a bucket bumps the GPU-resident
                     // draw count, otherwise vkCmdDrawIndexedIndirectCount
                     // executes zero draws.
-                    if (pipeIdx != PIPELINE_MESHLET && slotIndex == 0u && ctx.globalDrawCountBufferAddr != 0u) {
+                    if (pipeIdx != PIPELINE_MESHLET && slotIndex == 0u && BF_BUFFER_PRESENT(ctx.globalDrawCountBufferAddr)) {
                         atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr), 1u);
                     }
 
@@ -233,6 +236,13 @@ void main() {
 
                 GET_VISIBLE_MODEL(ctx.modelVisibleIndexBufferAddr, finalIndex) = outData;
             }
-        #endif      
+        #endif
     }
+}
+
+void main() {
+    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    bf_cull_stats_reset();
+    bf_cull_body(ctx);
+    bf_cull_stats_flush(ctx.cullingStatsBufferAddr);
 }

@@ -1,7 +1,6 @@
 #version 460
-#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 #include "../../Includes/Core.glsl"
@@ -47,7 +46,7 @@ void main() {
                     GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
                     GpuMeshCollider collider = addrs.globalCollider;
 
-                    if (ctx.animationSparseMapBufferAddr != 0) {
+                    if (BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
                         uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, link.entityIndex);
                         if (animSparseIndex != INVALID_INDEX) {
                             AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);

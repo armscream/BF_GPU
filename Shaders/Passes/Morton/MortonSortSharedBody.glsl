@@ -1,14 +1,14 @@
 // BF_GPU/Shaders/Passes/Morton/MortonSortSharedBody.glsl
 //
 // Bitonic sort body shared by the single-workgroup Morton sort variants. The
-// including .comp file supplies the 64-bit / buffer-reference extensions,
-// local_size_x, the MortonSortPC push-constant block and `pc`, and (for the
-// warp variant) the subgroup extensions via `MORTON_SUBGROUP_SORT`.
+// including .comp file supplies the buffer-reference extensions, local_size_x,
+// the MortonSortPC push-constant block and `pc`, and (for the warp variant) the
+// subgroup extensions via `MORTON_SUBGROUP_SORT`.
 //
-// The packed word is one u64 per element (key high 32, dense index low 32), so
-// a single unsigned compare keeps chunks deterministic. Shared memory holds
-// the whole sort set; `barrier()` between compare-exchange distances makes it
-// correct across workgroups.
+// The packed word is one uvec2 per element (key first, then dense index),
+// compared lexicographically so chunks stay deterministic without a 64-bit
+// integer type. Shared memory holds the whole sort set; `barrier()` between
+// compare-exchange distances makes it correct across workgroups.
 //
 // MORTON_SUBGROUP_SORT replaces the shared-memory compare-exchange with a
 // subgroup-shuffle network for distances below the subgroup size:
@@ -26,7 +26,7 @@
 // default keeps the 2,048-element / 16 KiB Vulkan-guaranteed minimum.
 layout(constant_id = 0) const uint MORTON_SORT_CAPACITY = 2048u;
 
-shared uint64_t sPacked[MORTON_SORT_CAPACITY];
+shared uvec2 sPacked[MORTON_SORT_CAPACITY];
 
 #ifdef MORTON_SUBGROUP_SORT
 // Compare-exchange for one distance j < subgroupSize. Partner lanes live in
@@ -35,15 +35,13 @@ shared uint64_t sPacked[MORTON_SORT_CAPACITY];
 // via `(i & k)`, matching the shared-memory path.
 void subgroupCompareExchange(uint n, uint k, uint j, uint tid) {
     for (uint i = tid; i < n; i += gl_WorkGroupSize.x) {
-        uint64_t mine = sPacked[i];
-        uint lo = uint(mine & 0xFFFFFFFFu);
-        uint hi = uint(mine >> 32);
-        uint partnerLo = subgroupShuffleXor(lo, j);
-        uint partnerHi = subgroupShuffleXor(hi, j);
-        uint64_t partner = (uint64_t(partnerHi) << 32) | uint64_t(partnerLo);
+        uvec2 mine = sPacked[i];
+        uvec2 partner = uvec2(
+            subgroupShuffleXor(mine.x, j),
+            subgroupShuffleXor(mine.y, j));
 
         bool ascending = (i & k) == 0u;
-        bool take = ascending ? (mine > partner) : (mine < partner);
+        bool take = ascending ? MortonLess(partner, mine) : MortonLess(mine, partner);
         if (take) {
             sPacked[i] = partner;
         }
@@ -78,11 +76,11 @@ void mortonSortBody() {
                 uint ij = i ^ j;
                 if (ij <= i) continue;
 
-                uint64_t a = sPacked[i];
-                uint64_t b = sPacked[ij];
+                uvec2 a = sPacked[i];
+                uvec2 b = sPacked[ij];
 
                 bool ascending = (i & k) == 0u;
-                bool swap = ascending ? (a > b) : (a < b);
+                bool swap = ascending ? MortonLess(b, a) : MortonLess(a, b);
                 if (!swap) continue;
 
                 sPacked[i] = b;

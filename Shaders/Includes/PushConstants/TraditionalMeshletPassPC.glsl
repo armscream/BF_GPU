@@ -1,4 +1,7 @@
 #ifndef BF_GPU_INCLUDES_PC_TRADITIONAL_MESHLET_PASS_GLSL
+#include "../Common/FrameGlobalContext.glsl"
+#include "../Common/ShadowCascade.glsl"
+
 #define BF_GPU_INCLUDES_PC_TRADITIONAL_MESHLET_PASS_GLSL
 
 #include "../SharedGpuTypes.glsl"
@@ -7,7 +10,7 @@
 // host struct. The per-cascade matrices live in a storage buffer so the push
 // constant stays small enough for the 128-byte minimum limit.
 struct TraditionalMeshletPassPC {
-    uint64_t frameGlobalContextBufferAddr;
+    FrameContextBuffer frameGlobalContextBufferAddr;
     uint baseDescriptorOffset;
     uint materialRenderType;
     uint disableConeCulling;
@@ -19,7 +22,7 @@ struct TraditionalMeshletPassPC {
     // Shadow quality preset (0/1/4/9). Selects the PCSS tap count.
     uint shadowPcfTaps;
     // Device address of Gpu_Shadow_Cascade_Data (see ShadowCascade.glsl).
-    uint64_t shadowCascadeBufferAddr;
+    ShadowCascadeBuffer shadowCascadeBufferAddr;
     // Cascade index the shadow vertex pass renders into.
     uint shadowCascadeIndex;
     // Entity id to shade instead of the instance-buffer entry, or
@@ -27,11 +30,19 @@ struct TraditionalMeshletPassPC {
     uint overrideEntity;
     // Device address of the compact draw-descriptor index buffer, or 0 when
     // the indirect draw consumes the sparse candidate commands directly.
-    uint64_t compactDescriptorBufferAddr;
+    CompactDescriptorIndexBuffer compactDescriptorBufferAddr;
     // Geometry debug view selector (Core.Debug_View ordinal); 0 = Off.
     uint debugView;
     // Traditional shading toggles (BF_SHADING_*).
     uint shadingFlags;
+    // Per-cascade shadow culling outputs (BF_GPU_SHADOW_CASCADE_CULL). When
+    // shadowInstanceBufferAddr != 0 the shadow pass reads instances from the
+    // cascade's compacted list, indexed as
+    // desc.instanceOffset + shadowCascadeIndex * shadowInstanceStride + instance.
+    // The descriptor is resolved from the draw group table (gl_DrawID).
+    ShadowInstanceBuffer shadowInstanceBufferAddr;
+    ShadowDrawGroupBuffer shadowDrawGroupBufferAddr;
+    uint shadowInstanceStride;
 };
 
 #endif

@@ -12,6 +12,7 @@
 #include "../../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../../Includes/Common/Camera.glsl"
 #include "../../../Includes/Common/Culling.glsl"
+#include "../../../Includes/Utils/CullingStatsShared.glsl"
 #include "../../../Includes/Utils/CullingMath.glsl"
 #include "../../../Includes/Utils/Occlusion.glsl"
 #include "../../../Includes/Common/StaticChunk.glsl"
@@ -37,8 +38,7 @@ layout(coalescing_node_amdx) out node_type GeometryWorkGraphStaticModelCullingNo
 layout(location = 0) out ChunkCullingPayload payloadOut;
 #endif
 
-void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+void bf_cull_body(FrameGlobalContext ctx) {
 
     uint chunkId = gl_GlobalInvocationID.x;
     if (chunkId >= ctx.staticChunkCount) return;
@@ -106,4 +106,11 @@ void main() {
         }
     #endif
 
+}
+
+void main() {
+    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    bf_cull_stats_reset();
+    bf_cull_body(ctx);
+    bf_cull_stats_flush(ctx.cullingStatsBufferAddr);
 }

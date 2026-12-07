@@ -66,18 +66,43 @@ layout(buffer_reference, std430) restrict buffer VkDrawIndirectBuffer           
 layout(buffer_reference, std430) restrict buffer VkDrawIndexedIndirectBuffer      { VkDrawIndexedIndirectCommand data[]; };
 layout(buffer_reference, std430) restrict buffer VkDrawMeshTasksIndirectBuffer     { VkDrawMeshTasksIndirectCommandEXT data[]; };
 
-#define GET_VK_DISPATCH_CMD(addr)              VkDispatchIndirectBuffer(addr).data
-#define GET_VK_DRAW_CMD(addr, idx)             VkDrawIndirectBuffer(addr).data[idx]
-#define GET_VK_DRAW_INDEXED_CMD(addr, idx)     VkDrawIndexedIndirectBuffer(addr).data[idx]
-#define GET_VK_MESH_TASKS_CMD(addr, idx)       VkDrawMeshTasksIndirectBuffer(addr).data[idx]
+#define GET_VK_DISPATCH_CMD(addr)              (addr).data
+#define GET_VK_DRAW_CMD(addr, idx)             (addr).data[idx]
+#define GET_VK_DRAW_INDEXED_CMD(addr, idx)     (addr).data[idx]
+#define GET_VK_MESH_TASKS_CMD(addr, idx)       (addr).data[idx]
 
-// meshlet_indirect_base returns the byte address of the meshlet region
-// of the global indirect command buffer. The traditional region holds
-// (globalTraditionalCommandsCount) VkDrawIndexedIndirectCommand slots at
-// VK_GLOBAL_TRADITIONAL_CMD_STRIDE_BYTES per slot; the meshlet region
-// starts immediately after that and is indexed separately.
-uint64_t meshlet_indirect_base(uint64_t globalAddr, uint traditionalCount) {
-    return globalAddr + uint64_t(traditionalCount) * uint64_t(VK_GLOBAL_TRADITIONAL_CMD_STRIDE_BYTES);
+// The global indirect command buffer holds a traditional region (20-byte
+// VkDrawIndexedIndirectCommand slots) followed by a meshlet region (12-byte
+// VkDrawMeshTasksIndirectCommandEXT slots). The two element sizes are not
+// commensurate, so both regions are addressed as raw u32 slots: this keeps the
+// math in 32 bits and needs no pointer arithmetic.
+layout(buffer_reference, std430) restrict buffer GlobalIndirectCommandBuffer {
+    uint data[];
+};
+
+#define GLOBAL_TRADITIONAL_U32_STRIDE 5u
+#define GLOBAL_MESHLET_U32_STRIDE     3u
+
+uint global_traditional_u32_base(uint traditionalIndex) {
+    return traditionalIndex * GLOBAL_TRADITIONAL_U32_STRIDE;
+}
+
+uint global_meshlet_u32_base(uint traditionalCount, uint meshletIndex) {
+    return traditionalCount * GLOBAL_TRADITIONAL_U32_STRIDE +
+        meshletIndex * GLOBAL_MESHLET_U32_STRIDE;
+}
+
+#define GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(buf, index) \
+    ((buf).data[global_traditional_u32_base(index) + 1u])
+
+#define GET_GLOBAL_MESHLET_GROUP_COUNT_X(buf, traditionalCount, index) \
+    ((buf).data[global_meshlet_u32_base((traditionalCount), (index))])
+
+VkDrawIndexedIndirectCommand global_read_traditional_cmd(GlobalIndirectCommandBuffer buf, uint index) {
+    uint b = global_traditional_u32_base(index);
+    return VkDrawIndexedIndirectCommand(
+        buf.data[b + 0u], buf.data[b + 1u], buf.data[b + 2u],
+        int(buf.data[b + 3u]), buf.data[b + 4u]);
 }
 
 // ---------------------------------------------------------------------------
@@ -100,7 +125,13 @@ uint64_t meshlet_indirect_base(uint64_t globalAddr, uint traditionalCount) {
 
 layout(buffer_reference, std430) restrict buffer VkDrawCountBuffer { uint count; };
 
-#define GET_DISPATCH_DRAW_COUNT(addr)          VkDrawCountBuffer(addr).count
+#define GET_DISPATCH_DRAW_COUNT(addr)          (addr).count
+
+// Per-material-class counters live in one buffer (opaque at 0, transparent at
+// 1). Indexing the array form avoids 64-bit pointer arithmetic.
+layout(buffer_reference, std430) restrict buffer VkDrawCountArrayBuffer { uint counts[]; };
+
+#define GET_DISPATCH_DRAW_COUNT_AT(addr, idx)  (addr).counts[idx]
 
 // Compact draw-descriptor index list (Stage 4). Entry gl_DrawID names the
 // draw-descriptor index the compaction pass emitted for that draw, so the
@@ -108,6 +139,6 @@ layout(buffer_reference, std430) restrict buffer VkDrawCountBuffer { uint count;
 // candidate command list.
 layout(buffer_reference, std430) restrict buffer CompactDescriptorIndexBuffer { uint data[]; };
 
-#define GET_COMPACT_DESCRIPTOR_INDEX(addr, idx) CompactDescriptorIndexBuffer(addr).data[idx]
+#define GET_COMPACT_DESCRIPTOR_INDEX(addr, idx) (addr).data[idx]
 
 #endif

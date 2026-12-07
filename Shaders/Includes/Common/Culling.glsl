@@ -41,8 +41,8 @@ layout(buffer_reference, std430) restrict buffer VisibleModelList            { V
 // sentinel entry: its slot N belongs to GPU_Model_ID N + 1. This is the only
 // accessor for it; the raw id form silently read the neighbour model's mesh /
 // command ranges and drew the mesh with the wrong material.
-#define GET_MODEL_ALLOC_BY_ID(addr, modelId) ModelAllocBuffer(addr).data[(modelId) - 1u]
-#define GET_MESH_ALLOC(addr, idx)       MeshAllocBuffer(addr).data[idx]
+#define GET_MODEL_ALLOC_BY_ID(addr, modelId) (addr).data[(modelId) - 1u]
+#define GET_MESH_ALLOC(addr, idx)       (addr).data[idx]
 #define GET_VISIBLE_MODEL(addr, idx)    VisibleModelList(addr).data[idx]
 
 #define GET_DISPATCH_CMD(addr)          GET_VK_DISPATCH_CMD(addr)
@@ -90,22 +90,25 @@ layout(buffer_reference, std430) restrict buffer VisibleModelList            { V
 #define CULLING_STAT_LOD_1                       24u
 #define CULLING_STAT_LOD_2                       25u
 #define CULLING_STAT_LOD_3                       26u
-#define CULLING_STAT_COUNT                       27u
+// Stage 9c tile-list overflow: one bump per column whose admitted list exceeded
+// the per-tile cap and therefore took the full-pool fallback.
+#define CULLING_STAT_FORWARD_PLUS_TILE_OVERFLOW   27u
+#define CULLING_STAT_COUNT                       28u
 
 layout(buffer_reference, std430) restrict buffer CullingStatsBuffer { uint data[]; };
 
 // The address is 0 when the host could not create the counters; the shaders
 // then skip the atomics so an optional diagnostic never breaks culling.
 #define CULLING_STAT_ADD(addr, idx) \
-    if ((addr) != 0u) { atomicAdd(CullingStatsBuffer(addr).data[idx], 1u); }
+    { atomicAdd((addr).data[idx], 1u); }
 
 // Max variant used by the light culling pass for the per-tile high-water mark.
 #define CULLING_STAT_MAX(addr, idx, value) \
-    if ((addr) != 0u) { atomicMax(CullingStatsBuffer(addr).data[idx], (value)); }
+    { atomicMax((addr).data[idx], (value)); }
 
 // Bulk-add variant: the light culling workgroup publishes its whole tile in
 // one atomic instead of one per admitted light.
 #define CULLING_STAT_ADD_N(addr, idx, value) \
-    if ((addr) != 0u) { atomicAdd(CullingStatsBuffer(addr).data[idx], (value)); }
+    { atomicAdd((addr).data[idx], (value)); }
 
 #endif

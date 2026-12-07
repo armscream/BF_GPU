@@ -35,6 +35,7 @@ retired_slots_are_reported_and_returned_to_the_free_list :: proc(t: ^testing.T) 
 			flags           = {.Live},
 			last_seen_frame = 0,
 		})
+		append(&scene.origins, Render_Instance_Origin{})
 		append(&scene.transforms, Render_Transform{})
 		append(&scene.spatial, Render_Spatial_Metadata{})
 	}
@@ -130,6 +131,7 @@ draw_groups_instance_by_state_not_by_entity :: proc(t: ^testing.T) {
 			spatial_index = u32(i),
 			flags = {.Live},
 		})
+		append(&scene.origins, Render_Instance_Origin{})
 	}
 
 	draw_group_set_build(&gpu.draw_groups, &gpu, &scene, &store)

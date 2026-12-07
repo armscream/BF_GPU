@@ -1,7 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
@@ -37,47 +36,48 @@ void main() {
     if (transformDenseIndex >= ctx.allTransformCount) return;
 
     TransformModelLink link = GET_TRANSFORM_MODEL_LINK(ctx.transformModelLinkBufferAddr, transformDenseIndex);
-    TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformDenseIndex);
 
+    // Static instances keep using BF_ECS chunk membership; only the dynamic
+    // set is clustered when the split is active. Resolve the static flag before
+    // fetching the transform so a static instance returns without paying the
+    // transform read and the three length() calls below.
+    bool hasModel = link.modelDenseIndex != INVALID_INDEX;
+    ModelComponent modelComp;
+    if (hasModel) {
+        modelComp = GET_MODEL_COMP(ctx.modelBufferAddr, link.modelDenseIndex);
+    }
+    bool staticInstance = hasModel && (modelComp.flags & GPU_INSTANCE_FLAG_STATIC) != 0;
+    if (pc.dynamicOnly != 0 && staticInstance) return;
+
+    TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformDenseIndex);
     vec3 translation = vec3(transform.transform[3]);
     vec3 scale = vec3(length(transform.transform[0]), length(transform.transform[1]), length(transform.transform[2]));
-        
+
     vec3 center = translation;
     float radius = length(scale);
-    bool staticInstance = false;
 
-    if (link.modelDenseIndex != INVALID_INDEX) {
-         ModelComponent modelComp = GET_MODEL_COMP(ctx.modelBufferAddr, link.modelDenseIndex);
-         staticInstance = (modelComp.flags & GPU_INSTANCE_FLAG_STATIC) != 0;
-            
-        if (modelComp.modelIndex != INVALID_INDEX) {
-            GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
-            GpuMeshCollider collider = addrs.globalCollider;
+    if (hasModel && modelComp.modelIndex != INVALID_INDEX) {
+        GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
+        GpuMeshCollider collider = addrs.globalCollider;
 
-            if (ctx.animationSparseMapBufferAddr != 0) {
-                uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, link.entityIndex);
-                if (animSparseIndex != INVALID_INDEX) {
-                    AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
-                    if (animComp.animationIndex != INVALID_INDEX) {
-                        GpuAnimationAddresses animAddrs = GET_ANIM_ADDRESSES(ctx.animationAddressBufferAddr, animComp.animationIndex);
+        if (BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
+            uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, link.entityIndex);
+            if (animSparseIndex != INVALID_INDEX) {
+                AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
+                if (animComp.animationIndex != INVALID_INDEX) {
+                    GpuAnimationAddresses animAddrs = GET_ANIM_ADDRESSES(ctx.animationAddressBufferAddr, animComp.animationIndex);
 
-                        if (animAddrs.isReady == 1) {
-                            collider = animAddrs.globalCollider;
-                        }
+                    if (animAddrs.isReady == 1) {
+                        collider = animAddrs.globalCollider;
                     }
                 }
             }
-
-            GpuMeshCollider worldCollider = TransformCollider(collider, transform.transform);
-            center = worldCollider.center;
-            radius = worldCollider.radius;
         }
-    }
 
-    // Static instances keep using BF_ECS chunk membership; only the dynamic
-    // set is clustered when the split is active. They claim no slot, so the
-    // sort array covers the dynamic prefix only.
-    if (pc.dynamicOnly != 0 && staticInstance) return;
+        GpuMeshCollider worldCollider = TransformCollider(collider, transform.transform);
+        center = worldCollider.center;
+        radius = worldCollider.radius;
+    }
 
     SceneAABB scene = GET_SCENE_AABB(ctx.sceneAabbBufferAddr);
     vec3 sceneMin = vec3(sortableUintToFloat(scene.minX), sortableUintToFloat(scene.minY), sortableUintToFloat(scene.minZ));
@@ -94,7 +94,7 @@ void main() {
     // always < clusterCount. Clamp defensively: a mismatch drops the entry
     // rather than writing outside the sorted range.
     // The counter lives in the values buffer (u32) so compaction needs no
-    // 64-bit atomics; the sorted payload is one packed u64 per slot.
+    // 64-bit atomics; the sorted payload is one uvec2 (key, index) per slot.
     uint slot = atomicAdd(GET_MORTON_VALUE(ctx.mortonValuesBufferAddr, MORTON_COUNTER_INDEX), 1u);
     if (slot < pc.clusterCount) {
         GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, slot) = MORTON_PACK(key, transformDenseIndex);

@@ -20,8 +20,10 @@ uint GetMaterialRenderType(Material mat) {
 
 // CalculateLodFromScreenSize mirrors the host-side
 // lod_select_from_screen_size in BF_GPU/Gpu_Types.odin: the GPU LOD
-// selector uses three descending thresholds (512, 256, 128 pixels) on
-// the projected screen footprint to pick one of four buckets.
+// selector uses three descending thresholds (256, 128, 64 pixels) on
+// the projected screen footprint to pick one of four buckets. It is only
+// the fallback for assets with no cooked error data; the old 512/256/128
+// set dropped half-screen objects to LOD 1.
 //
 // `lodBias` is a quality knob, positive values bias toward higher
 // detail (smaller LOD index); the function multiplies the footprint
@@ -34,9 +36,9 @@ uint CalculateLodFromScreenSize(float screenSizePixels, float lodBias, uint lodC
         effectiveSize = screenSizePixels * exp2(lodBias);
     }
     uint lod = 3u;
-    if (effectiveSize > 512.0)      lod = 0u;
-    else if (effectiveSize > 256.0) lod = 1u;
-    else if (effectiveSize > 128.0) lod = 2u;
+    if (effectiveSize > 256.0)      lod = 0u;
+    else if (effectiveSize > 128.0) lod = 1u;
+    else if (effectiveSize > 64.0)  lod = 2u;
 
     uint count = lodCount;
     if (count == 0u) count = 1u;
@@ -54,21 +56,28 @@ uint CalculateLodFromScreenSize(float screenSizePixels, float lodBias, uint lodC
 #endif
 
 // A cooked LOD is acceptable when using it displaces the surface by at most
-// one pixel. target_error is in the model's local units and the projected
-// footprint gives pixels-per-unit, so the two combine without needing the
-// camera matrices again.
+// one pixel. `targetError` is meshopt's *relative* deviation (fraction of the
+// mesh extent), not a model-space distance; see CalculateLodFromScreenError.
 #define LOD_MAX_SCREEN_ERROR_PIXELS 1.0
 
-// CalculateLodFromScreenError selects the coarsest cooked LOD whose
-// projected geometric error stays inside the pixel budget. It falls back to
-// the fixed screen-size thresholds when the asset carries no error data
-// (all targetError values are zero), which keeps older cooked meshes
-// working. `meshIndex` is the model-local mesh slot.
+// CalculateLodFromScreenError selects the coarsest cooked LOD whose projected
+// geometric error stays inside the pixel budget. `meshIndex` is the model-local
+// mesh slot; `screenSizePixels` is the projected diameter of that mesh's
+// collider sphere.
+//
+// The cooked targetError is a fraction of the mesh extent (meshopt's
+// result_error), not a model-space length. The projected diameter corresponds
+// to roughly that extent, so the on-screen displacement is approximately
+// `targetError * screenSizePixels` pixels. The earlier `error * screenSize /
+// radius` form assumed a fixed 2-unit extent, which over-simplified meshes
+// larger than 2 m (most of Bistro's architecture) and under-simplified tiny
+// props. `localRadius` stays in the signature for the degenerate-input guard
+// and to keep the CPU mirror identical.
 uint CalculateLodFromScreenError(
-    uint64_t lodDescriptors,
+    LodDescriptorBuffer lodDescriptors,
     uint meshIndex,
     float screenSizePixels,
-    float worldRadius,
+    float localRadius,
     float lodBias,
     uint lodCount
 ) {
@@ -77,10 +86,9 @@ uint CalculateLodFromScreenError(
 
     // Behind the near plane (the projection helper reports an infinite
     // footprint) or a degenerate collider: keep the highest detail.
-    if (worldRadius <= 0.0 || screenSizePixels <= 0.0 || screenSizePixels >= INFINITE_SCREEN_SIZE * 0.5)
+    if (localRadius <= 0.0 || screenSizePixels <= 0.0 || screenSizePixels >= INFINITE_SCREEN_SIZE * 0.5)
         return 0u;
 
-    float pixelsPerUnit = screenSizePixels / worldRadius;
     float allowedError = LOD_MAX_SCREEN_ERROR_PIXELS;
     if (lodBias != 0.0)
         allowedError *= exp2(-lodBias);
@@ -88,17 +96,32 @@ uint CalculateLodFromScreenError(
     bool hasError = false;
     uint best = 0u;
     for (uint l = 0u; l < count; ++l) {
-        float error = GET_LOD_DESCRIPTOR(lodDescriptors, meshIndex * LOD_ASSET_SLOTS + l).targetError;
+        GpuLodDescriptor desc = GET_LOD_DESCRIPTOR(lodDescriptors, meshIndex * LOD_ASSET_SLOTS + l);
+        // Cooked LOD chains can skip levels (small primitives often bake LOD0
+        // only). Selecting an empty slot would drop the mesh entirely.
+        if (desc.indexCount == 0u)
+            continue;
+        float error = desc.targetError;
         if (error > 0.0) {
             hasError = true;
         }
-        if (error * pixelsPerUnit <= allowedError) {
+        // targetError is relative; multiply by the projected diameter to get
+        // the approximate pixel displacement.
+        if (error * screenSizePixels <= allowedError) {
             best = l;
         }
     }
 
-    if (!hasError)
-        return CalculateLodFromScreenSize(screenSizePixels, lodBias, lodCount);
+    if (!hasError) {
+        uint lod = CalculateLodFromScreenSize(screenSizePixels, lodBias, lodCount);
+        // The threshold path does not know which levels were baked; walk down
+        // to the nearest active one, mirroring the CPU bridge.
+        for (; lod > 0u; --lod) {
+            if (GET_LOD_DESCRIPTOR(lodDescriptors, meshIndex * LOD_ASSET_SLOTS + lod).indexCount > 0u)
+                break;
+        }
+        return lod;
+    }
     return best;
 }
 

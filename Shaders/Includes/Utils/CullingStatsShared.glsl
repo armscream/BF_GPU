@@ -23,7 +23,7 @@ shared uint bfCullStats[CULLING_STAT_COUNT];
 
 #undef CULLING_STAT_ADD
 #define CULLING_STAT_ADD(addr, idx) \
-    if ((addr) != 0u) { atomicAdd(bfCullStats[(idx)], 1u); }
+    if (BF_BUFFER_PRESENT(addr)) { atomicAdd(bfCullStats[(idx)], 1u); }
 
 void bf_cull_stats_reset() {
     if (gl_LocalInvocationIndex == 0u) {
@@ -32,12 +32,12 @@ void bf_cull_stats_reset() {
     barrier();
 }
 
-void bf_cull_stats_flush(uint64_t addr) {
+void bf_cull_stats_flush(CullingStatsBuffer addr) {
     barrier();
-    if (gl_LocalInvocationIndex == 0u && addr != 0u) {
+    if (gl_LocalInvocationIndex == 0u && BF_BUFFER_PRESENT(addr)) {
         for (uint i = 0u; i < CULLING_STAT_COUNT; ++i) {
             uint value = bfCullStats[i];
-            if (value != 0u) atomicAdd(CullingStatsBuffer(addr).data[i], value);
+            if (value != 0u) atomicAdd((addr).data[i], value);
         }
     }
 }

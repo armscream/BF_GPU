@@ -1,6 +1,5 @@
 #version 460
 #extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_GOOGLE_include_directive : require
 
 #include "../../Includes/Core.glsl"
@@ -28,41 +27,25 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(push_constant) uniform PushConstants {
-    uint64_t frameGlobalContextBufferAddr;
-    uint64_t drawGroupBufferAddr;
-    uint64_t cascadeBufferAddr;
-    uint64_t shadowCommandBufferAddr;
-    uint64_t shadowInstanceBufferAddr;
-    uint64_t shadowStatsBufferAddr;
-    uint instanceStride;
-    uint cascadeCount;
-    uint groupStride;
-    uint groupCount;
-} pc;
-
-// Mirrors Gpu_Draw_Group (Gpu_Types.odin); only commandIndex, instanceOffset,
-// instanceCapacity and descriptorIndex are read here.
-struct DrawGroup {
-    uint commandIndex;
-    uint instanceOffset;
-    uint instanceCapacity;
-    uint descriptorIndex;
-    uint materialClass;
-};
-layout(buffer_reference, std430) readonly restrict buffer DrawGroupBuffer { DrawGroup data[]; };
-
-// Destination compact instance list (one u32 payload per slot).
-layout(buffer_reference, std430) restrict buffer ShadowInstanceBuffer { uint data[]; };
-
 // Optional per-cascade statistics: [cascade*2+0] = casters tested,
 // [cascade*2+1] = casters kept. Host-visible so the renderer can prove the
 // pass actually reduces work rather than merely running.
 layout(buffer_reference, std430) restrict buffer ShadowCullStatsBuffer { uint data[]; };
 
-// Writable instance count inside a destination command, addressed explicitly so
-// the atomic add does not rely on struct-member lvalue indexing.
-layout(buffer_reference, std430) restrict buffer ShadowCommandCountBuffer { uint count; };
+// Draw-group and shadow-instance blocks come from Common/ShadowCascade.glsl.
+// Addresses are typed references; the bytes on the wire are unchanged.
+layout(push_constant) uniform PushConstants {
+    FrameContextBuffer frameGlobalContextBufferAddr;
+    ShadowDrawGroupBuffer drawGroupBufferAddr;
+    ShadowCascadeBuffer cascadeBufferAddr;
+    VkDrawIndexedIndirectBuffer shadowCommandBufferAddr;
+    ShadowInstanceBuffer shadowInstanceBufferAddr;
+    ShadowCullStatsBuffer shadowStatsBufferAddr;
+    uint instanceStride;
+    uint cascadeCount;
+    uint groupStride;
+    uint groupCount;
+} pc;
 
 // Gribb-Hartmann plane extraction from a Vulkan clip-space matrix (depth [0,1]).
 void cascade_planes(mat4 m, out vec4 planes[6])
@@ -99,23 +82,22 @@ void main()
     if (cascade >= pc.cascadeCount) return;
 
     uint dstIndex = cascade * pc.groupStride + group;
-    uint64_t dstCountAddr = pc.shadowCommandBufferAddr +
-        uint64_t(dstIndex) * uint64_t(VK_DRAW_INDEXED_CMD_STRIDE_BYTES) + uint64_t(4);
+    VkDrawIndexedIndirectBuffer dstCommands = pc.shadowCommandBufferAddr;
 
     // Clear the count for every drawn group first. Groups that return below (no
     // descriptor, no visible instances) would otherwise keep the previous
     // frame's count and re-draw a stale caster list, since the command buffer is
     // persistent across frames.
     if (gl_LocalInvocationIndex == 0u) {
-        ShadowCommandCountBuffer(dstCountAddr).count = 0u;
+        dstCommands.data[dstIndex].instanceCount = 0u;
     }
 
-    DrawGroup drawGroup = DrawGroupBuffer(pc.drawGroupBufferAddr).data[group];
+    ShadowDrawGroup drawGroup = (pc.drawGroupBufferAddr).data[group];
     if (drawGroup.descriptorIndex == INVALID_INDEX) return;
 
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
     VkDrawIndexedIndirectCommand src =
-        GET_VK_DRAW_INDEXED_CMD(ctx.globalIndirectCommandBufferAddr, drawGroup.commandIndex);
+        global_read_traditional_cmd(ctx.globalIndirectCommandBufferAddr, drawGroup.commandIndex);
     uint count = src.instanceCount;
     if (count == 0u) return;
 
@@ -131,7 +113,7 @@ void main()
         dst.firstIndex = src.firstIndex;
         dst.vertexOffset = src.vertexOffset;
         dst.firstInstance = 0u;
-        VkDrawIndexedIndirectBuffer(pc.shadowCommandBufferAddr).data[dstIndex] = dst;
+        (pc.shadowCommandBufferAddr).data[dstIndex] = dst;
     }
     memoryBarrierBuffer();
     barrier();
@@ -139,8 +121,8 @@ void main()
     uint dstInstanceBase = cascade * pc.instanceStride + drawGroup.instanceOffset;
     uint srcInstanceBase = drawGroup.instanceOffset;
 
-    if (pc.shadowStatsBufferAddr != 0u && gl_LocalInvocationIndex == 0u) {
-        atomicAdd(ShadowCullStatsBuffer(pc.shadowStatsBufferAddr).data[cascade * 2u], count);
+    if (BF_BUFFER_PRESENT(pc.shadowStatsBufferAddr) && gl_LocalInvocationIndex == 0u) {
+        atomicAdd((pc.shadowStatsBufferAddr).data[cascade * 2u], count);
     }
 
     for (uint j = gl_LocalInvocationIndex; j < count; j += gl_WorkGroupSize.x) {
@@ -160,7 +142,7 @@ void main()
 
         // Match the keygen's animated collider so a skinned caster is tested by
         // its posed bounds, not its bind pose.
-        if (ctx.animationSparseMapBufferAddr != 0) {
+        if (BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
             uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, entity);
             if (animSparseIndex != INVALID_INDEX) {
                 AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
@@ -176,9 +158,9 @@ void main()
         GpuMeshCollider world = TransformCollider(collider, transform.transform);
         if (sphere_outside(planes, world.center, world.radius)) continue;
 
-        uint slot = atomicAdd(ShadowCommandCountBuffer(dstCountAddr).count, 1u);
+        uint slot = atomicAdd(dstCommands.data[dstIndex].instanceCount, 1u);
         if (slot < drawGroup.instanceCapacity) {
-            ShadowInstanceBuffer(pc.shadowInstanceBufferAddr).data[dstInstanceBase + slot] = payload;
+            (pc.shadowInstanceBufferAddr).data[dstInstanceBase + slot] = payload;
         }
     }
 
@@ -189,13 +171,13 @@ void main()
     memoryBarrierBuffer();
     barrier();
     if (gl_LocalInvocationIndex == 0u) {
-        uint kept = ShadowCommandCountBuffer(dstCountAddr).count;
+        uint kept = dstCommands.data[dstIndex].instanceCount;
         if (kept > drawGroup.instanceCapacity) {
             kept = drawGroup.instanceCapacity;
-            ShadowCommandCountBuffer(dstCountAddr).count = kept;
+            dstCommands.data[dstIndex].instanceCount = kept;
         }
-        if (pc.shadowStatsBufferAddr != 0u) {
-            atomicAdd(ShadowCullStatsBuffer(pc.shadowStatsBufferAddr).data[cascade * 2u + 1u], kept);
+        if (BF_BUFFER_PRESENT(pc.shadowStatsBufferAddr)) {
+            atomicAdd((pc.shadowStatsBufferAddr).data[cascade * 2u + 1u], kept);
         }
     }
 }

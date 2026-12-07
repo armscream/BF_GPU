@@ -665,7 +665,8 @@ vulkan_hiz_create_descriptor_sets :: proc() -> bool {
 		return false
 	}
 
-	depth_view := VULKAN_TRADITIONAL_STATE.depth_image_view
+	depth_view := VULKAN_TRADITIONAL_STATE.depth_sample_view
+	if depth_view == {} do depth_view = VULKAN_TRADITIONAL_STATE.depth_image_view
 	if depth_view == {} {
 		log.error("[BF_GPU/Vulkan] hiz: depth view missing while writing descriptors")
 		return false
@@ -812,7 +813,8 @@ vulkan_hiz_create_descriptor_sets_buffer :: proc() -> bool {
 		return false
 	}
 
-	depth_view := VULKAN_TRADITIONAL_STATE.depth_image_view
+	depth_view := VULKAN_TRADITIONAL_STATE.depth_sample_view
+	if depth_view == {} do depth_view = VULKAN_TRADITIONAL_STATE.depth_image_view
 	if depth_view == {} {
 		log.error("[BF_GPU/Vulkan] hiz: depth view missing while writing descriptors")
 		return false

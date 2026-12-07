@@ -1,7 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
@@ -28,13 +27,13 @@ void main() {
 
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
 
-    // Packed key/value: a single unsigned compare orders by key then dense
+    // Packed key/value: one lexicographic compare orders by key then dense
     // index, preserving the deterministic tie-break.
-    uint64_t a = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, i);
-    uint64_t b = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, ij);
+    uvec2 a = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, i);
+    uvec2 b = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, ij);
 
     bool ascending = (i & pc.stageK) == 0u;
-    bool swap = ascending ? (a > b) : (a < b);
+    bool swap = ascending ? MortonLess(b, a) : MortonLess(a, b);
     if (!swap) return;
 
     GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, i) = b;

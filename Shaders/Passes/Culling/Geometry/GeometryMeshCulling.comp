@@ -14,6 +14,7 @@
 #include "../../../Includes/Common/Animation.glsl"
 #include "../../../Includes/Common/Material.glsl"
 #include "../../../Includes/Common/Culling.glsl"
+#include "../../../Includes/Utils/CullingStatsShared.glsl"
 #include "../../../Includes/Utils/CullingMath.glsl"
 #include "../../../Includes/Utils/Occlusion.glsl"
 #include "../../../Includes/Utils/CullingUtils.glsl"
@@ -39,9 +40,7 @@ layout(set = 2, binding = 0) uniform sampler2D depthPyramid;
     layout(location = 0) in MeshCullingPayload payloadIn;
 #endif
 
-void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-
+void bf_cull_body(FrameGlobalContext ctx) {
     // Thread mapping: 1 WorkGroup = 1 Deferred Model, Local Threads = Meshes
     uint localThreadId = gl_LocalInvocationID.x;
 
@@ -83,7 +82,7 @@ void main() {
     bool hasAnimation = false;
     GpuAnimationAddresses animAddrs;
 
-    if (ctx.animationSparseMapBufferAddr != 0) {
+    if (BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
         uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, pureEntityId);
         if (animSparseIndex != INVALID_INDEX) {
             AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
@@ -141,7 +140,7 @@ void main() {
             addrs.lodDescriptors,
             m,
             screenSizePixels,
-            worldCollider.radius,
+            localMeshCollider.radius,
             pc.lodBias,
             min(pc.lodCount, mAlloc.lodCount)
         );
@@ -168,13 +167,11 @@ void main() {
             //     (12 bytes / slot) and lives at byte offset
             //     (traditionalCount * 20).
             if (pipeIdx == PIPELINE_MESHLET) {
-                uint64_t meshletBaseAddr = meshlet_indirect_base(
-                    ctx.globalIndirectCommandBufferAddr,
-                    ctx.globalTraditionalCommandsCount
-                );
-                slotIndex = atomicAdd(GET_VK_MESH_TASKS_CMD(meshletBaseAddr, indirectIdx).groupCountX, 1);
+                slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
+                    ctx.globalIndirectCommandBufferAddr, ctx.globalTraditionalCommandsCount, indirectIdx), 1);
             } else {
-                slotIndex = atomicAdd(GET_VK_DRAW_INDEXED_CMD(ctx.globalIndirectCommandBufferAddr, indirectIdx).instanceCount, 1);
+                slotIndex = atomicAdd(GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(
+                    ctx.globalIndirectCommandBufferAddr, indirectIdx), 1);
             }
 
             // 11a. Update the GPU-side indirect draw count (prompt 05).
@@ -185,7 +182,7 @@ void main() {
             //      to land in the bucket); that thread does the
             //      atomicAdd. Later threads (slotIndex > 0) skip the
             //      counter increment.
-            if (slotIndex == 0u && ctx.globalDrawCountBufferAddr != 0u) {
+            if (slotIndex == 0u && BF_BUFFER_PRESENT(ctx.globalDrawCountBufferAddr)) {
                 atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr), 1u);
             }
 
@@ -197,4 +194,11 @@ void main() {
             GET_INSTANCE(ctx.globalInstanceIndexBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) = payload;
         }
     }
+}
+
+void main() {
+    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    bf_cull_stats_reset();
+    bf_cull_body(ctx);
+    bf_cull_stats_flush(ctx.cullingStatsBufferAddr);
 }

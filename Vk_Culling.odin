@@ -15,6 +15,7 @@ package BF_GPU
 import "core:log"
 import "core:mem"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import vma "../../dependencies/odin-vma"
 import vk "vendor:vulkan"
@@ -375,7 +376,7 @@ vulkan_record_culling_passes :: proc(
 	if !vulkan_culling_dispatch_reset(cmd_buffer, pc_bytes, pc_size, fid) {
 		return false
 	}
-	vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+	culling_stage_barrier(cmd_buffer, frame)
 
 	// 2. BF_ECS chunk path: static chunk -> static model. Runs alongside Morton
 	//    when the split is active, emitting only static models from the chunk
@@ -384,13 +385,13 @@ vulkan_record_culling_passes :: proc(
 		if !vulkan_culling_dispatch_static_chunk(cmd_buffer, chunk_count, pc_bytes, pc_size, fid) {
 			return false
 		}
-		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+		culling_stage_barrier(cmd_buffer, frame)
 
 		if model_count > 0 {
 			if !vulkan_culling_dispatch_static_model(cmd_buffer, pc_bytes, pc_size, fid) {
 				return false
 			}
-			vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+			culling_stage_barrier(cmd_buffer, frame)
 		}
 	}
 
@@ -402,25 +403,25 @@ vulkan_record_culling_passes :: proc(
 		if !vulkan_culling_dispatch_morton_chunk(cmd_buffer, pc_bytes, pc_size, fid) {
 			return false
 		}
-		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+		culling_stage_barrier(cmd_buffer, frame)
 		if !vulkan_culling_dispatch_morton_model(cmd_buffer, pc_bytes, pc_size, fid) {
 			return false
 		}
-		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+		culling_stage_barrier(cmd_buffer, frame)
 	} else if dynamic_fallback && model_count > 0 {
 		// No Morton coverage for the dynamic subset: walk it directly so the
 		// instances still get culled and drawn. The shader skips statics.
 		if !vulkan_culling_dispatch_model(cmd_buffer, pc_bytes, pc_size, fid) {
 			return false
 		}
-		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+		culling_stage_barrier(cmd_buffer, frame)
 	} else if chunk_count == 0 && model_count > 0 {
 		// Chunkless, non-Morton scene: build the visible-model list directly
 		// from the transform->model link table.
 		if !vulkan_culling_dispatch_model(cmd_buffer, pc_bytes, pc_size, fid) {
 			return false
 		}
-		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+		culling_stage_barrier(cmd_buffer, frame)
 	}
 
 	// 4. Mesh culling. Reads the visible-model list written above.
@@ -428,7 +429,7 @@ vulkan_record_culling_passes :: proc(
 		if !vulkan_culling_dispatch_mesh(cmd_buffer, pc_bytes, pc_size, fid) {
 			return false
 		}
-		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+		culling_stage_barrier(cmd_buffer, frame)
 	}
 
 	return true
@@ -456,6 +457,17 @@ vulkan_culling_dispatch :: proc(
 	return true
 }
 
+// culling_reset_dispatch_count is the number of indirect-command slots the
+// reset pass must clear. It is the resident command count, not the live
+// instance count: a loaded mesh set has many more (mesh, lod) command slots
+// than instances, and any slot the dispatch misses keeps its previous
+// instanceCount and re-renders that many stale copies every frame.
+@(private)
+culling_reset_dispatch_count :: proc(gpu: ^GPU_Scene) -> u32 {
+	if gpu == nil do return 1
+	return max(u32(len(gpu.indirect_commands)), 1)
+}
+
 @(private)
 vulkan_culling_dispatch_reset :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -465,7 +477,7 @@ vulkan_culling_dispatch_reset :: proc(
 ) -> bool {
 	// Always issued: a stale count from the previous frame must be cleared to
 	// instanceCount == 0 even when this frame has no visible objects.
-	count := max(u32(MODULE_STATE_VALUE.gpu.frame_indirect_cmd_count), 1)
+	count := culling_reset_dispatch_count(&MODULE_STATE_VALUE.gpu)
 	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
 	groups := (count + workgroup - 1) / workgroup
 	return vulkan_culling_dispatch(cmd_buffer, .Reset, pc_bytes, pc_size, frame_index, groups)
@@ -585,6 +597,81 @@ vulkan_culling_barrier_compute_to_compute :: proc(cmd_buffer: vk.CommandBuffer) 
 	vk.CmdPipelineBarrier2(cmd_buffer, &dep)
 }
 
+// Geometry-chain barrier between culling dispatches. The default is the coarse
+// global barrier above (proven safe). BF_GPU_CULL_SCOPED_BARRIERS=1 barriers
+// only the buffers the chain writes, avoiding a device-wide memory flush per
+// stage on UMA / tiled GPUs. Both forms publish writes to the next compute
+// dispatch; the frame recorder still inserts the compute -> graphics edge.
+@(private)
+CULLING_SCOPED_BARRIER_INIT: bool
+@(private)
+CULLING_SCOPED_BARRIER: bool
+
+@(private)
+culling_scoped_barrier_enabled :: proc() -> bool {
+	if !CULLING_SCOPED_BARRIER_INIT {
+		CULLING_SCOPED_BARRIER_INIT = true
+		env := os.get_env_alloc("BF_GPU_CULL_SCOPED_BARRIERS", context.temp_allocator)
+		CULLING_SCOPED_BARRIER = env == "1" || env == "on" || env == "true"
+	}
+	return CULLING_SCOPED_BARRIER
+}
+
+// Buffers the geometry chain produces and the next stage consumes. This is a
+// superset of every stage's writes, so barriering all of them after each
+// dispatch is correct regardless of which dispatch just ran.
+CULLING_WRITE_KINDS :: []Gpu_Buffer_Kind {
+	.Global_Instance_Index,
+	.Global_Indirect_Command,
+	.Global_Draw_Count,
+	.Camera_Visible_Index,
+	.Model_Visible_Index,
+	.Static_Chunk_Visible_Index,
+	.Static_Chunk_Count,
+	.Model_Count,
+	.Morton_Chunk_Visible_Indirect_Dispatch,
+	.Morton_Chunk_Visible_Index,
+}
+
+@(private)
+culling_stage_barrier :: proc(cmd_buffer: vk.CommandBuffer, frame: ^Frame_Context_State) {
+	if !culling_scoped_barrier_enabled() || frame == nil {
+		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+		return
+	}
+
+	barriers: [10]vk.BufferMemoryBarrier2 // len(CULLING_WRITE_KINDS)
+	count := 0
+	for kind in CULLING_WRITE_KINDS {
+		buffer := vulkan_frame_buffer_vk(frame, kind)
+		if buffer == {} do continue
+		barriers[count] = vk.BufferMemoryBarrier2 {
+			sType               = .BUFFER_MEMORY_BARRIER_2,
+			srcStageMask        = {.COMPUTE_SHADER},
+			srcAccessMask       = {.SHADER_WRITE},
+			dstStageMask        = {.COMPUTE_SHADER},
+			dstAccessMask       = {.SHADER_READ, .SHADER_WRITE},
+			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+			dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+			buffer              = buffer,
+			offset              = 0,
+			size                = vk.DeviceSize(vk.WHOLE_SIZE),
+		}
+		count += 1
+	}
+
+	if count == 0 {
+		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+		return
+	}
+	dep := vk.DependencyInfo {
+		sType                    = .DEPENDENCY_INFO,
+		bufferMemoryBarrierCount = u32(count),
+		pBufferMemoryBarriers    = &barriers[0],
+	}
+	vk.CmdPipelineBarrier2(cmd_buffer, &dep)
+}
+
 // The HiZ placeholder needs one layout transition at init. Reuse the current
 // frame's graphics command buffer: we only begin it here, and the owning frame
 // loop ends + submits it as usual.
@@ -609,10 +696,30 @@ vulkan_culling_release_one_shot_command_buffer :: proc(cmd: vk.CommandBuffer) {
 // pass sizes the tile buffers and zeroes the overflow counter; the per-tile
 // counts need no reset because each workgroup overwrites its own entry.
 
+// Two-level Forward+ light culling (Stage 9c).
+//
+// The tile pass admits point/spot lights once per 16x16 screen column into a
+// module-owned per-frame list; the cluster pass refines that list per depth
+// slice and flattens it into the global per-type pools. The buffers live here
+// (not in the global frame context) so the reportable buffer schema is
+// unchanged. Each frame-in-flight owns its set; the counts buffer is
+// host-visible and CPU-zeroed before recording.
+
+@(private)
+Light_Culling_Tile_Slot :: struct {
+	point_indices:  Vulkan_Buffer,
+	spot_indices:   Vulkan_Buffer,
+	counts:         Vulkan_Buffer,
+	counts_mapped:  [^]u32,
+	tile_capacity:  u32,
+	light_capacity: u32,
+}
+
 @(private)
 Vulkan_Light_Culling_State :: struct {
 	pipeline:    rawptr,
 	shader:      rawptr,
+	slots:       [MAX_FRAMES_IN_FLIGHT]Light_Culling_Tile_Slot,
 	initialized: bool,
 }
 
@@ -625,6 +732,18 @@ LIGHT_CULLING_SHADER_PATH :: "Passes/Culling/Lights/ForwardPlusLightCulling.comp
 // Matches the fallback local_size_x in the light culling shader; the actual
 // size comes from the GPU profile.
 LIGHT_CULLING_WORKGROUP_SIZE :: u32(64)
+
+// Specialization constant 1 in ForwardPlusLightCulling.comp keeps the workgroup
+// cache-sized declaration stable; the tile-list path no longer uses shared
+// memory.
+LIGHT_CULLING_CACHE_SPEC_ID :: u32(1)
+
+// Per-tile admitted-light cap. A column that exceeds it writes an overflow
+// sentinel and its clusters fall back to the full pool scan, so this is a
+// memory/throughput knob, not a correctness limit.
+LIGHT_CULLING_TILE_LIGHT_CAP_MAX :: u32(64)
+LIGHT_CULLING_MODE_TILE          :: u32(0)
+LIGHT_CULLING_MODE_CLUSTER       :: u32(1)
 
 vulkan_light_culling_init :: proc() -> bool {
 	st := &VULKAN_LIGHT_CULLING_STATE
@@ -645,19 +764,22 @@ vulkan_light_culling_init :: proc() -> bool {
 		return false
 	}
 
-	// Wavefront-sized workgroup (the shader declares local_size_x_id = 0).
+	// Wavefront-sized workgroup (the shader declares local_size_x_id = 0). The
+	// same value sizes the shared cache (constant_id = 1).
 	workgroup := vulkan_compute_workgroup(LIGHT_CULLING_WORKGROUP_SIZE)
-	workgroup_entry := [1]vk.SpecializationMapEntry {
+	spec_data := [2]u32{ workgroup, workgroup }
+	workgroup_entry := [2]vk.SpecializationMapEntry {
 		{constantID = COMPUTE_WORKGROUP_SPEC_ID, offset = 0, size = size_of(u32)},
+		{constantID = LIGHT_CULLING_CACHE_SPEC_ID, offset = 4, size = size_of(u32)},
 	}
 	descriptor := Compute_Pipeline_Description {
 		name                   = LIGHT_CULLING_SHADER_PATH,
 		compute_shader         = shader,
-		push_constant_size     = u32(size_of(PC_Frame_Context_Only)),
+		push_constant_size     = u32(size_of(PC_Light_Culling)),
 		descriptor_set_layouts = vulkan_descriptor_pipeline_layouts()[:],
 		specialization_entries = workgroup_entry[:],
-		specialization_data    = rawptr(&workgroup),
-		specialization_size    = size_of(u32),
+		specialization_data    = rawptr(&spec_data),
+		specialization_size    = size_of(spec_data),
 	}
 	pipeline := vulkan_create_compute_pipeline(&descriptor)
 	if pipeline == nil {
@@ -676,18 +798,155 @@ vulkan_light_culling_init :: proc() -> bool {
 vulkan_light_culling_shutdown :: proc() {
 	st := &VULKAN_LIGHT_CULLING_STATE
 	if !st.initialized do return
+	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
+		vulkan_light_culling_destroy_slot(&st.slots[i])
+	}
 	if st.pipeline != nil do vulkan_backend_destroy_pipeline_impl(st.pipeline)
 	if st.shader != nil do vulkan_backend_destroy_shader_impl(st.shader)
 	st^ = {}
+}
+
+@(private)
+vulkan_light_culling_destroy_slot :: proc(slot: ^Light_Culling_Tile_Slot) {
+	if slot.point_indices.buffer != {} do vulkan_destroy_buffer_now(&slot.point_indices)
+	if slot.spot_indices.buffer != {} do vulkan_destroy_buffer_now(&slot.spot_indices)
+	if slot.counts.buffer != {} do vulkan_destroy_buffer_now(&slot.counts)
+	slot^ = {}
+}
+
+// Retire a replaced slot buffer through the deferred queue. The old buffer is
+// still referenced by the slot's previous submission, so it must not be freed
+// until the GPU reaches the current graphics timeline value.
+@(private)
+vulkan_light_culling_retire_buffer :: proc(buf: ^Vulkan_Buffer) {
+	if buf.buffer == {} do return
+	old := new(Vulkan_Buffer)
+	old^ = buf^
+	vulkan_defer_buffer_destruction(old, VULKAN_STATE.graphics_timeline_value)
+	buf^ = {}
+}
+
+@(private)
+vulkan_light_culling_ensure_tile_buffers :: proc(
+	st: ^Vulkan_Light_Culling_State,
+	slot_index: int,
+	tile_count, light_cap: u32,
+) -> bool {
+	if slot_index < 0 || slot_index >= MAX_FRAMES_IN_FLIGHT do return false
+	slot := &st.slots[slot_index]
+	if slot.counts_mapped != nil &&
+	   slot.tile_capacity >= tile_count &&
+	   slot.light_capacity >= light_cap {
+		return true
+	}
+
+	new_tile_capacity := max(tile_count, slot.tile_capacity)
+	new_light_capacity := max(light_cap, slot.light_capacity)
+	if new_tile_capacity == 0 || new_light_capacity == 0 do return false
+
+	indices_bytes := u64(new_tile_capacity) * u64(new_light_capacity) * 4
+	counts_bytes := u64(new_tile_capacity) * 2 * 4
+
+	point, point_ok := vulkan_create_buffer(
+		vk.DeviceSize(indices_bytes),
+		{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+		.GPU_ONLY,
+	)
+	if !point_ok do return false
+	spot, spot_ok := vulkan_create_buffer(
+		vk.DeviceSize(indices_bytes),
+		{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+		.GPU_ONLY,
+	)
+	if !spot_ok {
+		vulkan_destroy_buffer_now(&point)
+		return false
+	}
+	counts, counts_ok := vulkan_create_buffer(
+		vk.DeviceSize(counts_bytes),
+		{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+		.CPU_TO_GPU,
+	)
+	if !counts_ok {
+		vulkan_destroy_buffer_now(&point)
+		vulkan_destroy_buffer_now(&spot)
+		return false
+	}
+
+	mapped: rawptr
+	if vma.MapMemory(VULKAN_STATE.allocator, counts.allocation, &mapped) != .SUCCESS ||
+	   mapped == nil {
+		vulkan_destroy_buffer_now(&point)
+		vulkan_destroy_buffer_now(&spot)
+		vulkan_destroy_buffer_now(&counts)
+		return false
+	}
+	mem.set(mapped, 0, int(counts_bytes))
+	_ = vma.FlushAllocation(
+		VULKAN_STATE.allocator, counts.allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE),
+	)
+
+	vulkan_light_culling_retire_buffer(&slot.point_indices)
+	vulkan_light_culling_retire_buffer(&slot.spot_indices)
+	vulkan_light_culling_retire_buffer(&slot.counts)
+
+	slot.point_indices = point
+	slot.spot_indices = spot
+	slot.counts = counts
+	slot.counts_mapped = cast([^]u32)mapped
+	slot.tile_capacity = new_tile_capacity
+	slot.light_capacity = new_light_capacity
+	return true
 }
 
 vulkan_light_culling_initialized :: proc() -> bool {
 	return VULKAN_LIGHT_CULLING_STATE.initialized
 }
 
+// Validation/AB switch: force every cluster onto the full-pool fallback by
+// skipping the tile pass and seeding every tile counter with the overflow
+// sentinel. Used to prove the fallback image matches the normal path.
+@(private)
+LIGHT_CULLING_TILE_FALLBACK_READ: bool
+@(private)
+LIGHT_CULLING_TILE_FALLBACK: bool
+
+@(private)
+light_culling_tile_fallback :: proc() -> bool {
+	if !LIGHT_CULLING_TILE_FALLBACK_READ {
+		LIGHT_CULLING_TILE_FALLBACK_READ = true
+		LIGHT_CULLING_TILE_FALLBACK =
+			len(os.get_env_alloc("BF_GPU_LIGHT_TILE_FALLBACK", context.temp_allocator)) > 0
+	}
+	return LIGHT_CULLING_TILE_FALLBACK
+}
+
+// Validation switch: cap the admitted list per tile column. A cap below the
+// light count forces the overflow sentinel and exercises the fallback without a
+// dense scene. 0 (the default) uses the full light count up to the hard cap.
+@(private)
+LIGHT_CULLING_TILE_CAP_OVERRIDE_READ: bool
+@(private)
+LIGHT_CULLING_TILE_CAP_OVERRIDE: u32
+
+@(private)
+light_culling_tile_cap_override :: proc() -> u32 {
+	if !LIGHT_CULLING_TILE_CAP_OVERRIDE_READ {
+		LIGHT_CULLING_TILE_CAP_OVERRIDE_READ = true
+		if raw := os.get_env_alloc("BF_GPU_LIGHT_TILE_CAP", context.temp_allocator); len(raw) > 0 {
+			if v, ok := strconv.parse_uint(raw, 10);
+			   ok && v <= uint(LIGHT_CULLING_TILE_LIGHT_CAP_MAX) {
+				LIGHT_CULLING_TILE_CAP_OVERRIDE = u32(v)
+			}
+		}
+	}
+	return LIGHT_CULLING_TILE_CAP_OVERRIDE
+}
+
 // vulkan_record_light_culling runs after the upload pass (which sized the tile
 // buffers) and before the traditional geometry pass (which consumes the tile
-// lists).
+// lists). It records the column prefilter and the per-cluster refine as two
+// dispatches of one pipeline, with a compute→compute barrier between them.
 vulkan_record_light_culling :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
@@ -704,29 +963,83 @@ vulkan_record_light_culling :: proc(
 		return true
 	}
 
+	tile_count := tile_x * tile_y
+	if tile_count == 0 do return true
+	slices := max(frame.frame_ctx.cluster_slice_count, 1)
+	cluster_count := forward_plus_cluster_count(tile_x, tile_y, slices)
+	if cluster_count == 0 do return true
+
+	slot_index := int(VULKAN_STATE.frame_index)
+	if slot_index < 0 || slot_index >= MAX_FRAMES_IN_FLIGHT do return false
+
+	light_cap := max(frame.frame_ctx.point_light_count, frame.frame_ctx.spot_light_count)
+	if override := light_culling_tile_cap_override(); override > 0 && override < light_cap {
+		light_cap = override
+	}
+	light_cap = min(max(light_cap, 1), LIGHT_CULLING_TILE_LIGHT_CAP_MAX)
+	if !vulkan_light_culling_ensure_tile_buffers(st, slot_index, tile_count, light_cap) {
+		log.error("[BF_GPU/Vulkan] light culling: tile buffer creation failed")
+		return false
+	}
+	slot := &st.slots[slot_index]
+
+	// Zero this slot's tile counters; the tile pass is the only writer. The
+	// fallback switch seeds the overflow sentinel instead of zero.
+	force_fallback := light_culling_tile_fallback()
+	counts_bytes := u64(tile_count) * 2 * 4
+	if force_fallback {
+		mem.set(rawptr(slot.counts_mapped), 0xFF, int(counts_bytes))
+	} else {
+		mem.set(rawptr(slot.counts_mapped), 0, int(counts_bytes))
+	}
+	_ = vma.FlushAllocation(
+		VULKAN_STATE.allocator, slot.counts.allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE),
+	)
+
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline)
 	if pipeline == {} || layout == {} do return true
 
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
 	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, int(VULKAN_STATE.frame_index))
 
-	pc := PC_Frame_Context_Only {
+	pc := PC_Light_Culling {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+		tile_point_indices_addr          = u64(slot.point_indices.device_address),
+		tile_spot_indices_addr           = u64(slot.spot_indices.device_address),
+		tile_counts_addr                 = u64(slot.counts.device_address),
+		tile_light_cap                   = light_cap,
+		mode                             = LIGHT_CULLING_MODE_TILE,
 	}
+
+	workgroup := vulkan_compute_workgroup(LIGHT_CULLING_WORKGROUP_SIZE)
+	tile_groups := (tile_count + workgroup - 1) / workgroup
+	cluster_groups := (cluster_count + workgroup - 1) / workgroup
+
+	if !force_fallback {
+		pc.mode = LIGHT_CULLING_MODE_TILE
+		vk.CmdPushConstants(
+			cmd_buffer,
+			layout,
+			{.COMPUTE},
+			0,
+			u32(size_of(PC_Light_Culling)),
+			transmute([^]u8)&pc,
+		)
+		vk.CmdDispatch(cmd_buffer, tile_groups, 1, 1)
+
+		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+	}
+
+	pc.mode = LIGHT_CULLING_MODE_CLUSTER
 	vk.CmdPushConstants(
 		cmd_buffer,
 		layout,
 		{.COMPUTE},
 		0,
-		u32(size_of(PC_Frame_Context_Only)),
+		u32(size_of(PC_Light_Culling)),
 		transmute([^]u8)&pc,
 	)
-
-	// One invocation per cluster (tile x depth slice), wavefront per workgroup.
-	cluster_count := forward_plus_cluster_count(tile_x, tile_y, frame.frame_ctx.cluster_slice_count)
-	workgroup := vulkan_compute_workgroup(LIGHT_CULLING_WORKGROUP_SIZE)
-	groups := (cluster_count + workgroup - 1) / workgroup
-	vk.CmdDispatch(cmd_buffer, groups, 1, 1)
+	vk.CmdDispatch(cmd_buffer, cluster_groups, 1, 1)
 	return true
 }
 // Host-visible GPU culling counters: one small array per frame in flight. The

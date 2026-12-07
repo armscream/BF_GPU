@@ -16,6 +16,7 @@
 #include "../../../Includes/Common/Mesh.glsl"
 #include "../../../Includes/Common/Material.glsl"
 #include "../../../Includes/Common/Culling.glsl"
+#include "../../../Includes/Utils/CullingStatsShared.glsl"
 #include "../../../Includes/Utils/CullingMath.glsl"
 #include "../../../Includes/Utils/Occlusion.glsl"
 #include "../../../Includes/Common/StaticChunk.glsl"
@@ -45,8 +46,7 @@ layout(coalescing_node_amdx) out node_type GeometryWorkGraphMeshCullingNode;
 layout(location = 1) out MeshCullingPayload payloadOut;
 #endif
 
-void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+void bf_cull_body(FrameGlobalContext ctx) {
 
     #ifdef ENABLE_WORK_GRAPH
         uint rawChunkId = payloadIn.rawChunkPayload;
@@ -101,7 +101,7 @@ void main() {
         GpuMeshCollider localGlobalCollider = addrs.globalCollider;
 
         // Evaluate Animation frame collider if applicable
-        if(ctx.animationSparseMapBufferAddr != 0) {
+        if(BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
             uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, entityId);
             if (animSparseIndex != INVALID_INDEX) {
                 AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
@@ -147,7 +147,7 @@ void main() {
                     addrs.lodDescriptors,
                     m,
                     screenSizePixels,
-                    worldCollider.radius,
+                    localGlobalCollider.radius,
                     pc.lodBias,
                     lodCount
                 );
@@ -170,13 +170,11 @@ void main() {
                     uint indirectIdx = meshAlloc.indirectIndices[pipeIdx][matType];
 
                     if (pipeIdx == PIPELINE_MESHLET) {
-                        uint64_t meshletBaseAddr = meshlet_indirect_base(
-                            ctx.globalIndirectCommandBufferAddr,
-                            ctx.globalTraditionalCommandsCount
-                        );
-                        slotIndex = atomicAdd(GET_MESHLET_CMD(meshletBaseAddr, indirectIdx).groupCountX, 1);
+                        slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
+                            ctx.globalIndirectCommandBufferAddr, ctx.globalTraditionalCommandsCount, indirectIdx), 1);
                     } else {
-                        slotIndex = atomicAdd(GET_TRADITIONAL_CMD(ctx.globalIndirectCommandBufferAddr, indirectIdx).instanceCount, 1);
+                        slotIndex = atomicAdd(GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(
+                            ctx.globalIndirectCommandBufferAddr, indirectIdx), 1);
                     }
 
                     // The fast path bypasses the mesh-culling pass, so it
@@ -184,7 +182,7 @@ void main() {
                     // instance to land in a bucket bumps the GPU-resident
                     // draw count, otherwise vkCmdDrawIndexedIndirectCount
                     // executes zero draws.
-                    if (pipeIdx != PIPELINE_MESHLET && slotIndex == 0u && ctx.globalDrawCountBufferAddr != 0u) {
+                    if (pipeIdx != PIPELINE_MESHLET && slotIndex == 0u && BF_BUFFER_PRESENT(ctx.globalDrawCountBufferAddr)) {
                         atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr), 1u);
                     }
 
@@ -229,4 +227,11 @@ void main() {
         #endif
 
     }
+}
+
+void main() {
+    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    bf_cull_stats_reset();
+    bf_cull_body(ctx);
+    bf_cull_stats_flush(ctx.cullingStatsBufferAddr);
 }

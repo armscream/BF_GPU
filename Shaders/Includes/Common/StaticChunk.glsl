@@ -51,13 +51,14 @@ layout(buffer_reference, std430) restrict buffer ChunkTransformIndicesBuffer {
 
 
 
-#define GET_STATIC_CHUNK(addr, idx)         StaticChunkBuffer(addr).data[idx]
-#define GET_VISIBLE_CHUNK(addr, idx)        VisibleChunkList(addr).data[idx]
-#define GET_VISIBLE_CHUNK_UVEC2(addr, idx)  VisibleChunkListUvec2(addr).data[idx]
+#define GET_STATIC_CHUNK(addr, idx)         (addr).data[idx]
+#define GET_STATIC_CHUNK_INSTANCE(addr, idx) (addr).data[idx]
+#define GET_VISIBLE_CHUNK(addr, idx)        (addr).data[idx]
+#define GET_VISIBLE_CHUNK_UVEC2(addr, idx)  (addr).data[idx]
 
-#define GET_SCENE_AABB(addr)            SceneAABBBuffer(addr).data
-#define GET_MORTON_KEY(addr, idx)       MortonKeysBuffer(addr).data[idx]
-#define GET_MORTON_VALUE(addr, idx)     MortonValueBuffer(addr).data[idx]
-#define GET_CHUNK_TRANSFORM_IDX(addr, idx)     ChunkTransformIndicesBuffer(addr).data[idx]
+#define GET_SCENE_AABB(addr)            (addr).data
+#define GET_MORTON_KEY(addr, idx)       (addr).data[idx]
+#define GET_MORTON_VALUE(addr, idx)     (addr).data[idx]
+#define GET_CHUNK_TRANSFORM_IDX(addr, idx)     (addr).data[idx]
 
 #endif

@@ -25,6 +25,20 @@ layout(buffer_reference, std430) readonly buffer ShadowCascadeBuffer {
     ShadowCascadeData data;
 };
 
-#define GET_SHADOW_CASCADE(addr) ShadowCascadeBuffer(addr).data
+// Draw-group table row. Only descriptorIndex is read by the vertex pass; the
+// shadow culler reads the instance range too.
+struct ShadowDrawGroup {
+    uint commandIndex;
+    uint instanceOffset;
+    uint instanceCapacity;
+    uint descriptorIndex;
+    uint materialClass;
+};
+layout(buffer_reference, std430) readonly restrict buffer ShadowDrawGroupBuffer { ShadowDrawGroup data[]; };
+
+// Per-cascade compact instance list (one u32 payload per slot).
+layout(buffer_reference, std430) restrict buffer ShadowInstanceBuffer { uint data[]; };
+
+#define GET_SHADOW_CASCADE(addr) (addr).data
 
 #endif

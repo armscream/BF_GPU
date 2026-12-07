@@ -1,6 +1,5 @@
 #version 460
 #extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_GOOGLE_include_directive : require
 
 #include "../../../Includes/Common/IndirectCommand.glsl"
@@ -28,7 +27,7 @@ void main() {
     //     number of draws the renderer must execute. The single
     //     thread that owns id == 0 performs the reset; other threads
     //     are no-ops for this slot.
-    if (id == 0 && ctx.globalDrawCountBufferAddr != 0) {
+    if (id == 0 && BF_BUFFER_PRESENT(ctx.globalDrawCountBufferAddr)) {
         GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr) = 0u;
     }
 
@@ -36,24 +35,24 @@ void main() {
     //     path skips the chunk pass, so these must start at zero or the
     //     mesh pass reads garbage as a group count.
     if (id == 0) {
-        if (ctx.staticChunkCountBufferAddr != 0) {
+        if (BF_BUFFER_PRESENT(ctx.staticChunkCountBufferAddr)) {
             GET_DISPATCH_CMD(ctx.staticChunkCountBufferAddr).groupCountX = 0u;
         }
-        if (ctx.modelCountBufferAddr != 0) {
+        if (BF_BUFFER_PRESENT(ctx.modelCountBufferAddr)) {
             GET_DISPATCH_CMD(ctx.modelCountBufferAddr).groupCountX = 0u;
         }
         // 1d. Reset the Morton path's visible-chunk dispatch count. The
         //     Morton chunk culler atomically increments it and the Morton
         //     model culler is dispatched indirectly from it.
-        if (ctx.mortonChunkVisibleIndirectDispatchBufferAddr != 0) {
+        if (BF_BUFFER_PRESENT(ctx.mortonChunkVisibleIndirectDispatchBufferAddr)) {
             GET_DISPATCH_CMD(ctx.mortonChunkVisibleIndirectDispatchBufferAddr).groupCountX = 0u;
         }
         // 1c. Clear this frame's culling counters. Same single-thread owner
         //     as the dispatch counts; every culling pass then atomically
         //     bumps the level it processed.
-        if (ctx.cullingStatsBufferAddr != 0) {
+        if (BF_BUFFER_PRESENT(ctx.cullingStatsBufferAddr)) {
             for (uint s = 0u; s < CULLING_STAT_COUNT; ++s) {
-                CullingStatsBuffer(ctx.cullingStatsBufferAddr).data[s] = 0u;
+                (ctx.cullingStatsBufferAddr).data[s] = 0u;
             }
         }
     }
@@ -67,19 +66,17 @@ void main() {
     //    BF_GPU/Gpu_Types.odin and the stride recorded in
     //    vulkan_buffer_layout_kind.
     if (id < ctx.globalTraditionalCommandsCount) {
-        GET_VK_DRAW_INDEXED_CMD(ctx.globalIndirectCommandBufferAddr, id).instanceCount = 0;
+        GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(ctx.globalIndirectCommandBufferAddr, id) = 0u;
     }
     // 3. Reset Meshlet Pipeline Commands.
     //    The meshlet region sits immediately after the traditional
     //    region at byte offset (traditionalCount * 20) and uses
     //    VkDrawMeshTasksIndirectCommandEXT (3 u32 = 12 bytes / slot).
     else {
-        uint64_t meshletBaseAddr = meshlet_indirect_base(
-            ctx.globalIndirectCommandBufferAddr,
-            ctx.globalTraditionalCommandsCount
-        );
         uint localCmdIndex = id - ctx.globalTraditionalCommandsCount;
-
-        GET_VK_MESH_TASKS_CMD(meshletBaseAddr, localCmdIndex).groupCountX = 0;
+        GET_GLOBAL_MESHLET_GROUP_COUNT_X(
+            ctx.globalIndirectCommandBufferAddr,
+            ctx.globalTraditionalCommandsCount,
+            localCmdIndex) = 0u;
     }
 }

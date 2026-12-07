@@ -1,7 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
@@ -27,6 +26,13 @@ void main() {
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
 
     uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.mainCameraEntity);
+    if (cameraIdx == INVALID_INDEX) {
+        // No resolvable main camera (early / invalid frame). Store far depth so
+        // the occlusion test below stays conservative instead of reading a
+        // garbage camera out of bounds.
+        imageStore(outImage, pos, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
     CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
 
     float opaqueDepth = texelFetch(inOpaqueDepth, pos, 0).x;

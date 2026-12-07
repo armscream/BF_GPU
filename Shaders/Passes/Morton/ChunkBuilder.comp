@@ -1,7 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 #include "../../Includes/Core.glsl"
@@ -15,6 +14,11 @@
 #include "../../Includes/Common/IndirectCommand.glsl"
 #include "../../Includes/Common/Animation.glsl"
 
+// One workgroup builds exactly one chunk of CHUNK_SIZE (32) instances, so the
+// workgroup size is intentionally fixed at CHUNK_SIZE rather than sized to the
+// device wavefront: a wave-sized (64) workgroup would span two chunks while
+// only `gl_WorkGroupID.x` is written, dropping half the entries. The subgroup
+// reduction below is over the 32 active lanes and stays correct on wave64.
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 #include "../../Includes/PushConstants/ChunkBuilderPC.glsl"
@@ -46,7 +50,7 @@ void main() {
     // Chunks are built from the sorted live prefix; padding entries sort last
     // and are never read here.
     if (globalId < pc.clusterCount) {
-        uint64_t packed = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, globalId);
+        uvec2 packed = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, globalId);
         uint transformDenseIndex = MORTON_PACKED_VALUE(packed);
 
         if (transformDenseIndex < ctx.allTransformCount) {
@@ -68,7 +72,7 @@ void main() {
                     GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
                     GpuMeshCollider collider = addrs.globalCollider;
 
-                    if (ctx.animationSparseMapBufferAddr != 0) {
+                    if (BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
                         uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, link.entityIndex);
                         if (animSparseIndex != INVALID_INDEX) {
                             AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
