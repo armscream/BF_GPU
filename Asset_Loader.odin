@@ -73,6 +73,13 @@ Asset_Loader :: struct {
 	// .bmesh re-reads and retains a full copy per model (Bistro: thousands of
 	// models * 267 MB), which exhausts memory during streaming.
 	bmesh_cache:       map[string][]u8,
+	// pending_cache memoizes asset_loader_has_pending against the asset DB
+	// generation, so an idle loader stops rescanning every record each frame.
+	// The DB generation moves on every request / state change, which is exactly
+	// when the cached answer may become stale.
+	pending_cache_valid:      bool,
+	pending_cache:            bool,
+	pending_cache_generation: u64,
 	initialized:      bool,
 }
 
@@ -120,6 +127,7 @@ asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
 asset_loader_reset :: proc(loader: ^Asset_Loader) {
 	if loader == nil do return
 	clear(&loader.failed_generation)
+	loader.pending_cache_valid = false
 	loader.arena_stats_reported = false
 }
 
@@ -192,6 +200,11 @@ asset_loader_step :: proc(
 	// Skin clip residency follows the instance table the scene update built this
 	// frame: referenced clips upload, unreferenced ones age out and unload.
 	gpu_skin_residency_step(backend, gpu)
+
+	// Nothing queued: skip the three full record scans (and the upload batch)
+	// entirely. has_pending is O(1) once the cached answer matches the DB
+	// generation, so an idle scene pays almost nothing here.
+	if !asset_loader_has_pending(loader) do return 0
 
 	// One submission for every upload this step performs, so a scene load does not
 	// flood the validation submission count with one submit per texture.
@@ -1792,10 +1805,23 @@ loader_build_allocations :: proc(
 
 // asset_loader_has_pending reports whether any asset is still queued / loading.
 // Failed records are excluded (already given up for this generation).
+// The answer is memoized per DB generation: the scan is O(records), so an
+// idle loader must not repeat it every frame.
 asset_loader_has_pending :: proc(loader: ^Asset_Loader) -> bool {
 	if loader == nil || loader.db == nil do return false
-	for &record in loader.db.records {
-		if record.state == .Queued || record.state == .Loading do return true
+	db := loader.db
+	if loader.pending_cache_valid && db.generation == loader.pending_cache_generation {
+		return loader.pending_cache
 	}
-	return false
+	pending := false
+	for &record in db.records {
+		if record.state == .Queued || record.state == .Loading {
+			pending = true
+			break
+		}
+	}
+	loader.pending_cache_valid = true
+	loader.pending_cache = pending
+	loader.pending_cache_generation = db.generation
+	return pending
 }

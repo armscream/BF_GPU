@@ -1373,18 +1373,39 @@ vulkan_upload_scene :: proc(
 			size := vk.DeviceSize(len(pending.data))
 			dst_offset := entry.arena != nil ? entry.arena_offset : vk.DeviceSize(0)
 
-			src_buffer, src_offset, src_ptr, ring_ok := vulkan_upload_ring_alloc(
-				ring_slot,
-				u64(size),
-				4,
-			)
-			if !ring_ok {
-				// Ring exhausted this frame; keep the payload for the next
-				// upload pass instead of allocating a throwaway staging
-				// buffer whose lifetime we cannot track yet.
-				continue
-			}
-			mem.copy(src_ptr, raw_data(pending.data), int(size))
+				src_buffer, src_offset, src_ptr, ring_ok := vulkan_upload_ring_alloc(
+					ring_slot,
+					u64(size),
+					4,
+				)
+				if ring_ok {
+					mem.copy(src_ptr, raw_data(pending.data), int(size))
+				} else {
+					// Cold path: the payload exceeds the ring slot (a single payload
+					// larger than the slot can never fit on a later frame) or the
+					// slot is full. Stage it once and release the staging buffer
+					// after this frame's graphics timeline passes; retrying forever
+					// would leave the destination buffer uninitialised while the
+					// model is already published as ready.
+					staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(
+						raw_data(pending.data),
+						u64(size),
+					)
+					if !staging_ok {
+						// Out of staging memory; keep the payload queued for the next
+						// upload pass.
+						continue
+					}
+					vulkan_asset_staging_defer(
+						staging,
+						staging_alloc,
+						u64(size),
+						VULKAN_STATE.graphics_timeline_value,
+						true,
+					)
+					src_buffer = staging
+					src_offset = 0
+				}
 
 			copy := vk.BufferCopy {
 				srcOffset = src_offset,
