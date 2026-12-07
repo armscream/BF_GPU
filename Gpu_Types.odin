@@ -501,7 +501,7 @@ Gpu_Material :: struct {
 	metalness:             f32,
 	roughness:             f32,
 	ao_strength:           f32,
-	packed_flags:          u32, // bit 0 double-sided, bit 1 transparent, bit 2 alpha-tested
+	packed_flags:          u32, // bit 0 double-sided, bit 1 transparent, bit 2 alpha-tested, bit 3 A2C, bit 4 virtual texture
 	clearcoat_factor:      f32,
 	clearcoat_roughness:   f32,
 	specular_color:        mth.Vec3,
@@ -542,6 +542,10 @@ MATERIAL_FLAG_ALPHA_TESTED :: 1 << 2
 // Opt-in per material: use per-sample alpha-to-coverage under MSAA instead of
 // the hard 0.5 discard. Does not affect the render-type bucket.
 MATERIAL_FLAG_ALPHA_TO_COVERAGE :: 1 << 3
+// The material's textures are a virtual-texture candidate: the loader streams
+// them and the residency engine may serve them from a tile pool. Set when any
+// bound texture was cooked with the .btex VT flag.
+MATERIAL_FLAG_VIRTUAL_TEXTURE :: 1 << 4
 
 // Maps the (transparent, alpha_tested, double_sided) flags into the 0..7
 // shader-side slot.
