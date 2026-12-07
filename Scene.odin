@@ -426,6 +426,9 @@ GPU_Scene :: struct {
 	// array (one frame old).
 	frame_light_culling:         Light_Culling_Stats,
 	material_dense:              map[GPU_Material_ID]u32,
+	// Dense material-pool slots released by eviction. register_material reuses
+	// them instead of appending, so material churn does not grow the pool.
+	material_free:               [dynamic]u32,
 	material_lookup:             Material_Lookup,
 	pipeline_lookup:             Pipeline_Lookup,
 	model_allocations:           Model_Allocation_Pool,
@@ -599,6 +602,7 @@ gpu_scene_init :: proc(
 	gpu.light_sparse_map = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.materials.data = make([dynamic]Gpu_Material, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.material_dense = make(map[GPU_Material_ID]u32, allocator)
+	gpu.material_free = make([dynamic]u32, 0, 16, allocator)
 	gpu.material_lookup.data = make([dynamic]u32, 0, STREAM_COMMAND_CAPACITY, allocator)
 	gpu.pipeline_lookup.data = make([dynamic]u32, 0, STREAM_COMMAND_CAPACITY, allocator)
 	gpu.model_allocations.data = make([dynamic]Gpu_Model_Allocation, 0, STREAM_POOL_CAPACITY, allocator)
@@ -655,6 +659,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.light_sparse_map)
 	delete(gpu.materials.data)
 	delete(gpu.material_dense)
+	delete(gpu.material_free)
 	delete(gpu.material_lookup.data)
 	delete(gpu.pipeline_lookup.data)
 	delete(gpu.model_allocations.data)
@@ -1968,6 +1973,10 @@ gpu_texture_bindless_index :: proc(store: ^GPU_Resource_Store, id: GPU_Texture_I
 	// so absent slots must map there.
 	if store == nil || id == GPU_TEXTURE_INVALID do return 0xFFFFFFFF
 	if int(id) >= len(store.textures) do return 0xFFFFFFFF
+	// An unregistered texture leaves a zeroed store entry; bindless_index 0 is
+	// the sentinel, not a valid texture, so map it to the shader's no-texture
+	// value instead of letting HAS_VALID_TEXTURE accept it.
+	if store.textures[u32(id)].bindless_index == 0 do return 0xFFFFFFFF
 	return store.textures[u32(id)].bindless_index
 }
 
@@ -1982,8 +1991,14 @@ gpu_scene_register_material :: proc(
 	material := gpu_material_get(store, material_id)
 	if material == nil do return 0xFFFFFFFF
 
-	dense := u32(len(gpu.materials.data))
-	append(&gpu.materials.data, Gpu_Material {
+	dense: u32
+	if len(gpu.material_free) > 0 {
+		dense = pop(&gpu.material_free)
+	} else {
+		dense = u32(len(gpu.materials.data))
+		append(&gpu.materials.data, Gpu_Material{})
+	}
+	gpu.materials.data[dense] = Gpu_Material {
 		color                 = material.base_colour,
 		emissive_color        = material.emissive_colour,
 		emissive_intensity    = material.emissive_intensity,
@@ -2008,7 +2023,7 @@ gpu_scene_register_material :: proc(
 		specular_texture          = INVALID_INDEX,
 		specular_color_texture    = INVALID_INDEX,
 		video_texture             = INVALID_INDEX,
-	})
+	}
 	gpu.materials.dense_used = u32(len(gpu.materials.data))
 	gpu.material_dense[material_id] = dense
 	gpu_scene_mark_asset_dirty(gpu, .Material_Pool)

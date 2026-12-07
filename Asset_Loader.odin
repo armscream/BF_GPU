@@ -43,6 +43,15 @@ MODEL_EVICT_PER_STEP :: 8
 // frames that still hold the old device addresses).
 MODEL_PAYLOAD_DESTROY_DELAY :: u64(4)
 
+// Materials/textures outlive their models by a longer grace window, then are
+// evicted once no registered model (materials) or material (textures) uses them.
+MATERIAL_RESIDENCY_GRACE_FRAMES :: u64(600)
+MATERIAL_EVICT_PER_STEP :: 4
+TEXTURE_RESIDENCY_GRACE_FRAMES :: u64(720)
+TEXTURE_EVICT_PER_STEP :: 8
+// Usage scans walk every registered material / mesh; amortise them.
+RESIDENCY_SCAN_INTERVAL :: u64(15)
+
 // Retiring_Model_Payload is an evicted model's arena buffer awaiting destruction.
 Retiring_Model_Payload :: struct {
 	handle: Gpu_Buffer_Handle,
@@ -102,6 +111,8 @@ Asset_Loader :: struct {
 	model_last_used:   map[Core.Asset_ID]u64,
 	residency_frame:   u64,
 	retiring_payloads: [dynamic]Retiring_Model_Payload,
+	material_last_used: map[Core.Asset_ID]u64,
+	texture_last_used:  map[GPU_Texture_ID]u64,
 	initialized:      bool,
 }
 
@@ -124,6 +135,8 @@ asset_loader_init :: proc(
 	loader.bmesh_cache = make(map[string][]u8, allocator)
 	loader.model_last_used = make(map[Core.Asset_ID]u64, allocator)
 	loader.retiring_payloads = make([dynamic]Retiring_Model_Payload, 0, 32, allocator)
+	loader.material_last_used = make(map[Core.Asset_ID]u64, allocator)
+	loader.texture_last_used = make(map[GPU_Texture_ID]u64, allocator)
 	loader.scratch_capacities = make([dynamic]u32, 0, 64, allocator)
 	atlas_env := os.get_env_alloc("BF_GPU_TEXTURE_ATLAS", context.temp_allocator)
 	loader.texture_atlas_enabled = !(atlas_env == "0" || atlas_env == "off" || atlas_env == "false")
@@ -143,6 +156,8 @@ asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
 	delete(loader.bmesh_cache)
 	delete(loader.model_last_used)
 	delete(loader.retiring_payloads)
+	delete(loader.material_last_used)
+	delete(loader.texture_last_used)
 	delete(loader.failed_generation)
 	delete(loader.scratch_capacities)
 	loader^ = {}
@@ -154,6 +169,8 @@ asset_loader_reset :: proc(loader: ^Asset_Loader) {
 	if loader == nil do return
 	clear(&loader.failed_generation)
 	clear(&loader.model_last_used)
+	clear(&loader.material_last_used)
+	clear(&loader.texture_last_used)
 	loader.pending_cache_valid = false
 	loader.arena_stats_reported = false
 }
@@ -272,12 +289,24 @@ asset_residency_step :: proc(
 		if frame <= last + MODEL_RESIDENCY_GRACE_FRAMES do continue
 		append(&candidates, asset)
 	}
-	if len(candidates) == 0 do return
+	if len(candidates) == 0 {
+		// Still age materials/textures even when no model is evictable.
+		if frame % RESIDENCY_SCAN_INTERVAL == 0 {
+			asset_residency_evict_materials_and_textures(loader, store, gpu, frame)
+		}
+		return
+	}
 
 	evicted := 0
 	for asset in candidates {
 		if evicted >= MODEL_EVICT_PER_STEP do break
 		if asset_evict_model(loader, store, backend, gpu, asset) do evicted += 1
+	}
+
+	// Materials, then textures. Textures are only evicted once no registered
+	// material references them, so no material is left with a stale slot.
+	if frame % RESIDENCY_SCAN_INTERVAL == 0 {
+		asset_residency_evict_materials_and_textures(loader, store, gpu, frame)
 	}
 }
 
@@ -347,6 +376,155 @@ asset_evict_model :: proc(
 	_ = gpu_model_unregister(store, asset)
 	Core.asset_mark_unloaded(loader.db, asset)
 	delete_key(&loader.model_last_used, asset)
+	return true
+}
+
+// gpu_material_neutral is the shader-pool entry left behind by an evicted
+// material: no textures and no colour, so a stale draw samples nothing.
+@(private)
+gpu_material_neutral :: proc() -> Gpu_Material {
+	m := Gpu_Material{}
+	m.albedo_texture              = INVALID_INDEX
+	m.normal_texture              = INVALID_INDEX
+	m.metallic_roughness_texture  = INVALID_INDEX
+	m.emissive_texture            = INVALID_INDEX
+	m.metalness_texture           = INVALID_INDEX
+	m.roughness_texture           = INVALID_INDEX
+	m.ambient_occlusion_texture   = INVALID_INDEX
+	m.opacity_texture             = INVALID_INDEX
+	m.clearcoat_texture           = INVALID_INDEX
+	m.clearcoat_roughness_texture = INVALID_INDEX
+	m.clearcoat_normal_texture    = INVALID_INDEX
+	m.specular_texture            = INVALID_INDEX
+	m.specular_color_texture      = INVALID_INDEX
+	m.video_texture               = INVALID_INDEX
+	return m
+}
+
+// asset_residency_evict_materials_and_textures ages shared resources behind the
+// models that use them. Run on the amortised scan interval because it walks the
+// registered model and material tables.
+@(private)
+asset_residency_evict_materials_and_textures :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	gpu: ^GPU_Scene,
+	frame: u64,
+) {
+	// Reverse map so a mesh's material id resolves to its owning container.
+	slot_asset := make(map[GPU_Material_ID]Core.Asset_ID, len(store.material_by_slot))
+	defer delete(slot_asset)
+	for key, id in store.material_by_slot do slot_asset[id] = key.asset
+
+	// Any registered model keeps its materials alive; the model is the
+	// residency unit.
+	for _, model_id in store.model_by_asset {
+		model := gpu_model_get(store, model_id)
+		if model == nil do continue
+		mesh_first := int(model.meshes_offset)
+		mesh_end := mesh_first + int(model.meshes_count)
+		for mi in mesh_first ..< mesh_end {
+			if mi >= len(store.meshes) do break
+			mat := store.meshes[mi].material
+			if mat == GPU_MATERIAL_INVALID do continue
+			if container, ok := slot_asset[mat]; ok {
+				loader.material_last_used[container] = frame
+			}
+		}
+	}
+
+	// Evict material containers no registered model uses.
+	mats: [dynamic]Core.Asset_ID
+	defer delete(mats)
+	for asset, _ in store.material_by_asset {
+		last := loader.material_last_used[asset]
+		if frame <= last + MATERIAL_RESIDENCY_GRACE_FRAMES do continue
+		append(&mats, asset)
+	}
+	evicted := 0
+	for asset in mats {
+		if evicted >= MATERIAL_EVICT_PER_STEP do break
+		if asset_evict_material(loader, store, gpu, asset) do evicted += 1
+	}
+
+	// Mark every live material's texture slots. A texture is only eligible once
+	// its materials are gone, which keeps the dense material pool valid.
+	for i in 1 ..< len(store.materials) {
+		mat := &store.materials[i]
+		if mat.texture_base_colour != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_base_colour] = frame
+		if mat.texture_normal      != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_normal] = frame
+		if mat.texture_orm         != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_orm] = frame
+		if mat.texture_emissive    != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_emissive] = frame
+	}
+
+	tex: [dynamic]Core.Asset_ID
+	defer delete(tex)
+	for asset, id in store.texture_by_asset {
+		last := loader.texture_last_used[id]
+		if frame <= last + TEXTURE_RESIDENCY_GRACE_FRAMES do continue
+		append(&tex, asset)
+	}
+	evicted = 0
+	for asset in tex {
+		if evicted >= TEXTURE_EVICT_PER_STEP do break
+		if asset_evict_texture(loader, store, asset) do evicted += 1
+	}
+}
+
+@(private)
+asset_evict_material :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	gpu: ^GPU_Scene,
+	asset: Core.Asset_ID,
+) -> bool {
+	if _, ok := store.material_by_asset[asset]; !ok do return false
+
+	// Collect the container's slot ids (and its index-0 id if it is not in the
+	// slot map) before unregistering clears them.
+	slot_ids: [dynamic]GPU_Material_ID
+	defer delete(slot_ids)
+	for key, id in store.material_by_slot {
+		if key.asset == asset do append(&slot_ids, id)
+	}
+	if id0, ok := store.material_by_asset[asset]; ok {
+		found := false
+		for id in slot_ids do if id == id0 { found = true; break }
+		if !found do append(&slot_ids, id0)
+	}
+
+	// Neutralise the shader-pool entries so a stale draw samples nothing, then
+	// drop their dense mappings so a reload appends fresh entries.
+	changed := false
+	for id in slot_ids {
+		if dense, ok := gpu.material_dense[id]; ok {
+			if int(dense) < len(gpu.materials.data) {
+				gpu.materials.data[dense] = gpu_material_neutral()
+				append(&gpu.material_free, dense)
+				changed = true
+			}
+			delete_key(&gpu.material_dense, id)
+		}
+	}
+	if changed do gpu_scene_mark_asset_dirty(gpu, .Material_Pool)
+
+	_ = gpu_material_unregister(store, asset)
+	Core.asset_mark_unloaded(loader.db, asset)
+	delete_key(&loader.material_last_used, asset)
+	return true
+}
+
+@(private)
+asset_evict_texture :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	asset: Core.Asset_ID,
+) -> bool {
+	id, ok := store.texture_by_asset[asset]
+	if !ok do return false
+	_ = gpu_texture_unregister(store, asset)
+	delete_key(&loader.texture_last_used, id)
+	Core.asset_mark_unloaded(loader.db, asset)
 	return true
 }
 
