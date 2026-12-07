@@ -1,0 +1,111 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Deterministic particle simulation. One workgroup owns one emitter; each
+// thread advances a strided slot. The simulation is analytic in the particle's
+// age (emission position + integrated velocity/gravity/drag), so no per-frame
+// state buffer or history is needed and a fixed frame number always produces
+// the same particles. Alive particles are appended to the additive or alpha
+// bucket with an atomic indirect count.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Particle.glsl"
+#include "../../Includes/PushConstants/FrameContextOnlyPC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    FrameContextOnlyPC pc;
+};
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+uint particle_pcg(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float particle_rand(uint seed, uint slot, uint cycle, uint stream) {
+    uint mixed = particle_pcg(seed ^ particle_pcg(slot * 0x9E3779B9u + cycle * 0x85EBCA6Bu + stream));
+    return float(mixed) * (1.0 / 4294967296.0);
+}
+
+void main() {
+    uint emitter_index = gl_WorkGroupID.x;
+    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    if (emitter_index >= ctx.particleEmitterCount) return;
+
+    GpuParticleEmitter em = ctx.particleEmitterBufferAddr.data[emitter_index];
+    uint active_count = em.misc.z;
+    if (active_count == 0u) return;
+
+    uint blend = em.misc.w & PARTICLE_BLEND_MASK;
+    if (blend >= PARTICLE_BUCKET_COUNT) return;
+
+    uint bucket_budget = max(ctx.particleBudget / 2u, 1u);
+    uint first_instance = blend * bucket_budget;
+
+    uint seed = em.misc.x ^ (em.misc.y * 0x9E3779B9u);
+    float period = max(em.params.y, 1e-3);
+    float speed = em.positionSpeed.w;
+    float spread = clamp(em.params.z, 0.0, 3.14159265);
+    float base_size = em.params.w;
+    vec3 gravity = em.gravityDrag.xyz;
+    float drag = max(em.gravityDrag.w, 0.0);
+
+    float time = ctx.particleTime;
+    float cos_spread = cos(spread);
+
+    for (uint slot = gl_LocalInvocationID.x; slot < active_count; slot += 64u) {
+        // Staggered phase keeps births distributed across the lifetime.
+        float phase = particle_rand(seed, slot, 0u, 1u);
+        float cycle_f = time / period + phase;
+        float age = fract(cycle_f) * period;
+        uint cycle = uint(floor(cycle_f));
+        float age01 = age / period;
+
+        float r0 = particle_rand(seed, slot, cycle, 2u);
+        float r1 = particle_rand(seed, slot, cycle, 3u);
+        float r2 = particle_rand(seed, slot, cycle, 4u);
+        float r3 = particle_rand(seed, slot, cycle, 5u);
+        float r4 = particle_rand(seed, slot, cycle, 6u);
+        float r5 = particle_rand(seed, slot, cycle, 7u);
+
+        // Cone around +Y, with the cone half-angle in params.z.
+        float cos_theta = mix(cos_spread, 1.0, r0);
+        float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+        float phi = r1 * 6.28318530718;
+        vec3 dir = vec3(sin_theta * cos(phi), cos_theta, sin_theta * sin(phi));
+
+        vec3 p0 = em.positionSpeed.xyz + (vec3(r3, r4, r5) - 0.5) * base_size * 0.15;
+        vec3 v0 = dir * speed * (0.5 + 0.5 * r2);
+
+        vec3 position;
+        if (drag > 1e-4) {
+            float decay = exp(-drag * age);
+            position = p0
+                + v0 * ((1.0 - decay) / drag)
+                + gravity * (age / drag - (1.0 - decay) / (drag * drag));
+        } else {
+            position = p0 + v0 * age + 0.5 * gravity * age * age;
+        }
+
+        float fade_in = smoothstep(0.0, 0.08, age01);
+        float fade_out = 1.0 - smoothstep(0.65, 1.0, age01);
+        float alpha = em.colour.a * fade_in * fade_out;
+        float size = base_size * (0.75 + 0.5 * age01);
+
+        uint index = atomicAdd(ctx.particleIndirectBufferAddr.data[blend].instanceCount, 1u);
+        if (index >= bucket_budget) {
+            // Clamp the oversubscribed bucket back to its region.
+            atomicMin(ctx.particleIndirectBufferAddr.data[blend].instanceCount, bucket_budget);
+            return;
+        }
+
+        GpuParticleInstance instance;
+        instance.positionSize = vec4(position, size);
+        instance.colour = vec4(em.colour.rgb, alpha);
+        instance.uv = vec4(0.0, 0.0, 1.0, 1.0);
+        ctx.particleInstanceBufferAddr.data[first_instance + index] = instance;
+    }
+}

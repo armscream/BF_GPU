@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Resets the two particle draw buckets before the simulation appends. One
+// thread per bucket writes the indirect command: six vertices per billboard,
+// zero instances, and the bucket's contiguous instance region.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Particle.glsl"
+#include "../../Includes/PushConstants/FrameContextOnlyPC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    FrameContextOnlyPC pc;
+};
+
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint bucket = gl_GlobalInvocationID.x;
+    if (bucket >= PARTICLE_BUCKET_COUNT) return;
+
+    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    uint bucket_budget = max(ctx.particleBudget / 2u, 1u);
+
+    ParticleDrawCommand cmd;
+    cmd.vertexCount = 6u;
+    cmd.instanceCount = 0u;
+    cmd.firstVertex = 0u;
+    cmd.firstInstance = bucket * bucket_budget;
+    ctx.particleIndirectBufferAddr.data[bucket] = cmd;
+}
