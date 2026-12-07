@@ -30,7 +30,9 @@ SMAA_BINDING_EDGES :: u32(1)
 SMAA_BINDING_WEIGHTS :: u32(2)
 SMAA_BINDING_AREA :: u32(3)
 SMAA_BINDING_SEARCH :: u32(4)
-SMAA_BINDING_COUNT :: 5
+// Scene depth, sampled only by the silhouette edge-detection variant.
+SMAA_BINDING_DEPTH :: u32(5)
+SMAA_BINDING_COUNT :: 6
 
 Smaa_State :: struct {
 	// Full-resolution intermediates. RGBA8 rather than RG8: every device
@@ -47,11 +49,16 @@ Smaa_State :: struct {
 	set:    vk.DescriptorSet,
 
 	pipeline_edge:    rawptr,
+	pipeline_edge_depth: rawptr, // silhouette variant (adds depth edges)
 	pipeline_weights: rawptr,
 	pipeline_blend:   rawptr,
 	shader_edge:      rawptr,
+	shader_edge_depth: rawptr,
 	shader_weights:   rawptr,
 	shader_blend:     rawptr,
+
+	// Whether binding 5 points at a real depth view (silhouette preset usable).
+	depth_bound: bool,
 
 	initialized: bool,
 }
@@ -156,22 +163,32 @@ smaa_write_descriptors :: proc() -> bool {
 	if s, ok := VULKAN_SAMPLER_MAP[chain.post_sampler]; ok do sampler = s
 	if sampler == {} do return false
 
-	views := [SMAA_BINDING_COUNT]vk.ImageView {
-		chain.ldr.view,
-		st.edges.view,
-		st.weights.view,
-		st.area.view,
-		st.search.view,
+	// Binding 5: scene depth for the silhouette edge variant. Depth formats need
+	// a nearest sampler and DEPTH_STENCIL_READ_ONLY_OPTIMAL. If depth is absent
+	// the LDR view stands in so the set stays valid; record then falls back to
+	// the colour-only edge pipeline.
+	depth_sampler: vk.Sampler
+	if s, ok := VULKAN_SAMPLER_MAP[chain.post_depth_sampler]; ok do depth_sampler = s
+	if depth_sampler == {} do depth_sampler = sampler
+	depth_view := VULKAN_TRADITIONAL_STATE.depth_sample_view
+	if depth_view == {} do depth_view = VULKAN_TRADITIONAL_STATE.depth_image_view
+	depth_layout := vk.ImageLayout.DEPTH_STENCIL_READ_ONLY_OPTIMAL
+	st.depth_bound = depth_view != {}
+	if depth_view == {} {
+		depth_view = chain.ldr.view
+		depth_layout = .SHADER_READ_ONLY_OPTIMAL
 	}
 
 	infos: [SMAA_BINDING_COUNT]vk.DescriptorImageInfo
+	infos[SMAA_BINDING_COLOR]   = {sampler = sampler, imageView = chain.ldr.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL}
+	infos[SMAA_BINDING_EDGES]   = {sampler = sampler, imageView = st.edges.view,   imageLayout = .SHADER_READ_ONLY_OPTIMAL}
+	infos[SMAA_BINDING_WEIGHTS] = {sampler = sampler, imageView = st.weights.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL}
+	infos[SMAA_BINDING_AREA]    = {sampler = sampler, imageView = st.area.view,    imageLayout = .SHADER_READ_ONLY_OPTIMAL}
+	infos[SMAA_BINDING_SEARCH]  = {sampler = sampler, imageView = st.search.view,  imageLayout = .SHADER_READ_ONLY_OPTIMAL}
+	infos[SMAA_BINDING_DEPTH]   = {sampler = depth_sampler, imageView = depth_view, imageLayout = depth_layout}
+
 	writes: [SMAA_BINDING_COUNT]vk.WriteDescriptorSet
 	for i in 0 ..< SMAA_BINDING_COUNT {
-		infos[i] = vk.DescriptorImageInfo {
-			sampler     = sampler,
-			imageView   = views[i],
-			imageLayout = .SHADER_READ_ONLY_OPTIMAL,
-		}
 		writes[i] = vk.WriteDescriptorSet {
 			sType           = .WRITE_DESCRIPTOR_SET,
 			dstSet          = st.set,
@@ -235,6 +252,12 @@ smaa_build_pipelines :: proc() -> bool {
 		cstring_source("Passes/Post/SMAANeighborhoodBlending.frag"),
 		cstring_source("fragment"),
 	)
+	// Silhouette variant: same pass plus depth-discontinuity edges. Optional; if
+	// it fails to compile the depth preset falls back to colour-only SMAA.
+	st.shader_edge_depth = vulkan_backend_compile_shader_impl(
+		cstring_source("Passes/Post/SMAAEdgeDetectionDepth.frag"),
+		cstring_source("fragment"),
+	)
 	if st.shader_edge == nil || st.shader_weights == nil || st.shader_blend == nil {
 		log.error("[BF_GPU/Vulkan] SMAA: shader compile failed")
 		return false
@@ -245,6 +268,16 @@ smaa_build_pipelines :: proc() -> bool {
 		st.shader_edge,
 		st.edges.format,
 	)
+	if st.shader_edge_depth != nil {
+		st.pipeline_edge_depth = smaa_build_pipeline(
+			"BF_GPU.Post.SMAA.EdgeDetectionDepth",
+			st.shader_edge_depth,
+			st.edges.format,
+		)
+		if st.pipeline_edge_depth == nil do log.warn("[BF_GPU/Vulkan] SMAA: depth edge pipeline failed; silhouette preset falls back to colour-only")
+	} else {
+		log.warn("[BF_GPU/Vulkan] SMAA: depth edge shader unavailable; silhouette preset falls back to colour-only")
+	}
 	st.pipeline_weights = smaa_build_pipeline(
 		"BF_GPU.Post.SMAA.BlendWeights",
 		st.shader_weights,
@@ -400,10 +433,10 @@ vulkan_smaa_recreate :: proc() {
 vulkan_smaa_shutdown :: proc() {
 	st := &SMAA_STATE
 	if VULKAN_STATE.device != nil {
-		for p in ([]rawptr{st.pipeline_edge, st.pipeline_weights, st.pipeline_blend}) {
+		for p in ([]rawptr{st.pipeline_edge, st.pipeline_edge_depth, st.pipeline_weights, st.pipeline_blend}) {
 			if p != nil do vulkan_backend_destroy_pipeline_impl(p)
 		}
-		for s in ([]rawptr{st.shader_edge, st.shader_weights, st.shader_blend}) {
+		for s in ([]rawptr{st.shader_edge, st.shader_edge_depth, st.shader_weights, st.shader_blend}) {
 			if s != nil do vulkan_backend_destroy_shader_impl(s)
 		}
 		if st.pool != {} do vk.DestroyDescriptorPool(VULKAN_STATE.device, st.pool, nil)
@@ -429,11 +462,15 @@ smaa_begin_pass :: proc(cmd: vk.CommandBuffer, target: ^Post_Target, extent: vk.
 
 // vulkan_smaa_record runs the three passes and leaves the swapchain ready for
 // present. The caller must have left the LDR target in SHADER_READ_ONLY_OPTIMAL.
-vulkan_smaa_record :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: u64) -> bool {
+// depth_edges selects the silhouette edge-detection variant (the depth preset);
+// it falls back to colour-only SMAA if depth is not bound.
+vulkan_smaa_record :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: u64, depth_edges: bool) -> bool {
 	st := &SMAA_STATE
 	chain := &POST_CHAIN_STATE
 	if !vulkan_smaa_ready() do return false
 	if chain.ldr.image == {} || st.set == {} do return false
+
+	use_depth_edges := depth_edges && st.depth_bound && st.pipeline_edge_depth != nil
 
 	extent := chain.render_extent
 	if extent.width == 0 || extent.height == 0 do return false
@@ -443,8 +480,16 @@ vulkan_smaa_record :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: 
 		param2 = 1.0 / f32(max(extent.height, 1)),
 	}
 
-	// 1. Edge detection: LDR -> edges.
-	edge_pipeline, edge_layout := vulkan_pipeline_vk(st.pipeline_edge)
+	// 1. Edge detection: LDR (+ depth) -> edges.
+	// The silhouette variant samples scene depth in the fragment stage; a memory
+	// barrier makes the geometry pass's depth writes visible (it is already in
+	// DEPTH_STENCIL_READ_ONLY_OPTIMAL, so this is a hazard barrier).
+	if use_depth_edges {
+		cmaa2_barrier(cmd, {.ALL_COMMANDS}, {.MEMORY_READ, .MEMORY_WRITE}, {.FRAGMENT_SHADER}, {.SHADER_READ})
+	}
+	edge_pipeline_ptr := st.pipeline_edge
+	if use_depth_edges do edge_pipeline_ptr = st.pipeline_edge_depth
+	edge_pipeline, edge_layout := vulkan_pipeline_vk(edge_pipeline_ptr)
 	if edge_pipeline == {} || edge_layout == {} do return false
 	smaa_begin_pass(cmd, &st.edges, extent)
 	vk.CmdBindPipeline(cmd, .GRAPHICS, edge_pipeline)
@@ -469,16 +514,17 @@ vulkan_smaa_record :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: 
 	blend_pipeline, blend_layout := vulkan_pipeline_vk(st.pipeline_blend)
 	if blend_pipeline == {} || blend_layout == {} do return false
 	swap_extent := VULKAN_STATE.swapchain.extent
+	clip := scene_clip_rect(swap_extent)
 	vulkan_transition_swapchain_to_color_attachment(cmd, image_index)
-	post_chain_begin_rendering(
+	post_chain_begin_rendering_rect(
 		cmd,
 		VULKAN_STATE.swapchain.image_views[image_index],
 		.COLOR_ATTACHMENT_OPTIMAL,
-		swap_extent,
+		clip,
 		{0, 0, 0, 0},
 	)
 	vk.CmdBindPipeline(cmd, .GRAPHICS, blend_pipeline)
-	post_chain_set_viewport(cmd, swap_extent)
+	post_chain_set_viewport_rect(cmd, clip)
 	post_chain_draw_fullscreen(cmd, blend_layout, st.set, pc)
 	vk.CmdEndRendering(cmd)
 

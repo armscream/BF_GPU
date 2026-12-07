@@ -21,8 +21,8 @@ void main() {
         return;
     }
 
-    ExposureHistogramBuffer hist = ExposureHistogramBuffer(pc.histogramBufferAddr);
-    ExposureStateBuffer state = ExposureStateBuffer(pc.exposureStateBufferAddr);
+    ExposureHistogramBuffer hist = pc.histogramBufferAddr;
+    ExposureStateBuffer state = pc.exposureStateBufferAddr;
 
     uint total = hist.sampleCount;
 

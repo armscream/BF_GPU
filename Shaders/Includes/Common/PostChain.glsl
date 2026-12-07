@@ -27,5 +27,7 @@ layout(buffer_reference, std430) buffer ExposureStateBuffer {
 #define BF_POST_FLAG_DEBUG_BLOOM (1u << 1)
 #define BF_POST_FLAG_AO_ACTIVE   (1u << 2)
 #define BF_POST_FLAG_BLOOM_ACTIVE (1u << 3)
+// FXAA uses a shorter edge search on integrated GPUs (see Fxaa.frag).
+#define BF_POST_FLAG_FXAA_LOW    (1u << 4)
 
 #endif

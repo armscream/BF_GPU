@@ -37,7 +37,7 @@ void main() {
     }
     barrier();
 
-    ExposureHistogramBuffer hist = ExposureHistogramBuffer(pc.histogramBufferAddr);
+    ExposureHistogramBuffer hist = pc.histogramBufferAddr;
     if (lid < 256u) {
         uint count = histogram[lid];
         if (count > 0u) {

@@ -28,7 +28,7 @@ Ambient_Occlusion_Mode :: Core.Ambient_Occlusion_Mode
 // anti_aliasing_samples maps an AA mode to the geometry-pass sample count.
 anti_aliasing_samples :: proc(mode: Anti_Aliasing_Mode) -> u32 {
 	switch mode {
-	case .Off, .Fxaa, .Smaa, .Cmaa2: return 1
+	case .Off, .Fxaa, .Smaa, .SmaaDepth, .Cmaa2: return 1
 	case .Msaa2x:              return 2
 	case .Msaa4x:              return 4
 	}
@@ -65,6 +65,21 @@ Post_Settings :: struct {
 	gtao_slices:    u32,
 	gtao_steps:     u32,
 	aa:             Anti_Aliasing_Mode,
+	cmaa2_extra_sharpness: bool,
+	cmaa2_geometry_edges: bool,
+	cmaa2_geometry_threshold: f32,
+	// Colour-edge detection threshold. Lower detects more edges and blends
+	// more (stronger AA); higher leaves more aliasing. See CMAA2_EDGE_* below.
+	cmaa2_edge_threshold: f32,
+
+	fog_density:      f32,
+	fog_falloff:      f32,
+	fog_base_height:  f32,
+	fog_start:        f32,
+	fog_max_distance: f32,
+	fog_color:        [3]f32,
+	fog_sun_scatter:  f32,
+	fog_anisotropy:   f32,
 }
 
 // EV100 reference used by manual exposure; it only sets the default.
@@ -81,6 +96,36 @@ AO_POWER_DEFAULT :: f32(1.0)
 GTAO_SLICES_DEFAULT :: u32(4)
 GTAO_STEPS_DEFAULT :: u32(7)
 
+// Integrated-GPU GTAO budget. The defaults march 4 slices x 7 steps x 2
+// horizons = 56 depth fetches per half-res pixel, which is too heavy for a
+// shared-memory iGPU. Clamp to 2 x 5 (20 fetches) unless the project asks for
+// less. Discrete GPUs keep the configured values.
+GTAO_LOW_TIER_SLICES :: u32(2)
+GTAO_LOW_TIER_STEPS  :: u32(5)
+
+// Fog defaults. Density 0 keeps the post chain byte-identical until a project
+// turns the term on; the remaining values describe a calm outdoor haze.
+FOG_FALLOFF_DEFAULT :: f32(0.02)
+FOG_MAX_DISTANCE_DEFAULT :: f32(500.0)
+FOG_COLOR_DEFAULT :: [3]f32{0.55, 0.65, 0.82}
+FOG_SUN_SCATTER_DEFAULT :: f32(1.0)
+FOG_ANISOTROPY_DEFAULT :: f32(0.6)
+
+// CMAA2 depth-edge threshold: a relative depth jump (fraction of the nearer
+// depth) above which neighbouring pixels count as a silhouette. Lower values
+// detect more silhouettes (more AA, more halo risk); higher values are safer.
+CMAA2_GEOMETRY_THRESHOLD_DEFAULT :: f32(0.02)
+CMAA2_GEOMETRY_THRESHOLD_MIN     :: f32(0.002)
+CMAA2_GEOMETRY_THRESHOLD_MAX     :: f32(0.2)
+
+// CMAA2 colour-edge threshold. This is the algorithm's main quality lever: the
+// Intel presets only differ here (LOW 0.15, MEDIUM 0.10, HIGH 0.07, ULTRA 0.05).
+// Default to ULTRA so diagonals get the most coalescing CMAA2 can give; the
+// panel slider lets the user trade a little edge softness for crispness.
+CMAA2_EDGE_THRESHOLD_DEFAULT :: f32(0.05)
+CMAA2_EDGE_THRESHOLD_MIN     :: f32(0.02)
+CMAA2_EDGE_THRESHOLD_MAX     :: f32(0.15)
+
 post_settings_default :: #force_inline proc() -> Post_Settings {
 	return Post_Settings {
 		exposure_mode  = .Environment,
@@ -95,6 +140,18 @@ post_settings_default :: #force_inline proc() -> Post_Settings {
 		gtao_slices    = GTAO_SLICES_DEFAULT,
 		gtao_steps     = GTAO_STEPS_DEFAULT,
 		aa             = .Off,
+		cmaa2_extra_sharpness = false,
+		cmaa2_geometry_edges = false,
+		cmaa2_geometry_threshold = CMAA2_GEOMETRY_THRESHOLD_DEFAULT,
+		cmaa2_edge_threshold = CMAA2_EDGE_THRESHOLD_DEFAULT,
+		fog_density      = 0.0,
+		fog_falloff      = FOG_FALLOFF_DEFAULT,
+		fog_base_height  = 0.0,
+		fog_start        = 0.0,
+		fog_max_distance = FOG_MAX_DISTANCE_DEFAULT,
+		fog_color        = FOG_COLOR_DEFAULT,
+		fog_sun_scatter  = FOG_SUN_SCATTER_DEFAULT,
+		fog_anisotropy   = FOG_ANISOTROPY_DEFAULT,
 	}
 }
 
@@ -113,10 +170,22 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 		out.tonemap = .Aces
 	}
 	switch out.aa {
-		case .Off, .Fxaa, .Msaa2x, .Msaa4x, .Smaa, .Cmaa2:
+		case .Off, .Fxaa, .Msaa2x, .Msaa4x, .Smaa, .SmaaDepth, .Cmaa2:
 		case:
 			out.aa = .Off
 		}
+	if !(out.cmaa2_geometry_threshold > 0.0) do out.cmaa2_geometry_threshold = CMAA2_GEOMETRY_THRESHOLD_DEFAULT
+	out.cmaa2_geometry_threshold = clamp(
+		out.cmaa2_geometry_threshold,
+		CMAA2_GEOMETRY_THRESHOLD_MIN,
+		CMAA2_GEOMETRY_THRESHOLD_MAX,
+	)
+	if !(out.cmaa2_edge_threshold > 0.0) do out.cmaa2_edge_threshold = CMAA2_EDGE_THRESHOLD_DEFAULT
+	out.cmaa2_edge_threshold = clamp(
+		out.cmaa2_edge_threshold,
+		CMAA2_EDGE_THRESHOLD_MIN,
+		CMAA2_EDGE_THRESHOLD_MAX,
+	)
 	switch out.ao_mode {
 	case .Off, .SSAO, .GTAO:
 	case:
@@ -135,6 +204,27 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 	out.gtao_slices = clamp(out.gtao_slices, 1, 8)
 	if out.gtao_steps == 0 do out.gtao_steps = GTAO_STEPS_DEFAULT
 	out.gtao_steps = clamp(out.gtao_steps, 1, 12)
+	if !(out.fog_density >= 0.0) do out.fog_density = 0.0
+	out.fog_density = clamp(out.fog_density, 0.0, 1.0)
+	if !(out.fog_falloff >= 0.0) do out.fog_falloff = FOG_FALLOFF_DEFAULT
+	out.fog_falloff = clamp(out.fog_falloff, 0.0, 1.0)
+	if !(out.fog_base_height > -1.0e6 && out.fog_base_height < 1.0e6) do out.fog_base_height = 0.0
+	out.fog_base_height = clamp(out.fog_base_height, -1.0e5, 1.0e5)
+	if !(out.fog_start >= 0.0) do out.fog_start = 0.0
+	out.fog_start = clamp(out.fog_start, 0.0, 1.0e6)
+	if !(out.fog_max_distance > 0.0) do out.fog_max_distance = FOG_MAX_DISTANCE_DEFAULT
+	out.fog_max_distance = clamp(out.fog_max_distance, 1.0, 1.0e6)
+	if out.fog_max_distance <= out.fog_start do out.fog_max_distance = out.fog_start + 1.0
+	default_color := FOG_COLOR_DEFAULT
+	for i in 0 ..< len(out.fog_color) {
+		c := out.fog_color[i]
+		if !(c >= 0.0 && c <= 1.0e4) do c = default_color[i]
+		out.fog_color[i] = clamp(c, 0.0, 1.0e4)
+	}
+	if !(out.fog_sun_scatter >= 0.0) do out.fog_sun_scatter = FOG_SUN_SCATTER_DEFAULT
+	out.fog_sun_scatter = clamp(out.fog_sun_scatter, 0.0, 100.0)
+	if !(out.fog_anisotropy >= -0.95 && out.fog_anisotropy <= 0.95) do out.fog_anisotropy = FOG_ANISOTROPY_DEFAULT
+	out.fog_anisotropy = clamp(out.fog_anisotropy, -0.95, 0.95)
 	return out
 }
 
@@ -161,6 +251,18 @@ post_settings_from_core :: proc(settings: Core.Renderer_Post_Settings) -> Post_S
 		gtao_slices    = settings.gtao_slices,
 		gtao_steps     = settings.gtao_steps,
 		aa             = Anti_Aliasing_Mode(settings.aa),
+		cmaa2_extra_sharpness = settings.cmaa2_extra_sharpness,
+		cmaa2_geometry_edges = settings.cmaa2_geometry_edges,
+		cmaa2_geometry_threshold = settings.cmaa2_geometry_threshold,
+		cmaa2_edge_threshold = settings.cmaa2_edge_threshold,
+		fog_density      = settings.fog_density,
+		fog_falloff      = settings.fog_falloff,
+		fog_base_height  = settings.fog_base_height,
+		fog_start        = settings.fog_start,
+		fog_max_distance = settings.fog_max_distance,
+		fog_color        = settings.fog_color,
+		fog_sun_scatter  = settings.fog_sun_scatter,
+		fog_anisotropy   = settings.fog_anisotropy,
 	})
 }
 
@@ -178,6 +280,18 @@ post_settings_to_core :: proc(settings: Post_Settings) -> Core.Renderer_Post_Set
 		gtao_slices    = settings.gtao_slices,
 		gtao_steps     = settings.gtao_steps,
 		aa             = Core.Anti_Aliasing_Mode(settings.aa),
+		cmaa2_extra_sharpness = settings.cmaa2_extra_sharpness,
+		cmaa2_geometry_edges = settings.cmaa2_geometry_edges,
+		cmaa2_geometry_threshold = settings.cmaa2_geometry_threshold,
+		cmaa2_edge_threshold = settings.cmaa2_edge_threshold,
+		fog_density      = settings.fog_density,
+		fog_falloff      = settings.fog_falloff,
+		fog_base_height  = settings.fog_base_height,
+		fog_start        = settings.fog_start,
+		fog_max_distance = settings.fog_max_distance,
+		fog_color        = settings.fog_color,
+		fog_sun_scatter  = settings.fog_sun_scatter,
+		fog_anisotropy   = settings.fog_anisotropy,
 	}
 }
 
@@ -310,6 +424,7 @@ POST_FLAG_DEBUG_AO      :: u32(1 << 0)
 POST_FLAG_DEBUG_BLOOM   :: u32(1 << 1)
 POST_FLAG_AO_ACTIVE     :: u32(1 << 2)
 POST_FLAG_BLOOM_ACTIVE  :: u32(1 << 3)
+POST_FLAG_FXAA_LOW      :: u32(1 << 4)
 
 // Lifecycle.
 
@@ -501,8 +616,10 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	}
 
 	// Raw GTAO output feeds the edge-aware denoise; the composite samples the
-	// denoised target. SSAO writes ao directly and guards the extra target.
-	ao_raw, ao_raw_ok := post_chain_create_target(.R8_Unorm, ao_extent, {.Color_Attachment, .Sampled})
+	// denoised target. SSAO writes ao directly and guards the extra target. The
+	// raw target also carries the view-space normal (gba) so the denoise does
+	// not have to re-derive it from depth.
+	ao_raw, ao_raw_ok := post_chain_create_target(.R8G8B8A8_Unorm, ao_extent, {.Color_Attachment, .Sampled})
 	if !ao_raw_ok {
 		log.warn("[BF_GPU/Vulkan] post chain: GTAO raw target unavailable; GTAO disabled")
 	}
@@ -807,7 +924,8 @@ post_chain_write_sets :: proc(slot: int) {
 		env_sampler = sampler
 	}
 
-	depth_view := VULKAN_TRADITIONAL_STATE.depth_image_view
+	depth_view := VULKAN_TRADITIONAL_STATE.depth_sample_view
+	if depth_view == {} do depth_view = VULKAN_TRADITIONAL_STATE.depth_image_view
 	if depth_view == {} do depth_view = st.hdr.view
 
 	ao_view := st.ao.view
@@ -1014,7 +1132,9 @@ post_chain_build_pipelines :: proc() -> bool {
 	gtao_desc := gtao_common
 	gtao_desc.name = "BF_GPU.Post.GTAO"
 	gtao_desc.fragment_shader = shaders[5]
-	gtao_formats := [1]vk.Format{.R8_UNORM}
+	// The horizon pass writes AO in .r and the view normal in .gba, so its target
+	// is RGBA8. The denoise writes the denoised AO into the R8 composite target.
+	gtao_formats := [1]vk.Format{.R8G8B8A8_UNORM}
 	gtao_desc.color_formats = gtao_formats[:]
 	gtao_desc.depth_format = .UNDEFINED
 	gtao_pipeline := vulkan_create_graphics_pipeline(&gtao_desc)
@@ -1022,7 +1142,8 @@ post_chain_build_pipelines :: proc() -> bool {
 	gtao_denoise_desc := gtao_common
 	gtao_denoise_desc.name = "BF_GPU.Post.GTAODenoise"
 	gtao_denoise_desc.fragment_shader = shaders[6]
-	gtao_denoise_desc.color_formats = gtao_formats[:]
+	gtao_denoise_formats := [1]vk.Format{.R8_UNORM}
+	gtao_denoise_desc.color_formats = gtao_denoise_formats[:]
 	gtao_denoise_desc.depth_format = .UNDEFINED
 	gtao_denoise_pipeline := vulkan_create_graphics_pipeline(&gtao_denoise_desc)
 
@@ -1298,7 +1419,7 @@ post_chain_record :: proc(
 	// Every spatial AA path (FXAA, SMAA, CMAA2) resolves from the LDR
 	// intermediate; a scaled render without AA reuses LDR + a hardware blit.
 	fxaa_active := settings.aa == .Fxaa && st.ldr.image != {} && st.pipeline_fxaa != nil
-	smaa_active := settings.aa == .Smaa && st.ldr.image != {} && vulkan_smaa_ready()
+	smaa_active := (settings.aa == .Smaa || settings.aa == .SmaaDepth) && st.ldr.image != {} && vulkan_smaa_ready()
 	cmaa2_active := settings.aa == .Cmaa2 && st.ldr.image != {} && vulkan_cmaa2_ready()
 	aa_active := fxaa_active || smaa_active || cmaa2_active
 	scaled := st.render_extent.width != VULKAN_STATE.swapchain.extent.width ||
@@ -1352,7 +1473,7 @@ post_chain_record :: proc(
 		post_chain_transition_ldr(cmd, st.ldr.layout, .SHADER_READ_ONLY_OPTIMAL)
 		st.ldr.layout = .SHADER_READ_ONLY_OPTIMAL
 		if smaa_active {
-			if vulkan_smaa_record(cmd, image_index, frame_addr) do return true
+			if vulkan_smaa_record(cmd, image_index, frame_addr, settings.aa == .SmaaDepth) do return true
 			// SMAA bailed before writing the swapchain; still present a valid
 			// layout. `to_present` assumes COLOR_ATTACHMENT.
 			if VULKAN_STATE.swapchain.image_layouts[image_index] != .COLOR_ATTACHMENT_OPTIMAL {
@@ -1453,6 +1574,50 @@ post_chain_set_viewport :: proc(cmd: vk.CommandBuffer, extent: vk.Extent2D) {
 	vk.CmdSetScissor(cmd, 0, 1, &scissor)
 }
 
+// post_chain_set_viewport_rect maps the fullscreen pass into the editor's
+// viewport cell. The source targets are already clip-sized, so UV 0..1 maps
+// the cell exactly.
+@(private)
+post_chain_set_viewport_rect :: proc(cmd: vk.CommandBuffer, rect: vk.Rect2D) {
+	viewport := vk.Viewport {
+		x = f32(rect.offset.x), y = f32(rect.offset.y),
+		width    = f32(rect.extent.width),
+		height   = f32(rect.extent.height),
+		minDepth = 0, maxDepth = 1,
+	}
+	scissor := rect
+	vk.CmdSetViewport(cmd, 0, 1, &viewport)
+	vk.CmdSetScissor(cmd, 0, 1, &scissor)
+}
+
+// post_chain_begin_rendering_rect is post_chain_begin_rendering with an offset
+// render area, used when the final present pass targets the viewport cell.
+@(private)
+post_chain_begin_rendering_rect :: proc(
+	cmd: vk.CommandBuffer,
+	view: vk.ImageView,
+	layout: vk.ImageLayout,
+	rect: vk.Rect2D,
+	clear: [4]f32 = {0, 0, 0, 1},
+) {
+	attachment := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = view,
+		imageLayout = layout,
+		loadOp      = .CLEAR,
+		storeOp     = .STORE,
+		clearValue  = vk.ClearValue{color = vk.ClearColorValue{float32 = clear}},
+	}
+	info := vk.RenderingInfo {
+		sType                = .RENDERING_INFO,
+		renderArea           = rect,
+		layerCount           = 1,
+		colorAttachmentCount = 1,
+		pColorAttachments    = &attachment,
+	}
+	vk.CmdBeginRendering(cmd, &info)
+}
+
 @(private)
 post_chain_record_ssao :: proc(cmd: vk.CommandBuffer, frame_addr: u64) {
 	st := &POST_CHAIN_STATE
@@ -1473,6 +1638,20 @@ post_chain_record_ssao :: proc(cmd: vk.CommandBuffer, frame_addr: u64) {
 	st.ao.layout = .SHADER_READ_ONLY_OPTIMAL
 }
 
+// gtao_effective_slices/steps cap the AO cost on integrated GPUs without
+// mutating the user's configured values (the editor still shows what they set).
+@(private)
+gtao_effective_slices :: proc(slices: u32) -> u32 {
+	if VULKAN_STATE.profile.discrete do return slices
+	return min(slices, GTAO_LOW_TIER_SLICES)
+}
+
+@(private)
+gtao_effective_steps :: proc(steps: u32) -> u32 {
+	if VULKAN_STATE.profile.discrete do return steps
+	return min(steps, GTAO_LOW_TIER_STEPS)
+}
+
 // post_chain_record_gtao runs the horizon pass into the raw target and the
 // edge-aware denoise into the composite-facing AO target. Both share PC_GTAO.
 @(private)
@@ -1484,8 +1663,8 @@ post_chain_record_gtao :: proc(cmd: vk.CommandBuffer, frame_addr: u64, settings:
 		radius                           = settings.ao_radius,
 		intensity                        = settings.ao_intensity,
 		power                            = settings.ao_power,
-		slices                           = settings.gtao_slices,
-		steps                            = settings.gtao_steps,
+		slices                           = gtao_effective_slices(settings.gtao_slices),
+		steps                            = gtao_effective_steps(settings.gtao_steps),
 	}
 
 	post_chain_transition_color(cmd, st.ao_raw.image, st.ao_raw.layout, .COLOR_ATTACHMENT_OPTIMAL)
@@ -1523,8 +1702,11 @@ post_chain_draw_fullscreen_gtao :: proc(
 		vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
 	}
 	pc_copy := pc
+	// The pipeline layout declares its push range for every bound stage; the
+	// fullscreen vertex shader ignores these bytes, but stageFlags must cover
+	// the range's VERTEX|FRAGMENT.
 	vk.CmdPushConstants(
-		cmd, layout, {.FRAGMENT}, 0,
+		cmd, layout, {.VERTEX, .FRAGMENT}, 0,
 		u32(size_of(PC_GTAO)), transmute([^]u8)&pc_copy,
 	)
 	vk.CmdDraw(cmd, 3, 1, 0, 0)
@@ -1535,14 +1717,18 @@ post_chain_record_fxaa :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_ad
 	st := &POST_CHAIN_STATE
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline_fxaa)
 	slot := int(VULKAN_STATE.frame_index)
-	extent := VULKAN_STATE.swapchain.extent
-	post_chain_begin_rendering(cmd, VULKAN_STATE.swapchain.image_views[image_index], .COLOR_ATTACHMENT_OPTIMAL, extent, {0, 0, 0, 0})
+	swap_extent := VULKAN_STATE.swapchain.extent
+	clip := scene_clip_rect(swap_extent)
+	post_chain_begin_rendering_rect(cmd, VULKAN_STATE.swapchain.image_views[image_index], .COLOR_ATTACHMENT_OPTIMAL, clip, {0, 0, 0, 0})
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
-	post_chain_set_viewport(cmd, extent)
+	post_chain_set_viewport_rect(cmd, clip)
 	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_addr,
 		param  = 1.0 / f32(max(st.render_extent.width, 1)),
 		param2 = 1.0 / f32(max(st.render_extent.height, 1)),
+		// Integrated GPUs use the shorter FXAA edge search; discrete keeps the
+		// full-quality 12-step search.
+		flags  = VULKAN_STATE.profile.discrete ? 0 : POST_FLAG_FXAA_LOW,
 	})
 	vk.CmdEndRendering(cmd)
 	vulkan_transition_swapchain_to_present(cmd, image_index)
@@ -1668,6 +1854,7 @@ post_chain_blit_to_swapchain :: proc(cmd: vk.CommandBuffer, image_index: u32) {
 	st.ldr.layout = .TRANSFER_SRC_OPTIMAL
 
 	swapchain := &VULKAN_STATE.swapchain
+	clip := scene_clip_rect(swapchain.extent)
 	vulkan_image_barrier(
 		cmd,
 		swapchain.images[image_index],
@@ -1697,8 +1884,8 @@ post_chain_blit_to_swapchain :: proc(cmd: vk.CommandBuffer, image_index: u32) {
 			layerCount     = 1,
 		},
 		dstOffsets     = {
-			vk.Offset3D{0, 0, 0},
-			vk.Offset3D{i32(swapchain.extent.width), i32(swapchain.extent.height), 1},
+			vk.Offset3D{clip.offset.x, clip.offset.y, 0},
+			vk.Offset3D{clip.offset.x + i32(clip.extent.width), clip.offset.y + i32(clip.extent.height), 1},
 		},
 	}
 	vk.CmdBlitImage(

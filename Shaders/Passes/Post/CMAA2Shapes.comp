@@ -1,0 +1,85 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// CMAA2 pass 2: complex Z-shape detection. One candidate per loop iteration from
+// the edge pass. Corner candidates are tested for a horizontal/vertical Z shape;
+// successful shapes append weighted colour proposals to the per-block deferred
+// list, which the resolve pass averages with the locally computed simple shape.
+//
+// The dispatch is a bounded grid (fewer groups than candidate_capacity) and each
+// thread walks the list with a grid stride, so empty capacity never costs a
+// dispatch group on integrated GPUs.
+
+#include "../../Includes/CMAA2.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint count = min(cmaa2_control[CMAA2_CONTROL_CANDIDATES], pc.candidateCapacity);
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+    for (uint tid = gl_GlobalInvocationID.x; tid < count; tid += stride) {
+        uint packed = cmaa2_candidates[tid];
+        ivec2 p = ivec2(int(packed & 0xFFFFu), int(packed >> 16));
+        if (p.x >= int(pc.width) || p.y >= int(pc.height)) {
+            continue;
+        }
+
+        vec4 edges = cmaa2_unpack_edges(cmaa2_load_edge(p));
+
+        vec4 edgesLeft   = cmaa2_unpack_edges(cmaa2_load_edge(p + ivec2(-1,  0)));
+        vec4 edgesRight  = cmaa2_unpack_edges(cmaa2_load_edge(p + ivec2( 1,  0)));
+        vec4 edgesTop    = cmaa2_unpack_edges(cmaa2_load_edge(p + ivec2( 0, -1)));
+        vec4 edgesBottom = cmaa2_unpack_edges(cmaa2_load_edge(p + ivec2( 0,  1)));
+
+        float invertedZScore;
+        float normalZScore;
+        float maxScore = 0.0;
+        bool horizontal = true;
+        bool invertedZ = false;
+
+        // Horizontal.
+        {
+            vec4 edgesP2P0 = cmaa2_unpack_edges(cmaa2_load_edge(p + ivec2(2, 0)));
+            cmaa2_detect_zs_horizontal(edges, edgesLeft, edgesRight, edgesP2P0,
+                                       invertedZScore, normalZScore);
+            maxScore = max(invertedZScore, normalZScore);
+            if (maxScore > 0.0) {
+                invertedZ = invertedZScore > normalZScore;
+            }
+        }
+
+        // Vertical: rotate the input 90 degrees counter-clockwise and reuse the
+        // horizontal detector, exactly like the reference.
+        {
+            vec4 edgesP2P0 = cmaa2_unpack_edges(cmaa2_load_edge(p + ivec2(0, -2)));
+            cmaa2_detect_zs_horizontal(edges.argb, edgesBottom.argb, edgesTop.argb,
+                                       edgesP2P0.argb, invertedZScore, normalZScore);
+            float vertScore = max(invertedZScore, normalZScore);
+            if (vertScore > maxScore) {
+                maxScore = vertScore;
+                horizontal = false;
+                invertedZ = invertedZScore > normalZScore;
+            }
+        }
+
+        if (maxScore > 0.0) {
+            float quality = clamp(4.0 - maxScore, 0.0, 3.0);
+            float shapeQualityScore = (pc.extraSharpness != 0u) ? round(quality) : floor(quality);
+            vec2 stepRight = horizontal ? vec2(1.0, 0.0) : vec2(0.0, -1.0);
+
+            float lineLengthLeft;
+            float lineLengthRight;
+            cmaa2_find_z_line_lengths(lineLengthLeft, lineLengthRight, p, horizontal,
+                                      invertedZ, stepRight);
+
+            lineLengthLeft  -= shapeQualityScore;
+            lineLengthRight -= shapeQualityScore;
+
+            if ((lineLengthLeft + lineLengthRight) >= 5.0) {
+                cmaa2_blend_zs(p, horizontal, invertedZ, shapeQualityScore,
+                               lineLengthLeft, lineLengthRight, stepRight);
+            }
+        }
+    }
+}

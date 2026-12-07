@@ -1,0 +1,127 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// CMAA2 pass 1: edge detection and candidate collection. One thread owns a 2x2
+// pixel block, so each output thread writes exactly one packed edge word (four
+// nibbles) and one deferred-list head. An 18x18 shared luma tile covers the
+// group's 16x16 output pixels plus the one-pixel local-contrast margin.
+//
+// Local contrast follows the reference exactly: a horizontal edge subtracts the
+// aggregate of the *vertical* edges to its right (and the row above), and a
+// vertical edge subtracts the horizontal-edge aggregate below.
+
+#include "../../Includes/CMAA2.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+shared float s_luma[18][18];
+// Depth tile, loaded only when silhouette edges are enabled. Same 18x18 extent
+// as the luma tile so the one-pixel local-contrast/derivative margin matches.
+shared float s_depth[18][18];
+
+// Tile index of a pixel at block-relative offset (dx, dy); dx/dy may be -1..2.
+float cmaa2_b_luma(int tx, int ty, int dx, int dy) {
+    return s_luma[ty * 2 + 1 + dy][tx * 2 + 1 + dx];
+}
+
+float cmaa2_b_H(int tx, int ty, int dx, int dy) {
+    return abs(cmaa2_b_luma(tx, ty, dx, dy) - cmaa2_b_luma(tx, ty, dx + 1, dy));
+}
+
+float cmaa2_b_V(int tx, int ty, int dx, int dy) {
+    return abs(cmaa2_b_luma(tx, ty, dx, dy) - cmaa2_b_luma(tx, ty, dx, dy + 1));
+}
+
+float cmaa2_b_depth(int tx, int ty, int dx, int dy) {
+    return s_depth[ty * 2 + 1 + dy][tx * 2 + 1 + dx];
+}
+
+// Depth-discontinuity nibble for the pixel at (dx,dy) within the block. Bits
+// match cmaa2_b_nibble so the two edge sets merge directly.
+uint cmaa2_b_geom_nibble(int tx, int ty, int dx, int dy) {
+    uint right  = cmaa2_depth_edge(cmaa2_b_depth(tx, ty, dx, dy), cmaa2_b_depth(tx, ty, dx + 1, dy)) ? 1u : 0u;
+    uint bottom = cmaa2_depth_edge(cmaa2_b_depth(tx, ty, dx, dy), cmaa2_b_depth(tx, ty, dx, dy + 1)) ? 1u : 0u;
+    uint left   = cmaa2_depth_edge(cmaa2_b_depth(tx, ty, dx - 1, dy), cmaa2_b_depth(tx, ty, dx, dy)) ? 1u : 0u;
+    uint top    = cmaa2_depth_edge(cmaa2_b_depth(tx, ty, dx, dy - 1), cmaa2_b_depth(tx, ty, dx, dy)) ? 1u : 0u;
+    return right | (bottom << 1) | (left << 2) | (top << 3);
+}
+
+float cmaa2_b_local_contrast_H(int tx, int ty, int dx, int dy) {
+    return max(max(cmaa2_b_H(tx, ty, dx - 1, dy),     cmaa2_b_H(tx, ty, dx, dy)),
+               max(cmaa2_b_H(tx, ty, dx - 1, dy + 1), cmaa2_b_H(tx, ty, dx, dy + 1)))
+           * pc.localContrast;
+}
+
+float cmaa2_b_local_contrast_V(int tx, int ty, int dx, int dy) {
+    return max(max(cmaa2_b_V(tx, ty, dx, dy - 1),     cmaa2_b_V(tx, ty, dx + 1, dy - 1)),
+               max(cmaa2_b_V(tx, ty, dx, dy),         cmaa2_b_V(tx, ty, dx + 1, dy)))
+           * pc.localContrast;
+}
+
+bool cmaa2_b_edge_H(int tx, int ty, int dx, int dy) {
+    return cmaa2_b_H(tx, ty, dx, dy) - cmaa2_b_local_contrast_V(tx, ty, dx, dy) > pc.edgeThreshold;
+}
+
+bool cmaa2_b_edge_V(int tx, int ty, int dx, int dy) {
+    return cmaa2_b_V(tx, ty, dx, dy) - cmaa2_b_local_contrast_H(tx, ty, dx, dy) > pc.edgeThreshold;
+}
+
+uint cmaa2_b_nibble(int tx, int ty, int dx, int dy) {
+    uint right  = cmaa2_b_edge_H(tx, ty, dx,     dy    ) ? 1u : 0u;
+    uint bottom = cmaa2_b_edge_V(tx, ty, dx,     dy    ) ? 1u : 0u;
+    uint left   = cmaa2_b_edge_H(tx, ty, dx - 1, dy    ) ? 1u : 0u;
+    uint top    = cmaa2_b_edge_V(tx, ty, dx,     dy - 1) ? 1u : 0u;
+    return right | (bottom << 1) | (left << 2) | (top << 3);
+}
+
+void main() {
+    ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(1, 1);
+
+    for (int i = int(gl_LocalInvocationIndex); i < 324; i += 64) {
+        ivec2 local = ivec2(i % 18, i / 18);
+        s_luma[local.y][local.x] = cmaa2_luma(cmaa2_load_source(tileOrigin + local));
+        if (pc.geometryEdges != 0u) {
+            s_depth[local.y][local.x] = cmaa2_load_depth(tileOrigin + local);
+        }
+    }
+    barrier();
+
+    int tx = int(gl_LocalInvocationID.x);
+    int ty = int(gl_LocalInvocationID.y);
+    ivec2 block = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(tx, ty);
+
+    uint blocksX = (pc.width + 1u) / 2u;
+    uint blocksY = (pc.height + 1u) / 2u;
+    if (uint(block.x) >= blocksX || uint(block.y) >= blocksY) {
+        return;
+    }
+
+    uint e00 = cmaa2_b_nibble(tx, ty, 0, 0);
+    uint e10 = cmaa2_b_nibble(tx, ty, 1, 0);
+    uint e01 = cmaa2_b_nibble(tx, ty, 0, 1);
+    uint e11 = cmaa2_b_nibble(tx, ty, 1, 1);
+
+    // Optional silhouette edges: OR in depth discontinuities so corners/edges
+    // between similar-coloured surfaces still become shapes.
+    if (pc.geometryEdges != 0u) {
+        e00 |= cmaa2_b_geom_nibble(tx, ty, 0, 0);
+        e10 |= cmaa2_b_geom_nibble(tx, ty, 1, 0);
+        e01 |= cmaa2_b_geom_nibble(tx, ty, 0, 1);
+        e11 |= cmaa2_b_geom_nibble(tx, ty, 1, 1);
+    }
+
+    uint blockIdx = uint(block.y) * blocksX + uint(block.x);
+    cmaa2_edges[blockIdx] = e00 | (e10 << 4) | (e01 << 8) | (e11 << 12);
+    cmaa2_heads[blockIdx] = 0xFFFFFFFFu;
+
+    // Candidate pixels: only corners feed the Z-shape pass.
+    uint x = uint(block.x) * 2u;
+    uint y = uint(block.y) * 2u;
+    bool hasRight  = x + 1u < pc.width;
+    bool hasBottom = y + 1u < pc.height;
+
+    cmaa2_append_candidate(e00, x, y);
+    if (hasRight)  cmaa2_append_candidate(e10, x + 1u, y);
+    if (hasBottom) cmaa2_append_candidate(e01, x, y + 1u);
+    if (hasRight && hasBottom) cmaa2_append_candidate(e11, x + 1u, y + 1u);
+}

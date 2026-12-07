@@ -1,4 +1,7 @@
 #ifndef BF_GPU_PUSH_CONSTANTS_POST_PASS_PC_GLSL
+#include "../Common/FrameGlobalContext.glsl"
+#include "../Common/PostChain.glsl"
+
 #define BF_GPU_PUSH_CONSTANTS_POST_PASS_PC_GLSL
 
 // Push constants shared by the sky, bloom, SSAO, composite and FXAA passes. The
@@ -12,8 +15,8 @@
 // Core.Debug_View ordinal the composite branches on (0 = Off).
 
 struct PostPassPC {
-    uint64_t frameGlobalContextBufferAddr;
-    uint64_t exposureStateBufferAddr;
+    FrameContextBuffer frameGlobalContextBufferAddr;
+    ExposureStateBuffer exposureStateBufferAddr;
     uint srcTexture;
     uint auxTexture;
     float param;
