@@ -22,3 +22,11 @@ choose_reduced_mip_start_drops_top_levels_to_fit :: proc(t: ^testing.T) {
 	testing.expect_value(t, choose_reduced_mip_start(&view, 3), 3)   // nothing fits: keep 1x1
 	testing.expect_value(t, choose_reduced_mip_start(&view, 0), 0)   // unbounded, do not reduce
 }
+
+@(test)
+material_pack_flags_carries_virtual_texture :: proc(t: ^testing.T) {
+	with_vt := material_pack_flags(false, false, false, false, true)
+	testing.expect(t, with_vt & MATERIAL_FLAG_VIRTUAL_TEXTURE != 0)
+	plain := material_pack_flags(false, false, false, false, false)
+	testing.expect(t, plain & MATERIAL_FLAG_VIRTUAL_TEXTURE == 0)
+}

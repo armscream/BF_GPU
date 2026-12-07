@@ -73,6 +73,9 @@ GPU_Texture :: struct {
 	flags:      u32,
 }
 
+// Texture flag bits (GPU_Texture.flags).
+TEXTURE_FLAG_VIRTUAL_TEXTURE :: 1 << 0
+
 // Asset identity (Asset_ID / Asset_Ref) is owned by Core/ECS; the GPU_*_ID
 // values are renderer-owned and never travel back into the ECS. This store is
 // the only translation point between the two.

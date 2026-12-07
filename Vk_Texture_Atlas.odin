@@ -40,6 +40,7 @@ Texture_Atlas_Upload :: struct {
 	sampler:   Sampler_Description,
 	usage:     Image_Usage,
 	data:      []u8,
+	virtual_texture: bool,
 }
 
 @(private)
@@ -234,7 +235,7 @@ texture_atlas_create :: proc(
 			width          = upload.width,
 			height         = upload.height,
 			mip_count      = upload.mip_count,
-			flags          = 0,
+			flags          = upload.virtual_texture ? TEXTURE_FLAG_VIRTUAL_TEXTURE : 0,
 		}
 		if gpu_texture_register(store, upload.asset, gpu_tex) != GPU_TEXTURE_INVALID {
 			registered += 1

@@ -98,6 +98,14 @@ Vulkan_Context :: struct {
 	// true, since requesting an unsupported feature is a hard vkCreateDevice
 	// error.
 	timeline_semaphore_available: bool,
+	// Pre-1.1 sparse-binding features. Virtual textures bind tiles of a sparse
+	// image to physical memory; `sparse_residency_available` is true only when
+	// both binding and image2D residency are exposed. Otherwise VT must use the
+	// software fallback.
+	sparse_binding_available:            bool,
+	sparse_residency_image_2d_available: bool,
+	sparse_residency_aliased_available:  bool,
+	sparse_residency_available:          bool,
 	// Mirrors hostQueryReset; when false diagnostics use vkCmdResetQueryPool.
 	host_query_reset_available:   bool,
 	// Mirrors descriptorBindingSampledImageUpdateAfterBind, required by the
@@ -952,6 +960,23 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []
 		log.warn("[BF_GPU/Vulkan] descriptorBindingSampledImageUpdateAfterBind not supported; bindless texture array may be partially-bound only")
 	}
 
+	// Sparse residency (core since 1.1): the virtual-texture path binds tiles of a
+	// sparse image to physical memory. Detect it so the streamer can pick the
+	// hardware path and fall back to software otherwise.
+	VULKAN_STATE.sparse_binding_available = features2.features.sparseBinding == true
+	VULKAN_STATE.sparse_residency_image_2d_available = features2.features.sparseResidencyImage2D == true
+	VULKAN_STATE.sparse_residency_aliased_available = features2.features.sparseResidencyAliased == true
+	VULKAN_STATE.sparse_residency_available =
+		VULKAN_STATE.sparse_binding_available && VULKAN_STATE.sparse_residency_image_2d_available
+	if VULKAN_STATE.sparse_residency_available {
+		log.infof(
+			"[BF_GPU/Vulkan] sparse residency available (image2D, aliased=%v); virtual textures use the hardware path",
+			VULKAN_STATE.sparse_residency_aliased_available,
+		)
+	} else {
+		log.info("[BF_GPU/Vulkan] sparse residency unavailable; virtual textures use the software fallback")
+	}
+
 	// 1.2 features the renderer wants when the driver offers them.
 	VULKAN_STATE.scalar_block_layout_available = features12.scalarBlockLayout == true
 	VULKAN_STATE.storage_buffer_8bit_access_available = features12.storageBuffer8BitAccess == true
@@ -1638,6 +1663,9 @@ vulkan_create_device :: proc() -> bool {
 		robustBufferAccess                   = b32(robust_ba),
 		fullDrawIndexUint32                   = true, // uint32 indices used by the renderer
 		imageCubeArray                       = b32(VULKAN_STATE.image_cube_array_available),
+		sparseBinding                        = b32(VULKAN_STATE.sparse_binding_available),
+		sparseResidencyImage2D               = b32(VULKAN_STATE.sparse_residency_image_2d_available),
+		sparseResidencyAliased               = b32(VULKAN_STATE.sparse_residency_aliased_available),
 		independentBlend                     = b32(VULKAN_STATE.independent_blend_available),
 		multiDrawIndirect                    = b32(VULKAN_STATE.multi_draw_indirect_available),
 		drawIndirectFirstInstance            = b32(VULKAN_STATE.draw_indirect_first_instance_available),

@@ -220,6 +220,7 @@ Texture_Staging :: struct {
 	// upgrading marks a staged texture that already has a reduced-mip copy on
 	// the GPU; its full chain uploads regardless of the step budget.
 	upgrading:  bool,
+	virtual_texture: bool,
 }
 
 @(private)
@@ -824,6 +825,7 @@ loader_load_texture :: proc(
 		data      = view.mip_chain,
 		sampler   = btex_sampler(view.sampler),
 		usage     = {.Sampled, .Transfer_Dst},
+		virtual_texture = formats.btex_is_virtual(view.flags),
 	}
 	id, error_message := gpu_asset_sync_texture_report(store, backend, record_id, &cooked, 0, nil)
 	if id == GPU_TEXTURE_INVALID {
@@ -951,6 +953,7 @@ loader_stage_texture :: proc(
 		data       = chain,
 		file_bytes = u64(len(data)),
 		upgrading  = force_full,
+		virtual_texture = formats.btex_is_virtual(view.flags),
 	})
 	// Account the staged payload now so the pass budget also bounds the copy.
 	if budget != nil do budget.bytes += u64(len(chain))
@@ -1014,6 +1017,7 @@ loader_flush_texture_batch :: proc(
 			sampler   = item.sampler,
 			usage     = item.usage,
 			data      = item.data,
+			virtual_texture = item.virtual_texture,
 		}
 	}
 
@@ -1032,6 +1036,7 @@ loader_flush_texture_batch :: proc(
 				data      = item.data,
 				sampler   = item.sampler,
 				usage     = item.usage,
+				virtual_texture = item.virtual_texture,
 			}
 			_, _ = gpu_asset_sync_texture_report(store, backend, item.asset, &cooked, 0, nil)
 		}

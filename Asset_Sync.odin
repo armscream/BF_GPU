@@ -40,6 +40,7 @@ Cooked_Texture_Asset :: struct {
 	sampler:    Sampler_Description,
 	usage:      Image_Usage,
 	async_load: bool,
+	virtual_texture: bool,
 }
 
 // Cooked_Material_Asset is the GPU-uploadable slice of a cooked material.
@@ -413,7 +414,7 @@ gpu_asset_sync_texture_report :: proc(
 		width      = cooked.width,
 		height     = cooked.height,
 		mip_count  = mip_count,
-		flags      = 0,
+		flags      = cooked.virtual_texture ? TEXTURE_FLAG_VIRTUAL_TEXTURE : 0,
 	}
 	_ = view_handle // referenced through the image's paired view internally
 	return gpu_texture_register(store, asset, gpu_tex), ""
@@ -451,6 +452,15 @@ gpu_asset_sync_material_slot :: proc(
 ) -> GPU_Material_ID {
 	if !gpu_store_is_valid(store) || cooked == nil || asset == Asset_ID(0) do return GPU_MATERIAL_INVALID
 
+	base := resolve_texture_ref(store, cooked.base_colour_texture)
+	normal := resolve_texture_ref(store, cooked.normal_texture)
+	orm := resolve_texture_ref(store, cooked.orm_texture)
+	emissive := resolve_texture_ref(store, cooked.emissive_texture)
+	// A material is a VT candidate when any of its textures was cooked as one.
+	virtual_texture :=
+		gpu_texture_is_virtual(store, base) || gpu_texture_is_virtual(store, normal) ||
+		gpu_texture_is_virtual(store, orm) || gpu_texture_is_virtual(store, emissive)
+
 	gpu_mat := GPU_Material {
 		shader_id           = 0,
 		base_colour         = cooked.base_colour,
@@ -459,11 +469,14 @@ gpu_asset_sync_material_slot :: proc(
 		metalness           = cooked.metalness,
 		roughness           = cooked.roughness,
 		ao_strength         = cooked.ao_strength,
-		texture_base_colour = resolve_texture_ref(store, cooked.base_colour_texture),
-		texture_normal      = resolve_texture_ref(store, cooked.normal_texture),
-		texture_orm         = resolve_texture_ref(store, cooked.orm_texture),
-		texture_emissive    = resolve_texture_ref(store, cooked.emissive_texture),
-		flags = material_pack_flags(cooked.double_sided, cooked.transparent, cooked.alpha_tested, cooked.alpha_to_coverage),
+		texture_base_colour = base,
+		texture_normal      = normal,
+		texture_orm         = orm,
+		texture_emissive    = emissive,
+		flags = material_pack_flags(
+			cooked.double_sided, cooked.transparent, cooked.alpha_tested,
+			cooked.alpha_to_coverage, virtual_texture,
+		),
 	}
 	return gpu_material_register_slot(store, asset, index, name, gpu_mat)
 }
@@ -477,15 +490,25 @@ resolve_texture_ref :: proc(store: ^GPU_Resource_Store, ref: Asset_Ref) -> GPU_T
 	return gpu_texture_find(store, ref.id)
 }
 
+@(private)
+gpu_texture_is_virtual :: proc(store: ^GPU_Resource_Store, id: GPU_Texture_ID) -> bool {
+	if !gpu_store_is_valid(store) || id == GPU_TEXTURE_INVALID do return false
+	if int(id) >= len(store.textures) do return false
+	return store.textures[u32(id)].flags & TEXTURE_FLAG_VIRTUAL_TEXTURE != 0
+}
 
-// Packs (double_sided, transparent, alpha_tested, alpha_to_coverage) into
-// Gpu_Material.flags.
-material_pack_flags :: proc(double_sided, transparent, alpha_tested, alpha_to_coverage: bool) -> u32 {
+
+// Packs the material flags into Gpu_Material.flags. `virtual_texture` is set
+// when any of the material's textures was cooked as a VT candidate.
+material_pack_flags :: proc(
+	double_sided, transparent, alpha_tested, alpha_to_coverage, virtual_texture: bool,
+) -> u32 {
 	f: u32 = 0
 	if double_sided       do f |= MATERIAL_FLAG_DOUBLE_SIDED
 	if transparent        do f |= MATERIAL_FLAG_TRANSPARENT
 	if alpha_tested       do f |= MATERIAL_FLAG_ALPHA_TESTED
 	if alpha_to_coverage  do f |= MATERIAL_FLAG_ALPHA_TO_COVERAGE
+	if virtual_texture    do f |= MATERIAL_FLAG_VIRTUAL_TEXTURE
 	return f
 }
 
