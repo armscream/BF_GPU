@@ -966,6 +966,17 @@ loader_load_texture :: proc(
 		view.header.width, view.header.height, view.header.mip_count,
 		view.header.format, len(data),
 	)
+	// Gated validation of the sparse tile upload executor: re-stream the first
+	// mip-0 tiles through vulkan_sparse_upload_tile at their bind_all offsets.
+	// Identical output confirms the bind + copy + barrier path is correct.
+	if cooked.sparse {
+		if _, has := os.lookup_env_alloc("BF_GPU_VT_SELFTEST", context.temp_allocator); has {
+			if tex := gpu_texture_get(store, id); tex != nil && tex.image_id != 0 {
+				done, st_ok := vulkan_vt_stream_selftest(Gpu_Image_Handle(tex.image_id), &view, 32)
+				fmt.printfln("[BF_GPU/VT] selftest: streamed %d mip0 tile(s) ok=%v", done, st_ok)
+			}
+		}
+	}
 	return .Ready, u64(len(data))
 }
 

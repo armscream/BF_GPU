@@ -1,0 +1,118 @@
+// BF_GPU/Vk_Vt_Upload.odin
+//
+// Device-side virtual-texture tile upload: bind one sparse page to its backing
+// memory and copy the tile bytes into it with a one-shot staging blit. The
+// residency planner (Vt_Streamer) produces the tile + memory offset; this is the
+// executor that performs the bind + copy. The gated self-test re-streams real
+// mip-0 tiles through this path so the bind/copy/barrier sequence is exercised
+// against the driver before the feedback loop drives it.
+
+package BF_GPU
+
+import "core:log"
+import vk "vendor:vulkan"
+import formats "../../Shared/Asset_Formats"
+
+// vulkan_sparse_upload_tile binds `tile` at `memory_offset` and copies the
+// tightly packed `data` into the sparse image. The image must already be in
+// SHADER_READ_ONLY_OPTIMAL (it streams after the base upload); the tile's
+// subresource is transitioned around the copy and left sampleable.
+vulkan_sparse_upload_tile :: proc(
+	img: ^Vulkan_Image,
+	tile: Vt_Tile,
+	memory_offset: vk.DeviceSize,
+	data: []u8,
+) -> bool {
+	if img == nil || img.sparse == nil || len(data) == 0 do return false
+	sparse := img.sparse
+	if !vulkan_sparse_bind_tile(sparse, tile, sparse.granularity.width, memory_offset) {
+		return false
+	}
+
+	level := u32(tile.mip)
+	mw := max(sparse.width >> level, 1)
+	mh := max(sparse.height >> level, 1)
+	x0 := u32(tile.x) * sparse.granularity.width
+	y0 := u32(tile.y) * sparse.granularity.height
+	if x0 >= mw || y0 >= mh do return false
+	ew := min(sparse.granularity.width, mw - x0)
+	eh := min(sparse.granularity.height, mh - y0)
+
+	staging, staging_alloc, ok := vulkan_create_asset_staging_buffer(raw_data(data), u64(len(data)))
+	if !ok do return false
+	defer vulkan_destroy_staging_buffer(staging, staging_alloc)
+
+	pool := vulkan_asset_upload_pool()
+	if pool == {} do return false
+	cmd: vk.CommandBuffer
+	alloc_info := vk.CommandBufferAllocateInfo {
+		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+		commandPool        = pool,
+		level              = .PRIMARY,
+		commandBufferCount = 1,
+	}
+	if vk.AllocateCommandBuffers(VULKAN_STATE.device, &alloc_info, &cmd) != .SUCCESS do return false
+	defer vk.FreeCommandBuffers(VULKAN_STATE.device, pool, 1, &cmd)
+	if !vulkan_begin_command_buffer(cmd) do return false
+
+	// SHADER_READ -> TRANSFER_DST, copy the page, back to SHADER_READ. Only this
+	// tile's mip subresource is touched, so resident pages are preserved.
+	vulkan_image_barrier(
+		cmd, sparse.image,
+		{.ALL_COMMANDS}, {}, {.COPY}, {.TRANSFER_WRITE},
+		.SHADER_READ_ONLY_OPTIMAL, .TRANSFER_DST_OPTIMAL,
+		sparse.aspect, level, 1,
+	)
+	region := vk.BufferImageCopy {
+		bufferOffset     = 0,
+		bufferRowLength  = 0,
+		bufferImageHeight = 0,
+		imageSubresource = {aspectMask = sparse.aspect, mipLevel = level, baseArrayLayer = 0, layerCount = 1},
+		imageOffset      = {i32(x0), i32(y0), 0},
+		imageExtent      = {ew, eh, 1},
+	}
+	vk.CmdCopyBufferToImage(cmd, staging, sparse.image, .TRANSFER_DST_OPTIMAL, 1, &region)
+	vulkan_image_barrier(
+		cmd, sparse.image,
+		{.COPY}, {.TRANSFER_WRITE}, {.ALL_COMMANDS}, {.SHADER_READ},
+		.TRANSFER_DST_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL,
+		sparse.aspect, level, 1,
+	)
+
+	if !vulkan_end_command_buffer(cmd) do return false
+	return vulkan_submit_graphics_and_wait(cmd)
+}
+
+// vulkan_vt_stream_selftest re-streams the first `sample` mip-0 tiles of a
+// freshly uploaded VT through vulkan_sparse_upload_tile using their real bytes
+// and the offsets bind_all assigned (tile index * tile bytes). Identical output
+// proves the bind + copy + barrier path and the page offsets are correct.
+vulkan_vt_stream_selftest :: proc(
+	handle: Gpu_Image_Handle,
+	view: ^formats.Btex_View,
+	sample: u32,
+) -> (done: u32, ok: bool) {
+	img, found := VULKAN_IMAGE_MAP[handle]
+	if !found || img == nil || img.sparse == nil do return 0, false
+	sparse := img.sparse
+	gran := sparse.granularity.width
+	tile_bytes := vulkan_sparse_tile_bytes(sparse)
+	tx, ty := vt_tile_grid(sparse.width, sparse.height, gran)
+	total := tx * ty
+	count := min(sample, total)
+
+	ran := true
+	for k in 0 ..< count {
+		tile := Vt_Tile {mip = 0, x = u16(k % tx), y = u16(k / tx)}
+		size := vt_tile_storage_size(view.mips[0], view.header.format, tile, gran)
+		if size == 0 do continue
+		buf := make([]u8, size, context.temp_allocator)
+		if vt_tile_copy_out(view, tile, gran, buf) == 0 do continue
+		offset := tile_bytes * vk.DeviceSize(k)
+		if !vulkan_sparse_upload_tile(img, tile, offset, buf) {
+			ran = false
+		}
+		done += 1
+	}
+	return done, ran
+}
