@@ -1097,7 +1097,9 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// Global indirect command counts are RESIDENT commands, not instance counts:
 	// the culling reset pass iterates them and the mesh allocation table indexes
 	// into them.
-	command_count := u32(len(s.gpu.indirect_commands))
+	traditional_count := u32(len(s.gpu.indirect_commands))
+	meshlet_count     := u32(len(s.gpu.meshlet_indirect_commands))
+	command_count     := traditional_count + meshlet_count
 	// Forward+ tile grid and screen-space LOD follow the internal render
 	// extent (swapchain x render_scale) because that is the resolution the
 	// geometry pass rasterises at; the swapchain only matters to the composite.
@@ -1114,8 +1116,8 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		s.gpu.frame_main_camera_entity,
 	s.gpu.frame_active_camera_entity,
 		command_count,
-		0,
-		command_count,
+		traditional_count,
+		meshlet_count,
 		s.gpu.frame_static_chunk_count,
 		s.gpu.frame_model_count,
 		s.gpu.frame_all_transforms,

@@ -32,10 +32,11 @@ GPU_Model :: struct {
 	bounds:        mth.AABB,
 	flags:         u32,
 	// Host-only arena payload handles the model owns (positions, attributes,
-	// indices, metadata). The GPU reads only the device addresses in
-	// Gpu_Model_Addresses. Eviction destroys these; they are never uploaded or
-	// serialized, so GPU_Model's GPU-visible layout is unchanged.
-	payload_buffers: [4]Gpu_Buffer_Handle,
+	// indices, metadata, meshlet descriptors / colliders / vertex indices /
+	// triangle indices / draw descriptors). The GPU reads only the device
+	// addresses in Gpu_Model_Addresses. Eviction destroys these; they are never
+	// uploaded or serialized, so GPU_Model's GPU-visible layout is unchanged.
+	payload_buffers: [9]Gpu_Buffer_Handle,
 	payload_count:   u8,
 }
 GPU_Mesh :: struct {
@@ -347,6 +348,15 @@ GPU_Indirect_Command :: struct {
 	first_index:    u32,
 	vertex_offset:  i32,
 	first_instance: u32,
+}
+
+// GPU_Meshlet_Indirect_Command mirrors VkDrawMeshTasksIndirectCommandEXT.
+// group_count_x is the instance count the culling chain atomically appends;
+// group_count_y is the fixed cluster-block count (ceil(meshlets / 32)).
+GPU_Meshlet_Indirect_Command :: struct {
+	group_count_x: u32,
+	group_count_y: u32,
+	group_count_z: u32,
 }
 
 Culling_Bounds :: struct {

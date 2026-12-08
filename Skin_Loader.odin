@@ -200,18 +200,35 @@ loader_load_skin :: proc(
 	for &slot in slots {
 		view := &slot.view
 		if !formats.bmesh_has_skin(view) do continue
-		src_indices := formats.bmesh_skin_indices(view)
-		src_weights := formats.bmesh_skin_weights(view)
 		src_base := int(slot.submesh.vertex_offset)
 		count := int(slot.submesh.vertex_count)
-		for v in 0 ..< count {
-			src := src_base + v
-			dst := int(slot.vertex_base) + v
-			if src < 0 || src >= len(src_indices) || src >= len(src_weights) do continue
-			if dst < 0 || dst >= len(skin_blob) do continue
-			skin_blob[dst] = Gpu_Vertex_Skin_Data {
-				bone_indices = src_indices[src].indices,
-				bone_weights = src_weights[src].weights,
+		if formats.bmesh_skin_is_packed(view) {
+			src_indices := formats.bmesh_skin_indices(view)
+			src_weights := formats.bmesh_skin_weights(view)
+			for v in 0 ..< count {
+				src := src_base + v
+				dst := int(slot.vertex_base) + v
+				if src < 0 || src >= len(src_indices) || src >= len(src_weights) do continue
+				if dst < 0 || dst >= len(skin_blob) do continue
+				skin_blob[dst] = Gpu_Vertex_Skin_Data {
+					indices = src_indices[src].indices,
+					weights = src_weights[src].weights,
+				}
+			}
+		} else {
+			src_indices := formats.bmesh_skin_indices_wide(view)
+			src_weights := formats.bmesh_skin_weights_wide(view)
+			for v in 0 ..< count {
+				src := src_base + v
+				dst := int(slot.vertex_base) + v
+				if src < 0 || src >= len(src_indices) || src >= len(src_weights) do continue
+				if dst < 0 || dst >= len(skin_blob) do continue
+				idx4: [4]u8
+				for k in 0 ..< 4 do idx4[k] = u8(min(src_indices[src].indices[k], u32(255)))
+				skin_blob[dst] = Gpu_Vertex_Skin_Data {
+					indices = formats.skin_pack_indices(idx4),
+					weights = formats.skin_pack_weights(src_weights[src].weights),
+				}
 			}
 		}
 	}

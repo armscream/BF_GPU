@@ -182,14 +182,18 @@ void main() {
                 GpuSkinModel skinModel = GET_SKIN_MODEL(ctx.skinModelBufferAddr, skinInstance.skinModelIndex);
                 if (BF_BUFFER_PRESENT(skinModel.skinData)) {
                     GpuVertexSkinData skin = GET_SKIN_DATA(skinModel.skinData, realVertexIndex);
+                    uint skinIdx[4];
+                    float skinW[4];
+                    skin_decode_indices(skin, skinIdx);
+                    skin_decode_weights(skin, skinW);
 
                     mat3x4 skinMat = mat3x4(0.0);
                     bool hasValidBone = false;
                     for (int i = 0; i < 4; ++i) {
-                        float weight = skin.boneWeights[i];
+                        float weight = skinW[i];
                         if (weight == 0.0) continue;
-                        uint boneIdx = skin.boneIndices[i];
-                        if (boneIdx == 0xFFFFFFFFu || boneIdx >= skinInstance.jointCount) continue;
+                        uint boneIdx = skinIdx[i];
+                        if (boneIdx >= skinInstance.jointCount) continue;
                         skinMat += GET_SKIN_PALETTE(ctx.skinPaletteBufferAddr, skinInstance.paletteBase + boneIdx) * weight;
                         hasValidBone = true;
                     }
@@ -220,19 +224,21 @@ void main() {
 
                 if (animAddrs.isReady == 1) {
                     GpuVertexSkinData skin = GET_SKIN_DATA(animAddrs.vertexSkinData, realVertexIndex);
+                    uint skinIdx[4];
+                    float skinW[4];
+                    skin_decode_indices(skin, skinIdx);
+                    skin_decode_weights(skin, skinW);
 
                     mat4 skinMat = mat4(0.0);
                     mat4 skinMatIT = mat4(0.0);
                     uint frameOffset = animComp.frameIndex * animAddrs.descriptor.nodeCount;
                     bool hasValidBone = false;
 
-                    // Accumulate bone weights
                     for (int i = 0; i < 4; ++i) {
-                        float weight = skin.boneWeights[i];
-                        if (weight == 0.0) continue; 
-            
-                        uint boneIdx = skin.boneIndices[i];
-                        if (boneIdx != INVALID_INDEX) {
+                        float weight = skinW[i];
+                        if (weight == 0.0) continue;
+                        uint boneIdx = skinIdx[i];
+                        if (boneIdx < animAddrs.descriptor.nodeCount) {
                             GpuNodeTransform boneNode = GET_NODE_TRANSFORM(animAddrs.nodeTransforms, frameOffset + boneIdx);
                             skinMat += boneNode.globalTransform * weight;
                             skinMatIT += boneNode.globalTransformIT * weight;

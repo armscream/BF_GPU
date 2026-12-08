@@ -67,6 +67,8 @@ vulkan_buffer_layout_init :: proc() {
 		.Global_Instance_Index                  = {capacity = 1_048_576, stride = 4},
 		.Global_Indirect_Command                = {capacity = 65_536, stride = size_of(GPU_Indirect_Command)},
 		.Global_Indirect_Command_Descriptor     = {capacity = 65_536, stride = size_of(Gpu_Mesh_Draw_Descriptor)},
+		.Global_Meshlet_Indirect_Command        = {capacity = 4_096, stride = size_of(GPU_Meshlet_Indirect_Command)},
+		.Global_Meshlet_Draw_Descriptor         = {capacity = 4_096, stride = size_of(Gpu_Mesh_Draw_Descriptor)},
 		.Global_Draw_Count                      = {capacity = 1,    stride = 4},
 
 		.Global_Model_Allocation                = {capacity = 16_384, stride = size_of(Gpu_Model_Allocation)},
@@ -285,6 +287,7 @@ vulkan_persistent_buffer_usage :: proc(kind: Gpu_Buffer_Kind) -> vk.BufferUsageF
 	usage := vk.BufferUsageFlags{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST, .TRANSFER_SRC}
 	#partial switch kind {
 	case .Global_Indirect_Command,
+	     .Global_Meshlet_Indirect_Command,
 	     .Global_Draw_Count,
 	     .Global_Compact_Indirect_Command,
 	     .Global_Compact_Draw_Count,
@@ -1267,6 +1270,32 @@ vulkan_upload_scene :: proc(
 			raw_data(gpu.mesh_allocations.data),
 			u32(len(gpu.mesh_allocations.data)),
 			size_of(Gpu_Mesh_Allocation),
+		)
+	}
+
+	// Meshlet commands / draw descriptors. One command per (mesh, lod) cluster
+	// range; the culling pass atomicAdds groupCountX (instance count), the
+	// loader seeds groupCountY (cluster blocks).
+	if len(gpu.meshlet_indirect_commands) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Meshlet_Indirect_Command,
+			raw_data(gpu.meshlet_indirect_commands),
+			u32(len(gpu.meshlet_indirect_commands)),
+			size_of(GPU_Meshlet_Indirect_Command),
+		)
+	}
+	if len(gpu.meshlet_draw_descriptors) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer,
+			frame,
+			gpu,
+			.Global_Meshlet_Draw_Descriptor,
+			raw_data(gpu.meshlet_draw_descriptors),
+			u32(len(gpu.meshlet_draw_descriptors)),
+			size_of(Gpu_Mesh_Draw_Descriptor),
 		)
 	}
 

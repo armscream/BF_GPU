@@ -81,6 +81,8 @@ image_format_to_vk :: proc(format: Image_Format) -> vk.Format {
 	case .BC7_Unorm:            return .BC7_UNORM_BLOCK
 	case .BC7_Srgb:             return .BC7_SRGB_BLOCK
 	case .BC5_Unorm:            return .BC5_UNORM_BLOCK
+	case .BC1_Unorm:            return .BC1_RGBA_UNORM_BLOCK
+	case .BC1_Srgb:             return .BC1_RGBA_SRGB_BLOCK
 	case .Undefined:             return .UNDEFINED
 	}
 	return .UNDEFINED
@@ -131,6 +133,8 @@ vk_to_image_format :: proc(format: vk.Format) -> Image_Format {
 	case .BC7_UNORM_BLOCK:          return .BC7_Unorm
 	case .BC7_SRGB_BLOCK:           return .BC7_Srgb
 	case .BC5_UNORM_BLOCK:          return .BC5_Unorm
+	case .BC1_RGBA_UNORM_BLOCK:     return .BC1_Unorm
+	case .BC1_RGBA_SRGB_BLOCK:      return .BC1_Srgb
 	case:
 		return .Undefined
 	}

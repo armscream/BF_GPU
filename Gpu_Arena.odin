@@ -425,6 +425,11 @@ gpu_resource_class_from_usage :: proc(usage: Gpu_Buffer_Usage) -> GPU_Resource_C
 	if .Index_Buffer         in usage do return .Index
 	if .Mesh_Descriptor_Data in usage do return .Mesh_Descriptor
 	if .Node_Transform_Data  in usage do return .Node_Transform
+	if .Meshlet_Vertex_Data     in usage do return .Meshlet_Vertex
+	if .Meshlet_Triangle_Data   in usage do return .Meshlet_Triangle
+	if .Meshlet_Descriptor_Data in usage do return .Meshlet_Descriptor
+	if .Meshlet_Draw_Desc_Data  in usage do return .Meshlet_Draw_Desc
+	if .Meshlet_Collider_Data   in usage do return .Meshlet_Collider
 	return .Other
 }
 

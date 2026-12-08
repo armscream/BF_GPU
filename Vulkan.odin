@@ -3087,6 +3087,8 @@ vulkan_format_block_metrics :: proc(format: vk.Format) -> (block_w, block_h, blo
 		return 1, 1, 4
 	case .BC7_UNORM_BLOCK, .BC7_SRGB_BLOCK, .BC5_UNORM_BLOCK:
 		return 4, 4, 16
+	case .BC1_RGBA_UNORM_BLOCK, .BC1_RGBA_SRGB_BLOCK:
+		return 4, 4, 8
 	}
 	return 1, 1, 4
 }

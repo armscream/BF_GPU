@@ -227,71 +227,30 @@ indirect_count_record_traditional :: proc(
 	return true
 }
 
-// indirect_count_record_meshlet issues one vkCmdDrawMeshTasksIndirectCountEXT
-// covering every meshlet bucket, falling back to the per-bucket
-// vkCmdDrawMeshTasksIndirectEXT calls when the count buffer is unavailable. A
-// no-op when meshlet state is uninitialised, so callers invoke it
-// unconditionally.
+// indirect_count_record_meshlet issues one vkCmdDrawMeshTasksIndirectEXT over
+// the dense meshlet command list. A command whose groupCountX is 0 is a GPU
+// no-op, so every resident (mesh, lod) range can be listed without a per-frame
+// visibility readback. A no-op when meshlet state is uninitialised.
 indirect_count_record_meshlet :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
 ) -> bool {
 	if cmd_buffer == {} || frame == nil do return false
 	if !vulkan_meshlet_initialized() do return true
-	if !vulkan_traditional_initialized() do return true
 
-	indirect_handle := frame.buffers[Gpu_Buffer_Kind.Global_Indirect_Command].handle
-	indirect_entry, indirect_ok := VULKAN_BUFFER_MAP[indirect_handle]
-	if !indirect_ok || indirect_entry == nil || indirect_entry.buffer == {} {
-		return true // zero meshlets is a valid no-op
-	}
+	draw_count := frame.frame_ctx.global_meshlet_commands_count
+	if draw_count == 0 do return true
 
-	count_handle := frame.buffers[Gpu_Buffer_Kind.Global_Draw_Count].handle
-	count_entry, count_ok := VULKAN_BUFFER_MAP[count_handle]
-	if !count_ok || count_entry == nil || count_entry.buffer == {} {
-		return indirect_count_record_meshlet_fallback(cmd_buffer, indirect_entry.buffer)
-	}
+	entry, ok := VULKAN_BUFFER_MAP[frame.buffers[Gpu_Buffer_Kind.Global_Meshlet_Indirect_Command].handle]
+	if !ok || entry == nil || entry.buffer == {} do return true
 
-	bucket := indirect_count_buckets_meshlet()
-	max_draws := indirect_count_value_for(bucket)
-
-	vk.CmdDrawMeshTasksIndirectCountEXT(
+	vk.CmdDrawMeshTasksIndirectEXT(
 		cmd_buffer,
-		indirect_entry.buffer,
-		vk.DeviceSize(bucket.region_offset),
-		count_entry.buffer,
+		entry.buffer,
 		0,
-		max_draws,
-		bucket.stride_bytes,
+		draw_count,
+		ML_INDIRECT_CMD_STRIDE_BYTES,
 	)
-	log.debugf(
-		"[BF_GPU/Vulkan] indirect-count meshlet: maxDrawCount=%d stride=%d regionOffset=%d",
-		max_draws,
-		bucket.stride_bytes,
-		bucket.region_offset,
-	)
-	return true
-}
-
-@(private)
-indirect_count_record_meshlet_fallback :: proc(
-	cmd_buffer: vk.CommandBuffer,
-	indirect_buffer: vk.Buffer,
-) -> bool {
-	if cmd_buffer == {} || indirect_buffer == {} do return false
-	stride := ML_INDIRECT_CMD_STRIDE_BYTES
-	for bucket in ML_BUCKET_MESHLET_FIRST ..= ML_BUCKET_MESHLET_LAST {
-		local_bucket := bucket - ML_BUCKET_MESHLET_FIRST
-		offset := vk.DeviceSize(u64(ML_TRADITIONAL_CMD_STRIDE_BYTES) * 4) +
-			vk.DeviceSize(u64(local_bucket) * u64(stride))
-		vk.CmdDrawMeshTasksIndirectEXT(
-			cmd_buffer,
-			indirect_buffer,
-			offset,
-			1,
-			stride,
-		)
-	}
 	return true
 }
 

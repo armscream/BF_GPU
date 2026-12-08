@@ -5,9 +5,28 @@
 #include "Mesh.glsl"
 
 struct GpuVertexSkinData {
-    uvec4 boneIndices;
-    vec4 boneWeights;
+    uint indices; // four u8 joint indices
+    uint weights; // four unorm8 weights
 };
+
+void skin_decode_indices(GpuVertexSkinData s, out uint outIdx[4]) {
+    outIdx[0] = s.indices & 0xFFu;
+    outIdx[1] = (s.indices >> 8u) & 0xFFu;
+    outIdx[2] = (s.indices >> 16u) & 0xFFu;
+    outIdx[3] = (s.indices >> 24u) & 0xFFu;
+}
+
+void skin_decode_weights(GpuVertexSkinData s, out float outW[4]) {
+    outW[0] = float(s.weights & 0xFFu) / 255.0;
+    outW[1] = float((s.weights >> 8u) & 0xFFu) / 255.0;
+    outW[2] = float((s.weights >> 16u) & 0xFFu) / 255.0;
+    outW[3] = float((s.weights >> 24u) & 0xFFu) / 255.0;
+    float sum = outW[0] + outW[1] + outW[2] + outW[3];
+    if (sum > 1e-6) {
+        float inv = 1.0 / sum;
+        outW[0] *= inv; outW[1] *= inv; outW[2] *= inv; outW[3] *= inv;
+    }
+}
 
 struct AnimationComponent {
     uint animationIndex;

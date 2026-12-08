@@ -8,10 +8,9 @@
 // per-pass Hi-Z depth pyramid) and push constant block, so traditional and
 // meshlet geometry share a swapchain without rebinding most state.
 //
-// Buckets 0..3 are traditional, 4..7 meshlet (pipeline_offset = 1). Each meshlet
-// bucket issues one vkCmdDrawMeshTasksIndirect whose groupCountX comes from the
-// meshlet region of the global indirect command buffer (byte offset =
-// traditionalCount * 20); groupCountX == 0 is a GPU-side no-op.
+// Buckets 0..3 are traditional, 4..7 meshlet (pipeline_offset = 1). Meshlet
+// draws come from a dedicated dense command list (.Global_Meshlet_Indirect_Command);
+// a command whose groupCountX is 0 is a GPU-side no-op.
 //
 // vulkan_record_meshlet_passes runs after vulkan_record_traditional_passes. The
 // traditional pass leaves depth in DEPTH_READ_ONLY_OPTIMAL, so this pass

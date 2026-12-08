@@ -213,6 +213,7 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 		// Written by the skinning compute pass; the host only sizes it.
 		return .Gpu_Written
 	case .Global_Indirect_Command, .Global_Indirect_Command_Descriptor,
+	     .Global_Meshlet_Indirect_Command, .Global_Meshlet_Draw_Descriptor,
 	     .Global_Model_Allocation, .Global_Mesh_Allocation,
 	     .Material_Pool, .Material_Lookup, .Pipeline_Lookup:
 		return .Asset_Revision
@@ -476,6 +477,10 @@ GPU_Scene :: struct {
 	// read before they have a model component index.
 	transform_model_links:       [dynamic]Gpu_Transform_Model_Link,
 	indirect_commands:           [dynamic]GPU_Indirect_Command,
+	// Meshlet draws live in their own command + descriptor lists so the mesh
+	// task shader's gl_DrawID indexes the cluster-only list directly.
+	meshlet_indirect_commands:   [dynamic]GPU_Meshlet_Indirect_Command,
+	meshlet_draw_descriptors:    [dynamic]Gpu_Mesh_Draw_Descriptor,
 	instance_indices:            [dynamic]u32,
 	cpu_visibility:              bool,
 	// Asset payloads waiting for the next frame's upload pass. The loader runs
@@ -640,6 +645,8 @@ gpu_scene_init :: proc(
 	gpu.skin_epoch_ready = true
 	gpu.transform_model_links = make([dynamic]Gpu_Transform_Model_Link, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.indirect_commands = make([dynamic]GPU_Indirect_Command, 0, STREAM_COMMAND_CAPACITY, allocator)
+	gpu.meshlet_indirect_commands = make([dynamic]GPU_Meshlet_Indirect_Command, 0, STREAM_COMMAND_CAPACITY, allocator)
+	gpu.meshlet_draw_descriptors = make([dynamic]Gpu_Mesh_Draw_Descriptor, 0, STREAM_COMMAND_CAPACITY, allocator)
 	gpu.instance_indices = make([dynamic]u32, 0, INSTANCE_INDEX_INITIAL_CAPACITY, allocator)
 	gpu.instance_groups = make([dynamic]u32, 0, INSTANCE_INDEX_INITIAL_CAPACITY, allocator)
 	gpu.pending_asset_uploads = make([dynamic]Pending_Asset_Upload, 0, 8192, allocator)
@@ -704,6 +711,8 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.retiring_skin_clip_buffers)
 	delete(gpu.transform_model_links)
 	delete(gpu.indirect_commands)
+	delete(gpu.meshlet_indirect_commands)
+	delete(gpu.meshlet_draw_descriptors)
 	delete(gpu.instance_indices)
 	delete(gpu.instance_groups)
 	for &pending in gpu.pending_asset_uploads { if pending.data != nil do delete(pending.data, gpu.allocator) }
@@ -928,6 +937,14 @@ gpu_scene_next_pow2 :: proc(value: u32) -> u32 {
 	return out
 }
 
+// alloc_has_command reports whether a mesh allocation owns a draw command on
+// either pipeline (meshlet rows leave the traditional slot inactive).
+@(private)
+alloc_has_command :: proc(alloc: Gpu_Mesh_Allocation) -> bool {
+	return alloc.active_types[PIPELINE_TRADITIONAL][0] != 0 ||
+	       alloc.active_types[PIPELINE_MESHLET][0] != 0
+}
+
 // Re-assigns every command's instance range from `capacities` (one per model
 // allocation). Ranges are contiguous and non-overlapping, which the GPU culling
 // path relies on. Grows the instance index buffer to the high-water mark and
@@ -952,17 +969,24 @@ gpu_scene_assign_instance_ranges :: proc(gpu: ^GPU_Scene, capacities: []u32) -> 
 			if mesh_index >= len(gpu.mesh_allocations.data) do break
 			mesh_alloc := &gpu.mesh_allocations.data[mesh_index]
 			// Only allocations that own a command have an instance range.
-			if mesh_alloc.active_types[0][0] == 0 do continue
+			if !alloc_has_command(mesh_alloc^) do continue
 
 			for pipeline in 0..<PIPELINE_COUNT {
 				for mat_type in 0..<MATERIAL_RENDER_COUNT {
 					mesh_alloc.instance_offsets[pipeline][mat_type] = cursor
 				}
 			}
-			if int(mesh_alloc.descriptor_index) < len(gpu.draw_descriptors.data) {
+			if int(mesh_alloc.descriptor_index) < len(gpu.draw_descriptors.data) &&
+			   mesh_alloc.active_types[PIPELINE_MESHLET][0] == 0 {
 				desc := &gpu.draw_descriptors.data[mesh_alloc.descriptor_index]
 				desc.instance_offset = cursor
 				desc.max_instances = capacity
+			} else if int(mesh_alloc.descriptor_index) < len(gpu.meshlet_draw_descriptors) &&
+			          mesh_alloc.active_types[PIPELINE_MESHLET][0] != 0 {
+				desc := &gpu.meshlet_draw_descriptors[mesh_alloc.descriptor_index]
+				desc.instance_offset = cursor
+				desc.max_instances = capacity
+				gpu_scene_mark_asset_dirty(gpu, .Global_Meshlet_Draw_Descriptor)
 			}
 			cursor += capacity
 		}

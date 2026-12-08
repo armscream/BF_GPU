@@ -28,6 +28,8 @@ struct FrameGlobalContext {
     InstanceBuffer globalInstanceIndexBufferAddr; 
     GlobalIndirectCommandBuffer globalIndirectCommandBufferAddr; 
     DescriptorBuffer globalIndirectCommandDescriptorBufferAddr;   
+    MeshletIndirectCommandBuffer globalMeshletCommandBufferAddr;
+    DescriptorBuffer globalMeshletDrawDescBufferAddr;
     ModelAllocBuffer globalModelAllocationBufferAddr;
     MeshAllocBuffer globalMeshAllocationBufferAddr; 
     

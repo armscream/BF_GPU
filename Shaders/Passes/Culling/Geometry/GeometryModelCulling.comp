@@ -160,7 +160,7 @@ void bf_cull_body(FrameGlobalContext ctx)
                 // Append instance to the appropriate indirect draw command using atomic additions
                 if (pipeIdx == PIPELINE_MESHLET) {
                     slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
-                        ctx.globalIndirectCommandBufferAddr, ctx.globalTraditionalCommandsCount, indirectIdx), 1);
+                        ctx.globalMeshletCommandBufferAddr, indirectIdx), 1);
                 } else {
                     slotIndex = atomicAdd(GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(
                         ctx.globalIndirectCommandBufferAddr, indirectIdx), 1);

@@ -1450,6 +1450,17 @@ Model_Slot :: struct {
 	submesh:        formats.BMESH_Submesh_Header,
 	// lods is the submesh's slice of view.lods.
 	lods:           []formats.BMESH_LOD_Entry,
+	// Meshlet payload (empty when the .bmesh has none). Slices borrow the
+	// parsed view; the loader rebases and uploads them into the model block.
+	meshlet_sub:         formats.BMESH_Meshlet_Submesh,
+	meshlet_draws:       []formats.Gpu_Meshlet_Draw_Descriptor,
+	meshlet_descriptors: []formats.Gpu_Meshlet_Descriptor,
+	meshlet_vertices:    []u32,
+	meshlet_triangles:   []u8,
+	meshlet_colliders:   []formats.Gpu_Meshlet_Collider,
+	meshlet_base:         u32, // model-global first descriptor
+	meshlet_vertex_base:  u32, // model-global first u32 vertex index
+	meshlet_triangle_base: u32, // model-global first u8 triangle index
 	submesh_dequant: formats.Gpu_Mesh_Dequant,
 	submesh_collider: formats.Gpu_Mesh_Collider,
 	lod_count:      u32,
@@ -1478,6 +1489,9 @@ model_slot_bind_submesh :: proc(slot: ^Model_Slot) {
 		} else {
 			slot.lods = view.lods
 		}
+		if int(slot.submesh_index) < len(view.meshlet_submeshes) {
+			bind_meshlet_submesh(slot, view.meshlet_submeshes[slot.submesh_index])
+		}
 		slot.lod_count = max(u32(sub.lod_count), 1)
 	} else {
 		slot.material_name = ""
@@ -1490,6 +1504,9 @@ model_slot_bind_submesh :: proc(slot: ^Model_Slot) {
 			index_count   = u32(len(view.indices) / int(formats.bmesh_index_stride(view))),
 			lod_offset    = 0,
 			lod_count     = u32(len(view.lods)),
+		}
+		if len(view.meshlet_submeshes) > 0 {
+			bind_meshlet_submesh(slot, view.meshlet_submeshes[0])
 		}
 	}
 
@@ -1504,6 +1521,30 @@ model_slot_bind_submesh :: proc(slot: ^Model_Slot) {
 	if len(view.colliders) > 0 {
 		if collider_index >= len(view.colliders) do collider_index = len(view.colliders) - 1
 		slot.submesh_collider = view.colliders[collider_index]
+	}
+}
+
+// bind_meshlet_submesh copies one submesh's meshlet ranges out of the parsed
+// view. The ranges are submesh-local; loader_load_model rebases them.
+@(private)
+bind_meshlet_submesh :: proc(slot: ^Model_Slot, info: formats.BMESH_Meshlet_Submesh) {
+	view := &slot.view
+	slot.meshlet_sub = info
+
+	if int(info.vertex_index_offset) + int(info.vertex_index_count) <= len(view.meshlet_vertices) {
+		slot.meshlet_vertices = view.meshlet_vertices[info.vertex_index_offset:][:info.vertex_index_count]
+	}
+	if int(info.triangle_index_offset) + int(info.triangle_index_count) <= len(view.meshlet_triangles) {
+		slot.meshlet_triangles = view.meshlet_triangles[info.triangle_index_offset:][:info.triangle_index_count]
+	}
+	if int(info.meshlet_offset) + int(info.meshlet_count) <= len(view.meshlet_descriptors) {
+		slot.meshlet_descriptors = view.meshlet_descriptors[info.meshlet_offset:][:info.meshlet_count]
+	}
+	if int(info.draw_offset) + int(info.draw_count) <= len(view.meshlet_draws) {
+		slot.meshlet_draws = view.meshlet_draws[info.draw_offset:][:info.draw_count]
+	}
+	if int(info.meshlet_offset) + int(info.meshlet_count) <= len(view.meshlet_colliders) {
+		slot.meshlet_colliders = view.meshlet_colliders[info.meshlet_offset:][:info.meshlet_count]
 	}
 }
 
@@ -1733,11 +1774,10 @@ loader_load_model :: proc(
 		return .Pending, total_bytes
 	}
 
-	if settings.mesh_shaders {
-		// Meshlet payloads are not cooked yet; force the traditional path so
-		// the model stays renderable.
-		log.warnf("[BF_GPU] mesh shaders enabled but no meshlet payload for %q; using traditional", record_source)
-	}
+	// Mesh shader models need cooked meshlet clusters. When the .bmesh has none
+	// the mesh registers on the traditional pipeline (register_pipeline_lookup
+	// does the fallback per mesh).
+	meshlets_enabled := gpu.settings.mesh_shaders
 
 	// -- single node transform slab (identity) shared by all static models --
 	if !loader_ensure_node_buffer(loader, backend, gpu) {
@@ -1772,6 +1812,29 @@ loader_load_model :: proc(
 		}
 	}
 
+	// Meshlet bases: each slot's arrays are concatenated in slot order. The
+	// descriptor / collider arrays share one index space; vertex indices and
+	// triangle indices have their own.
+	total_meshlets: u32 = 0
+	total_meshlet_vertices: u32 = 0
+	total_meshlet_triangles: u32 = 0
+	for &slot in slots {
+		if !meshlets_enabled || len(slot.meshlet_descriptors) == 0 {
+			slot.meshlet_descriptors = nil
+			slot.meshlet_vertices = nil
+			slot.meshlet_triangles = nil
+			slot.meshlet_colliders = nil
+			slot.meshlet_draws = nil
+			continue
+		}
+		slot.meshlet_base          = total_meshlets
+		slot.meshlet_vertex_base   = total_meshlet_vertices
+		slot.meshlet_triangle_base = total_meshlet_triangles
+		total_meshlets          += u32(len(slot.meshlet_descriptors))
+		total_meshlet_vertices   += u32(len(slot.meshlet_vertices))
+		total_meshlet_triangles  += u32(len(slot.meshlet_triangles))
+	}
+
 	// Skinned model: ingest the rig and matching clip before the geometry
 	// payloads are queued, so the skin table entry is appended exactly once.
 	skin_model_index := Gpu_SKIN_MODEL_ROOT
@@ -1795,6 +1858,65 @@ loader_load_model :: proc(
 	off_lod := align_up(off_collider + collider_bytes_size, 16)
 	off_dequant := align_up(off_lod + lod_bytes, 16)
 	meta_size := align_up(off_dequant + dequant_bytes, 16)
+
+	// Meshlet payload: descriptors / colliders share the cluster index space;
+	// vertex and triangle indices have their own arrays. The draw table is laid
+	// out per model slot * 4 LOD slots, matching the shader's flat index.
+	meshlet_descriptor_bytes := int(total_meshlets) * size_of(formats.Gpu_Meshlet_Descriptor)
+	meshlet_collider_bytes := int(total_meshlets) * size_of(formats.Gpu_Meshlet_Collider)
+	meshlet_vertex_bytes := int(total_meshlet_vertices) * size_of(u32)
+	meshlet_triangle_bytes := int(total_meshlet_triangles)
+	meshlet_draw_bytes := 0
+	if total_meshlets > 0 do meshlet_draw_bytes = len(slots) * ASSET_LOD_SLOTS * size_of(formats.Gpu_Meshlet_Draw_Descriptor)
+
+	meshlet_descriptors_upload := make([]formats.Gpu_Meshlet_Descriptor, int(total_meshlets), loader.allocator)
+	defer delete(meshlet_descriptors_upload, loader.allocator)
+	meshlet_colliders_upload := make([]formats.Gpu_Meshlet_Collider, int(total_meshlets), loader.allocator)
+	defer delete(meshlet_colliders_upload, loader.allocator)
+	meshlet_vertices_upload := make([]u32, int(total_meshlet_vertices), loader.allocator)
+	defer delete(meshlet_vertices_upload, loader.allocator)
+	meshlet_triangles_upload := make([]u8, int(total_meshlet_triangles), loader.allocator)
+	defer delete(meshlet_triangles_upload, loader.allocator)
+	meshlet_draw_count := 0
+	if total_meshlets > 0 do meshlet_draw_count = len(slots) * ASSET_LOD_SLOTS
+	meshlet_draws_upload := make([]formats.Gpu_Meshlet_Draw_Descriptor, meshlet_draw_count, loader.allocator)
+	defer delete(meshlet_draws_upload, loader.allocator)
+
+	for &slot, slot_i in slots {
+		if len(slot.meshlet_descriptors) == 0 do continue
+
+		for d, i in slot.meshlet_descriptors {
+			dd := d
+			dd.vertex_indices_offset += slot.meshlet_vertex_base
+			dd.triangle_indices_offset += slot.meshlet_triangle_base
+			meshlet_descriptors_upload[int(slot.meshlet_base) + i] = dd
+		}
+		for c, i in slot.meshlet_colliders {
+			meshlet_colliders_upload[int(slot.meshlet_base) + i] = c
+		}
+		for v, i in slot.meshlet_vertices {
+			meshlet_vertices_upload[int(slot.meshlet_vertex_base) + i] = v + slot.vertex_base
+		}
+		// Meshlet triangles are u8 local indices; matching the traditional
+		// path's winding flip keeps both pipelines facing the same way.
+		flip_winding := submesh_winding_flip(&slot.view, slot.submesh_dequant, slot.lods)
+		base := int(slot.meshlet_triangle_base)
+		for t in 0 ..< len(slot.meshlet_triangles) {
+			meshlet_triangles_upload[base + t] = slot.meshlet_triangles[t]
+		}
+		if flip_winding {
+			for t := base; t + 2 < base + len(slot.meshlet_triangles); t += 3 {
+				meshlet_triangles_upload[t + 1], meshlet_triangles_upload[t + 2] =
+					meshlet_triangles_upload[t + 2], meshlet_triangles_upload[t + 1]
+			}
+		}
+		for lod in 0 ..< ASSET_LOD_SLOTS {
+			if lod >= len(slot.meshlet_draws) do break
+			draw := slot.meshlet_draws[lod]
+			draw.meshlet_offset += slot.meshlet_base
+			meshlet_draws_upload[slot_i * ASSET_LOD_SLOTS + lod] = draw
+		}
+	}
 
 	// Vertex / index payloads come from the persistent geometry arenas and the
 	// metadata block from the descriptor arena, so the VkBuffer count stays
@@ -1988,16 +2110,69 @@ loader_load_model :: proc(
 		return .Failed, total_bytes
 	}
 
+	meshlet_desc_buffer, md_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Meshlet_Descriptor_Data, .Storage_Buffer, .Shader_Device_Address},
+		meshlet_descriptor_bytes,
+		"meshlet descriptor buffer creation failed",
+	)
+	meshlet_coll_buffer, mc_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Meshlet_Collider_Data, .Storage_Buffer, .Shader_Device_Address},
+		meshlet_collider_bytes,
+		"meshlet collider buffer creation failed",
+	)
+	meshlet_vtx_buffer, mv_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Meshlet_Vertex_Data, .Storage_Buffer, .Shader_Device_Address},
+		meshlet_vertex_bytes,
+		"meshlet vertex-index buffer creation failed",
+	)
+	meshlet_tri_buffer, mt_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Meshlet_Triangle_Data, .Storage_Buffer, .Shader_Device_Address},
+		meshlet_triangle_bytes,
+		"meshlet triangle-index buffer creation failed",
+	)
+	meshlet_draw_buffer, mw_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Meshlet_Draw_Desc_Data, .Storage_Buffer, .Shader_Device_Address},
+		meshlet_draw_bytes,
+		"meshlet draw descriptor buffer creation failed",
+	)
+	if !md_ok || !mc_ok || !mv_ok || !mt_ok || !mw_ok {
+		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
+		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
+		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
+		if meta_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meta_buffer)
+		if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_desc_buffer)
+		if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_coll_buffer)
+		if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_vtx_buffer)
+		if meshlet_tri_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_tri_buffer)
+		if meshlet_draw_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_draw_buffer)
+		return .Failed, total_bytes
+	}
+
 	// -- upload the payloads --
 	upload_ok := true
 	if pos_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, pos_buffer, pos_blob)
 	if attr_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, attr_buffer, attr_blob)
 	if index_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, index_buffer, index_blob)
+	if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_desc_buffer, mem.slice_to_bytes(meshlet_descriptors_upload))
+	if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_coll_buffer, mem.slice_to_bytes(meshlet_colliders_upload))
+	if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_vtx_buffer, mem.slice_to_bytes(meshlet_vertices_upload))
+	if meshlet_tri_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_tri_buffer, meshlet_triangles_upload)
+	if meshlet_draw_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_draw_buffer, mem.slice_to_bytes(meshlet_draws_upload))
 	upload_ok &= queue_asset_upload(gpu, meta_buffer, meta_blob)
 	if !upload_ok {
 		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
 		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
 		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
+		if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_desc_buffer)
+		if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_coll_buffer)
+		if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_vtx_buffer)
+		if meshlet_tri_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_tri_buffer)
+		if meshlet_draw_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_draw_buffer)
 		backend.destroy_buffer(meta_buffer)
 		loader_fail(loader, record_id, record_source, "model block queue failed")
 		return .Failed, total_bytes
@@ -2007,7 +2182,14 @@ loader_load_model :: proc(
 	attr_address := attr_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(attr_buffer) : u64(0)
 	index_address := index_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(index_buffer) : u64(0)
 	meta_address := backend.get_device_address(meta_buffer)
-	payload_bytes := u64(pos_bytes + attr_bytes + index_bytes + meta_size)
+	meshlet_desc_address := meshlet_desc_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(meshlet_desc_buffer) : u64(0)
+	meshlet_coll_address := meshlet_coll_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(meshlet_coll_buffer) : u64(0)
+	meshlet_vtx_address := meshlet_vtx_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(meshlet_vtx_buffer) : u64(0)
+	meshlet_tri_address := meshlet_tri_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(meshlet_tri_buffer) : u64(0)
+	meshlet_draw_address := meshlet_draw_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(meshlet_draw_buffer) : u64(0)
+	payload_bytes := u64(pos_bytes + attr_bytes + index_bytes + meta_size +
+		meshlet_descriptor_bytes + meshlet_collider_bytes + meshlet_vertex_bytes +
+		meshlet_triangle_bytes + meshlet_draw_bytes)
 
 	// GPU_Mesh entries (one per model slot).
 	first_mesh := GPU_MESH_INVALID
@@ -2084,8 +2266,8 @@ loader_load_model :: proc(
 			vertex_offset  = slot.vertex_base,
 			index_offset   = slot.index_base,
 			index_count    = slot.index_count,
-			meshlet_offset = 0,
-			meshlet_count  = 0,
+			meshlet_offset = slot.meshlet_base,
+			meshlet_count  = u32(len(slot.meshlet_descriptors)),
 			bounds = mth.AABB{min = slot.bounds_min, max = slot.bounds_max},
 			material       = material_id,
 		}
@@ -2110,8 +2292,12 @@ loader_load_model :: proc(
 	}
 	// Own the arena payloads so eviction can free them. A zero handle is a
 	// zero-size payload and destroy_buffer treats it as a no-op.
-	model.payload_buffers = {pos_buffer, attr_buffer, index_buffer, meta_buffer}
-	model.payload_count   = 4
+	model.payload_buffers = {
+		pos_buffer, attr_buffer, index_buffer, meta_buffer,
+		meshlet_desc_buffer, meshlet_coll_buffer, meshlet_vtx_buffer,
+		meshlet_tri_buffer, meshlet_draw_buffer,
+	}
+	model.payload_count   = 9
 	model_id := gpu_model_register(store, record_id, model)
 	if model_id == GPU_MODEL_INVALID {
 		loader_fail(loader, record_id, record_source, "model registration failed")
@@ -2141,6 +2327,11 @@ loader_load_model :: proc(
 		mesh_colliders         = meta_address + u64(off_collider),
 		lod_descriptors        = meta_address + u64(off_lod),
 		mesh_dequant           = meta_address + u64(off_dequant),
+		meshlet_vertex_indices   = meshlet_vtx_address,
+		meshlet_triangle_indices = meshlet_tri_address,
+		meshlet_descriptors      = meshlet_desc_address,
+		meshlet_draw_descriptors = meshlet_draw_address,
+		meshlet_colliders        = meshlet_coll_address,
 		node_transforms        = loader.node_address,
 		skin_model_index       = skin_model_index,
 		is_ready               = 1,
@@ -2348,7 +2539,8 @@ loader_build_allocations :: proc(
 
 	for &slot, mesh_i in slots {
 		global_mesh_id := u32(first_mesh) + u32(mesh_i)
-		register_pipeline_lookup(gpu, global_mesh_id, 0)
+		has_meshlets := gpu.settings.mesh_shaders && len(slot.meshlet_descriptors) > 0
+		register_pipeline_lookup(gpu, global_mesh_id, has_meshlets ? 1 : 0)
 		material_id := GPU_MATERIAL_INVALID
 		if mesh_i < len(materials) do material_id = materials[mesh_i]
 		material_dense := gpu_material_dense_index(gpu, material_id)
@@ -2395,28 +2587,62 @@ loader_build_allocations :: proc(
 					running += slot.lods[lod].index_count
 				}
 				if entry.index_count > 0 {
-					indirect_index := u32(len(gpu.indirect_commands))
-					append(&gpu.indirect_commands, GPU_Indirect_Command {
-						index_count    = entry.index_count,
-						instance_count = 0, // the culling reset / atomicAdd owns this
-						first_index    = entry.index_offset,
-						vertex_offset  = 0,
-						first_instance = 0,
-					})
-					gpu_scene_mark_asset_dirty(gpu, .Global_Indirect_Command)
-					alloc.indirect_indices[0][0] = indirect_index
-					alloc.active_types[0][0] = 1
-					for mat_type in 1 ..< MATERIAL_RENDER_COUNT {
-						alloc.indirect_indices[0][mat_type] = indirect_index
-						alloc.active_types[0][mat_type] = 1
+					if has_meshlets {
+						draw := formats.Gpu_Meshlet_Draw_Descriptor{}
+						if lod < len(slot.meshlet_draws) do draw = slot.meshlet_draws[lod]
+						if draw.meshlet_count > 0 {
+							// One meshlet command per (mesh, lod). groupCountX is the
+							// instance count the culling chain atomically appends;
+							// groupCountY is the fixed cluster-block count.
+							cmd_index := u32(len(gpu.meshlet_indirect_commands))
+							blocks := max(u32(1), (draw.meshlet_count + 31) / 32)
+							append(&gpu.meshlet_indirect_commands, GPU_Meshlet_Indirect_Command {
+								group_count_x = 0,
+								group_count_y = blocks,
+								group_count_z = 1,
+							})
+							gpu_scene_mark_asset_dirty(gpu, .Global_Meshlet_Indirect_Command)
+
+							desc_index := u32(len(gpu.meshlet_draw_descriptors))
+							append(&gpu.meshlet_draw_descriptors, Gpu_Mesh_Draw_Descriptor {
+								model_index      = u32(model_id),
+								mesh_index       = u32(mesh_i),
+								lod_index        = u32(lod),
+								indirect_index   = cmd_index,
+								is_meshlet_pipe  = 1,
+							})
+							gpu_scene_mark_asset_dirty(gpu, .Global_Meshlet_Draw_Descriptor)
+
+							alloc.descriptor_index = desc_index
+							for mat_type in 0 ..< MATERIAL_RENDER_COUNT {
+								alloc.indirect_indices[PIPELINE_MESHLET][mat_type] = cmd_index
+								alloc.active_types[PIPELINE_MESHLET][mat_type] = 1
+							}
+						}
+					} else {
+						indirect_index := u32(len(gpu.indirect_commands))
+						append(&gpu.indirect_commands, GPU_Indirect_Command {
+							index_count    = entry.index_count,
+							instance_count = 0, // the culling reset / atomicAdd owns this
+							first_index    = entry.index_offset,
+							vertex_offset  = 0,
+							first_instance = 0,
+						})
+						gpu_scene_mark_asset_dirty(gpu, .Global_Indirect_Command)
+						alloc.indirect_indices[0][0] = indirect_index
+						alloc.active_types[0][0] = 1
+						for mat_type in 1 ..< MATERIAL_RENDER_COUNT {
+							alloc.indirect_indices[0][mat_type] = indirect_index
+							alloc.active_types[0][mat_type] = 1
+						}
+						alloc.descriptor_index = register_draw_descriptor(gpu, Gpu_Mesh_Draw_Descriptor {
+							model_index      = u32(model_id),
+							mesh_index       = u32(mesh_i),
+							lod_index        = u32(lod),
+							indirect_index   = indirect_index,
+							is_meshlet_pipe  = 0,
+						})
 					}
-					alloc.descriptor_index = register_draw_descriptor(gpu, Gpu_Mesh_Draw_Descriptor {
-						model_index      = u32(model_id),
-						mesh_index       = u32(mesh_i),
-						lod_index        = u32(lod),
-						indirect_index   = indirect_index,
-						is_meshlet_pipe  = 0,
-					})
 				}
 			}
 			append(&gpu.mesh_allocations.data, alloc)

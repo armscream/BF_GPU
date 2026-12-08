@@ -13,11 +13,9 @@
 // stride is 20 bytes per slot (see vulkan_buffer_layout_kind).
 //
 // The meshlet pipeline drives its task+mesh dispatch with
-// vkCmdDrawMeshTasksIndirectEXT, which consumes VkDrawMeshTasksIndirectCommandEXT
-// (3 u32 = 12 bytes). The meshlet region of the global indirect command
-// buffer sits immediately after the four traditional buckets
-// (globalTraditionalCommandsCount * 20 bytes offset) and is read as a
-// VkDrawMeshTasksIndirectBuffer with a 12-byte stride.
+// vkCmdDrawMeshTasksIndirectEXT over its own dense command list
+// (Global_Meshlet_Indirect_Command, 12-byte stride). Keeping it out of the
+// traditional buffer means gl_DrawID names a cluster-only command directly.
 //
 // VK_DRAW_INDEXED_CMD_STRIDE_BYTES and VK_DRAW_MESH_TASKS_CMD_STRIDE_BYTES
 // are pinned to the host-side sizes so any future host-side drift shows
@@ -65,6 +63,9 @@ layout(buffer_reference, std430) restrict buffer VkDispatchIndirectBuffer       
 layout(buffer_reference, std430) restrict buffer VkDrawIndirectBuffer             { VkDrawIndirectCommand data[]; };
 layout(buffer_reference, std430) restrict buffer VkDrawIndexedIndirectBuffer      { VkDrawIndexedIndirectCommand data[]; };
 layout(buffer_reference, std430) restrict buffer VkDrawMeshTasksIndirectBuffer     { VkDrawMeshTasksIndirectCommandEXT data[]; };
+// Dense meshlet command list: the mesh task shader's gl_DrawID indexes this
+// directly, so no traditional-region offset is involved.
+layout(buffer_reference, std430) restrict buffer MeshletIndirectCommandBuffer    { VkDrawMeshTasksIndirectCommandEXT data[]; };
 
 #define GET_VK_DISPATCH_CMD(addr)              (addr).data
 #define GET_VK_DRAW_CMD(addr, idx)             (addr).data[idx]
@@ -81,22 +82,16 @@ layout(buffer_reference, std430) restrict buffer GlobalIndirectCommandBuffer {
 };
 
 #define GLOBAL_TRADITIONAL_U32_STRIDE 5u
-#define GLOBAL_MESHLET_U32_STRIDE     3u
 
 uint global_traditional_u32_base(uint traditionalIndex) {
     return traditionalIndex * GLOBAL_TRADITIONAL_U32_STRIDE;
 }
 
-uint global_meshlet_u32_base(uint traditionalCount, uint meshletIndex) {
-    return traditionalCount * GLOBAL_TRADITIONAL_U32_STRIDE +
-        meshletIndex * GLOBAL_MESHLET_U32_STRIDE;
-}
-
 #define GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(buf, index) \
     ((buf).data[global_traditional_u32_base(index) + 1u])
 
-#define GET_GLOBAL_MESHLET_GROUP_COUNT_X(buf, traditionalCount, index) \
-    ((buf).data[global_meshlet_u32_base((traditionalCount), (index))])
+#define GET_GLOBAL_MESHLET_GROUP_COUNT_X(buf, index) \
+    ((buf).data[index].groupCountX)
 
 VkDrawIndexedIndirectCommand global_read_traditional_cmd(GlobalIndirectCommandBuffer buf, uint index) {
     uint b = global_traditional_u32_base(index);

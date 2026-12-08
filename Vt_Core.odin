@@ -31,7 +31,7 @@ Vt_Residency_Request :: struct {
 // 1x1; BC formats are 4x4.
 vt_block_extent :: proc(format: u32) -> (w, h: u32) {
 	switch format {
-	case formats.BTEX_FORMAT_BC7, formats.BTEX_FORMAT_BC5:
+	case formats.BTEX_FORMAT_BC1, formats.BTEX_FORMAT_BC7, formats.BTEX_FORMAT_BC5:
 		return 4, 4
 	}
 	return 1, 1

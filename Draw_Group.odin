@@ -257,7 +257,11 @@ draw_group_set_build_table :: proc(set: ^Draw_Group_Set, gpu: ^GPU_Scene) {
 			if pipeline == PIPELINE_TRADITIONAL && int(command_index) >= len(gpu.indirect_commands) do continue
 
 			capacity := u32(ASSET_INSTANCE_CAPACITY)
-			if int(alloc.descriptor_index) < len(gpu.draw_descriptors.data) {
+			if pipeline == PIPELINE_MESHLET {
+				if int(alloc.descriptor_index) < len(gpu.meshlet_draw_descriptors) {
+					capacity = gpu.meshlet_draw_descriptors[alloc.descriptor_index].max_instances
+				}
+			} else if int(alloc.descriptor_index) < len(gpu.draw_descriptors.data) {
 				capacity = gpu.draw_descriptors.data[alloc.descriptor_index].max_instances
 			}
 			append(&set.table, Gpu_Draw_Group {

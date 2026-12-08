@@ -31,8 +31,8 @@ layout(buffer_reference, std430) readonly restrict buffer SkeletonRestBuffer { S
 layout(buffer_reference, std430) readonly restrict buffer InverseBindBuffer { mat4 data[]; };
 
 struct GpuVertexSkinData {
-    uvec4 boneIndices;
-    vec4 boneWeights;
+    uint indices;
+    uint weights;
 };
 layout(buffer_reference, std430) readonly restrict buffer VertexSkinDataBuffer { GpuVertexSkinData data[]; };
 

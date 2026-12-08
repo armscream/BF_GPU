@@ -54,8 +54,7 @@ void main() {
     } else {
         if (cmd < ctx.globalMeshletCommandsCount) {
             GET_GLOBAL_MESHLET_GROUP_COUNT_X(
-                ctx.globalIndirectCommandBufferAddr,
-                ctx.globalTraditionalCommandsCount,
+                ctx.globalMeshletCommandBufferAddr,
                 cmd) = 0u;
         }
     }

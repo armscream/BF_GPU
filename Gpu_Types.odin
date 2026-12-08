@@ -38,6 +38,12 @@ Gpu_Buffer_Usage_Flag :: enum u8 {
 	// arena. No hint and no vertex/index flag means a per-asset allocation.
 	Mesh_Descriptor_Data,
 	Node_Transform_Data,
+	// Meshlet payloads route to their dedicated arenas (Gpu_Arena.odin).
+	Meshlet_Vertex_Data,
+	Meshlet_Triangle_Data,
+	Meshlet_Descriptor_Data,
+	Meshlet_Draw_Desc_Data,
+	Meshlet_Collider_Data,
 }
 
 CHUNK_SIZE :: 32
@@ -745,6 +751,11 @@ Gpu_Frame_Global_Context :: struct {
 	global_instance_index_buffer_addr:       u64,
 	global_indirect_command_buffer_addr:     u64,
 	global_indirect_command_desc_buffer_addr: u64,
+	// Meshlet commands / draw descriptors live in their own buffers so their
+	// gl_DrawID indexes a dense cluster-only list (the traditional sparse
+	// command list would otherwise collide).
+	global_meshlet_command_buffer_addr:       u64,
+	global_meshlet_draw_desc_buffer_addr:     u64,
 	global_model_allocation_buffer_addr:     u64,
 	global_mesh_allocation_buffer_addr:      u64,
 
@@ -1034,7 +1045,7 @@ Gpu_Frame_Global_Context :: struct {
 	static_chunk_instance_index_buffer_addr: u64,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1448)
+#assert(size_of(Gpu_Frame_Global_Context) == 1464)
 // Task payload. Mirrors Payload/TaskPayload.glsl; carried through task/mesh
 // shader stages when MeshShaders == true.
 Gpu_Task_Payload :: struct {
