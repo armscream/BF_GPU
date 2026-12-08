@@ -172,3 +172,129 @@ vulkan_sparse_image_destroy :: proc(img: ^Sparse_Image) {
 	if img.image != 0 do vk.DestroyImage(VULKAN_STATE.device, img.image, nil)
 	img^ = {}
 }
+
+// vulkan_sparse_submit_binds issues one vkQueueBindSparse batch and waits for
+// it, so the binding is visible to later commands without extra sync.
+@(private)
+vulkan_sparse_submit_binds :: proc(img: ^Sparse_Image, binds: []vk.SparseImageMemoryBind) -> bool {
+	if img == nil || !img.valid || len(binds) == 0 do return true
+	if !VULKAN_STATE.sparse_binding_queue_available {
+		return false
+	}
+
+	info := vk.SparseImageMemoryBindInfo {
+		image     = img.image,
+		bindCount = u32(len(binds)),
+		pBinds    = raw_data(binds),
+	}
+	bind_info := vk.BindSparseInfo {
+		sType          = .BIND_SPARSE_INFO,
+		imageBindCount = 1,
+		pImageBinds    = &info,
+	}
+	fence_info := vk.FenceCreateInfo {sType = .FENCE_CREATE_INFO}
+	fence: vk.Fence
+	if vk.CreateFence(VULKAN_STATE.device, &fence_info, nil, &fence) != .SUCCESS {
+		return false
+	}
+	defer vk.DestroyFence(VULKAN_STATE.device, fence, nil)
+
+	if vk.QueueBindSparse(VULKAN_STATE.graphics_queue, 1, &bind_info, fence) != .SUCCESS {
+		return false
+	}
+	return vk.WaitForFences(VULKAN_STATE.device, 1, &fence, true, ~u64(0)) == .SUCCESS
+}
+
+// vulkan_sparse_bind_mips_above_zero binds every mip level above 0 so a VT
+// texture always has a hole-free low-resolution fallback while mip 0 streams.
+// Regular tiles use the format granularity; the mip tail is one bind at
+// imageMipTailOffset. The tile allocator bump-packs the regular tiles around
+// the reserved tail range.
+@(private)
+vulkan_sparse_tile_bytes :: proc(img: ^Sparse_Image) -> vk.DeviceSize {
+	g := img.granularity
+	return vk.DeviceSize(vulkan_image_mip_size(img.format, g.width, g.height, 0))
+}
+
+vulkan_sparse_bind_mips_above_zero :: proc(img: ^Sparse_Image) -> bool {
+	if img == nil || !img.valid do return false
+	g := img.granularity
+	if g.width == 0 || g.height == 0 do return false
+	tile_bytes := vulkan_sparse_tile_bytes(img)
+
+	binds: [dynamic]vk.SparseImageMemoryBind
+	defer delete(binds)
+
+	// Reserve the mip tail's byte range; the bump allocator skips over it.
+	tail_off := img.tail_offset
+	tail_end := img.tail_offset + img.tail_size
+	cursor := vk.DeviceSize(0)
+
+	first_tail := min(img.tail_first_lod, img.mip_count)
+	for level in u32(1) ..< first_tail {
+		w := max(img.width >> level, 1)
+		h := max(img.height >> level, 1)
+		tx := (w + g.width - 1) / g.width
+		ty := (h + g.height - 1) / g.height
+		for y in 0 ..< ty {
+			for x in 0 ..< tx {
+				x0 := x * g.width
+				y0 := y * g.height
+				off := cursor
+				if off < tail_off && off + tile_bytes > tail_off do off = tail_end
+				cursor = off + tile_bytes
+				append(&binds, vk.SparseImageMemoryBind {
+					subresource = {aspectMask = img.aspect, mipLevel = level, arrayLayer = 0},
+					offset     = {i32(x0), i32(y0), 0},
+					extent     = {min(g.width, w - x0), min(g.height, h - y0), 1},
+					memory     = img.memory,
+					memoryOffset = off,
+				})
+			}
+		}
+	}
+
+	if first_tail < img.mip_count && img.tail_size > 0 {
+		tw := max(img.width >> first_tail, 1)
+		th := max(img.height >> first_tail, 1)
+		append(&binds, vk.SparseImageMemoryBind {
+			subresource = {aspectMask = img.aspect, mipLevel = first_tail, arrayLayer = 0},
+			offset     = {0, 0, 0},
+			extent     = {tw, th, 1},
+			memory     = img.memory,
+			memoryOffset = tail_off,
+		})
+	}
+
+	if cursor > img.memory_size {
+		log.errorf("[BF_GPU/VT] bind mips above 0 needs %d bytes > allocated %d", cursor, img.memory_size)
+		return false
+	}
+	return vulkan_sparse_submit_binds(img, binds[:])
+}
+
+// vulkan_sparse_bind_tile binds one mip tile at `memory_offset` in the image's
+// backing memory. The caller supplies the offset from the physical tile pool.
+vulkan_sparse_bind_tile :: proc(
+	img: ^Sparse_Image,
+	tile: Vt_Tile,
+	tile_size: u32,
+	memory_offset: vk.DeviceSize,
+) -> bool {
+	if img == nil || !img.valid || tile_size == 0 do return false
+	level := u32(tile.mip)
+	w := max(img.width >> level, 1)
+	h := max(img.height >> level, 1)
+	x0 := u32(tile.x) * tile_size
+	y0 := u32(tile.y) * tile_size
+	if x0 >= w || y0 >= h do return false
+
+	bind := vk.SparseImageMemoryBind {
+		subresource = {aspectMask = img.aspect, mipLevel = level, arrayLayer = 0},
+		offset     = {i32(x0), i32(y0), 0},
+		extent     = {min(tile_size, w - x0), min(tile_size, h - y0), 1},
+		memory     = img.memory,
+		memoryOffset = memory_offset,
+	}
+	return vulkan_sparse_submit_binds(img, []vk.SparseImageMemoryBind{bind})
+}
