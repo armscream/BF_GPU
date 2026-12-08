@@ -918,7 +918,7 @@ vulkan_upload_scene :: proc(
 	vulkan_vt_feedback_clear(int(VULKAN_STATE.frame_index))
 	frame.frame_ctx.vt_feedback_buffer_addr = vulkan_vt_feedback_addr(int(VULKAN_STATE.frame_index))
 	frame.frame_ctx.vt_page_table_buffer_addr = vulkan_vt_page_table_addr(int(VULKAN_STATE.frame_index))
-	frame.frame_ctx.vt_residency_buffer_addr = vulkan_vt_residency_addr()
+	frame.frame_ctx.vt_residency_buffer_addr = vulkan_vt_residency_addr(int(VULKAN_STATE.frame_index))
 	if !VT_FB_ADDR_LOGGED {
 		VT_FB_ADDR_LOGGED = true
 		fmt.printfln(
