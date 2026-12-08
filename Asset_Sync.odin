@@ -41,6 +41,9 @@ Cooked_Texture_Asset :: struct {
 	usage:      Image_Usage,
 	async_load: bool,
 	virtual_texture: bool,
+	// sparse asks the backend for a sparse-resident image with all pages bound;
+	// an unsupported backend or failure falls back to a normal image.
+	sparse: bool,
 }
 
 // Cooked_Material_Asset is the GPU-uploadable slice of a cooked material.
@@ -367,7 +370,16 @@ gpu_asset_sync_texture_report :: proc(
 		samples      = 1,
 		usage        = cooked.usage,
 	}
-	image_handle := backend.create_image(image_desc)
+	image_handle: Gpu_Image_Handle
+	if cooked.sparse && backend.create_sparse_image != nil {
+		image_handle = backend.create_sparse_image(image_desc)
+		if image_handle == Gpu_Image_Handle(0) {
+			fmt.printfln("[BF_GPU/VT] sparse path failed for asset %v; falling back to full image", asset)
+		}
+	}
+	if image_handle == Gpu_Image_Handle(0) {
+		image_handle = backend.create_image(image_desc)
+	}
 	if image_handle == Gpu_Image_Handle(0) {
 		return GPU_TEXTURE_INVALID, backend_error(backend, "image creation failed")
 	}

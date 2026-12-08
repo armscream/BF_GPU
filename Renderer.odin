@@ -123,6 +123,10 @@ GPU_Backend :: struct {
 	// GPU image / view / sampler creation + destruction. Handles are
 	// backend-defined; consumers never see VkImage.
 	create_image:        proc(desc: Image_Description) -> Gpu_Image_Handle,
+	// create_sparse_image is the virtual-texture path: same contract as
+	// create_image, but the image is sparse-resident with all pages bound.
+	// Optional; nil or an invalid handle falls back to create_image.
+	create_sparse_image: proc(desc: Image_Description) -> Gpu_Image_Handle,
 	create_image_view:   proc(desc: Image_View_Description) -> Gpu_Image_View_Handle,
 	create_sampler:      proc(desc: Sampler_Description) -> Gpu_Sampler_Handle,
 	destroy_image:       proc(handle: Gpu_Image_Handle),

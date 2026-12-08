@@ -2067,6 +2067,7 @@ VULKAN_BACKEND: GPU_Backend = {
 	destroy_pipeline   = vulkan_backend_destroy_pipeline,
 	destroy_shader     = vulkan_backend_destroy_shader,
 	create_image         = vulkan_backend_create_image,
+	create_sparse_image  = vulkan_backend_create_sparse_image,
 	create_image_view    = vulkan_backend_create_image_view,
 	create_sampler       = vulkan_backend_create_sampler,
 	destroy_image        = vulkan_backend_destroy_image,

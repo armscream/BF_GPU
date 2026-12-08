@@ -26,6 +26,9 @@ Vulkan_Image :: struct {
 	usage:       vk.ImageUsageFlags,
 	is_cube:     bool,
 	owns_view:   bool, // true when the backend created the view in lockstep
+	// Non-nil for a sparse image: the backend destroys it and frees its device
+	// memory directly instead of going through VMA.
+	sparse:      ^Sparse_Image,
 }
 
 // Handle registries. Each entry is a heap allocation owned by the map.
@@ -559,6 +562,12 @@ vulkan_create_sampler :: proc(desc: Sampler_Description) -> (vk.Sampler, bool) {
 
 vulkan_destroy_image_now :: proc(image: ^Vulkan_Image) {
 	if image == nil do return
+	if image.sparse != nil {
+		vulkan_sparse_image_destroy(image.sparse)
+		free(image.sparse)
+		image^ = {}
+		return
+	}
 	if image.view != {} && image.owns_view {
 		vk.DestroyImageView(VULKAN_STATE.device, image.view, nil)
 		image.view = {}

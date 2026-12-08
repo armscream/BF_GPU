@@ -9,6 +9,7 @@
 
 package BF_GPU
 
+import "core:fmt"
 import "core:log"
 import vk "vendor:vulkan"
 
@@ -194,15 +195,21 @@ vulkan_sparse_submit_binds :: proc(img: ^Sparse_Image, binds: []vk.SparseImageMe
 	}
 	fence_info := vk.FenceCreateInfo {sType = .FENCE_CREATE_INFO}
 	fence: vk.Fence
-	if vk.CreateFence(VULKAN_STATE.device, &fence_info, nil, &fence) != .SUCCESS {
+	if res := vk.CreateFence(VULKAN_STATE.device, &fence_info, nil, &fence); res != .SUCCESS {
+		fmt.eprintfln("[BF_GPU/VT] CreateFence(bind sparse) failed: %v", res)
 		return false
 	}
 	defer vk.DestroyFence(VULKAN_STATE.device, fence, nil)
 
-	if vk.QueueBindSparse(VULKAN_STATE.graphics_queue, 1, &bind_info, fence) != .SUCCESS {
+	if res := vk.QueueBindSparse(VULKAN_STATE.graphics_queue, 1, &bind_info, fence); res != .SUCCESS {
+		fmt.eprintfln("[BF_GPU/VT] QueueBindSparse failed: %v (bindCount=%d)", res, len(binds))
 		return false
 	}
-	return vk.WaitForFences(VULKAN_STATE.device, 1, &fence, true, ~u64(0)) == .SUCCESS
+	if res := vk.WaitForFences(VULKAN_STATE.device, 1, &fence, true, ~u64(0)); res != .SUCCESS {
+		fmt.eprintfln("[BF_GPU/VT] WaitForFences(bind sparse) failed: %v (bindCount=%d)", res, len(binds))
+		return false
+	}
+	return true
 }
 
 // vulkan_sparse_bind_mips_above_zero binds every mip level above 0 so a VT
@@ -216,7 +223,7 @@ vulkan_sparse_tile_bytes :: proc(img: ^Sparse_Image) -> vk.DeviceSize {
 	return vk.DeviceSize(vulkan_image_mip_size(img.format, g.width, g.height, 0))
 }
 
-vulkan_sparse_bind_mips_above_zero :: proc(img: ^Sparse_Image) -> bool {
+vulkan_sparse_bind_levels :: proc(img: ^Sparse_Image, first_level: u32) -> bool {
 	if img == nil || !img.valid do return false
 	g := img.granularity
 	if g.width == 0 || g.height == 0 do return false
@@ -231,7 +238,7 @@ vulkan_sparse_bind_mips_above_zero :: proc(img: ^Sparse_Image) -> bool {
 	cursor := vk.DeviceSize(0)
 
 	first_tail := min(img.tail_first_lod, img.mip_count)
-	for level in u32(1) ..< first_tail {
+	for level in first_level ..< first_tail {
 		w := max(img.width >> level, 1)
 		h := max(img.height >> level, 1)
 		tx := (w + g.width - 1) / g.width
@@ -267,10 +274,70 @@ vulkan_sparse_bind_mips_above_zero :: proc(img: ^Sparse_Image) -> bool {
 	}
 
 	if cursor > img.memory_size {
-		log.errorf("[BF_GPU/VT] bind mips above 0 needs %d bytes > allocated %d", cursor, img.memory_size)
+		fmt.eprintfln("[BF_GPU/VT] bind levels needs %d bytes > allocated %d", cursor, img.memory_size)
 		return false
 	}
 	return vulkan_sparse_submit_binds(img, binds[:])
+}
+
+// vulkan_sparse_bind_mips_above_zero binds every level above 0 so a streaming
+// mip 0 always has a hole-free low-resolution fallback.
+vulkan_sparse_bind_mips_above_zero :: proc(img: ^Sparse_Image) -> bool {
+	return vulkan_sparse_bind_levels(img, 1)
+}
+
+// vulkan_sparse_bind_all binds every level including mip 0, so the image can be
+// uploaded and sampled at full resolution with no holes.
+vulkan_sparse_bind_all :: proc(img: ^Sparse_Image) -> bool {
+	return vulkan_sparse_bind_levels(img, 0)
+}
+
+// vulkan_backend_create_sparse_image is GPU_Backend.create_sparse_image: it
+// creates the sparse image, binds all pages, and registers it under the same
+// handle contract as create_image.
+vulkan_backend_create_sparse_image :: proc(desc: Image_Description) -> Gpu_Image_Handle {
+	if VULKAN_STATE.device == nil do return GPU_IMAGE_INVALID
+	if !vulkan_sparse_vt_supported() do return GPU_IMAGE_INVALID
+
+	sparse, ok := vulkan_sparse_image_create(desc)
+	if !ok {
+		fmt.eprintfln("[BF_GPU/VT] sparse image create failed for %dx%d", desc.extent.width, desc.extent.height)
+		return GPU_IMAGE_INVALID
+	}
+	if !vulkan_sparse_bind_all(&sparse) {
+		fmt.eprintfln(
+			"[BF_GPU/VT] sparse bind_all failed for %dx%d mips=%d mem=%d",
+			sparse.width, sparse.height, sparse.mip_count, sparse.memory_size,
+		)
+		vulkan_sparse_image_destroy(&sparse)
+		return GPU_IMAGE_INVALID
+	}
+
+	handle := Gpu_Image_Handle(VULKAN_IMAGE_NEXT_ID)
+	VULKAN_IMAGE_NEXT_ID += 1
+	sparse_ptr := new(Sparse_Image)
+	sparse_ptr^ = sparse
+	entry := new(Vulkan_Image)
+	entry^ = Vulkan_Image {
+		image        = sparse.image,
+		view         = sparse.view,
+		format       = sparse.format,
+		width        = sparse.width,
+		height       = sparse.height,
+		mip_count    = sparse.mip_count,
+		array_layers = 1,
+		usage        = image_usage_to_vk(desc.usage),
+		owns_view    = false,
+		sparse       = sparse_ptr,
+	}
+	VULKAN_IMAGE_MAP[handle] = entry
+	diag_record_image_created(MODULE_STATE_VALUE.frame_ctx.frame_idx)
+	fmt.printfln(
+		"[BF_GPU/VT] sparse image ready: %dx%d mips=%d gran=%dx%d handle=%v",
+		sparse.width, sparse.height, sparse.mip_count,
+		sparse.granularity.width, sparse.granularity.height, handle,
+	)
+	return handle
 }
 
 // vulkan_sparse_bind_tile binds one mip tile at `memory_offset` in the image's
