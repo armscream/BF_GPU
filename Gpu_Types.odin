@@ -1009,6 +1009,17 @@ Gpu_Frame_Global_Context :: struct {
 	// the counters could not be created; the shaders then skip the bumps.
 	culling_stats_buffer_addr: u64,
 
+	// Device address of this frame's virtual-texture feedback buffer. Placed next
+	// to culling_stats_buffer_addr (an offset the culling compute passes prove is
+	// correct) so the shaded VT append lands at the same offset the shader reads.
+	// Header Vt_Feedback_Header + entries; zero disables the append.
+	vt_feedback_buffer_addr: u64,
+
+	// Device address of this frame's virtual-texture page table
+	// (Vt_Page_State[] indexed by bindless texture slot). The material shader
+	// uses it to clamp LOD and request mip-0 pages. Zero disables the VT path.
+	vt_page_table_buffer_addr: u64,
+
 	// Entity -> packed Gpu_Light_Ref lookup. Uploaded per frame from the light
 	// pools; not read by the Stage 6 shading path (which indexes the pools
 	// directly), but it is the stable lookup point/spot shadow passes need.
@@ -1062,15 +1073,15 @@ Gpu_Frame_Global_Context :: struct {
 	// at a synthetic camera holding the captured matrices, so geometry is culled
 	// against the frozen frustum while shading keeps using the live active camera.
 	cull_camera_entity:                       u32,
-
-	// Device address of this frame's virtual-texture feedback buffer. The header
-	// is Vt_Feedback_Header (count, capacity, reserved); entries follow at offset
-	// 16. Material shaders append (texture, mip, x, y) for VT pages they sample.
-	// Zero disables the loop; the shaders skip the append.
-	vt_feedback_buffer_addr:                  u64,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1504)
+#assert(size_of(Gpu_Frame_Global_Context) == 1512)
+// Offsets of the virtual-texture addresses the material shader reads through
+// FrameGlobalContext; must match FrameGlobalContext.glsl (std430).
+#assert(offset_of(Gpu_Frame_Global_Context, culling_stats_buffer_addr) == 1352)
+#assert(offset_of(Gpu_Frame_Global_Context, vt_feedback_buffer_addr) == 1360)
+#assert(offset_of(Gpu_Frame_Global_Context, vt_page_table_buffer_addr) == 1368)
+#assert(offset_of(Gpu_Frame_Global_Context, light_sparse_map_buffer_addr) == 1376)
 // Task payload. Mirrors Payload/TaskPayload.glsl; carried through task/mesh
 // shader stages when MeshShaders == true.
 Gpu_Task_Payload :: struct {

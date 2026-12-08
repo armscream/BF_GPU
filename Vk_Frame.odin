@@ -262,6 +262,14 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	vulkan_culling_stats_sample(int(VULKAN_STATE.frame_index))
 	vulkan_compact_count_sample(int(VULKAN_STATE.frame_index))
 
+	// Virtual-texture streaming: consume the completed slot's feedback, then
+	// bind + upload this frame's tile budget and refresh the LOD floors the
+	// shading pass reads.
+	if vulkan_vt_stream_initialized() {
+		vulkan_vt_stream_sample(int(VULKAN_STATE.frame_index))
+		vulkan_vt_stream_pump()
+	}
+
 	// Reclaim staging buffers whose async transfer has completed.
 	vulkan_collect_asset_staging()
 

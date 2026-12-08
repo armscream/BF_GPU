@@ -186,6 +186,25 @@ vt_feedback_entry_offset :: #force_inline proc(index: u32) -> u64 {
 	return u64(VT_FEEDBACK_HEADER_BYTES) + u64(index) * u64(size_of(Vt_Feedback_Entry))
 }
 
+// Vt_Page_State is the per-bindless-texture record the material shader reads
+// before sampling: it identifies a streaming virtual texture and carries the
+// geometry the shader needs to pick a mip-0 page plus the finest mip it may
+// sample. Mirrors VtPageState in FrameGlobalContext.glsl. `texture_id` is
+// VT_PAGE_STATE_INVALID for ordinary (non-virtual) textures.
+Vt_Page_State :: struct {
+	texture_id: u32,
+	width:      u32,
+	height:     u32,
+	lod_floor:  u32,
+	tile_size:  u32,
+	mip_count:  u32,
+	pad0:       u32,
+	pad1:       u32,
+}
+#assert(size_of(Vt_Page_State) == 32)
+
+VT_PAGE_STATE_INVALID :: u32(0xFFFFFFFF)
+
 vt_feedback_to_request :: #force_inline proc(entry: Vt_Feedback_Entry) -> Vt_Residency_Request {
 	return Vt_Residency_Request {
 		texture = entry.texture,

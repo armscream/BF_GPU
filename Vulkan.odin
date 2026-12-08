@@ -406,6 +406,17 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 		log.warn("[BF_GPU/Vulkan] GPU culling counters unavailable; diagnostics keep the CPU mirror")
 	}
 
+	// Host-visible virtual-texture feedback buffers (material shaders append).
+	if !vulkan_vt_feedback_init() {
+		log.warn("[BF_GPU/Vulkan] VT feedback buffers unavailable; streaming feedback disabled")
+	}
+
+	// Virtual-texture streaming loop (page tables + tile uploader). Off unless
+	// BF_GPU_VT_STREAM is set; the loader keeps bind-all otherwise.
+	if vulkan_vt_stream_enabled() && !vulkan_vt_stream_init() {
+		log.warn("[BF_GPU/Vulkan] VT streamer unavailable; streaming disabled")
+	}
+
 	// GPU Morton clustering preprocessing (keygen, bitonic sort, chunk
 	// builder). These pipelines are expensive to create and are only useful
 	// once the clustered transform set is large enough for the auto-tuner to
@@ -456,6 +467,8 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	vulkan_anim_sm_shutdown()
 	vulkan_hiz_shutdown()
 	vulkan_culling_stats_shutdown()
+	vulkan_vt_feedback_shutdown()
+	vulkan_vt_stream_shutdown()
 	vulkan_morton_shutdown()
 	vulkan_debug_shutdown()
 	vulkan_traditional_shutdown()
@@ -2918,17 +2931,21 @@ vulkan_record_buffer_upload :: proc(
 	vk.CmdPipelineBarrier2(cmd, &dep)
 }
 
-// vulkan_record_image_upload records the whole packed mip chain copy and the
-// layout transitions around it. Shared by both upload paths.
+// vulkan_record_image_upload records the packed mip chain copy and the layout
+// transitions around it. `first_level` skips the already-resident levels (a
+// streaming sparse image uploads only mips above zero; mip 0 streams by tile).
+// Shared by both upload paths.
 @(private)
 vulkan_record_image_upload :: proc(
 	cmd: vk.CommandBuffer,
 	img: ^Vulkan_Image,
 	staging: vk.Buffer,
+	first_level: u32,
 	levels: u32,
 	layers: u32,
 	cross_queue: bool = false,
 ) {
+	if first_level >= levels do return
 	barrier := vk.ImageMemoryBarrier2 {
 		sType               = .IMAGE_MEMORY_BARRIER_2,
 		srcStageMask        = {.TOP_OF_PIPE},
@@ -2940,7 +2957,7 @@ vulkan_record_image_upload :: proc(
 		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 		image               = img.image,
-		subresourceRange    = {aspectMask = {.COLOR}, baseMipLevel = 0, levelCount = levels, baseArrayLayer = 0, layerCount = layers},
+		subresourceRange    = {aspectMask = {.COLOR}, baseMipLevel = first_level, levelCount = levels - first_level, baseArrayLayer = 0, layerCount = layers},
 	}
 	dep := vk.DependencyInfo {
 		sType                   = .DEPENDENCY_INFO,
@@ -2949,9 +2966,19 @@ vulkan_record_image_upload :: proc(
 	}
 	vk.CmdPipelineBarrier2(cmd, &dep)
 
-	buffer_offset: u64 = 0
+	// The chain is layer-major: each layer stores every level back to back. Start
+	// each layer at the offset of `first_level` so the skipped levels are not
+	// copied.
+	per_layer: u64 = 0
+	for level in 0 ..< levels {
+		per_layer += u64(vulkan_image_mip_size(img.format, img.width, img.height, level))
+	}
 	for layer in 0 ..< layers {
-		for level in 0 ..< levels {
+		buffer_offset: u64 = u64(layer) * per_layer
+		for level in 0 ..< first_level {
+			buffer_offset += u64(vulkan_image_mip_size(img.format, img.width, img.height, level))
+		}
+		for level in first_level ..< levels {
 			w := max(img.width >> level, 1)
 			h := max(img.height >> level, 1)
 			region := vk.BufferImageCopy {
@@ -2975,7 +3002,7 @@ vulkan_record_image_upload :: proc(
 		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 		image               = img.image,
-		subresourceRange    = {aspectMask = {.COLOR}, baseMipLevel = 0, levelCount = levels, baseArrayLayer = 0, layerCount = layers},
+		subresourceRange    = {aspectMask = {.COLOR}, baseMipLevel = first_level, levelCount = levels - first_level, baseArrayLayer = 0, layerCount = layers},
 	}
 	// A transfer-only queue cannot name FRAGMENT_SHADER, so the cross-queue
 	// variant keeps the transition inside TRANSFER; the graphics queue's wait
@@ -3134,6 +3161,12 @@ vulkan_backend_upload_image :: proc(
 	if levels == 0 do levels = 1
 	layers := max(img.array_layers, 1)
 
+	// A streaming sparse image was created with only the levels above zero bound;
+	// mip 0 is populated page by page from the feedback loop.
+	first_level: u32 = 0
+	if img.sparse != nil && img.sparse.streaming do first_level = 1
+	if first_level >= levels do return true
+
 	// Validate the packed mip chain up front so a short payload fails loudly.
 	// A cube / array payload is layer-major: all mip levels of layer 0, then
 	// layer 1, and so on.
@@ -3163,7 +3196,7 @@ vulkan_backend_upload_image :: proc(
 	// Batched path: append to the asset-loader step's shared submission.
 	if UPLOAD_BATCH_REQUESTED && vulkan_upload_batch_ensure_open() {
 		if vulkan_upload_batch_add_staging(staging, staging_alloc) {
-			vulkan_record_image_upload(UPLOAD_BATCH_CMD, img, staging, levels, layers, UPLOAD_BATCH_ON_TRANSFER)
+			vulkan_record_image_upload(UPLOAD_BATCH_CMD, img, staging, first_level, levels, layers, UPLOAD_BATCH_ON_TRANSFER)
 			return true
 		}
 		_ = vulkan_upload_batch_flush()
@@ -3173,7 +3206,7 @@ vulkan_backend_upload_image :: proc(
 	// the next graphics submission waits on the transfer timeline, then frees
 	// the staging buffer. begin_wait blocks only when the ring is saturated.
 	if transfer_cmd, slot, begin_ok := vulkan_asset_transfer_begin_wait(); begin_ok {
-		vulkan_record_image_upload(transfer_cmd, img, staging, levels, layers, true)
+		vulkan_record_image_upload(transfer_cmd, img, staging, first_level, levels, layers, true)
 		if vulkan_asset_transfer_end(transfer_cmd, slot) {
 			vulkan_asset_staging_defer(staging, staging_alloc, size)
 			return true
@@ -3185,7 +3218,7 @@ vulkan_backend_upload_image :: proc(
 	// submit on the graphics queue without a host wait; the next frame is
 	// ordered after this submission.
 	if gcmd, gslot, gbegin_ok := vulkan_graphics_upload_begin(); gbegin_ok {
-		vulkan_record_image_upload(gcmd, img, staging, levels, layers)
+		vulkan_record_image_upload(gcmd, img, staging, first_level, levels, layers)
 		if vulkan_graphics_upload_end(gcmd, gslot) {
 			vulkan_asset_staging_defer(
 				staging,
@@ -3222,7 +3255,7 @@ vulkan_backend_upload_image :: proc(
 		return false
 	}
 
-	vulkan_record_image_upload(cmd, img, staging, levels, layers)
+	vulkan_record_image_upload(cmd, img, staging, first_level, levels, layers)
 
 	if !vulkan_end_command_buffer(cmd) {
 		vulkan_set_last_error("image upload: command buffer end failed")

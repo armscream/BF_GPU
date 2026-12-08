@@ -14,6 +14,7 @@
 package BF_GPU
 
 import vma "../../dependencies/odin-vma"
+import "core:fmt"
 import "core:log"
 import "core:mem"
 import "core:sort"
@@ -910,6 +911,21 @@ vulkan_upload_scene :: proc(
 
 	// Point the counters at this frame slot's host-visible array.
 	frame.frame_ctx.culling_stats_buffer_addr = vulkan_culling_stats_addr(int(VULKAN_STATE.frame_index))
+
+	// Reset this slot's VT feedback header and publish its address; material
+	// shaders append page requests during shading, sampled next time the slot
+	// completes. The page table carries the per-texture LOD clamp.
+	vulkan_vt_feedback_clear(int(VULKAN_STATE.frame_index))
+	frame.frame_ctx.vt_feedback_buffer_addr = vulkan_vt_feedback_addr(int(VULKAN_STATE.frame_index))
+	frame.frame_ctx.vt_page_table_buffer_addr = vulkan_vt_page_table_addr(int(VULKAN_STATE.frame_index))
+	if !VT_FB_ADDR_LOGGED {
+		VT_FB_ADDR_LOGGED = true
+		fmt.printfln(
+			"[BF_GPU/VT] feedback addr=0x%X page_table addr=0x%X",
+			frame.frame_ctx.vt_feedback_buffer_addr,
+			frame.frame_ctx.vt_page_table_buffer_addr,
+		)
+	}
 
 	ok := true
 

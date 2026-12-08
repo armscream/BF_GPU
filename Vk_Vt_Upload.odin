@@ -14,9 +14,9 @@ import vk "vendor:vulkan"
 import formats "../../Shared/Asset_Formats"
 
 // vulkan_sparse_upload_tile binds `tile` at `memory_offset` and copies the
-// tightly packed `data` into the sparse image. The image must already be in
-// SHADER_READ_ONLY_OPTIMAL (it streams after the base upload); the tile's
-// subresource is transitioned around the copy and left sampleable.
+// tightly packed `data` into the sparse image. The level starts UNDEFINED on its
+// first page (the loader only bound the levels above zero); it is transitioned
+// around each copy and left SHADER_READ_ONLY_OPTIMAL, so resident pages survive.
 vulkan_sparse_upload_tile :: proc(
 	img: ^Vulkan_Image,
 	tile: Vt_Tile,
@@ -55,12 +55,18 @@ vulkan_sparse_upload_tile :: proc(
 	defer vk.FreeCommandBuffers(VULKAN_STATE.device, pool, 1, &cmd)
 	if !vulkan_begin_command_buffer(cmd) do return false
 
-	// SHADER_READ -> TRANSFER_DST, copy the page, back to SHADER_READ. Only this
-	// tile's mip subresource is touched, so resident pages are preserved.
+	// A streamed mip-0 page lands in a level the loader never transitioned (it
+	// bound only the levels above zero), so the first page transitions from
+	// UNDEFINED; later pages go SHADER_READ -> TRANSFER_DST -> SHADER_READ like the
+	// bind-all upload, keeping the level matching the bindless descriptor layout.
+	first := !sparse.mip_layout_init[level]
+	if first do sparse.mip_layout_init[level] = true
 	vulkan_image_barrier(
 		cmd, sparse.image,
-		{.ALL_COMMANDS}, {}, {.COPY}, {.TRANSFER_WRITE},
-		.SHADER_READ_ONLY_OPTIMAL, .TRANSFER_DST_OPTIMAL,
+		first ? vk.PipelineStageFlags2{.TOP_OF_PIPE} : vk.PipelineStageFlags2{.ALL_COMMANDS},
+		{},
+		{.COPY}, {.TRANSFER_WRITE},
+		first ? vk.ImageLayout.UNDEFINED : vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL, .TRANSFER_DST_OPTIMAL,
 		sparse.aspect, level, 1,
 	)
 	region := vk.BufferImageCopy {

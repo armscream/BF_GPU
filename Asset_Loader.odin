@@ -968,13 +968,24 @@ loader_load_texture :: proc(
 	)
 	// Gated validation of the sparse tile upload executor: re-stream the first
 	// mip-0 tiles through vulkan_sparse_upload_tile at their bind_all offsets.
-	// Identical output confirms the bind + copy + barrier path is correct.
-	if cooked.sparse {
+	// Identical output confirms the bind + copy + barrier path is correct. Only
+	// meaningful on the bind-all path; streaming owns its own tiles.
+	if cooked.sparse && !vulkan_vt_stream_enabled() {
 		if _, has := os.lookup_env_alloc("BF_GPU_VT_SELFTEST", context.temp_allocator); has {
 			if tex := gpu_texture_get(store, id); tex != nil && tex.image_id != 0 {
 				done, st_ok := vulkan_vt_stream_selftest(Gpu_Image_Handle(tex.image_id), &view, 32)
 				fmt.printfln("[BF_GPU/VT] selftest: streamed %d mip0 tile(s) ok=%v", done, st_ok)
 			}
+		}
+	}
+
+	// Register the image with the tile streamer. The bindless slot is the key the
+	// material shader will write back in its page requests, so feedback needs no
+	// translation on the host side.
+	if cooked.sparse && vulkan_vt_stream_initialized() {
+		if tex := gpu_texture_get(store, id); tex != nil && tex.image_id != 0 && tex.bindless_index != 0xFFFFFFFF {
+			tex_index := tex.bindless_index & 0x00FFFFFF
+			vulkan_vt_stream_register_texture(tex_index, Gpu_Image_Handle(tex.image_id), &view)
 		}
 	}
 	return .Ready, u64(len(data))

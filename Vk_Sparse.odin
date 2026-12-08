@@ -30,6 +30,14 @@ Sparse_Image :: struct {
 	tail_first_lod: u32,
 	tail_offset:    vk.DeviceSize,
 	tail_size:      vk.DeviceSize,
+	// Streaming mode: only the levels above zero are bound at load; mip 0 is
+	// populated tile by tile from the feedback loop. `mip0_base` is the start of
+	// the reserved mip-0 tile range (0) and `mip0_tiles` maps it to tile count.
+	streaming:      bool,
+	mip0_base:      vk.DeviceSize,
+	mip0_tiles:     u32,
+	// Tracks which mip subresources have had their initial layout transition.
+	mip_layout_init: [16]bool,
 	valid:          bool,
 }
 
@@ -237,6 +245,24 @@ vulkan_sparse_bind_levels :: proc(img: ^Sparse_Image, first_level: u32) -> bool 
 	tail_end := img.tail_offset + img.tail_size
 	cursor := vk.DeviceSize(0)
 
+	// Binding only the levels above zero (streaming) reserves mip 0's tile space
+	// at the front, so the streamed pages never alias the higher levels.
+	if first_level > 0 {
+		tiles0 := vt_tile_count(img.width, img.height, g.width)
+		mip0_bytes := vk.DeviceSize(tiles0) * tile_bytes
+		if tail_off < mip0_bytes {
+			fmt.eprintfln(
+				"[BF_GPU/VT] mip tail at %d overlaps reserved mip0 %d bytes; capping pool",
+				tail_off, mip0_bytes,
+			)
+			img.mip0_tiles = u32(tail_off / tile_bytes)
+		} else {
+			img.mip0_tiles = tiles0
+		}
+		img.mip0_base = 0
+		cursor = mip0_bytes
+	}
+
 	first_tail := min(img.tail_first_lod, img.mip_count)
 	for level in first_level ..< first_tail {
 		w := max(img.width >> level, 1)
@@ -304,14 +330,17 @@ vulkan_backend_create_sparse_image :: proc(desc: Image_Description) -> Gpu_Image
 		fmt.eprintfln("[BF_GPU/VT] sparse image create failed for %dx%d", desc.extent.width, desc.extent.height)
 		return GPU_IMAGE_INVALID
 	}
-	if !vulkan_sparse_bind_all(&sparse) {
+	streaming := vulkan_vt_stream_enabled()
+	bound := streaming ? vulkan_sparse_bind_mips_above_zero(&sparse) : vulkan_sparse_bind_all(&sparse)
+	if !bound {
 		fmt.eprintfln(
-			"[BF_GPU/VT] sparse bind_all failed for %dx%d mips=%d mem=%d",
-			sparse.width, sparse.height, sparse.mip_count, sparse.memory_size,
+			"[BF_GPU/VT] sparse bind failed for %dx%d mips=%d mem=%d streaming=%v",
+			sparse.width, sparse.height, sparse.mip_count, sparse.memory_size, streaming,
 		)
 		vulkan_sparse_image_destroy(&sparse)
 		return GPU_IMAGE_INVALID
 	}
+	sparse.streaming = streaming
 
 	handle := Gpu_Image_Handle(VULKAN_IMAGE_NEXT_ID)
 	VULKAN_IMAGE_NEXT_ID += 1
@@ -333,9 +362,10 @@ vulkan_backend_create_sparse_image :: proc(desc: Image_Description) -> Gpu_Image
 	VULKAN_IMAGE_MAP[handle] = entry
 	diag_record_image_created(MODULE_STATE_VALUE.frame_ctx.frame_idx)
 	fmt.printfln(
-		"[BF_GPU/VT] sparse image ready: %dx%d mips=%d gran=%dx%d handle=%v",
+		"[BF_GPU/VT] sparse image ready: %dx%d mips=%d gran=%dx%d streaming=%v mip0_tiles=%d handle=%v",
 		sparse.width, sparse.height, sparse.mip_count,
-		sparse.granularity.width, sparse.granularity.height, handle,
+		sparse.granularity.width, sparse.granularity.height,
+		sparse.streaming, sparse.mip0_tiles, handle,
 	)
 	return handle
 }

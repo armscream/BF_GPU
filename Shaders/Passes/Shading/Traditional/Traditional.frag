@@ -236,6 +236,39 @@ void build_tbn(vec3 n, vec4 tangent, out vec3 t, out vec3 b) {
     b = cross(n, t) * (tangent.w < 0.0 ? -1.0 : 1.0);
 }
 
+// Virtual-texture page state, assigned once per fragment from the frame
+// context. A zero page-table address leaves the whole path off, so static
+// materials sample exactly as before.
+VtPageTableBuffer gVtPageTable;
+VtFeedbackBuffer gVtFeedback;
+bool gVtActive = false;
+
+// vt_mip_dimension returns the texel size of a mip level, clamped to 1.
+uint vt_mip_dimension(uint base, uint mip) {
+    return max(base >> mip, 1u);
+}
+
+// vt_request_mip0_page appends one mip-0 page request for the fragment's UV.
+// Only every 4th fragment in each axis appends, which spreads requests across
+// the silhouette instead of flooding the buffer from one pixel run.
+void vt_request_mip0_page(uint texIndex, uint tileSize, uint width, uint height, vec2 uv) {
+    if ((uint(gl_FragCoord.x) & 3u) != 0u || (uint(gl_FragCoord.y) & 3u) != 0u) return;
+    if (!BF_BUFFER_PRESENT(gVtFeedback)) return;
+
+    vec2 grid = vec2(float(vt_mip_dimension(width, 0u)), float(vt_mip_dimension(height, 0u)));
+    vec2 tiles = ceil(grid / float(max(tileSize, 1u)));
+    vec2 tuv = clamp(uv, vec2(0.0), vec2(0.9999999));
+    vec2 tile = min(floor(tuv * tiles), tiles - 1.0);
+
+    uint slot = atomicAdd(gVtFeedback.data[0], 1u);
+    if (slot >= gVtFeedback.data[1]) return;
+    uint base = 4u + slot * 4u;
+    gVtFeedback.data[base + 0u] = texIndex;
+    gVtFeedback.data[base + 1u] = 0u;
+    gVtFeedback.data[base + 2u] = uint(tile.x);
+    gVtFeedback.data[base + 3u] = uint(tile.y);
+}
+
 // Diagnostic A/B for the bindless material-texture path. When the bypass flag
 // is set, return the caller's neutral constant instead of fetching through the
 // runtime descriptor arrays. Material scalar factors, the BRDF and the light
@@ -245,6 +278,30 @@ vec4 sample_material_texture_ab(uint packedValue, vec2 uv, vec4 bypassValue) {
     if ((pc.shadingFlags & BF_SHADING_BINDLESS_BYPASS) != 0u) {
         return bypassValue;
     }
+
+    // Virtual-texture fetch: clamp the sampled LOD to the finest fully resident
+    // mip and request the mip-0 page this fragment needs while it streams.
+    if (gVtActive && !PACKED_IS_ATLAS(packedValue)) {
+        uint texIndex = UNPACK_TEXTURE_ID(packedValue);
+        VtPageState st = gVtPageTable.data[texIndex];
+        if (st.textureId != INVALID_INDEX) {
+            vec2 texel = vec2(float(st.width), float(st.height));
+            vec2 dx = dFdx(uv) * texel;
+            vec2 dy = dFdy(uv) * texel;
+            float lod = max(0.5 * log2(max(dot(dx, dx), dot(dy, dy))), 0.0);
+            float maxLod = float(max(st.mipCount, 1u) - 1u);
+            float floorLod = min(float(st.lodFloor), maxLod);
+            uint desired = uint(clamp(floor(lod + 0.5), 0.0, maxLod));
+            if (desired == 0u && st.lodFloor > 0u) {
+                vt_request_mip0_page(texIndex, st.tileSize, st.width, st.height, uv);
+            }
+            uint samplerIndex = UNPACK_SAMPLER_ID(packedValue);
+            return textureLod(
+                sampler2D(bfTextures[nonuniformEXT(texIndex)], bfSamplers[nonuniformEXT(samplerIndex)]),
+                uv, clamp(lod, floorLod, maxLod));
+        }
+    }
+
     return SAMPLE_MATERIAL_TEXTURE(packedValue, uv);
 }
 
@@ -268,6 +325,9 @@ void main() {
     }
 
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    gVtActive = bf_buffer_present(uvec2(ctx.vtPageTableBufferAddr));
+    gVtPageTable = ctx.vtPageTableBufferAddr;
+    gVtFeedback = ctx.vtFeedbackBufferAddr;
     Material mat = GET_MATERIAL(ctx.materialBufferAddr, material_id);
     vec2 uv = inUV * mat.uvScale;
 

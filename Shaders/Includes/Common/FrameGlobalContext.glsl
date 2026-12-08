@@ -26,6 +26,22 @@
 // Vt_Feedback_Entry in Vt_Core.odin.
 layout(buffer_reference, std430) restrict buffer VtFeedbackBuffer { uint data[]; };
 
+// Per-bindless-texture virtual-texture state, indexed by the material's packed
+// texture slot. `textureId` is 0xFFFFFFFF for non-virtual textures; the shader
+// clamps its sampled LOD to `lodFloor` and requests mip-0 pages from the rest.
+// Mirrors Vt_Page_State in Vt_Core.odin.
+struct VtPageState {
+    uint textureId;
+    uint width;
+    uint height;
+    uint lodFloor;
+    uint tileSize;
+    uint mipCount;
+    uint pad0;
+    uint pad1;
+};
+layout(buffer_reference, std430) buffer VtPageTableBuffer { VtPageState data[]; };
+
 struct FrameGlobalContext {
     uvec2 textureMetadataBufferAddr;
     uvec2 environmentBufferAddr;
@@ -282,6 +298,10 @@ struct FrameGlobalContext {
     // Device address of this frame slot's host-visible GPU culling counters
     // (index layout in Culling.glsl). Zero when unavailable.
     CullingStatsBuffer cullingStatsBufferAddr;
+    // VT feedback buffer; placed next to cullingStatsBufferAddr so the offset
+    // matches the host struct (culling compute proves that region is correct).
+    VtFeedbackBuffer vtFeedbackBufferAddr;
+    VtPageTableBuffer vtPageTableBufferAddr;
 
     	// Entity -> packed light reference (type in the top two bits, pool index in
     	// the low 30). Zero until the host uploads the light sparse map.
@@ -334,10 +354,6 @@ struct FrameGlobalContext {
 	// synthetic camera while the CullingBounds snapshot is pinned. Mirrors
 	// Gpu_Frame_Global_Context.cull_camera_entity.
 	uint cullCameraEntity;
-
-	// Device address of this frame's VT feedback buffer (see VtFeedbackBuffer).
-	// Zero disables the append.
-	VtFeedbackBuffer vtFeedbackBufferAddr;
 };
 
 #ifndef __cplusplus

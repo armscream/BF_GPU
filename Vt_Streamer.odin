@@ -29,6 +29,9 @@ Vt_Stream_Texture :: struct {
 	source:    Vt_Texture_Source,
 	tile_size: u32,
 	residency: Vt_Tile_Residency,
+	// True when every level above mip 0 is bound and uploaded up front, so the
+	// shader can clamp to mip 1 while mip-0 pages stream in.
+	levels_above_zero: bool,
 }
 
 // Vt_Streamer_Upload is one claimed tile ready to bind + copy: `data` holds the
@@ -82,6 +85,20 @@ vt_streamer_register_geometry :: proc(
 	}
 	vt_residency_init(&state.residency, pool_capacity, tile_bytes, s.allocator)
 	s.textures[texture] = state
+}
+
+// vt_streamer_set_levels_above_zero records that the image was loaded with its
+// non-zero mip levels already resident. The LOD floor then falls back to mip 1
+// instead of reporting the whole chain unusable while mip 0 streams.
+vt_streamer_set_levels_above_zero :: proc(
+	s: ^Vt_Streamer,
+	texture: GPU_Texture_ID,
+	resident: bool,
+) {
+	if state, ok := s.textures[texture]; ok {
+		state.levels_above_zero = resident
+		s.textures[texture] = state
+	}
 }
 
 // vt_streamer_set_source attaches the retained mip chain used to fill tiles.
@@ -211,16 +228,17 @@ vt_streamer_mip_resident :: proc(s: ^Vt_Streamer, texture: GPU_Texture_ID, mip: 
 	return true
 }
 
-// vt_streamer_lod_floor returns the finest mip that is fully resident. The
-// shader clamps its sampled LOD to at least this level, so it never reads an
-// unbound page while detail streams in. Returns `mip_count` when none are
-// resident yet (nothing to sample above the tail).
+// vt_streamer_lod_floor returns the finest mip that is safe to sample fully.
+// Mip 0 counts as safe only once every one of its pages is resident; otherwise
+// the floor is 1 when the loader bound the levels above zero, and `mip_count`
+// when nothing usable is bound. The material shader clamps its sampled LOD to
+// at least this level so it never reads an unbound page while detail streams.
 vt_streamer_lod_floor :: proc(s: ^Vt_Streamer, texture: GPU_Texture_ID) -> u8 {
 	state, ok := s.textures[texture]
 	if !ok do return 0
 	h := state.source.header
-	for mip in 0 ..< u8(h.mip_count) {
-		if vt_streamer_mip_resident(s, texture, mip) do return mip
-	}
+	if h.mip_count <= 1 do return 0
+	if vt_streamer_mip_resident(s, texture, 0) do return 0
+	if state.levels_above_zero do return 1
 	return u8(h.mip_count)
 }

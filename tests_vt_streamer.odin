@@ -91,6 +91,47 @@ vt_streamer_ingests_dedupes_and_plans :: proc(t: ^testing.T) {
 	testing.expect_value(t, vt_streamer_lod_floor(&s, GPU_Texture_ID(5)), u8(0))
 }
 
+// vt_streamer_lod_floor_falls_back_to_mip1_when_levels_above_zero_are_bound
+// covers the streaming loader case: levels 1+ are uploaded up front, so the
+// shader clamps to 1 until every mip-0 page has landed.
+@(test)
+vt_streamer_lod_floor_uses_mip1_fallback :: proc(t: ^testing.T) {
+	src, chain, mips := vt_streamer_test_source()
+	defer {
+		delete(chain)
+		delete(mips)
+	}
+
+	s: Vt_Streamer
+	vt_streamer_init(&s, 16)
+	defer vt_streamer_destroy(&s)
+	vt_streamer_register_geometry(&s, GPU_Texture_ID(3), 4, 4, 64)
+	vt_streamer_set_source(&s, GPU_Texture_ID(3), src)
+	vt_streamer_set_levels_above_zero(&s, GPU_Texture_ID(3), true)
+
+	// No mip-0 pages yet, but the loader bound the higher levels.
+	testing.expect_value(t, vt_streamer_lod_floor(&s, GPU_Texture_ID(3)), u8(1))
+
+	// Claim every mip-0 tile; now the floor drops to 0.
+	fb := make([]u8, VT_FEEDBACK_HEADER_BYTES + 4 * size_of(Vt_Feedback_Entry))
+	defer delete(fb)
+	(^Vt_Feedback_Header)(raw_data(fb))^ = {count = 4, capacity = 64}
+	e := cast([^]Vt_Feedback_Entry)(raw_data(fb[VT_FEEDBACK_HEADER_BYTES:]))
+	e[0] = {texture = 3, mip = 0, x = 0, y = 0}
+	e[1] = {texture = 3, mip = 0, x = 1, y = 0}
+	e[2] = {texture = 3, mip = 0, x = 0, y = 1}
+	e[3] = {texture = 3, mip = 0, x = 1, y = 1}
+	vt_streamer_ingest_feedback(&s, fb)
+
+	uploads: [dynamic]Vt_Streamer_Upload
+	defer {
+		for u in uploads do delete(u.data)
+		delete(uploads)
+	}
+	testing.expect_value(t, vt_streamer_plan(&s, 8, &uploads), u32(4))
+	testing.expect_value(t, vt_streamer_lod_floor(&s, GPU_Texture_ID(3)), u8(0))
+}
+
 @(test)
 vt_streamer_pool_exhaustion_keeps_requests_queued :: proc(t: ^testing.T) {
 	src, chain, mips := vt_streamer_test_source()
