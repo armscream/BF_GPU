@@ -724,10 +724,18 @@ asset_loader_step :: proc(
 	if loader.texture_atlas_enabled {
 		loaded += loader_flush_texture_batch(loader, store, backend, &texture_batch)
 	}
-	// Pass 2: materials (texture deps are now registered).
-	loaded += loader_pass(loader, store, backend, gpu, settings, .Material, &budget)
-	// Pass 3: models (packed geometry), capped per step.
-	loaded += loader_pass(loader, store, backend, gpu, settings, .Model, &budget, nil, LOADER_MODEL_STEP_CAP)
+	// Pass 2: materials. Registration parses one shared .bmat and only packs
+	// texture refs; it uploads nothing, so give it its own budget. A frame spent
+	// uploading textures must not starve the pass that registers the material
+	// containers models depend on.
+	material_budget := Loader_Budget{start = time.tick_now()}
+	loaded += loader_pass(loader, store, backend, gpu, settings, .Material, &material_budget)
+	// Pass 3: models (packed geometry), capped per step. Budgeted separately for
+	// the same reason: a flood of texture uploads must not prevent models whose
+	// material is ready from registering.
+	model_budget := Loader_Budget{start = time.tick_now()}
+	loaded += loader_pass(loader, store, backend, gpu, settings, .Model, &model_budget, nil, LOADER_MODEL_STEP_CAP)
+	budget.bytes += material_budget.bytes + model_budget.bytes
 
 	if upload_batch && backend.flush_upload_batch != nil {
 		_ = backend.flush_upload_batch()
@@ -1355,7 +1363,10 @@ loader_load_material :: proc(
 	)
 	defer delete(texture_refs, loader.allocator)
 
-	pending := false
+	// Request every referenced texture, but do not defer the container on them:
+	// a .bmat is shared by the whole cooked map and can reference hundreds of
+	// textures. Registration packs the slots that are resident now as INVALID;
+	// gpu_scene_refresh_material_textures backfills each slot as its texture lands.
 	for &material, material_index in view.materials {
 		for slot in 0 ..< formats.BMAT_SLOT_COUNT {
 			source := formats.bmat_texture_source(&view, &material, slot)
@@ -1365,15 +1376,10 @@ loader_load_material :: proc(
 			texture_refs[material_index][slot] = Core.Asset_Ref{id = id}
 			if gpu_texture_find(store, id) != GPU_TEXTURE_INVALID do continue
 			// A texture that failed is treated as absent: the material registers
-			// with that slot unbound rather than blocking the whole .bmat.
+			// with that slot unbound rather than blocking on it.
 			if ref := Core.asset_get(loader.db, id); ref != nil && ref.state == .Failed do continue
-			pending = true
 			Core.asset_request(loader.db, id)
 		}
-	}
-	if pending {
-		// Defer the whole container until its resolvable textures land.
-		return .Pending, u64(len(data))
 	}
 
 	registered := 0
