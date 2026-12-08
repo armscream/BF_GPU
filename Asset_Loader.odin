@@ -1461,6 +1461,9 @@ Model_Slot :: struct {
 	meshlet_base:         u32, // model-global first descriptor
 	meshlet_vertex_base:  u32, // model-global first u32 vertex index
 	meshlet_triangle_base: u32, // model-global first u8 triangle index
+	// use_meshlets records that this slot renders through the mesh task
+	// pipeline, so its traditional index range is not uploaded.
+	use_meshlets: bool,
 	submesh_dequant: formats.Gpu_Mesh_Dequant,
 	submesh_collider: formats.Gpu_Mesh_Collider,
 	lod_count:      u32,
@@ -1778,6 +1781,9 @@ loader_load_model :: proc(
 	// the mesh registers on the traditional pipeline (register_pipeline_lookup
 	// does the fallback per mesh).
 	meshlets_enabled := gpu.settings.mesh_shaders
+	for &slot in slots {
+		slot.use_meshlets = meshlets_enabled && len(slot.meshlet_descriptors) > 0
+	}
 
 	// -- single node transform slab (identity) shared by all static models --
 	if !loader_ensure_node_buffer(loader, backend, gpu) {
@@ -1794,6 +1800,11 @@ loader_load_model :: proc(
 		total_vertices += slot.submesh.vertex_count
 		slot.lod_count = min(slot.lod_count, ASSET_LOD_SLOTS)
 		slot.index_count = 0
+		if slot.use_meshlets {
+			// The meshlet path reads only cluster indices; leaving this slot out of
+			// the shared index buffer saves the whole LOD chain's worth of VRAM.
+			continue
+		}
 		for lod_i in 0 ..< int(slot.lod_count) {
 			if lod_i < len(slot.lods) do slot.index_count += slot.lods[lod_i].index_count
 		}
@@ -1967,6 +1978,8 @@ loader_load_model :: proc(
 
 		// Copy the submesh's LOD index ranges, rebased to model-global vertex
 		// indices and expanded to 32 bits (the GPU index buffer is uint[]).
+		// Meshlet slots have no traditional index range.
+		if slot.use_meshlets do continue
 		index_stride := int(formats.bmesh_index_stride(view))
 		vertex_delta := i64(slot.vertex_base) - i64(sub.vertex_offset)
 		flip_winding := submesh_winding_flip(view, slot.submesh_dequant, slot.lods)
@@ -2045,7 +2058,7 @@ loader_load_model :: proc(
 				if lod_index < len(slot.lods) {
 					entry := slot.lods[lod_index]
 					descriptors[write] = Gpu_LOD_Descriptor {
-						index_offset  = slot.index_base + running,
+						index_offset  = slot.use_meshlets ? 0 : slot.index_base + running,
 						index_count   = entry.index_count,
 						vertex_offset = i32(slot.vertex_base),
 						target_error  = entry.target_error,
@@ -2539,7 +2552,7 @@ loader_build_allocations :: proc(
 
 	for &slot, mesh_i in slots {
 		global_mesh_id := u32(first_mesh) + u32(mesh_i)
-		has_meshlets := gpu.settings.mesh_shaders && len(slot.meshlet_descriptors) > 0
+		has_meshlets := slot.use_meshlets
 		register_pipeline_lookup(gpu, global_mesh_id, has_meshlets ? 1 : 0)
 		material_id := GPU_MATERIAL_INVALID
 		if mesh_i < len(materials) do material_id = materials[mesh_i]
