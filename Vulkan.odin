@@ -264,6 +264,11 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 		vulkan_shutdown(frame)
 		return false
 	}
+	// Debug-only probe for the virtual-texture sparse path; inert unless the
+	// environment names a cooked .btex.
+	if probe_path := os.get_env_alloc("BF_GPU_VT_PROBE", context.temp_allocator); len(probe_path) > 0 {
+		_ = vulkan_sparse_probe(probe_path)
+	}
 	if !vulkan_create_allocator() {
 		log.error("[BF_GPU/Vulkan] VMA allocator creation failed")
 		vulkan_shutdown(frame)

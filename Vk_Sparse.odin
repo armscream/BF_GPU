@@ -241,7 +241,7 @@ vulkan_sparse_bind_mips_above_zero :: proc(img: ^Sparse_Image) -> bool {
 				x0 := x * g.width
 				y0 := y * g.height
 				off := cursor
-				if off < tail_off && off + tile_bytes > tail_off do off = tail_end
+				if off < tail_end && off + tile_bytes > tail_off do off = tail_end
 				cursor = off + tile_bytes
 				append(&binds, vk.SparseImageMemoryBind {
 					subresource = {aspectMask = img.aspect, mipLevel = level, arrayLayer = 0},
