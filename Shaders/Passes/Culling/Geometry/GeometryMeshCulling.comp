@@ -129,16 +129,22 @@ void bf_cull_body(FrameGlobalContext ctx) {
             }
         }
 
-        // 8. Occlusion Culling using Main Camera HZB
+        // 8. Occlusion Culling using Main Camera HZB. Skinned models use a
+        // bind-pose collider while the animated depth trails the pyramid, so a
+        // tight collider makes the test flip each frame (flicker). Keep the
+        // screen-size result for LOD but never occlude a skinned mesh.
         float screenSizePixels = 0.0;
-        if (IsSphereOccludedPerspective(worldCollider.center, worldCollider.radius, camera.view, camera.projVulkan, camera.params.x, camera.params.y, depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+        bool skinned = addrs.skinModelIndex != 0xFFFFFFFFu;
+        bool sphereOccluded = IsSphereOccludedPerspective(worldCollider.center, worldCollider.radius, camera.view, camera.projVulkan, camera.params.x, camera.params.y, depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels);
+        if (!skinned && sphereOccluded) {
             CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_OCCLUSION_CULLED);
             continue;
         }
-        if (IsAABBOccludedPerspective(
+        bool aabbOccluded = IsAABBOccludedPerspective(
             worldCollider.aabbMin, worldCollider.aabbMax,
             camera.view, camera.projVulkan, camera.params.x, camera.params.y,
-            depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+            depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels);
+        if (!skinned && aabbOccluded) {
             CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_OCCLUSION_CULLED);
             continue;
         }

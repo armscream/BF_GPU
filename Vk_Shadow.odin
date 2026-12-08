@@ -1001,7 +1001,14 @@ vulkan_shadow_record :: proc(
 	if st.cascade_count == 0 do return false
 
 	key := shadow_cache_key()
-	if shadow_cache_observe(st, key, MODULE_STATE_VALUE.settings.static_shadow_cache) {
+	// A skinned caster animates through the palette, not the transform/change
+	// sets, so its pose can change while the cache key stays identical. Reusing
+	// the map would shadow the current pose with a stale silhouette and flicker
+	// self-shadowing across the moving mesh. Re-render every frame while any
+	// skinned instance is present.
+	animated_casters := MODULE_STATE_VALUE.gpu.skin_palette_joints > 0
+	cache_enabled := MODULE_STATE_VALUE.settings.static_shadow_cache && !animated_casters
+	if shadow_cache_observe(st, key, cache_enabled) {
 		st.valid_this_frame = true
 		return true
 	}
