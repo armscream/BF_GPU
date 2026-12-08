@@ -214,6 +214,10 @@ Renderer_Diagnostics :: struct {
 		meshlet_candidates:  Stage_Timing,
 		meshlet_culled:      Stage_Timing,
 		meshlet_hiz_culled:  Stage_Timing,
+		terrain_candidates:  Stage_Timing,
+		terrain_culled:      Stage_Timing,
+		terrain_visible:     Stage_Timing,
+		terrain_hiz_culled:  Stage_Timing,
 	},
 	// CPU visibility bridge work; only meaningful when cpu_visibility is active.
 	cpu_bridge: struct {
@@ -690,6 +694,10 @@ diag_record_gpu_scene :: proc(frame_index: u64, gpu: ^GPU_Scene) {
 	diag_record_scalar(&d.culling.meshlet_candidates,  frame_index, u64(stats.meshlet_candidates))
 	diag_record_scalar(&d.culling.meshlet_culled,      frame_index, u64(stats.meshlet_culled))
 	diag_record_scalar(&d.culling.meshlet_hiz_culled,  frame_index, u64(stats.meshlet_hiz_culled))
+	diag_record_scalar(&d.culling.terrain_candidates,  frame_index, u64(stats.terrain_candidates))
+	diag_record_scalar(&d.culling.terrain_culled,      frame_index, u64(stats.terrain_culled))
+	diag_record_scalar(&d.culling.terrain_visible,     frame_index, u64(stats.terrain_visible))
+	diag_record_scalar(&d.culling.terrain_hiz_culled,  frame_index, u64(stats.terrain_hiz_culled))
 	bridge := &gpu.cpu_bridge_stats
 	diag_record_scalar(&d.cpu_bridge.chunk_visible,    frame_index, u64(bridge.chunks_visible))
 	diag_record_scalar(&d.cpu_bridge.chunk_culled,     frame_index, u64(bridge.chunks_culled))
@@ -1302,12 +1310,14 @@ renderer_diagnostics_json_string :: proc(allocator := context.allocator) -> stri
 	wf(&sb, "{\"chunks\":%d,\"models\":%d,\"meshes\":%d,\"pending_assets\":%d,\"morton_clusters\":%d,\"morton_chunks\":%d},",
 		val_at(d.visible.chunks), val_at(d.visible.models), val_at(d.visible.meshes),
 		val_at(d.visible.pending_assets), val_at(d.visible.morton_clusters), val_at(d.visible.morton_chunks))
-	// Four-level hierarchy candidate / culled counters plus the Hi-Z subset.
+	// Hierarchy candidate / culled counters plus the Hi-Z subset; terrain is the
+	// GPU-culled heightfield level.
 	strings.write_string(&sb, "\"culling\":")
 	wf(&sb, "{\"chunk_candidates\":%d,\"chunk_culled\":%d,\"chunk_visible\":%d,\"chunk_hiz_culled\":%d," +
 		"\"model_candidates\":%d,\"model_culled\":%d,\"model_visible\":%d,\"model_hiz_culled\":%d," +
 		"\"mesh_candidates\":%d,\"mesh_culled\":%d,\"mesh_visible\":%d,\"mesh_hiz_culled\":%d," +
-		"\"meshlet_candidates\":%d,\"meshlet_culled\":%d,\"meshlet_hiz_culled\":%d},",
+		"\"meshlet_candidates\":%d,\"meshlet_culled\":%d,\"meshlet_hiz_culled\":%d," +
+		"\"terrain_candidates\":%d,\"terrain_culled\":%d,\"terrain_visible\":%d,\"terrain_hiz_culled\":%d},",
 		val_at(d.culling.chunk_candidates), val_at(d.culling.chunk_culled),
 		val_at(d.culling.chunk_visible), val_at(d.culling.chunk_hiz_culled),
 		val_at(d.culling.model_candidates), val_at(d.culling.model_culled),
@@ -1315,7 +1325,9 @@ renderer_diagnostics_json_string :: proc(allocator := context.allocator) -> stri
 		val_at(d.culling.mesh_candidates), val_at(d.culling.mesh_culled),
 		val_at(d.culling.mesh_visible), val_at(d.culling.mesh_hiz_culled),
 		val_at(d.culling.meshlet_candidates), val_at(d.culling.meshlet_culled),
-		val_at(d.culling.meshlet_hiz_culled))
+		val_at(d.culling.meshlet_hiz_culled),
+		val_at(d.culling.terrain_candidates), val_at(d.culling.terrain_culled),
+		val_at(d.culling.terrain_visible), val_at(d.culling.terrain_hiz_culled))
 	strings.write_string(&sb, "\"cpu_bridge\":")
 	wf(&sb, "{\"chunk_visible\":%d,\"chunk_culled\":%d," +
 		"\"instance_visible\":%d,\"instance_culled\":%d," +
@@ -1862,6 +1874,11 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 		val_at(d.culling.mesh_visible),
 		val_at(d.culling.chunk_hiz_culled), val_at(d.culling.model_hiz_culled),
 		val_at(d.culling.mesh_hiz_culled),  val_at(d.culling.meshlet_hiz_culled),
+	)
+	appendf(&sb,
+		"Culling terrain - %d/%d (culled/candidates) visible=%d hiz=%d\n",
+		val_at(d.culling.terrain_culled), val_at(d.culling.terrain_candidates),
+		val_at(d.culling.terrain_visible), val_at(d.culling.terrain_hiz_culled),
 	)
 	appendf(&sb,
 		"CPU bridge - chunk=%d/%d instance=%d/%d mesh=%d/%d cached=%d (visible/candidates)\n",

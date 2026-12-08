@@ -20,6 +20,12 @@
 #include "StaticChunk.glsl"
 #include "Transform.glsl"
 
+// Virtual-texture feedback SSBO. data[0]=count (atomically incremented),
+// data[1]=capacity, data[2..3]=reserved (16-byte header). Entries follow at
+// data[4 + i*4 .. +3] = (texture, mip, x, y). Mirrors Vt_Feedback_Header /
+// Vt_Feedback_Entry in Vt_Core.odin.
+layout(buffer_reference, std430) restrict buffer VtFeedbackBuffer { uint data[]; };
+
 struct FrameGlobalContext {
     uvec2 textureMetadataBufferAddr;
     uvec2 environmentBufferAddr;
@@ -328,6 +334,10 @@ struct FrameGlobalContext {
 	// synthetic camera while the CullingBounds snapshot is pinned. Mirrors
 	// Gpu_Frame_Global_Context.cull_camera_entity.
 	uint cullCameraEntity;
+
+	// Device address of this frame's VT feedback buffer (see VtFeedbackBuffer).
+	// Zero disables the append.
+	VtFeedbackBuffer vtFeedbackBufferAddr;
 };
 
 #ifndef __cplusplus

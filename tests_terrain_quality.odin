@@ -27,7 +27,8 @@ graphics_settings_terrain_quality_maps_presets :: proc(t: ^testing.T) {
 
 	Core.graphics_settings_set_terrain_quality(&settings, .High, 1.0)
 	testing.expect_value(t, settings.terrain_lod0_chunks, f32(2))
-	testing.expect_value(t, settings.terrain_view_distance, f32(32))
+	testing.expect_value(t, settings.terrain_view_distance, f32(64))
+	testing.expect_value(t, settings.terrain_lod_count, u32(5))
 
 	Core.graphics_settings_set_terrain_quality(&settings, .Off, 1.0)
 	testing.expect_value(t, settings.terrain_lod0_chunks, f32(0))

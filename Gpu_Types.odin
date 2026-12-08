@@ -1062,9 +1062,15 @@ Gpu_Frame_Global_Context :: struct {
 	// at a synthetic camera holding the captured matrices, so geometry is culled
 	// against the frozen frustum while shading keeps using the live active camera.
 	cull_camera_entity:                       u32,
+
+	// Device address of this frame's virtual-texture feedback buffer. The header
+	// is Vt_Feedback_Header (count, capacity, reserved); entries follow at offset
+	// 16. Material shaders append (texture, mip, x, y) for VT pages they sample.
+	// Zero disables the loop; the shaders skip the append.
+	vt_feedback_buffer_addr:                  u64,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1496)
+#assert(size_of(Gpu_Frame_Global_Context) == 1504)
 // Task payload. Mirrors Payload/TaskPayload.glsl; carried through task/mesh
 // shader stages when MeshShaders == true.
 Gpu_Task_Payload :: struct {

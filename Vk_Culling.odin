@@ -53,6 +53,10 @@ Vulkan_Culling_State :: struct {
 	// with the same per-pass descriptor layout as the culling passes.
 	terrain_hzb_pipeline: rawptr,
 	terrain_hzb_shader:   rawptr,
+	// Terrain chunk cull / LOD selection. One workgroup builds the candidate list
+	// from ctx.cullCameraEntity. Also uses the per-pass descriptor layout.
+	terrain_cull_pipeline: rawptr,
+	terrain_cull_shader:   rawptr,
 	initialized:    bool,
 }
 
@@ -93,6 +97,10 @@ CULLING_WORKGROUP_SIZE :: 32
 // Terrain-as-occludee compaction shader. Built alongside the culling passes but
 // with its own push-constant block; it shares the per-pass Hi-Z descriptor set.
 TERRAIN_HZB_SHADER :: "Passes/Terrain/TerrainHzbCulling.comp"
+
+// Terrain chunk cull / LOD selection shader. Same descriptor layout; the cull
+// camera comes from ctx.cullCameraEntity.
+TERRAIN_CULL_SHADER :: "Passes/Terrain/TerrainCull.comp"
 
 // vulkan_culling_init compiles the seven culling shaders, builds the matching
 // compute pipelines against the per-pass descriptor set, and creates the
@@ -162,6 +170,15 @@ vulkan_culling_shutdown :: proc() {
 	if VULKAN_CULLING_STATE.terrain_hzb_shader != nil {
 		vulkan_backend_destroy_shader_impl(VULKAN_CULLING_STATE.terrain_hzb_shader)
 		VULKAN_CULLING_STATE.terrain_hzb_shader = nil
+	}
+
+	if VULKAN_CULLING_STATE.terrain_cull_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(VULKAN_CULLING_STATE.terrain_cull_pipeline)
+		VULKAN_CULLING_STATE.terrain_cull_pipeline = nil
+	}
+	if VULKAN_CULLING_STATE.terrain_cull_shader != nil {
+		vulkan_backend_destroy_shader_impl(VULKAN_CULLING_STATE.terrain_cull_shader)
+		VULKAN_CULLING_STATE.terrain_cull_shader = nil
 	}
 
 	VULKAN_CULLING_STATE.initialized = false
@@ -267,6 +284,44 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		}
 		VULKAN_CULLING_STATE.terrain_hzb_pipeline = terrain_results[0]
 		VULKAN_CULLING_STATE.terrain_hzb_shader = shader
+	}
+
+	// Terrain chunk cull / LOD selection: same per-pass descriptor set, its own
+	// (larger) push-constant block.
+	{
+		cpath := strings.clone_to_cstring(TERRAIN_CULL_SHADER, context.temp_allocator)
+		shader := vulkan_backend_compile_shader_impl(cpath, "compute")
+		if shader == nil {
+			log.errorf("[BF_GPU/Vulkan] culling: failed to compile %s", TERRAIN_CULL_SHADER)
+			vulkan_culling_build_cleanup(shaders[:], results[:])
+			return false
+		}
+		cull_desc := [1]Compute_Pipeline_Description {
+			{
+				name                   = TERRAIN_CULL_SHADER,
+				compute_shader         = shader,
+				push_constant_size     = u32(size_of(PC_Terrain_Cull)),
+				descriptor_set_layouts = set_layouts,
+				specialization_entries = workgroup_entry[:],
+				specialization_data    = rawptr(&workgroup),
+				specialization_size    = size_of(u32),
+			},
+		}
+		cull_results := [1]rawptr{nil}
+		cull_shared := Parallel_Build_Shared {
+			compute    = cull_desc[:],
+			results    = cull_results[:],
+			cache_data = cache_data,
+		}
+		parallel_build_run(&cull_shared)
+		if cull_results[0] == nil {
+			log.errorf("[BF_GPU/Vulkan] culling: failed to build %s", TERRAIN_CULL_SHADER)
+			vulkan_backend_destroy_shader_impl(shader)
+			vulkan_culling_build_cleanup(shaders[:], results[:])
+			return false
+		}
+		VULKAN_CULLING_STATE.terrain_cull_pipeline = cull_results[0]
+		VULKAN_CULLING_STATE.terrain_cull_shader = shader
 	}
 
 	// Store the culling batch only after every pipeline built, so a failure
@@ -437,7 +492,14 @@ vulkan_record_culling_passes :: proc(
 	if cmd_buffer == nil do return false
 	if !VULKAN_CULLING_STATE.initialized do return true // no-op, but not an error
 	if frame == nil || gpu == nil do return false
-	if gpu.cpu_visibility do return true // CPU bridge owns the indirect buffers
+
+	if gpu.cpu_visibility {
+		// The CPU bridge owns the geometry indirect buffers, so there is no reset /
+		// geometry pass here; still GPU-cull terrain so the heightfield draws. Its
+		// counters are not sampled in this mode.
+		_ = terrain_mesh_record_gpu_cull(cmd_buffer, frame, gpu, !disable_occlusion)
+		return true
+	}
 
 	chunk_count := gpu.frame_static_chunk_count
 	if vulkan_culling_no_chunks() {
@@ -531,9 +593,11 @@ vulkan_record_culling_passes :: proc(
 		culling_stage_barrier(cmd_buffer, frame)
 	}
 
-	// 5. Terrain-as-occludee: compact this frame's terrain candidate args against
-	//    the Hi-Z pyramid. Skipped in prepass mode (the pyramid is not rebuilt
-	//    yet); the shade pass runs it against the fresh pyramid.
+	// 5. Terrain: build the candidate list on the GPU from ctx.cullCameraEntity
+	//    (after the reset so its counters survive this pass's zeroing), then
+	//    compact it against the Hi-Z pyramid on the shade pass. The builder runs
+	//    every pass; only the final pass commits the LOD hysteresis state.
+	_ = terrain_mesh_record_gpu_cull(cmd_buffer, frame, gpu, !disable_occlusion)
 	if !disable_occlusion {
 		_ = terrain_mesh_record_hzb_cull(cmd_buffer, frame)
 	}
@@ -579,6 +643,26 @@ vulkan_culling_dispatch_terrain_hzb :: proc(
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
 	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index)
 	vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, u32(size_of(PC_Terrain_HZB)), transmute([^]u8)pc)
+	if groups > 0 do vk.CmdDispatch(cmd_buffer, groups, 1, 1)
+	return true
+}
+
+// vulkan_culling_dispatch_terrain_cull runs the terrain chunk cull / LOD
+// selection dispatch against the per-pass descriptor set (set 2).
+@(private)
+vulkan_culling_dispatch_terrain_cull :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	pc: ^PC_Terrain_Cull,
+	frame_index: int,
+	groups: u32,
+) -> bool {
+	pipeline_ptr := VULKAN_CULLING_STATE.terrain_cull_pipeline
+	if pipeline_ptr == nil do return false
+	pipeline, layout := vulkan_pipeline_vk(pipeline_ptr)
+	if pipeline == {} || layout == {} do return false
+	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
+	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index)
+	vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, u32(size_of(PC_Terrain_Cull)), transmute([^]u8)pc)
 	if groups > 0 do vk.CmdDispatch(cmd_buffer, groups, 1, 1)
 	return true
 }

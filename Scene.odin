@@ -2439,6 +2439,13 @@ Culling_Stats :: struct {
 	meshlet_visible:    u32,
 	meshlet_hiz_culled: u32,
 
+	// Terrain chunks (the heightfield is culled on the GPU against the cull
+	// camera). `terrain_culled` folds frustum + distance + Hi-Z rejections.
+	terrain_candidates:  u32,
+	terrain_culled:      u32,
+	terrain_visible:     u32,
+	terrain_hiz_culled:  u32,
+
 	meshlet_active:    bool,
 
 	// LOD selection histogram; the CPU mirror leaves it zero.
@@ -2547,9 +2554,15 @@ Culling_Gpu_Stats :: struct {
 	lod_selected:           [LOD_BUCKET_COUNT]u32,
 	// Stage 9c: columns whose admitted list exceeded the per-tile cap.
 	tile_light_overflow:    u32,
+	// Terrain level (TerrainCull.comp / TerrainHzbCulling.comp). Visible is the
+	// post-occlusion survivor count.
+	terrain_candidates:       u32,
+	terrain_visible:          u32,
+	terrain_frustum_culled:   u32,
+	terrain_occlusion_culled: u32,
 }
 
-#assert(size_of(Culling_Gpu_Stats) == 112)
+#assert(size_of(Culling_Gpu_Stats) == 128)
 
 // Host-facing summary derived from the GPU light counters. Candidates are the
 // scene light counts; the rest are GPU-produced.
@@ -2608,6 +2621,16 @@ culling_stats_from_gpu :: proc(stats: ^Culling_Stats, gpu_stats: Culling_Gpu_Sta
 	stats.meshlet_culled     = gpu_stats.meshlet_frustum_culled + gpu_stats.meshlet_occlusion_culled
 	stats.meshlet_hiz_culled = gpu_stats.meshlet_occlusion_culled
 	stats.meshlet_active     = gpu_stats.meshlet_candidates > 0
+
+	stats.terrain_candidates = gpu_stats.terrain_candidates
+	// TerrainCull.comp reports the pre-occlusion survivor count; the Hi-Z
+	// compaction adds the occlusion rejections, so subtract them for the final
+	// visible count.
+	pre_occlusion_visible := gpu_stats.terrain_visible
+	occlusion_culled := gpu_stats.terrain_occlusion_culled
+	stats.terrain_visible    = pre_occlusion_visible - min(pre_occlusion_visible, occlusion_culled)
+	stats.terrain_hiz_culled = occlusion_culled
+	stats.terrain_culled     = gpu_stats.terrain_frustum_culled + occlusion_culled
 
 	stats.lod_selected = gpu_stats.lod_selected
 }

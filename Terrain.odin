@@ -19,12 +19,19 @@ import vk "vendor:vulkan"
 import Core "../../Core"
 import mth "../../Core/BF_Math"
 
-TERRAIN_VERTEX_CAP :: 131_072
-TERRAIN_INDEX_CAP  :: 786_432
-TERRAIN_CHUNK_CAP  :: 4_096
+TERRAIN_INDEX_CAP :: 786_432
+TERRAIN_CHUNK_CAP :: 4_096
+// Tile grid axis cap: the editor caps terrain at 1024 cells / 16-cell tiles.
+TERRAIN_TILE_AXIS_MAX :: 64
+// Height field cap: 1024 cells + 1 sample per axis.
+TERRAIN_HEIGHT_WIDTH_MAX :: 1025
+TERRAIN_HEIGHT_CAP :: TERRAIN_HEIGHT_WIDTH_MAX * TERRAIN_HEIGHT_WIDTH_MAX
 
-TERRAIN_INDEX_BYTES :: vk.DeviceSize(size_of(u32) * TERRAIN_INDEX_CAP)
-TERRAIN_ARGS_BYTES  :: vk.DeviceSize(size_of(GPU_Indirect_Command) * TERRAIN_CHUNK_CAP)
+TERRAIN_INDEX_BYTES  :: vk.DeviceSize(size_of(u32) * TERRAIN_INDEX_CAP)
+TERRAIN_ARGS_BYTES   :: vk.DeviceSize(size_of(GPU_Indirect_Command) * TERRAIN_CHUNK_CAP)
+TERRAIN_HEIGHT_BYTES :: vk.DeviceSize(size_of(f32) * TERRAIN_HEIGHT_CAP)
+TERRAIN_NODE_BYTES   :: vk.DeviceSize(size_of(Terrain_Node) * TERRAIN_CHUNK_CAP)
+TERRAIN_ROOT_BYTES   :: vk.DeviceSize(size_of(Terrain_Root))
 
 // Terrain-as-occludee. Bounds is two vec4s (min.xyz, max.xyz) so the std430
 // stride matches TerrainBoundsBuffer in TerrainHzbCulling.comp.
@@ -35,15 +42,76 @@ Terrain_HZB_Bounds :: struct {
 
 TERRAIN_BOUNDS_BYTES :: vk.DeviceSize(size_of(Terrain_HZB_Bounds) * TERRAIN_CHUNK_CAP)
 
-// TerrainHzbCulling.comp push constant. `candidate_count` bounds the dispatch.
+// Terrain_Chunk_Desc mirrors Core.Terrain_Mesh_Chunk (64 bytes) as the GPU cull
+// reads it: scalar-aligned per-LOD index arrays into the shared index buffer.
+TERRAIN_CHUNK_DESC_BYTES :: vk.DeviceSize(size_of(Core.Terrain_Mesh_Chunk) * TERRAIN_CHUNK_CAP)
+#assert(size_of(Core.Terrain_Mesh_Chunk) == 64)
+
+// TerrainCull.comp push constant. One workgroup owns every chunk so the CDLOD
+// adjacency relax can run in shared memory.
+PC_Terrain_Cull :: struct {
+	frame_global_context_buffer_addr: u64,
+	chunks_addr:                      u64,
+	args_addr:                        u64,
+	nodes_addr:                       u64,
+	bounds_addr:                      u64,
+	candidate_count_addr:             u64,
+	lod_state_addr:                   u64,
+	chunk_count:                      u32,
+	lod_count:                        u32,
+	use_runtime:                      u32,
+	auto_lod:                         u32,
+	use_frustum:                      u32,
+	reset_state:                      u32,
+	// Non-zero on the frame's final culling pass: only then is the hysteresis
+	// state written back, so a prepass + shade re-run does not step LOD twice.
+	commit_state:                     u32,
+	origin_x:                         f32,
+	origin_z:                         f32,
+	cell_size:                        f32,
+	chunk_edge:                       f32,
+	tile_cells:                       f32,
+	authored_lod:                     f32,
+	lod0_distance:                    f32,
+	band_unit:                        f32,
+	view_distance:                    f32,
+}
+
+#assert(size_of(PC_Terrain_Cull) <= 128)
+
+// Terrain_Node is one visible chunk's GPU constants. The vertex shader reads it
+// by gl_InstanceIndex (the indirect command's firstInstance), derives the grid
+// coordinate from gl_VertexIndex, samples the height field and morphs toward the
+// next coarser grid. Laid out as three std430 vec4s.
+Terrain_Node :: struct {
+	gp:    [4]f32, // grid x0, grid z0, cells x, cells z
+	grid:  [4]f32, // step (cells), cols, rows, lod
+	morph: [4]f32, // morph band low/high (metres), reserved, reserved
+}
+
+#assert(size_of(Terrain_Node) == 48)
+
+// Terrain_Root is the header reached through the push constant's buffer
+// reference: the height field buffer, the node array buffer and the mesh
+// transform constants (u64,u64,vec4).
+Terrain_Root :: struct {
+	heights: u64, // TerrainHeightBuffer device address
+	nodes:   u64, // TerrainNodeBuffer device address
+	mesh:    [4]f32, // origin.x, origin.z, cell_size, height_width
+}
+
+#assert(size_of(Terrain_Root) == 32)
+
+// TerrainHzbCulling.comp push constant. The candidate count is published by
+// TerrainCull.comp and read from its buffer; the host dispatch is bounded by the
+// chunk count.
 PC_Terrain_HZB :: struct {
 	frame_global_context_buffer_addr: u64,
 	source_args_addr:                 u64,
 	bounds_addr:                      u64,
 	dest_args_addr:                   u64,
 	draw_count_addr:                  u64,
-	candidate_count:                  u32,
-	_pad:                             u32,
+	candidate_count_addr:             u64,
 }
 
 #assert(size_of(PC_Terrain_HZB) == 48)
@@ -52,14 +120,15 @@ PC_Terrain_HZB :: struct {
 Terrain_Mesh_State :: struct {
 	lock:         sync.Mutex,
 	revision:     u64,
-	vertex_count: int,
 	index_count:  int,
 	chunk_count:  int,
+	height_width: u32,
+	cell_size:    f32,
 	origin:       [3]f32,
 	chunk_edge:   f32,
 	lod_distance: f32,
 	auto_lod:     bool,
-	verts:        [TERRAIN_VERTEX_CAP]Debug_Line_Vertex,
+	heights:      [TERRAIN_HEIGHT_CAP]f32,
 	indices:      [TERRAIN_INDEX_CAP]u32,
 	chunks:       [TERRAIN_CHUNK_CAP]Core.Terrain_Mesh_Chunk,
 }
@@ -73,17 +142,6 @@ TERRAIN_MESH: Terrain_Mesh_State
 // initialized. False leaves the plain indirect draw path untouched.
 @(private)
 TERRAIN_HZB_ALLOWED: bool
-
-// CullingBounds freeze: the terrain cull frustum + eye captured on the first
-// frozen frame. While frozen the terrain is culled against this fixed frustum
-// (and the live Hi-Z is bypassed) so the captured visible set stays put as the
-// camera flies around it, instead of re-culling every frame off the live camera.
-@(private)
-TERRAIN_CULL_FROZEN: bool
-@(private)
-TERRAIN_CULL_FROZEN_EYE: mth.Vec3
-@(private)
-TERRAIN_CULL_FROZEN_FRUSTUM: Cpu_Frustum
 
 @(private)
 TERRAIN_HZB_ENV_READ: bool
@@ -146,33 +204,30 @@ terrain_hzb_track_camera :: proc(camera: ^Gpu_Camera) -> u32 {
 	return TERRAIN_HZB_SETTLED
 }
 
-// terrain_mesh_set copies the authored mega mesh into the renderer's staging
-// state. The upload happens on the recording thread, once per revision.
+// terrain_mesh_set copies the authored height field and LOD index templates
+// into the renderer's staging state. The GPU upload happens on the recording
+// thread, once per revision.
 terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	if desc == nil do return false
-	if desc.vertex_count > TERRAIN_VERTEX_CAP ||
+	if desc.height_width > TERRAIN_HEIGHT_WIDTH_MAX ||
 	   desc.index_count > TERRAIN_INDEX_CAP ||
 	   desc.chunk_count > TERRAIN_CHUNK_CAP {
 		log.warnf(
-			"[BF_GPU] terrain mesh rejected: %d verts, %d indices, %d chunks (cap %d/%d/%d)",
-			desc.vertex_count, desc.index_count, desc.chunk_count,
-			TERRAIN_VERTEX_CAP, TERRAIN_INDEX_CAP, TERRAIN_CHUNK_CAP,
+			"[BF_GPU] terrain mesh rejected: height %d, %d indices, %d chunks (cap %d/%d/%d)",
+			desc.height_width, desc.index_count, desc.chunk_count,
+			TERRAIN_HEIGHT_WIDTH_MAX, TERRAIN_INDEX_CAP, TERRAIN_CHUNK_CAP,
 		)
 		return false
 	}
-	if desc.vertex_count > 0 && desc.vertices == nil do return false
+	height_samples := int(desc.height_width) * int(desc.height_width)
+	if height_samples > 0 && desc.heights == nil do return false
 	if desc.index_count > 0 && desc.indices == nil do return false
 	if desc.chunk_count > 0 && desc.chunks == nil do return false
 
 	sync.mutex_lock(&TERRAIN_MESH.lock)
-	TERRAIN_MESH.vertex_count = int(desc.vertex_count)
-	for i in 0 ..< TERRAIN_MESH.vertex_count {
-		v := desc.vertices[i]
-		TERRAIN_MESH.verts[i] = Debug_Line_Vertex {
-			position = {v.position[0], v.position[1], v.position[2], 1.0},
-			color    = v.color,
-		}
-	}
+	TERRAIN_MESH.height_width = desc.height_width
+	TERRAIN_MESH.cell_size = desc.cell_size
+	for i in 0 ..< height_samples do TERRAIN_MESH.heights[i] = desc.heights[i]
 	TERRAIN_MESH.index_count = int(desc.index_count)
 	for i in 0 ..< TERRAIN_MESH.index_count do TERRAIN_MESH.indices[i] = desc.indices[i]
 	TERRAIN_MESH.chunk_count = int(desc.chunk_count)
@@ -203,9 +258,9 @@ terrain_mesh_edited :: proc() -> bool {
 
 terrain_mesh_clear :: proc() {
 	sync.mutex_lock(&TERRAIN_MESH.lock)
-	TERRAIN_MESH.vertex_count = 0
 	TERRAIN_MESH.index_count = 0
 	TERRAIN_MESH.chunk_count = 0
+	TERRAIN_MESH.height_width = 0
 	TERRAIN_MESH.revision += 1
 	sync.mutex_unlock(&TERRAIN_MESH.lock)
 }
@@ -224,23 +279,21 @@ terrain_hash_mix :: #force_inline proc(h: ^u64, v: u64) {
 	h^ *= 1099511628211
 }
 
-// terrain_mesh_layout_signature_locked hashes everything that decides where a
-// chunk's page lives, but not its heights. An unchanged signature means page
-// offsets are stable, so an upload can copy only the changed pages.
+// terrain_mesh_layout_signature_locked hashes everything that decides the
+// shared index buffer contents (topology), but not the heights. An unchanged
+// signature means the index buffer need not be re-uploaded; a sculpt edit is a
+// height-only upload.
 @(private = "file")
 terrain_mesh_layout_signature_locked :: proc() -> u64 {
 	h := u64(14695981039346656037)
 	terrain_hash_mix(&h, u64(TERRAIN_MESH.chunk_count))
-	terrain_hash_mix(&h, u64(TERRAIN_MESH.vertex_count))
 	terrain_hash_mix(&h, u64(TERRAIN_MESH.index_count))
 	for i in 0 ..< TERRAIN_MESH.chunk_count {
 		chunk := &TERRAIN_MESH.chunks[i]
 		terrain_hash_mix(&h, u64(transmute(u32)chunk.coord[0]))
 		terrain_hash_mix(&h, u64(transmute(u32)chunk.coord[1]))
-		terrain_hash_mix(&h, u64(chunk.vertex_base))
-		terrain_hash_mix(&h, u64(chunk.vertex_count))
-		terrain_hash_mix(&h, u64(chunk.index_base))
-		terrain_hash_mix(&h, u64(chunk.index_span))
+		terrain_hash_mix(&h, u64(chunk.size[0]))
+		terrain_hash_mix(&h, u64(chunk.size[1]))
 		for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
 			terrain_hash_mix(&h, u64(chunk.first_index[lod]))
 			terrain_hash_mix(&h, u64(chunk.index_count[lod]))
@@ -249,15 +302,20 @@ terrain_mesh_layout_signature_locked :: proc() -> u64 {
 	return h
 }
 
-// terrain_mesh_upload_slot copies the current revision into this frame slot's
-// vertex/index buffers. When the mesh layout (chunk count and page ranges) is
-// unchanged it copies and flushes only the chunk pages whose bytes changed, so a
-// sculpt edit never re-uploads the whole mega mesh.
+// terrain_mesh_upload_slot copies the height field and, when the topology
+// changed, the shared LOD index buffer into this frame slot, then writes the root
+// header that points the vertex shader at both. A sculpt edit changes only
+// heights, so the index buffer stays put.
 @(private)
 terrain_mesh_upload_slot :: proc(slot: int) -> bool {
 	st := &DEBUG_STATE
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
-	if st.mesh_mapped[slot] == nil || st.terrain_index_mapped[slot] == nil do return false
+	if st.terrain_index_mapped[slot] == nil ||
+	   st.terrain_height_mapped[slot] == nil ||
+	   st.terrain_root_mapped[slot] == nil ||
+	   st.terrain_chunk_mapped[slot] == nil {
+		return false
+	}
 
 	sync.mutex_lock(&TERRAIN_MESH.lock)
 	revision := TERRAIN_MESH.revision
@@ -265,96 +323,69 @@ terrain_mesh_upload_slot :: proc(slot: int) -> bool {
 		sync.mutex_unlock(&TERRAIN_MESH.lock)
 		return true
 	}
-	nverts := TERRAIN_MESH.vertex_count
-	nindices := TERRAIN_MESH.index_count
-
-	dst_verts := cast([^]Debug_Line_Vertex)st.mesh_mapped[slot]
-	dst_indices := cast([^]u32)st.terrain_index_mapped[slot]
+	nindices := min(TERRAIN_MESH.index_count, TERRAIN_INDEX_CAP)
+	width := int(TERRAIN_MESH.height_width)
+	if width < 0 do width = 0
+	samples := min(width * width, TERRAIN_HEIGHT_CAP)
 	layout := terrain_mesh_layout_signature_locked()
 
-	v_lo, v_hi, i_lo, i_hi: int
-	have_v, have_i: bool
+	dst_indices := cast([^]u32)st.terrain_index_mapped[slot]
+	dst_heights := cast([^]f32)st.terrain_height_mapped[slot]
+	dst_chunks := cast([^]Core.Terrain_Mesh_Chunk)st.terrain_chunk_mapped[slot]
+	nchunks := min(TERRAIN_MESH.chunk_count, TERRAIN_CHUNK_CAP)
 
-	full := st.terrain_uploaded_revision[slot] == 0 || st.terrain_uploaded_layout[slot] != layout
-	if full {
-		for i in 0 ..< nverts do dst_verts[i] = TERRAIN_MESH.verts[i]
+	first_time := st.terrain_uploaded_revision[slot] == 0
+	index_changed := first_time || st.terrain_uploaded_layout[slot] != layout
+	if index_changed {
 		for i in 0 ..< nindices do dst_indices[i] = TERRAIN_MESH.indices[i]
-		v_lo, v_hi, have_v = 0, nverts, nverts > 0
-		i_lo, i_hi, have_i = 0, nindices, nindices > 0
 		st.terrain_uploaded_layout[slot] = layout
-	} else {
-		for ci in 0 ..< TERRAIN_MESH.chunk_count {
-			chunk := &TERRAIN_MESH.chunks[ci]
+	}
+	for i in 0 ..< samples do dst_heights[i] = TERRAIN_MESH.heights[i]
+	// The GPU cull reads the chunk AABBs and per-LOD index ranges; both change on
+	// a sculpt edit, so refresh them with the heights.
+	for i in 0 ..< nchunks do dst_chunks[i] = TERRAIN_MESH.chunks[i]
 
-			v0 := min(int(chunk.vertex_base), nverts)
-			v1 := min(v0 + int(chunk.vertex_count), nverts)
-			changed := false
-			for i in v0 ..< v1 {
-				if dst_verts[i].position != TERRAIN_MESH.verts[i].position ||
-				   dst_verts[i].color != TERRAIN_MESH.verts[i].color {
-					dst_verts[i] = TERRAIN_MESH.verts[i]
-					changed = true
-				}
-			}
-			if changed {
-				if !have_v { v_lo, v_hi = v0, v1 } else { v_lo = min(v_lo, v0); v_hi = max(v_hi, v1) }
-				have_v = true
-			}
-
-			i0 := min(int(chunk.index_base), nindices)
-			i1 := min(i0 + int(chunk.index_span), nindices)
-			changed = false
-			for i in i0 ..< i1 {
-				if dst_indices[i] != TERRAIN_MESH.indices[i] {
-					dst_indices[i] = TERRAIN_MESH.indices[i]
-					changed = true
-				}
-			}
-			if changed {
-				if !have_i { i_lo, i_hi = i0, i1 } else { i_lo = min(i_lo, i0); i_hi = max(i_hi, i1) }
-				have_i = true
-			}
-		}
+	root := cast(^Terrain_Root)st.terrain_root_mapped[slot]
+	root.heights = u64(st.terrain_height_buffers[slot].device_address)
+	root.nodes = u64(st.terrain_node_buffers[slot].device_address)
+	root.mesh = {
+		TERRAIN_MESH.origin.x, TERRAIN_MESH.origin.z,
+		TERRAIN_MESH.cell_size, f32(width),
 	}
 	sync.mutex_unlock(&TERRAIN_MESH.lock)
 
-	if have_v {
-		_ = vma.FlushAllocation(
-			VULKAN_STATE.allocator,
-			st.mesh_buffers[slot].allocation,
-			vk.DeviceSize(v_lo) * vk.DeviceSize(size_of(Debug_Line_Vertex)),
-			vk.DeviceSize(v_hi - v_lo) * vk.DeviceSize(size_of(Debug_Line_Vertex)),
-		)
-	}
-	if have_i {
+	if index_changed && nindices > 0 {
 		_ = vma.FlushAllocation(
 			VULKAN_STATE.allocator,
 			st.terrain_index_buffers[slot].allocation,
-			vk.DeviceSize(i_lo) * vk.DeviceSize(size_of(u32)),
-			vk.DeviceSize(i_hi - i_lo) * vk.DeviceSize(size_of(u32)),
+			0,
+			vk.DeviceSize(u64(nindices) * u64(size_of(u32))),
+		)
+	}
+	if samples > 0 {
+		_ = vma.FlushAllocation(
+			VULKAN_STATE.allocator,
+			st.terrain_height_buffers[slot].allocation,
+			0,
+			vk.DeviceSize(u64(samples) * u64(size_of(f32))),
+		)
+	}
+	_ = vma.FlushAllocation(
+		VULKAN_STATE.allocator,
+		st.terrain_root_buffers[slot].allocation,
+		0,
+		TERRAIN_ROOT_BYTES,
+	)
+	if nchunks > 0 {
+		_ = vma.FlushAllocation(
+			VULKAN_STATE.allocator,
+			st.terrain_chunk_buffers[slot].allocation,
+			0,
+			vk.DeviceSize(u64(nchunks) * u64(size_of(Core.Terrain_Mesh_Chunk))),
 		)
 	}
 	st.terrain_uploaded_revision[slot] = revision
 	return true
-}
-
-// terrain_mesh_lod_for picks a pre-baked LOD from distance to the chunk centre.
-@(private)
-terrain_mesh_lod_for :: proc(chunk: ^Core.Terrain_Mesh_Chunk, centre: mth.Vec3, eye: mth.Vec3, lod_distance: f32, auto_lod: bool) -> int {
-	if !auto_lod || !(lod_distance > 0) do return 0
-	dx := centre.x - eye.x
-	dy := centre.y - eye.y
-	dz := centre.z - eye.z
-	dist := math.sqrt(dx * dx + dy * dy + dz * dz)
-	lod := 0
-	threshold := lod_distance
-	for lod + 1 < Core.TERRAIN_MESH_LOD_COUNT && dist > threshold {
-		threshold *= 2
-		lod += 1
-	}
-	// Walk down to the nearest baked level if the upper levels were not built.
-	for lod > 0 && chunk.index_count[lod] == 0 do lod -= 1
-	return lod
 }
 
 // terrain_distance_to_aabb is the distance from `eye` to the nearest point of the
@@ -417,12 +448,11 @@ Terrain_Runtime_Config :: struct {
 	lod_count:     u32,
 }
 
-// Per-chunk LOD chosen last frame, for hysteresis. Reset when the uploaded page
-// layout changes (chunk indices are stable otherwise).
+// Node lookup uses the indirect command's firstInstance (gl_InstanceIndex), so
+// non-zero firstInstance must be supported by indirect draws. Almost all
+// hardware has it; warn once and skip terrain if not.
 @(private)
-TERRAIN_LOD_STATE: [TERRAIN_CHUNK_CAP]u8
-@(private)
-TERRAIN_LOD_STATE_LAYOUT: u64
+TERRAIN_FIRST_INSTANCE_WARNED: bool
 
 // terrain_runtime_config snapshots the current runtime terrain policy.
 terrain_runtime_config :: proc(settings: ^GPU_Runtime_Settings) -> Terrain_Runtime_Config {
@@ -435,110 +465,6 @@ terrain_runtime_config :: proc(settings: ^GPU_Runtime_Settings) -> Terrain_Runti
 		lod0_chunks   = settings.terrain_lod0_chunks,
 		lod_count     = settings.terrain_lod_count,
 	}
-}
-
-// terrain_mesh_build_commands culls chunks and writes the indirect args. The
-// renderer issues one vkCmdDrawIndexedIndirect over the returned count.
-@(private)
-terrain_mesh_build_commands :: proc(
-	slot: int,
-	eye: mth.Vec3,
-	frustum: Cpu_Frustum,
-	use_frustum: bool,
-	cfg: Terrain_Runtime_Config,
-	layout: u64,
-) -> u32 {
-	st := &DEBUG_STATE
-	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT || st.terrain_args_mapped[slot] == nil {
-		return 0
-	}
-	if cfg.hidden do return 0
-	args := cast([^]GPU_Indirect_Command)st.terrain_args_mapped[slot]
-	bounds := cast([^]Terrain_HZB_Bounds)st.terrain_bounds_mapped[slot]
-
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	count: u32 = 0
-	origin := TERRAIN_MESH.origin
-	edge := TERRAIN_MESH.chunk_edge
-	authored_lod := TERRAIN_MESH.lod_distance
-	auto_lod := TERRAIN_MESH.auto_lod
-	if edge > 0 {
-		// Reset the hysteresis state when the page layout changed; chunk indices
-		// are otherwise stable frame to frame.
-		if layout != TERRAIN_LOD_STATE_LAYOUT {
-			TERRAIN_LOD_STATE_LAYOUT = layout
-			for i in 0 ..< TERRAIN_CHUNK_CAP do TERRAIN_LOD_STATE[i] = 0
-		}
-		lod_count := int(clamp(cfg.lod_count, 1, u32(Core.TERRAIN_MESH_LOD_COUNT)))
-		lod0_distance := cfg.lod0_chunks * edge
-		for ci in 0 ..< TERRAIN_MESH.chunk_count {
-			chunk := &TERRAIN_MESH.chunks[ci]
-			x0 := origin.x + f32(chunk.coord[0]) * edge
-			z0 := origin.z + f32(chunk.coord[1]) * edge
-			x1 := x0 + edge
-			z1 := z0 + edge
-			centre := mth.Vec3{(x0 + x1) * 0.5, (chunk.min_y + chunk.max_y) * 0.5, (z0 + z1) * 0.5}
-			half := mth.Vec3{(x1 - x0) * 0.5, (chunk.max_y - chunk.min_y) * 0.5, (z1 - z0) * 0.5}
-			radius := math.sqrt(half.x * half.x + half.y * half.y + half.z * half.z)
-			if use_frustum && sphere_outside_frustum_cpu(centre, radius, frustum) do continue
-
-			bmin := mth.Vec3{x0, chunk.min_y, z0}
-			bmax := mth.Vec3{x1, chunk.max_y, z1}
-			nearest := terrain_distance_to_aabb(eye, bmin, bmax)
-			if cfg.view_distance > 0 && nearest > cfg.view_distance do continue
-
-			lod: int
-			if cfg.use_runtime && lod0_distance > 0 {
-				lod = terrain_lod_with_hysteresis(
-					nearest, lod0_distance, int(TERRAIN_LOD_STATE[ci]), lod_count, TERRAIN_LOD_HYSTERESIS,
-				)
-				// A preset may ask for fewer levels than the mesh baked.
-				lod = min(lod, lod_count - 1)
-				// Walk down to the nearest baked level if the upper levels were not built.
-				for lod > 0 && chunk.index_count[lod] == 0 do lod -= 1
-				TERRAIN_LOD_STATE[ci] = u8(lod)
-			} else {
-				lod = terrain_mesh_lod_for(chunk, centre, eye, authored_lod, auto_lod)
-			}
-
-			index_count := chunk.index_count[lod]
-			if index_count == 0 do continue
-			args[count] = GPU_Indirect_Command {
-				index_count    = index_count,
-				instance_count = 1,
-				first_index    = chunk.first_index[lod],
-				vertex_offset  = 0,
-				first_instance = 0,
-			}
-			if bounds != nil {
-				bounds[count] = Terrain_HZB_Bounds {
-					min = {x0, chunk.min_y, z0, 0},
-					max = {x1, chunk.max_y, z1, 0},
-					}
-			}
-			count += 1
-			if count >= TERRAIN_CHUNK_CAP do break
-		}
-	}
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
-
-	if count > 0 {
-		_ = vma.FlushAllocation(
-			VULKAN_STATE.allocator,
-			st.terrain_args_buffers[slot].allocation,
-			0,
-			vk.DeviceSize(u64(count) * u64(size_of(GPU_Indirect_Command))),
-		)
-		if bounds != nil {
-			_ = vma.FlushAllocation(
-				VULKAN_STATE.allocator,
-				st.terrain_bounds_buffers[slot].allocation,
-				0,
-				vk.DeviceSize(u64(count) * u64(size_of(Terrain_HZB_Bounds))),
-			)
-		}
-	}
-	return count
 }
 
 // terrain_mesh_bind_pipeline selects the prototype / wireframe / generated
@@ -566,11 +492,10 @@ terrain_mesh_bind_pipeline :: proc(cmd: vk.CommandBuffer, slot: int, debug_code:
 	return pipeline_layout, true
 }
 
-// terrain_mesh_prepare_frame builds this frame's candidate indirect args and
-// per-candidate bounds into the slot's host-visible buffers. It runs in the
-// upload step so the culling pass can compact the candidates against the Hi-Z
-// pyramid before the traditional pass draws. The draw reads these buffers
-// directly when Hi-Z compaction is disabled.
+// terrain_mesh_prepare_frame stages this frame's uploaded pages and publishes the
+// candidate command capacity. The per-chunk cull itself runs on the GPU in the
+// culling pass (terrain_mesh_record_gpu_cull), so the host no longer writes the
+// indirect args.
 terrain_mesh_prepare_frame :: proc() {
 	st := &DEBUG_STATE
 	slot := int(VULKAN_STATE.frame_index)
@@ -578,54 +503,140 @@ terrain_mesh_prepare_frame :: proc() {
 	st.terrain_slot_draw_count[slot] = 0
 	st.terrain_slot_hzb_compacted[slot] = false
 	st.terrain_slot_upload_ok[slot] = false
+	st.terrain_slot_cull_built[slot] = false
 	if !terrain_mesh_active() do return
 	if st.terrain_args_mapped[slot] == nil do return
 
 	gpu := &MODULE_STATE_VALUE.gpu
-	camera_index := int(gpu.frame_active_camera)
-	if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return
+	if terrain_runtime_config(&gpu.settings).hidden do return
+	if !VULKAN_STATE.draw_indirect_first_instance_available {
+		if !TERRAIN_FIRST_INSTANCE_WARNED {
+			TERRAIN_FIRST_INSTANCE_WARNED = true
+			log.warn("[BF_GPU] terrain: drawIndirectFirstInstance unsupported; terrain hidden")
+		}
+		return
+	}
 
-	// Upload the slot's vertex/index pages here so the args built below and the
-	// data the draw reads come from the same revision.
+	// Upload the slot's pages here so the GPU cull below and the draw read the
+	// same revision.
 	if !terrain_mesh_upload_slot(slot) do return
 	st.terrain_slot_upload_ok[slot] = true
 
-	camera := &gpu.cameras.data[camera_index]
-	eye := mth.Vec3{camera.eye.x, camera.eye.y, camera.eye.z}
-	frustum := cpu_frustum_from_planes(camera.frustum)
-
-	// CullingBounds freeze: hold the terrain cull frustum + eye at the frame the
-	// freeze was requested so the captured visible set stays put while the camera
-	// flies around it. Re-culling off the live camera is what made terrain behind
-	// the frozen frustum keep appearing.
-	if renderer_get_culling_debug_frozen() {
-		if !TERRAIN_CULL_FROZEN {
-			TERRAIN_CULL_FROZEN = true
-			TERRAIN_CULL_FROZEN_EYE = eye
-			TERRAIN_CULL_FROZEN_FRUSTUM = frustum
-		}
-		eye = TERRAIN_CULL_FROZEN_EYE
-		frustum = TERRAIN_CULL_FROZEN_FRUSTUM
-	} else {
-		TERRAIN_CULL_FROZEN = false
+	sync.mutex_lock(&TERRAIN_MESH.lock)
+	nchunks := u32(min(TERRAIN_MESH.chunk_count, TERRAIN_CHUNK_CAP))
+	layout := terrain_mesh_layout_signature_locked()
+	sync.mutex_unlock(&TERRAIN_MESH.lock)
+	st.terrain_slot_draw_count[slot] = nchunks
+	// Reset this slot's hysteresis state when the chunk layout changed.
+	if layout != st.terrain_lod_layout[slot] {
+		st.terrain_lod_layout[slot] = layout
+		st.terrain_slot_reset_lod[slot] = true
 	}
-
-	count := terrain_mesh_build_commands(
-		slot, eye, frustum, gpu.settings.frustum_culling,
-		terrain_runtime_config(&gpu.settings), st.terrain_uploaded_layout[slot],
-	)
-	st.terrain_slot_draw_count[slot] = count
 }
 
-// terrain_mesh_record_hzb_cull compacts this frame's terrain candidates against
-// the previous-frame Hi-Z pyramid. Runs inside the culling compute chain before
-// the traditional pass; on success the draw uses vkCmdDrawIndexedIndirectCount.
+// terrain_mesh_record_gpu_cull runs TerrainCull.comp to build this frame's
+// frustum / distance / LOD selected candidate list. It resolves the camera from
+// ctx.cullCameraEntity, so the CullingBounds freeze pins terrain to the frozen
+// frustum. It runs every culling pass (a two-pass chain rebuilds identical
+// candidates) so its GPU counters survive the per-pass stats reset; only the
+// final pass commits the hysteresis state.
 @(private)
-	terrain_mesh_record_hzb_cull :: proc(cmd: vk.CommandBuffer, frame: ^Frame_Context_State) -> bool {
+terrain_mesh_record_gpu_cull :: proc(
+	cmd: vk.CommandBuffer,
+	frame: ^Frame_Context_State,
+	gpu: ^GPU_Scene,
+	commit_state: bool,
+) -> bool {
+	if cmd == {} || frame == nil || gpu == nil do return false
+	if !terrain_mesh_active() do return false
+	st := &DEBUG_STATE
+	slot := int(VULKAN_STATE.frame_index)
+	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
+	if !st.terrain_slot_upload_ok[slot] do return false
+	count := st.terrain_slot_draw_count[slot]
+	if count == 0 {
+		st.terrain_slot_cull_built[slot] = true
+		return true
+	}
+
+	cfg := terrain_runtime_config(&gpu.settings)
+	if cfg.hidden {
+		st.terrain_slot_cull_built[slot] = true
+		return true
+	}
+	if st.terrain_chunk_buffers[slot].buffer == {} ||
+	   st.terrain_args_buffers[slot].buffer == {} ||
+	   st.terrain_node_buffers[slot].buffer == {} ||
+	   st.terrain_bounds_buffers[slot].buffer == {} ||
+	   st.terrain_candidate_count_buffers[slot].buffer == {} ||
+	   st.terrain_lod_buffers[slot].buffer == {} {
+		return false
+	}
+
+	sync.mutex_lock(&TERRAIN_MESH.lock)
+	origin := TERRAIN_MESH.origin
+	edge := TERRAIN_MESH.chunk_edge
+	cell := TERRAIN_MESH.cell_size
+	authored_lod := TERRAIN_MESH.lod_distance
+	auto_lod := TERRAIN_MESH.auto_lod
+	sync.mutex_unlock(&TERRAIN_MESH.lock)
+
+	lod0_distance := cfg.lod0_chunks * edge
+	lod_count := clamp(cfg.lod_count, 1, u32(Core.TERRAIN_MESH_LOD_COUNT))
+	tile_cells := int(edge / cell + 0.5)
+	if tile_cells < 1 do tile_cells = 1
+	band_unit := f32(0)
+	if cfg.use_runtime && lod0_distance > 0 {
+		band_unit = lod0_distance
+	} else if authored_lod > 0 {
+		band_unit = authored_lod
+	}
+
+	pc := PC_Terrain_Cull {
+		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+		chunks_addr                      = u64(st.terrain_chunk_buffers[slot].device_address),
+		args_addr                        = u64(st.terrain_args_buffers[slot].device_address),
+		nodes_addr                       = u64(st.terrain_node_buffers[slot].device_address),
+		bounds_addr                      = u64(st.terrain_bounds_buffers[slot].device_address),
+		candidate_count_addr             = u64(st.terrain_candidate_count_buffers[slot].device_address),
+		lod_state_addr                   = u64(st.terrain_lod_buffers[slot].device_address),
+		chunk_count                      = count,
+		lod_count                        = lod_count,
+		use_runtime                      = cfg.use_runtime ? 1 : 0,
+		auto_lod                         = auto_lod ? 1 : 0,
+		use_frustum                      = gpu.settings.frustum_culling ? 1 : 0,
+		reset_state                      = st.terrain_slot_reset_lod[slot] ? 1 : 0,
+		commit_state                     = commit_state ? 1 : 0,
+		origin_x                         = origin.x,
+		origin_z                         = origin.z,
+		cell_size                        = cell,
+		chunk_edge                       = edge,
+		tile_cells                       = f32(tile_cells),
+		authored_lod                     = authored_lod,
+		lod0_distance                    = lod0_distance,
+		band_unit                        = band_unit,
+		view_distance                    = cfg.view_distance,
+	}
+	// One workgroup owns the whole terrain so the CDLOD adjacency relax can run in
+	// shared memory.
+	if !vulkan_culling_dispatch_terrain_cull(cmd, &pc, slot, 1) do return false
+	// Make the candidate args / bounds / count visible to the compaction.
+	vulkan_culling_barrier_compute_to_compute(cmd)
+	st.terrain_slot_reset_lod[slot] = false
+	st.terrain_slot_cull_built[slot] = true
+	return true
+}
+
+// terrain_mesh_record_hzb_cull compacts this frame's GPU-built terrain candidates
+// against the previous-frame Hi-Z pyramid. Runs inside the culling compute chain
+// before the traditional pass; on success the draw uses
+// vkCmdDrawIndexedIndirectCount.
+@(private)
+terrain_mesh_record_hzb_cull :: proc(cmd: vk.CommandBuffer, frame: ^Frame_Context_State) -> bool {
 	if cmd == {} || frame == nil do return false
-	// While the CullingBounds snapshot is frozen, the terrain cull is pinned to a
-	// fixed frustum; the live Hi-Z would re-cull against the moving camera and
-	// undo the freeze, so bypass it and draw the candidate list directly.
+	// While the CullingBounds snapshot is frozen the terrain is frustum-only
+	// against the frozen cull camera; the live Hi-Z would re-cull against the
+	// moving camera and undo the freeze, so draw the candidates directly.
 	if renderer_get_culling_debug_frozen() do return false
 	if !TERRAIN_HZB_ALLOWED do return false
 	if !terrain_mesh_active() do return false
@@ -638,13 +649,17 @@ terrain_mesh_prepare_frame :: proc() {
 	if st.terrain_args_buffers[slot].buffer == {} ||
 	   st.terrain_bounds_buffers[slot].buffer == {} ||
 	   st.terrain_compact_args_buffers[slot].buffer == {} ||
-	   st.terrain_count_buffers[slot].buffer == {} {
+	   st.terrain_count_buffers[slot].buffer == {} ||
+	   st.terrain_candidate_count_buffers[slot].buffer == {} {
 		return false
 	}
 	if count == 0 {
 		st.terrain_slot_hzb_compacted[slot] = true
 		return true
 	}
+
+	// The candidates were built earlier this frame; make them visible here.
+	vulkan_culling_barrier_compute_to_compute(cmd)
 
 	// Reset the draw count as a transfer op so no thread races the reset.
 	vk.CmdFillBuffer(cmd, st.terrain_count_buffers[slot].buffer, 0, 4, 0)
@@ -656,11 +671,11 @@ terrain_mesh_prepare_frame :: proc() {
 		bounds_addr                      = u64(st.terrain_bounds_buffers[slot].device_address),
 		dest_args_addr                   = u64(st.terrain_compact_args_buffers[slot].device_address),
 		draw_count_addr                  = u64(st.terrain_count_buffers[slot].device_address),
-		candidate_count                  = count,
+		candidate_count_addr             = u64(st.terrain_candidate_count_buffers[slot].device_address),
 	}
 	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
 	groups := (count + workgroup - 1) / workgroup
-	if !vulkan_culling_dispatch_terrain_hzb(cmd, &pc, int(VULKAN_STATE.frame_index), groups) {
+	if !vulkan_culling_dispatch_terrain_hzb(cmd, &pc, slot, groups) {
 		return false
 	}
 
@@ -678,15 +693,22 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
 	slot := int(VULKAN_STATE.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 	if !st.terrain_slot_upload_ok[slot] do return false
+	// The GPU cull must have published this frame's count before the draw reads it.
+	if !st.terrain_slot_cull_built[slot] do return false
 	if st.terrain_index_buffers[slot].buffer == {} || st.terrain_args_buffers[slot].buffer == {} do return false
 
 	command_count := st.terrain_slot_draw_count[slot]
 	if command_count == 0 do return true
 
-	use_count := st.terrain_slot_hzb_compacted[slot] &&
+	// Draw from the compacted list when the Hi-Z compaction ran, otherwise from
+	// the candidate list. Both publish a GPU-resident count, so the draw is a
+	// DrawIndexedIndirectCount with `command_count` as the upper bound.
+	use_compact := st.terrain_slot_hzb_compacted[slot] &&
 		st.terrain_compact_args_buffers[slot].buffer != {} &&
 		st.terrain_count_buffers[slot].buffer != {}
-	args_buffer := use_count ? st.terrain_compact_args_buffers[slot].buffer : st.terrain_args_buffers[slot].buffer
+	args_buffer := use_compact ? st.terrain_compact_args_buffers[slot].buffer : st.terrain_args_buffers[slot].buffer
+	count_buffer := use_compact ? st.terrain_count_buffers[slot].buffer : st.terrain_candidate_count_buffers[slot].buffer
+	if count_buffer == {} do return false
 
 	gpu := &MODULE_STATE_VALUE.gpu
 	camera_index := int(gpu.frame_active_camera)
@@ -700,7 +722,7 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
 	mat: Terrain_Material
 	terrain_material_snapshot(&mat)
 	pc := PC_Terrain {
-		vertex_buffer_addr = u64(st.mesh_buffers[slot].device_address),
+		terrain_buffer_addr = u64(st.terrain_root_buffers[slot].device_address),
 		eye_xy             = {camera.eye.x, camera.eye.y},
 		view_proj          = camera.view_proj_vulkan,
 		vertex_count       = 0,
@@ -711,25 +733,15 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
 	}
 	vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
-	if use_count {
-		vk.CmdDrawIndexedIndirectCount(
-			cmd,
-			args_buffer,
-			0,
-			st.terrain_count_buffers[slot].buffer,
-			0,
-			command_count,
-			u32(size_of(GPU_Indirect_Command)),
-		)
-	} else {
-		vk.CmdDrawIndexedIndirect(
-			cmd,
-			args_buffer,
-			0,
-			command_count,
-			u32(size_of(GPU_Indirect_Command)),
-		)
-	}
+	vk.CmdDrawIndexedIndirectCount(
+		cmd,
+		args_buffer,
+		0,
+		count_buffer,
+		0,
+		command_count,
+		u32(size_of(GPU_Indirect_Command)),
+	)
 	return true
 }
 
@@ -744,7 +756,9 @@ terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 	slot := int(VULKAN_STATE.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 	if !st.terrain_slot_upload_ok[slot] do return false
+	if !st.terrain_slot_cull_built[slot] do return false
 	if st.terrain_index_buffers[slot].buffer == {} || st.terrain_args_buffers[slot].buffer == {} do return false
+	if st.terrain_candidate_count_buffers[slot].buffer == {} do return false
 
 	command_count := st.terrain_slot_draw_count[slot]
 	if command_count == 0 do return true
@@ -759,14 +773,18 @@ terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
 	pc := PC_Terrain {
-		vertex_buffer_addr = u64(st.mesh_buffers[slot].device_address),
+		terrain_buffer_addr = u64(st.terrain_root_buffers[slot].device_address),
+		eye_xy             = {camera.eye.x, camera.eye.y},
 		view_proj          = camera.view_proj_vulkan,
+		eye_z              = camera.eye.z,
 	}
 	vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
-	vk.CmdDrawIndexedIndirect(
+	vk.CmdDrawIndexedIndirectCount(
 		cmd,
 		st.terrain_args_buffers[slot].buffer,
+		0,
+		st.terrain_candidate_count_buffers[slot].buffer,
 		0,
 		command_count,
 		u32(size_of(GPU_Indirect_Command)),
@@ -785,14 +803,17 @@ terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 	command_count := st.terrain_slot_draw_count[slot]
 	if command_count == 0 do return false
 	if !st.terrain_slot_upload_ok[slot] do return false
+	if !st.terrain_slot_cull_built[slot] do return false
 	if st.terrain_index_buffers[slot].buffer == {} || st.terrain_args_buffers[slot].buffer == {} do return false
 
-	// Mirror the main draw's arg source: the compacted list + GPU count when the
-	// Hi-Z compaction ran, otherwise the candidate args directly.
-	use_count := st.terrain_slot_hzb_compacted[slot] &&
+	// Mirror the main draw's arg source: the compacted list + count when the Hi-Z
+	// compaction ran, otherwise the candidate args + candidate count.
+	use_compact := st.terrain_slot_hzb_compacted[slot] &&
 		st.terrain_compact_args_buffers[slot].buffer != {} &&
 		st.terrain_count_buffers[slot].buffer != {}
-	args_buffer := use_count ? st.terrain_compact_args_buffers[slot].buffer : st.terrain_args_buffers[slot].buffer
+	args_buffer := use_compact ? st.terrain_compact_args_buffers[slot].buffer : st.terrain_args_buffers[slot].buffer
+	count_buffer := use_compact ? st.terrain_count_buffers[slot].buffer : st.terrain_candidate_count_buffers[slot].buffer
+	if count_buffer == {} do return false
 
 	pipeline, layout := vulkan_pipeline_vk(st.terrain_overdraw_pipeline)
 	if pipeline == {} || layout == {} do return false
@@ -804,7 +825,7 @@ terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
 	pc := PC_Terrain {
-		vertex_buffer_addr = u64(st.mesh_buffers[slot].device_address),
+		terrain_buffer_addr = u64(st.terrain_root_buffers[slot].device_address),
 		eye_xy             = {camera.eye.x, camera.eye.y},
 		view_proj          = camera.view_proj_vulkan,
 		vertex_count       = 0,
@@ -812,24 +833,14 @@ terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 	}
 	vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
-	if use_count {
-		vk.CmdDrawIndexedIndirectCount(
-			cmd,
-			args_buffer,
-			0,
-			st.terrain_count_buffers[slot].buffer,
-			0,
-			command_count,
-			u32(size_of(GPU_Indirect_Command)),
-		)
-	} else {
-		vk.CmdDrawIndexedIndirect(
-			cmd,
-			args_buffer,
-			0,
-			command_count,
-			u32(size_of(GPU_Indirect_Command)),
-		)
-	}
+	vk.CmdDrawIndexedIndirectCount(
+		cmd,
+		args_buffer,
+		0,
+		count_buffer,
+		0,
+		command_count,
+		u32(size_of(GPU_Indirect_Command)),
+	)
 	return true
 }

@@ -989,7 +989,7 @@ render_cull_trace :: proc(s: ^Module_State) {
 	mode := "cpu-bridge"
 	if !s.gpu.cpu_visibility do mode = "gpu"
 	fmt.printfln(
-		"[BF_GPU/CULL] frame=%d mode=%s morton=%v(auto=%v use=%v) warp=%v async=%v all_tf=%d static_tf=%d models=%d chunks=%d cand=%d/%v groups=%d draws=%d(%v) | chunk %d/%d model %d/%d mesh %d/%d hiz(c=%d m=%d s=%d) lod=[%d,%d,%d,%d]",
+		"[BF_GPU/CULL] frame=%d mode=%s morton=%v(auto=%v use=%v) warp=%v async=%v all_tf=%d static_tf=%d models=%d chunks=%d cand=%d/%v groups=%d draws=%d(%v) | chunk %d/%d model %d/%d mesh %d/%d terrain %d/%d hiz(c=%d m=%d s=%d t=%d) lod=[%d,%d,%d,%d]",
 		s.frame_ctx.frame_idx,
 		mode,
 		vulkan_morton_active(),
@@ -1009,7 +1009,8 @@ render_cull_trace :: proc(s: ^Module_State) {
 		cs.chunk_visible, cs.chunk_candidates,
 		cs.model_visible, cs.model_candidates,
 		cs.mesh_visible, cs.mesh_candidates,
-		cs.chunk_hiz_culled, cs.model_hiz_culled, cs.mesh_hiz_culled,
+		cs.terrain_visible, cs.terrain_candidates,
+		cs.chunk_hiz_culled, cs.model_hiz_culled, cs.mesh_hiz_culled, cs.terrain_hiz_culled,
 		cs.lod_selected[0], cs.lod_selected[1], cs.lod_selected[2], cs.lod_selected[3],
 	)
 }

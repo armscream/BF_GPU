@@ -123,7 +123,15 @@ layout(buffer_reference, std430) restrict buffer VisibleModelList            { V
 // Stage 9c tile-list overflow: one bump per column whose admitted list exceeded
 // the per-tile cap and therefore took the full-pool fallback.
 #define CULLING_STAT_FORWARD_PLUS_TILE_OVERFLOW   27u
-#define CULLING_STAT_COUNT                       28u
+// Terrain level. TerrainCull.comp reports candidates + frustum rejections when
+// it runs without a following compaction; TerrainHzbCulling.comp reports all
+// four when it compacts (candidates/frustum derived from the chunk and candidate
+// counts). Visible is the post-occlusion survivor count.
+#define CULLING_STAT_TERRAIN_CANDIDATES       28u
+#define CULLING_STAT_TERRAIN_VISIBLE          29u
+#define CULLING_STAT_TERRAIN_FRUSTUM_CULLED   30u
+#define CULLING_STAT_TERRAIN_OCCLUSION_CULLED 31u
+#define CULLING_STAT_COUNT                       32u
 
 layout(buffer_reference, std430) restrict buffer CullingStatsBuffer { uint data[]; };
 
