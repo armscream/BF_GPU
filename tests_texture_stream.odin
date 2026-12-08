@@ -128,3 +128,32 @@ vt_requests_dedupe_cap_and_take :: proc(t: ^testing.T) {
 	// A drained request may be enqueued again.
 	testing.expect(t, vt_requests_push(&q, a))
 }
+
+@(test)
+vt_residency_claims_capped_new_tiles :: proc(t: ^testing.T) {
+	r: Vt_Tile_Residency
+	vt_residency_init(&r, 2, 4096, context.allocator)
+	defer vt_residency_destroy(&r)
+
+	tiles := []Vt_Tile {
+		{mip = 0, x = 0, y = 0},
+		{mip = 0, x = 1, y = 0},
+		{mip = 0, x = 2, y = 0},
+	}
+	out := make([dynamic]Vt_Upload_Work, 0, 8, context.allocator)
+	defer delete(out)
+
+	n := vt_residency_claim(&r, tiles, 2, &out)
+	testing.expect_value(t, n, u32(2))
+	testing.expect(t, vt_residency_is_resident(&r, tiles[0]))
+	testing.expect(t, vt_residency_is_resident(&r, tiles[1]))
+	testing.expect(t, !vt_residency_is_resident(&r, tiles[2]))
+	testing.expect_value(t, out[0].memory_offset, u64(0))
+	testing.expect_value(t, out[1].memory_offset, u64(4096))
+
+	// The two-tile pool is now exhausted, so the third tile cannot be claimed.
+	out2 := make([dynamic]Vt_Upload_Work, 0, 8, context.allocator)
+	defer delete(out2)
+	testing.expect_value(t, vt_residency_claim(&r, tiles, 4, &out2), u32(0))
+	testing.expect_value(t, len(out2), 0)
+}

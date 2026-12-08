@@ -194,6 +194,71 @@ vt_feedback_to_request :: #force_inline proc(entry: Vt_Feedback_Entry) -> Vt_Res
 }
 
 // ----------------------------------------------------------------------------
+// Residency uploader planner. One instance owns the physical pool for a single
+// VT image (uniform tile size) and turns a step's candidate tiles into capped
+// bind + upload work, skipping tiles that already have backing.
+// ----------------------------------------------------------------------------
+
+Vt_Upload_Work :: struct {
+	tile:          Vt_Tile,
+	pool_index:    u32,
+	memory_offset: u64,
+}
+
+Vt_Tile_Residency :: struct {
+	pool:       Vt_Tile_Pool,
+	tile_bytes: u64,
+	resident:   map[Vt_Tile]u32,
+}
+
+vt_residency_init :: proc(
+	r: ^Vt_Tile_Residency,
+	capacity: u32,
+	tile_bytes: u64,
+	allocator := context.allocator,
+) {
+	vt_pool_init(&r.pool, capacity, allocator)
+	r.tile_bytes = tile_bytes
+	r.resident = make(map[Vt_Tile]u32, capacity, allocator)
+}
+
+vt_residency_destroy :: proc(r: ^Vt_Tile_Residency) {
+	vt_pool_destroy(&r.pool)
+	delete(r.resident)
+	r^ = {}
+}
+
+vt_residency_is_resident :: #force_inline proc(r: ^Vt_Tile_Residency, tile: Vt_Tile) -> bool {
+	return tile in r.resident
+}
+
+// vt_residency_claim backs up to `cap` not-yet-resident tiles from `tiles` and
+// appends their bind + upload work. Returns how many were newly claimed; the
+// pool filling up ends the step early.
+vt_residency_claim :: proc(
+	r: ^Vt_Tile_Residency,
+	tiles: []Vt_Tile,
+	cap: u32,
+	out: ^[dynamic]Vt_Upload_Work,
+) -> u32 {
+	claimed: u32
+	for tile in tiles {
+		if claimed >= cap do break
+		if tile in r.resident do continue
+		index, ok := vt_pool_alloc(&r.pool)
+		if !ok do break
+		r.resident[tile] = index
+		append(out, Vt_Upload_Work {
+			tile          = tile,
+			pool_index    = index,
+			memory_offset = u64(index) * r.tile_bytes,
+		})
+		claimed += 1
+	}
+	return claimed
+}
+
+// ----------------------------------------------------------------------------
 // Request queue: deduplicated, bounded, drained a capped number at a time.
 // ----------------------------------------------------------------------------
 
