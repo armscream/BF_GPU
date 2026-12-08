@@ -2228,12 +2228,28 @@ gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resourc
 		if mat.texture_emissive == GPU_TEXTURE_INVALID && mat.source_emissive.id != 0 {
 			mat.texture_emissive = resolve_texture_ref(store, mat.source_emissive)
 		}
+		// Recompute the virtual-texture flag: a VT that bound after registration
+		// would otherwise leave bit 4 clear and the shader would skip VT sampling.
+		is_virtual :=
+			gpu_texture_is_virtual(store, mat.texture_base_colour) ||
+			gpu_texture_is_virtual(store, mat.texture_normal) ||
+			gpu_texture_is_virtual(store, mat.texture_orm) ||
+			gpu_texture_is_virtual(store, mat.texture_emissive)
+		if is_virtual {
+			mat.flags |= u32(MATERIAL_FLAG_VIRTUAL_TEXTURE)
+		} else {
+			mat.flags &~= u32(MATERIAL_FLAG_VIRTUAL_TEXTURE)
+		}
 		m := &gpu.materials.data[dense]
+		packed := m.packed_flags & ~u32(MATERIAL_FLAG_VIRTUAL_TEXTURE)
+		if is_virtual do packed |= u32(MATERIAL_FLAG_VIRTUAL_TEXTURE)
+		flags_changed := packed != m.packed_flags
+		if flags_changed do m.packed_flags = packed
 		a := gpu_texture_bindless_index(store, mat.texture_base_colour)
 		n := gpu_texture_bindless_index(store, mat.texture_normal)
 		o := gpu_texture_bindless_index(store, mat.texture_orm)
 		e := gpu_texture_bindless_index(store, mat.texture_emissive)
-		if m.albedo_texture != a || m.normal_texture != n || m.metallic_roughness_texture != o || m.emissive_texture != e {
+		if m.albedo_texture != a || m.normal_texture != n || m.metallic_roughness_texture != o || m.emissive_texture != e || flags_changed {
 			m.albedo_texture = a
 			m.normal_texture = n
 			m.metallic_roughness_texture = o
