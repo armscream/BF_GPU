@@ -1043,9 +1043,17 @@ Gpu_Frame_Global_Context :: struct {
 	// first_entity_index indexes this list, so a chunk that reuses render slots
 	// out of order still resolves the right transform / model / link.
 	static_chunk_instance_index_buffer_addr: u64,
+
+	// Host-compacted candidate chunk ids for this frame (Chunk_Hierarchy.odin).
+	// When static_chunk_hierarchy_enabled is 1 the chunk culling pass reads
+	// candidate ids from the buffer and dispatch is bounded by
+	// static_chunk_candidate_count; 0 means direct gl_GlobalInvocationID indexing.
+	static_chunk_candidate_index_buffer_addr: u64,
+	static_chunk_candidate_count:             u32,
+	static_chunk_hierarchy_enabled:           u32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1464)
+#assert(size_of(Gpu_Frame_Global_Context) == 1480)
 // Task payload. Mirrors Payload/TaskPayload.glsl; carried through task/mesh
 // shader stages when MeshShaders == true.
 Gpu_Task_Payload :: struct {

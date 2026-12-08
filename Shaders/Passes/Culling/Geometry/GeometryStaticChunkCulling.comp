@@ -40,8 +40,16 @@ layout(location = 0) out ChunkCullingPayload payloadOut;
 
 void bf_cull_body(FrameGlobalContext ctx) {
 
-    uint chunkId = gl_GlobalInvocationID.x;
-    if (chunkId >= ctx.staticChunkCount) return;
+    // When the host octree published a candidate list, this invocation maps to a
+    // candidate chunk id; otherwise it indexes the resident chunks directly.
+    uint chunkId;
+    if (ctx.staticChunkHierarchyEnabled == 1) {
+        if (gl_GlobalInvocationID.x >= ctx.staticChunkCandidateCount) return;
+        chunkId = GET_VISIBLE_CHUNK(ctx.staticChunkCandidateIndexBufferAddr, gl_GlobalInvocationID.x);
+    } else {
+        chunkId = gl_GlobalInvocationID.x;
+        if (chunkId >= ctx.staticChunkCount) return;
+    }
 
     CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_CANDIDATES);
 

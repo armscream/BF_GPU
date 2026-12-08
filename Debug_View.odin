@@ -506,11 +506,19 @@ Debug_GPU_State :: struct {
 	terrain_index_mapped:    [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_args_buffers:    [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_args_mapped:     [MAX_FRAMES_IN_FLIGHT]rawptr,
+	// Terrain-as-occludee: per-candidate AABBs (host-visible) and the compacted
+	// args + GPU draw count the indirect-count draw consumes.
+	terrain_bounds_buffers:       [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_bounds_mapped:        [MAX_FRAMES_IN_FLIGHT]rawptr,
+	terrain_compact_args_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_count_buffers:        [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_uploaded_revision: [MAX_FRAMES_IN_FLIGHT]u64,
 	// Layout signature the slot's buffers currently hold. When it matches the
 	// current mesh layout, an upload only copies the changed chunk pages.
 	terrain_uploaded_layout:  [MAX_FRAMES_IN_FLIGHT]u64,
 	terrain_slot_draw_count: [MAX_FRAMES_IN_FLIGHT]u32,
+	terrain_slot_hzb_compacted: [MAX_FRAMES_IN_FLIGHT]bool,
+	terrain_slot_upload_ok: [MAX_FRAMES_IN_FLIGHT]bool,
 	// Generic preview meshes for overlay mesh layers 1..7.
 	preview_buffers:         [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	preview_mapped:          [MAX_FRAMES_IN_FLIGHT]rawptr,
@@ -1090,7 +1098,7 @@ vulkan_debug_init :: proc() -> bool {
 			}
 			args_buf, args_created := vulkan_create_buffer(
 				TERRAIN_ARGS_BYTES,
-				{.INDIRECT_BUFFER},
+				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
 			if args_created {
@@ -1101,6 +1109,39 @@ vulkan_debug_init :: proc() -> bool {
 				} else {
 					vulkan_destroy_buffer_now(&args_buf)
 				}
+			}
+
+			// Terrain-as-occludee buffers. Optional: without them the terrain keeps
+			// the plain indirect draw path.
+			bounds_buf, bounds_created := vulkan_create_buffer(
+				TERRAIN_BOUNDS_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.CPU_TO_GPU,
+			)
+			if bounds_created {
+				bounds_mapped: rawptr
+				if vma.MapMemory(VULKAN_STATE.allocator, bounds_buf.allocation, &bounds_mapped) == .SUCCESS {
+					st.terrain_bounds_buffers[slot] = bounds_buf
+					st.terrain_bounds_mapped[slot] = bounds_mapped
+				} else {
+					vulkan_destroy_buffer_now(&bounds_buf)
+				}
+			}
+			compact_buf, compact_created := vulkan_create_buffer(
+				TERRAIN_ARGS_BYTES,
+				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.GPU_ONLY,
+			)
+			if compact_created {
+				st.terrain_compact_args_buffers[slot] = compact_buf
+			}
+			count_buf, count_created := vulkan_create_buffer(
+				vk.DeviceSize(size_of(u32)),
+				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST},
+				.GPU_ONLY,
+			)
+			if count_created {
+				st.terrain_count_buffers[slot] = count_buf
 			}
 
 			// Preview-layer buffer: also optional, only the generic preview path
@@ -1164,6 +1205,18 @@ vulkan_debug_shutdown :: proc() {
 				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_args_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_args_buffers[slot])
+		}
+		if st.terrain_bounds_buffers[slot].allocation != nil {
+			if st.terrain_bounds_mapped[slot] != nil {
+				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_bounds_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.terrain_bounds_buffers[slot])
+		}
+		if st.terrain_compact_args_buffers[slot].allocation != nil {
+			vulkan_destroy_buffer_now(&st.terrain_compact_args_buffers[slot])
+		}
+		if st.terrain_count_buffers[slot].allocation != nil {
+			vulkan_destroy_buffer_now(&st.terrain_count_buffers[slot])
 		}
 	}
 	if st.terrain_pipeline != nil {

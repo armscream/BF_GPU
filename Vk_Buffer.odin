@@ -94,6 +94,7 @@ vulkan_buffer_layout_init :: proc() {
 		.Static_Chunk_Visible_Index             = {capacity = 256,  stride = 4},
 		.Static_Chunk_Count                     = {capacity = 1,    stride = 4},
 		.Static_Chunk_Instance_Index            = {capacity = 65_536, stride = 4},
+		.Static_Chunk_Candidate_Index           = {capacity = 512,  stride = 4},
 
 		.Model_Address                         = {capacity = 16_384, stride = size_of(Gpu_Model_Addresses)},
 		.Model_Pool                             = {capacity = 16_384, stride = size_of(Gpu_Model_Component)},
@@ -1073,6 +1074,25 @@ vulkan_upload_scene :: proc(
 			u32(len(gpu.chunk_instances)),
 			4,
 		)
+	}
+
+	// Hierarchical chunk candidates, decided in render_upload_scene_step. The
+	// shader falls back to direct indexing when the enabled flag is zero.
+	{
+		fc := &frame.frame_ctx
+		fc.static_chunk_hierarchy_enabled = gpu.frame_chunk_hierarchy ? 1 : 0
+		fc.static_chunk_candidate_count = gpu.frame_chunk_candidates
+		if gpu.frame_chunk_hierarchy && gpu.frame_chunk_candidates > 0 {
+			ok &= vulkan_record_pool_upload(
+				cmd_buffer,
+				frame,
+				gpu,
+				.Static_Chunk_Candidate_Index,
+				raw_data(gpu.chunk_candidates),
+				gpu.frame_chunk_candidates,
+				4,
+			)
+		}
 	}
 	ok &= vulkan_record_scalar_upload(
 		cmd_buffer,

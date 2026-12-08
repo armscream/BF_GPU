@@ -182,7 +182,8 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 	     .Particle_Emitter_Pool, .Particle_Instance, .Particle_Indirect,
 	     .Forward_Plus_Cluster_Range, .Forward_Plus_Cluster_Point_Indices,
 	     .Forward_Plus_Cluster_Spot_Indices, .Forward_Plus_Overflow_Count,
-	     .Forward_Plus_Cluster_Total_Count, .Skin_Palette:
+	     .Forward_Plus_Cluster_Total_Count, .Skin_Palette,
+	     .Static_Chunk_Candidate_Index:
 		return .Frame
 	case .COUNT:
 		return .Commands
@@ -228,7 +229,7 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	     .Morton_Chunk_Visible_Indirect_Dispatch,
 	     .Morton_Chunk_Visible_Index, .Morton_Chunk_Transforms_Index:
 		return .Gpu_Written
-	case .Global_Draw_Group:
+	case .Global_Draw_Group, .Static_Chunk_Candidate_Index:
 		return .Per_Frame
 	case .Forward_Plus_Cluster_Range,
 	     .Forward_Plus_Cluster_Point_Indices,
@@ -502,6 +503,13 @@ GPU_Scene :: struct {
 	// flat instance list). When it matches, the mirror and its GPU upload are
 	// left untouched.
 	chunk_layout_signature:      u64,
+	// Host-built octree over the chunk AABBs, plus the per-frame candidate list
+	// it compacts. The GPU chunk pass reads the candidate ids instead of
+	// indexing every chunk when the list is active.
+	chunk_hierarchy:             Chunk_Hierarchy,
+	chunk_candidates:            [dynamic]u32,
+	frame_chunk_candidates:      u32,
+	frame_chunk_hierarchy:       bool,
 
 	sparse:                      Scene_Sparse_Maps,
 
@@ -654,6 +662,8 @@ gpu_scene_init :: proc(
 	gpu.chunk_instances = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.chunk_mirror_scratch = make([dynamic]Gpu_Static_Chunk, 0, 64, allocator)
 	gpu.chunk_instances_scratch = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
+	chunk_hierarchy_init(&gpu.chunk_hierarchy, allocator)
+	gpu.chunk_candidates = make([dynamic]u32, 0, 64, allocator)
 
 	gpu.sparse.transforms.entity_to_dense = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.sparse.transforms.dense_to_entity = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
@@ -721,6 +731,8 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.chunk_instances)
 	delete(gpu.chunk_mirror_scratch)
 	delete(gpu.chunk_instances_scratch)
+	chunk_hierarchy_destroy(&gpu.chunk_hierarchy)
+	delete(gpu.chunk_candidates)
 
 	delete(gpu.sparse.transforms.entity_to_dense)
 	delete(gpu.sparse.transforms.dense_to_entity)
@@ -1214,6 +1226,30 @@ bridge_structure_cache_disabled :: proc() -> bool {
 		CPU_BRIDGE_NOCACHE = os.get_env_alloc("BF_GPU_CPU_BRIDGE_NOCACHE", context.temp_allocator) == "1"
 	}
 	return CPU_BRIDGE_NOCACHE
+}
+
+// gpu_scene_refresh_chunk_candidates rebuilds the per-frame candidate list from
+// the host octree. Runs after gpu_scene_update so the chunk set and main camera
+// are current. Falls back to direct dispatch when frustum culling is off, the
+// main camera is missing, or the level is below the hierarchy threshold.
+gpu_scene_refresh_chunk_candidates :: proc(gpu: ^GPU_Scene) {
+	if gpu == nil do return
+	gpu.frame_chunk_hierarchy = false
+	gpu.frame_chunk_candidates = 0
+	if gpu.cpu_visibility ||
+	   !gpu.settings.frustum_culling ||
+	   !chunk_hierarchy_env_enabled() ||
+	   len(gpu.static_chunks) < CHUNK_HIERARCHY_MIN_CHUNKS ||
+	   gpu.frame_main_camera == INVALID_INDEX ||
+	   int(gpu.frame_main_camera) >= len(gpu.cameras.data) ||
+	   !gpu.chunk_hierarchy.valid {
+		return
+	}
+	camera := &gpu.cameras.data[int(gpu.frame_main_camera)]
+	frustum := cpu_frustum_from_planes(camera.frustum)
+	count := chunk_hierarchy_compact(&gpu.chunk_hierarchy, frustum, &gpu.chunk_candidates)
+	gpu.frame_chunk_hierarchy = true
+	gpu.frame_chunk_candidates = count
 }
 
 // gpu_scene_build_cpu_visibility mirrors the GPU visibility + LOD selection on
@@ -1802,6 +1838,10 @@ gpu_scene_update_chunks :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.static_chunks, gpu.chunk_mirror_scratch = gpu.chunk_mirror_scratch, gpu.static_chunks
 	gpu.chunk_instances, gpu.chunk_instances_scratch = gpu.chunk_instances_scratch, gpu.chunk_instances
 	gpu.frame_static_chunk_count = u32(len(gpu.static_chunks))
+
+	// The octree depends only on the chunk AABBs, which move only with this
+	// layout, so it is rebuilt here instead of every frame.
+	chunk_hierarchy_build(&gpu.chunk_hierarchy, gpu.static_chunks[:])
 }
 
 // Mirrors the four-level hierarchy on the CPU so the per-frame counters stay

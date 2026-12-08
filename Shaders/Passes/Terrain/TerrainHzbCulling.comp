@@ -1,0 +1,72 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/IndirectCommand.glsl"
+#include "../../Includes/Utils/Occlusion.glsl"
+
+// Terrain-as-occludee compaction. The host builds one candidate indirect draw
+// per frustum-visible terrain chunk (args + AABB). This pass rejects the
+// candidates the previous-frame Hi-Z pyramid covers and appends the rest to a
+// dense args buffer, bumping a GPU-resident count the draw reads through
+// vkCmdDrawIndexedIndirectCount. The candidate list is already frustum-culled on
+// the host, so only the Hi-Z test runs here.
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Two vec4 per candidate: min.xyz and max.xyz.
+layout(buffer_reference, std430) readonly restrict buffer TerrainBoundsBuffer {
+    vec4 data[];
+};
+
+struct TerrainHzbCullingPC {
+    FrameContextBuffer frameGlobalContextBufferAddr;
+    VkDrawIndexedIndirectBuffer sourceArgsAddr;
+    TerrainBoundsBuffer boundsAddr;
+    VkDrawIndexedIndirectBuffer destArgsAddr;
+    VkDrawCountBuffer drawCountAddr;
+    uint candidateCount;
+    uint pad;
+};
+
+layout(push_constant) uniform PushConstants {
+    TerrainHzbCullingPC pc;
+};
+
+// Depth pyramid (HZB) for main camera occlusion culling.
+layout(set = 2, binding = 0) uniform sampler2D depthPyramid;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.candidateCount) return;
+
+    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    // The pyramid is built from the camera the traditional pass renders with.
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
+
+    vec4 boundsMin = pc.boundsAddr.data[i * 2u];
+    vec4 boundsMax = pc.boundsAddr.data[i * 2u + 1u];
+
+    float screenSizePixels = 0.0;
+    // Conservative terrain test: only reject a chunk clearly behind the
+    // occluder; border-crossing and sub-pixel chunks are kept so distant
+    // terrain does not flicker or vanish at the screen edges.
+    bool occluded = IsAABBOccludedPerspectiveConservative(
+        boundsMin.xyz,
+        boundsMax.xyz,
+        camera.view,
+        camera.projVulkan,
+        camera.params.x,
+        camera.params.y,
+        depthPyramid,
+        vec2(ctx.screenWidth, ctx.screenHeight),
+        0.001);
+
+    if (occluded) return;
+
+    uint slot = atomicAdd(pc.drawCountAddr.count, 1u);
+    pc.destArgsAddr.data[slot] = pc.sourceArgsAddr.data[i];
+}

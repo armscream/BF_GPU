@@ -984,7 +984,7 @@ render_cull_trace :: proc(s: ^Module_State) {
 	mode := "cpu-bridge"
 	if !s.gpu.cpu_visibility do mode = "gpu"
 	fmt.printfln(
-		"[BF_GPU/CULL] frame=%d mode=%s morton=%v(auto=%v use=%v) warp=%v async=%v all_tf=%d static_tf=%d models=%d chunks=%d groups=%d draws=%d(%v) | chunk %d/%d model %d/%d mesh %d/%d hiz(c=%d m=%d s=%d) lod=[%d,%d,%d,%d]",
+		"[BF_GPU/CULL] frame=%d mode=%s morton=%v(auto=%v use=%v) warp=%v async=%v all_tf=%d static_tf=%d models=%d chunks=%d cand=%d/%v groups=%d draws=%d(%v) | chunk %d/%d model %d/%d mesh %d/%d hiz(c=%d m=%d s=%d) lod=[%d,%d,%d,%d]",
 		s.frame_ctx.frame_idx,
 		mode,
 		vulkan_morton_active(),
@@ -996,6 +996,8 @@ render_cull_trace :: proc(s: ^Module_State) {
 		s.gpu.frame_static_transforms,
 		s.gpu.frame_model_count,
 		s.gpu.frame_static_chunk_count,
+		s.gpu.frame_chunk_candidates,
+		s.gpu.frame_chunk_hierarchy,
 		s.gpu.frame_draw_group_count,
 		draws,
 		draws_valid,
@@ -1048,6 +1050,10 @@ render_upload_scene_step :: proc(raw_ctx: rawptr) {
 	}
 	s.upload_scene_ok = true
 	diag_finish_stage(&DIAGNOSTICS_STATE.cpu.gpu_scene_update, s.frame_ctx.frame_idx, update_begin_ns)
+
+	// Compact the chunk candidate list from the host octree before the upload
+	// pass records it. The GPU chunk pass reads it this frame.
+	gpu_scene_refresh_chunk_candidates(&s.gpu)
 
 	// Fold any per-asset LOD/cull profiles the editor published into the model
 	// allocations before this frame's buffers are uploaded.
@@ -1155,6 +1161,28 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		hiz_camera_valid = false
 		vulkan_hiz_note_camera_cut()
 	}
+
+	// Terrain-as-occludee culling is only sound against a pyramid built from the
+	// camera the terrain is drawn with: require the active camera to be the main
+	// one and the viewpoint unchanged this frame. The candidate args are built
+	// here so the culling pass can compact them before the traditional pass.
+	terrain_camera: ^Gpu_Camera = nil
+	if s.gpu.frame_active_camera != INVALID_INDEX &&
+	   int(s.gpu.frame_active_camera) < len(s.gpu.cameras.data) {
+		terrain_camera = &s.gpu.cameras.data[s.gpu.frame_active_camera]
+	}
+	terrain_settled := terrain_hzb_track_camera(terrain_camera)
+	TERRAIN_HZB_ALLOWED = s.settings.hiz_occlusion &&
+		hiz_camera_valid &&
+		terrain_hzb_env_enabled() &&
+		terrain_mesh_active() &&
+		terrain_settled >= u32(MAX_FRAMES_IN_FLIGHT) &&
+		!s.gpu.cpu_visibility &&
+		!vulkan_async_compute_active() &&
+		vulkan_hiz_initialized() &&
+		s.gpu.frame_active_camera != INVALID_INDEX &&
+		s.gpu.frame_active_camera == s.gpu.frame_main_camera
+	terrain_mesh_prepare_frame()
 
 	// Point / spot lighting needs the tile lists the Forward+ compute pass
 	// publishes. Without them, directional lights still shade.

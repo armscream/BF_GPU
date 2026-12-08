@@ -301,6 +301,7 @@ render_pass_culling :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		.Model_Pool,
 		.Model_Address,
 		.Static_Chunk_Data,
+		.Static_Chunk_Candidate_Index,
 	}
 	for kind in reads {
 		render_declare_buffer(&pass, ctx, kind, false, stage, {.SHADER_READ})

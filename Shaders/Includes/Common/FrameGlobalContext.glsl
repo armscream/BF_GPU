@@ -310,6 +310,14 @@ struct FrameGlobalContext {
 	// firstEntityIndex indexes this list, so a chunk that reuses render slots
 	// out of order still resolves the right transform / model / link.
 	ChunkTransformIndicesBuffer staticChunkInstanceIndexBufferAddr;
+
+	// Host-compacted candidate chunk ids for this frame. When
+	// staticChunkHierarchyEnabled is 1 the chunk culling pass reads id
+	// staticChunkCandidateIndexBufferAddr[gl_GlobalInvocationID.x]; otherwise it
+	// indexes chunks directly. Mirrors Gpu_Frame_Global_Context.
+	VisibleChunkList staticChunkCandidateIndexBufferAddr;
+	uint staticChunkCandidateCount;
+	uint staticChunkHierarchyEnabled;
 };
 
 #ifndef __cplusplus

@@ -279,6 +279,10 @@ Gpu_Buffer_Kind :: enum {
 	// out of order still resolves the right transform / model / link.
 	Static_Chunk_Instance_Index,
 
+	// Host-written candidate chunk ids for one frame. The static-chunk culling
+	// pass reads these instead of indexing every chunk when the host octree
+	// compaction is active (see Chunk_Hierarchy.odin).
+	Static_Chunk_Candidate_Index,
 
 	// Meshlet command + draw-descriptor lists (one per (mesh, lod) cluster
 	// range). Kept apart from the traditional lists so the mesh task shader's
@@ -426,6 +430,7 @@ gctx_buffer_addrs := []Gpu_Buffer_Kind {
 	.Particle_Instance,
 	.Particle_Indirect,
 	.Static_Chunk_Instance_Index,
+	.Static_Chunk_Candidate_Index,
 	.Global_Meshlet_Indirect_Command,
 	.Global_Meshlet_Draw_Descriptor,
 }
@@ -490,8 +495,9 @@ refresh_frame_addresses :: proc(state: ^Frame_Context_State) {
 		case 49: fc.particle_instance_buffer_addr = addr
 		case 50: fc.particle_indirect_buffer_addr = addr
 		case 51: fc.static_chunk_instance_index_buffer_addr = addr
-		case 52: fc.global_meshlet_command_buffer_addr = addr
-		case 53: fc.global_meshlet_draw_desc_buffer_addr = addr
+		case 52: fc.static_chunk_candidate_index_buffer_addr = addr
+		case 53: fc.global_meshlet_command_buffer_addr = addr
+		case 54: fc.global_meshlet_draw_desc_buffer_addr = addr
 		}
 	}
 }

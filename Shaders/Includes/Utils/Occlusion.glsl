@@ -158,6 +158,59 @@ bool IsAABBOccludedPerspective(vec3 worldMin, vec3 worldMax, mat4 view, mat4 pro
     return nearest > maxDepth + 1e-5;
 }
 
+// Conservative AABB HZB test for large occludee surfaces (terrain). Compared to
+// IsAABBOccludedPerspective it:
+//  - keeps any box whose projected bounds cross the screen border (clamping
+//    makes the sampled footprint unreliable there, which dropped visible chunks
+//    at the edges),
+//  - never rejects sub-pixel boxes (a distant sliver hovering around one pixel
+//    flickers in and out between pyramid slots),
+//  - requires the box to be clearly behind the occluder by `depthMargin`
+//    (normalized depth) so borderline distances do not flicker.
+bool IsAABBOccludedPerspectiveConservative(vec3 worldMin, vec3 worldMax, mat4 view, mat4 proj, float zNear, float zFar, sampler2D depthPyramid, vec2 screenRes, float depthMargin) {
+    vec3 corners[8] = vec3[8](
+        vec3(worldMin.x, worldMin.y, worldMin.z),
+        vec3(worldMax.x, worldMin.y, worldMin.z),
+        vec3(worldMin.x, worldMax.y, worldMin.z),
+        vec3(worldMax.x, worldMax.y, worldMin.z),
+        vec3(worldMin.x, worldMin.y, worldMax.z),
+        vec3(worldMax.x, worldMin.y, worldMax.z),
+        vec3(worldMin.x, worldMax.y, worldMax.z),
+        vec3(worldMax.x, worldMax.y, worldMax.z));
+
+    vec2 uvMin = vec2(1e30);
+    vec2 uvMax = vec2(-1e30);
+    float nearest = 1e30;
+    for (int i = 0; i < 8; ++i) {
+        vec3 v = (view * vec4(corners[i], 1.0)).xyz;
+        if (-v.z <= zNear) return false;
+        vec4 clip = proj * vec4(v, 1.0);
+        vec2 ndc = clip.xy / clip.w;
+        vec2 uv = ndc * 0.5 + 0.5;
+        uvMin = min(uvMin, uv);
+        uvMax = max(uvMax, uv);
+        nearest = min(nearest, (-v.z - zNear) / (zFar - zNear));
+    }
+
+    // Any box that crosses the screen border is kept: the clamped footprint at
+    // the edge under-samples and was rejecting visible edge chunks.
+    if (uvMin.x < 0.0 || uvMin.y < 0.0 || uvMax.x > 1.0 || uvMax.y > 1.0) return false;
+
+    vec2 uvMinC = clamp(uvMin, vec2(0.0), vec2(1.0));
+    vec2 uvMaxC = clamp(uvMax, vec2(0.0), vec2(1.0));
+    vec2 sizePx = (uvMaxC - uvMinC) * screenRes;
+    float footprint = max(sizePx.x, sizePx.y);
+    // +1 avoids log2(0) without reintroducing a sub-pixel cull.
+    float lod = max(0.0, ceil(log2(footprint * 0.5 + 1.0)));
+    float d0 = SampleDepthPyramidTopDown(depthPyramid, uvMinC, lod);
+    float d1 = SampleDepthPyramidTopDown(depthPyramid, vec2(uvMaxC.x, uvMinC.y), lod);
+    float d2 = SampleDepthPyramidTopDown(depthPyramid, vec2(uvMinC.x, uvMaxC.y), lod);
+    float d3 = SampleDepthPyramidTopDown(depthPyramid, uvMaxC, lod);
+    float maxDepth = max(max(d0, d1), max(d2, d3));
+
+    return nearest > maxDepth + depthMargin;
+}
+
 bool IsSphereOccludedOrtho(vec3 worldCenter, float radius, mat4 viewProj, sampler2D depthPyramid, vec2 screenRes, bool enableDepthOcclusion, out float outScreenSizePixels) {
     vec4 uv;
     float closestZ;

@@ -49,6 +49,10 @@ Vulkan_Culling_State :: struct {
 	hiz_allocation: vma.Allocation,
 	hiz_handle:     Gpu_Image_Handle,
 	hiz_initialized: bool,
+	// Terrain-as-occludee compaction. Separate pipeline (own push constant) built
+	// with the same per-pass descriptor layout as the culling passes.
+	terrain_hzb_pipeline: rawptr,
+	terrain_hzb_shader:   rawptr,
 	initialized:    bool,
 }
 
@@ -85,6 +89,10 @@ CULLING_SHADER_PATHS := [Culling_Pass.COUNT]string {
 // Fallback local_size_x for the culling shaders; the actual size comes from the
 // GPU profile through the `local_size_x_id` specialization constant.
 CULLING_WORKGROUP_SIZE :: 32
+
+// Terrain-as-occludee compaction shader. Built alongside the culling passes but
+// with its own push-constant block; it shares the per-pass Hi-Z descriptor set.
+TERRAIN_HZB_SHADER :: "Passes/Terrain/TerrainHzbCulling.comp"
 
 // vulkan_culling_init compiles the seven culling shaders, builds the matching
 // compute pipelines against the per-pass descriptor set, and creates the
@@ -146,6 +154,16 @@ vulkan_culling_shutdown :: proc() {
 	}
 
 	vulkan_culling_destroy_hiz_placeholder()
+
+	if VULKAN_CULLING_STATE.terrain_hzb_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(VULKAN_CULLING_STATE.terrain_hzb_pipeline)
+		VULKAN_CULLING_STATE.terrain_hzb_pipeline = nil
+	}
+	if VULKAN_CULLING_STATE.terrain_hzb_shader != nil {
+		vulkan_backend_destroy_shader_impl(VULKAN_CULLING_STATE.terrain_hzb_shader)
+		VULKAN_CULLING_STATE.terrain_hzb_shader = nil
+	}
+
 	VULKAN_CULLING_STATE.initialized = false
 }
 
@@ -212,6 +230,47 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		}
 	}
 
+	// Terrain-as-occludee compaction: same per-pass descriptor set (set 2 = Hi-Z)
+	// but its own, larger push-constant block, so it cannot share the culling
+	// batch's push-constant size.
+	{
+		cpath := strings.clone_to_cstring(TERRAIN_HZB_SHADER, context.temp_allocator)
+		shader := vulkan_backend_compile_shader_impl(cpath, "compute")
+		if shader == nil {
+			log.errorf("[BF_GPU/Vulkan] culling: failed to compile %s", TERRAIN_HZB_SHADER)
+			vulkan_culling_build_cleanup(shaders[:], results[:])
+			return false
+		}
+		terrain_desc := [1]Compute_Pipeline_Description {
+			{
+				name                   = TERRAIN_HZB_SHADER,
+				compute_shader         = shader,
+				push_constant_size     = u32(size_of(PC_Terrain_HZB)),
+				descriptor_set_layouts = set_layouts,
+				specialization_entries = workgroup_entry[:],
+				specialization_data    = rawptr(&workgroup),
+				specialization_size    = size_of(u32),
+			},
+		}
+		terrain_results := [1]rawptr{nil}
+		terrain_shared := Parallel_Build_Shared {
+			compute    = terrain_desc[:],
+			results    = terrain_results[:],
+			cache_data = cache_data,
+		}
+		parallel_build_run(&terrain_shared)
+		if terrain_results[0] == nil {
+			log.errorf("[BF_GPU/Vulkan] culling: failed to build %s", TERRAIN_HZB_SHADER)
+			vulkan_backend_destroy_shader_impl(shader)
+			vulkan_culling_build_cleanup(shaders[:], results[:])
+			return false
+		}
+		VULKAN_CULLING_STATE.terrain_hzb_pipeline = terrain_results[0]
+		VULKAN_CULLING_STATE.terrain_hzb_shader = shader
+	}
+
+	// Store the culling batch only after every pipeline built, so a failure
+	// above cannot leave the state pointing at freed handles.
 	for pass in Culling_Pass {
 		if pass == .COUNT do break
 		VULKAN_CULLING_STATE.pipelines[pass] = Culling_Pipeline_Entry {
@@ -467,6 +526,10 @@ vulkan_record_culling_passes :: proc(
 		culling_stage_barrier(cmd_buffer, frame)
 	}
 
+	// 5. Terrain-as-occludee: compact this frame's terrain candidate args against
+	//    the Hi-Z pyramid. No-op when the path is disabled or terrain is idle.
+	_ = terrain_mesh_record_hzb_cull(cmd_buffer, frame)
+
 	return true
 }
 
@@ -488,6 +551,26 @@ vulkan_culling_dispatch :: proc(
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
 	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index)
 	vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, pc_size, pc_bytes)
+	if groups > 0 do vk.CmdDispatch(cmd_buffer, groups, 1, 1)
+	return true
+}
+
+// vulkan_culling_dispatch_terrain_hzb runs the terrain-as-occludee compaction
+// dispatch against the per-pass Hi-Z descriptor set (set 2).
+@(private)
+vulkan_culling_dispatch_terrain_hzb :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	pc: ^PC_Terrain_HZB,
+	frame_index: int,
+	groups: u32,
+) -> bool {
+	pipeline_ptr := VULKAN_CULLING_STATE.terrain_hzb_pipeline
+	if pipeline_ptr == nil do return false
+	pipeline, layout := vulkan_pipeline_vk(pipeline_ptr)
+	if pipeline == {} || layout == {} do return false
+	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
+	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index)
+	vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, u32(size_of(PC_Terrain_HZB)), transmute([^]u8)pc)
 	if groups > 0 do vk.CmdDispatch(cmd_buffer, groups, 1, 1)
 	return true
 }
@@ -525,8 +608,15 @@ vulkan_culling_dispatch_static_chunk :: proc(
 	pc_size: u32,
 	frame_index: int,
 ) -> bool {
+	// When the host octree published a candidate list, only those chunks can be
+	// visible, so the dispatch is bounded by the candidate count. The shader uses
+	// the same flag to read chunk ids from the candidate buffer.
+	count := chunk_count
+	if MODULE_STATE_VALUE.gpu.frame_chunk_hierarchy {
+		count = MODULE_STATE_VALUE.gpu.frame_chunk_candidates
+	}
 	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
-	groups := (chunk_count + workgroup - 1) / workgroup
+	groups := (count + workgroup - 1) / workgroup
 	return vulkan_culling_dispatch(cmd_buffer, .StaticChunk, pc_bytes, pc_size, frame_index, groups)
 }
 
