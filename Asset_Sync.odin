@@ -485,6 +485,10 @@ gpu_asset_sync_material_slot :: proc(
 		texture_normal      = normal,
 		texture_orm         = orm,
 		texture_emissive    = emissive,
+		source_base_colour  = cooked.base_colour_texture,
+		source_normal       = cooked.normal_texture,
+		source_orm          = cooked.orm_texture,
+		source_emissive     = cooked.emissive_texture,
 		flags = material_pack_flags(
 			cooked.double_sided, cooked.transparent, cooked.alpha_tested,
 			cooked.alpha_to_coverage, virtual_texture,

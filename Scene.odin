@@ -2213,6 +2213,21 @@ gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resourc
 		if int(dense) >= len(gpu.materials.data) do continue
 		mat := gpu_material_get(store, material_id)
 		if mat == nil do continue
+		// A material registered before its textures were resident starts with
+		// invalid texture ids; retry the asset-ref resolution now that more
+		// textures may have uploaded.
+		if mat.texture_base_colour == GPU_TEXTURE_INVALID && mat.source_base_colour.id != 0 {
+			mat.texture_base_colour = resolve_texture_ref(store, mat.source_base_colour)
+		}
+		if mat.texture_normal == GPU_TEXTURE_INVALID && mat.source_normal.id != 0 {
+			mat.texture_normal = resolve_texture_ref(store, mat.source_normal)
+		}
+		if mat.texture_orm == GPU_TEXTURE_INVALID && mat.source_orm.id != 0 {
+			mat.texture_orm = resolve_texture_ref(store, mat.source_orm)
+		}
+		if mat.texture_emissive == GPU_TEXTURE_INVALID && mat.source_emissive.id != 0 {
+			mat.texture_emissive = resolve_texture_ref(store, mat.source_emissive)
+		}
 		m := &gpu.materials.data[dense]
 		a := gpu_texture_bindless_index(store, mat.texture_base_colour)
 		n := gpu_texture_bindless_index(store, mat.texture_normal)

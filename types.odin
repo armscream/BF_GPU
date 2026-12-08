@@ -62,6 +62,13 @@ GPU_Material :: struct {
 	texture_normal:      GPU_Texture_ID,
 	texture_orm:         GPU_Texture_ID,
 	texture_emissive:    GPU_Texture_ID,
+	// Source asset refs kept so a material registered before its textures were
+	// resident can bind them later (resolve_texture_ref retries in
+	// gpu_scene_refresh_material_textures).
+	source_base_colour:  Asset_Ref,
+	source_normal:       Asset_Ref,
+	source_orm:          Asset_Ref,
+	source_emissive:     Asset_Ref,
 	flags:               u32,
 }
 GPU_Texture :: struct {
