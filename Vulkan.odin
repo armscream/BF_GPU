@@ -390,11 +390,10 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 		log.warn("[BF_GPU/Vulkan] UI overlay unavailable; BF_UI frames will not be drawn")
 	}
 
-	// Debug visualization pipelines (DEBUG builds only).
-	when ODIN_DEBUG {
-		if !vulkan_debug_init() {
-			log.warn("[BF_GPU/Vulkan] debug visualization partially unavailable")
-		}
+	// Editor overlay pipelines (lines, terrain and preview meshes). Built in
+	// release too: extension tools publish previews outside debug builds.
+	if !vulkan_debug_init() {
+		log.warn("[BF_GPU/Vulkan] overlay visualization partially unavailable")
 	}
 
 	// Hi-Z depth pyramid for GPU occlusion culling.
@@ -458,9 +457,7 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	vulkan_hiz_shutdown()
 	vulkan_culling_stats_shutdown()
 	vulkan_morton_shutdown()
-	when ODIN_DEBUG {
-		vulkan_debug_shutdown()
-	}
+	vulkan_debug_shutdown()
 	vulkan_traditional_shutdown()
 	vulkan_particles_shutdown()
 	vulkan_meshlet_shutdown()
