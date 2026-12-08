@@ -33,6 +33,7 @@ struct ShadowDrawGroup {
     uint instanceCapacity;
     uint descriptorIndex;
     uint materialClass;
+    uint pipeline;
 };
 layout(buffer_reference, std430) readonly restrict buffer ShadowDrawGroupBuffer { ShadowDrawGroup data[]; };
 

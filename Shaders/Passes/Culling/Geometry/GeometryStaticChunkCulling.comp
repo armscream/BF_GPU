@@ -76,6 +76,16 @@ void bf_cull_body(FrameGlobalContext ctx) {
         return;
     }
 
+    // Tighter conservative AABB test. Sphere rejection above is cheap, but a
+    // cell is a box; the AABB test rejects long cells the sphere keeps.
+    if (IsAABBOccludedPerspective(
+        chunk.minBounds, chunk.maxBounds,
+        camera.view, camera.projVulkan, camera.params.x, camera.params.y,
+        depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_OCCLUSION_CULLED);
+        return;
+    }
+
     #ifdef ENABLE_WORK_GRAPH
         // 5. WORK GRAPH ENQUEUE (Directly spawn a Model Culling Node)
         allocateNodeRecordAMDX(GeometryWorkGraphStaticModelCullingNode, 1);

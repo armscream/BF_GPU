@@ -35,9 +35,10 @@ DEFAULT_ASSET_BUDGET_MS    :: f64(4.0)
 // in one frame, so cap the count to keep the upload ring and arenas bounded.
 LOADER_MODEL_STEP_CAP :: 64
 
-// Frames a model may go unreferenced before its GPU geometry is evicted. Long
-// enough that a camera turn does not thrash chunks that stay in the radius.
-MODEL_RESIDENCY_GRACE_FRAMES :: u64(600)
+// Frames an unreferenced model is kept before its GPU geometry is evicted. An
+// asset still referenced by any live chunk is never a candidate, so this only
+// delays the chunk-scoped drop; it does not keep shared assets around.
+MODEL_UNREFERENCED_GRACE_FRAMES :: u64(12)
 // Models evicted per loader step; eviction frees buffers and touches tables.
 MODEL_EVICT_PER_STEP :: 8
 // Frames to hold an evicted payload before destroying it (covers in-flight
@@ -113,6 +114,10 @@ Asset_Loader :: struct {
 	// was evicted. Buffers are freed a few frames late so an in-flight culling
 	// dispatch that still holds the old addresses cannot read freed geometry.
 	model_last_used:   map[Core.Asset_ID]u64,
+	// model_live_count is refreshed each residency step from the live instances.
+	// A model referenced by any chunk is never evicted; an unreferenced one uses
+	// MODEL_UNREFERENCED_GRACE_FRAMES instead of the long shared-asset window.
+	model_live_count:  map[Core.Asset_ID]u32,
 	residency_frame:   u64,
 	retiring_payloads: [dynamic]Retiring_Model_Payload,
 	material_last_used: map[Core.Asset_ID]u64,
@@ -125,6 +130,11 @@ Asset_Loader :: struct {
 	// scan would otherwise evict them immediately).
 	pin_lock:         sync.Mutex,
 	pinned_textures:  map[Core.Asset_ID]bool,
+	// reload_lock / reload_queue stage editor-requested model reloads. The
+	// render thread evicts the old GPU payload and requeues the record so the
+	// re-cooked .bmodel/.bmesh is read without restarting the editor.
+	reload_lock:      sync.Mutex,
+	reload_queue:     [dynamic]Core.Asset_ID,
 	initialized:      bool,
 }
 
@@ -146,12 +156,14 @@ asset_loader_init :: proc(
 	loader.failed_generation = make(map[Core.Asset_ID]u32, allocator)
 	loader.bmesh_cache = make(map[string][]u8, allocator)
 	loader.model_last_used = make(map[Core.Asset_ID]u64, allocator)
+	loader.model_live_count = make(map[Core.Asset_ID]u32, allocator)
 	loader.retiring_payloads = make([dynamic]Retiring_Model_Payload, 0, 32, allocator)
 	loader.material_last_used = make(map[Core.Asset_ID]u64, allocator)
 	loader.texture_last_used = make(map[GPU_Texture_ID]u64, allocator)
 	loader.texture_upgrades = make(map[Core.Asset_ID]bool, allocator)
 	loader.pinned_textures = make(map[Core.Asset_ID]bool, allocator)
 	loader.scratch_capacities = make([dynamic]u32, 0, 64, allocator)
+	loader.reload_queue = make([dynamic]Core.Asset_ID, 0, 8, allocator)
 	atlas_env := os.get_env_alloc("BF_GPU_TEXTURE_ATLAS", context.temp_allocator)
 	loader.texture_atlas_enabled = !(atlas_env == "0" || atlas_env == "off" || atlas_env == "false")
 	loader.initialized = true
@@ -169,6 +181,7 @@ asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
 	}
 	delete(loader.bmesh_cache)
 	delete(loader.model_last_used)
+	delete(loader.model_live_count)
 	delete(loader.retiring_payloads)
 	delete(loader.material_last_used)
 	delete(loader.texture_last_used)
@@ -176,6 +189,7 @@ asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
 	delete(loader.pinned_textures)
 	delete(loader.failed_generation)
 	delete(loader.scratch_capacities)
+	delete(loader.reload_queue)
 	loader^ = {}
 }
 
@@ -185,12 +199,16 @@ asset_loader_reset :: proc(loader: ^Asset_Loader) {
 	if loader == nil do return
 	clear(&loader.failed_generation)
 	clear(&loader.model_last_used)
+	clear(&loader.model_live_count)
 	clear(&loader.material_last_used)
 	clear(&loader.texture_last_used)
 	clear(&loader.texture_upgrades)
 	sync.mutex_lock(&loader.pin_lock)
 	clear(&loader.pinned_textures)
 	sync.mutex_unlock(&loader.pin_lock)
+	sync.mutex_lock(&loader.reload_lock)
+	clear(&loader.reload_queue)
+	sync.mutex_unlock(&loader.reload_lock)
 	loader.pending_cache_valid = false
 	loader.arena_stats_reported = false
 }
@@ -203,6 +221,72 @@ asset_loader_pin_texture :: proc(loader: ^Asset_Loader, asset: Core.Asset_ID) {
 	sync.mutex_lock(&loader.pin_lock)
 	loader.pinned_textures[asset] = true
 	sync.mutex_unlock(&loader.pin_lock)
+}
+
+// asset_loader_request_reload queues a model asset for a forced reload on the
+// render thread. A re-cook rewrites the .bmodel/.bmesh in place, so the old GPU
+// payload has to be evicted before the loader will read the new files.
+asset_loader_request_reload :: proc(loader: ^Asset_Loader, asset: Core.Asset_ID) {
+	if loader == nil || !loader.initialized || asset == Core.ASSET_INVALID do return
+	sync.mutex_lock(&loader.reload_lock)
+	defer sync.mutex_unlock(&loader.reload_lock)
+	for queued in loader.reload_queue {
+		if queued == asset do return
+	}
+	append(&loader.reload_queue, asset)
+}
+
+// asset_loader_drain_reloads applies queued reloads. Call on the render thread
+// before residency runs so the evicted model is requested in the same frame.
+@(private)
+asset_loader_drain_reloads :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	backend: ^GPU_Backend,
+	gpu: ^GPU_Scene,
+	scene: ^Render_Scene,
+) {
+	sync.mutex_lock(&loader.reload_lock)
+	if len(loader.reload_queue) == 0 {
+		sync.mutex_unlock(&loader.reload_lock)
+		return
+	}
+	reloads: [dynamic]Core.Asset_ID
+	reloads = make([dynamic]Core.Asset_ID, 0, len(loader.reload_queue), loader.allocator)
+	for asset in loader.reload_queue do append(&reloads, asset)
+	clear(&loader.reload_queue)
+	sync.mutex_unlock(&loader.reload_lock)
+	defer delete(reloads)
+
+	for asset in reloads {
+		_ = asset_evict_model(loader, store, backend, gpu, asset)
+		// A live instance keeps its old GPU model id until it is touched; clear it
+		// so extraction re-resolves onto the freshly loaded model next frame.
+		if scene != nil {
+			for &instance, slot in scene.instances {
+				if .Live not_in instance.flags do continue
+				if slot >= len(scene.origins) do continue
+				if scene.origins[slot].model.id != asset do continue
+				instance.gpu_model = GPU_MODEL_INVALID
+				instance.flags |= {.Pending_Asset}
+			}
+		}
+		if record := Core.asset_get(loader.db, asset); record != nil {
+			_ = Core.asset_mark_unloaded(loader.db, asset)
+			_ = Core.asset_request(loader.db, asset)
+		}
+	}
+
+	// The re-cooked mesh may share its .bmesh with models that are still
+	// resident; drop the decode cache so the next load reads the new bytes.
+	keys := make([dynamic]string, 0, len(loader.bmesh_cache), loader.allocator)
+	defer delete(keys)
+	for key in loader.bmesh_cache do append(&keys, key)
+	for key in keys {
+		delete(loader.bmesh_cache[key], loader.allocator)
+		delete(key, loader.allocator)
+	}
+	clear(&loader.bmesh_cache)
 }
 
 // -------------------------------
@@ -274,6 +358,10 @@ asset_residency_step :: proc(
 	loader.residency_frame += 1
 	frame := loader.residency_frame
 
+	// Apply editor reload requests first: an evicted model is re-requested below
+	// (or by the residency pass) and reloads from the re-cooked files.
+	asset_loader_drain_reloads(loader, store, backend, gpu, scene)
+
 	// Destroy payloads whose retirement delay has elapsed. This is what keeps
 	// eviction safe: a frame still in flight may be reading the old addresses.
 	write := 0
@@ -287,7 +375,10 @@ asset_residency_step :: proc(
 	}
 	resize(&loader.retiring_payloads, write)
 
-	// Mark and request every model referenced by a live visible instance.
+	// Mark and request every model referenced by a live visible instance. The
+	// per-asset live count makes eviction chunk-scoped: an asset is only a
+	// candidate when no chunk references it any more.
+	clear(&loader.model_live_count)
 	for instance, slot in scene.instances {
 		if .Live not_in instance.flags do continue
 		if slot >= len(scene.origins) do continue
@@ -295,6 +386,8 @@ asset_residency_step :: proc(
 		asset := origin.model.id
 		if asset == Core.ASSET_INVALID do continue
 		loader.model_last_used[asset] = frame
+		live := loader.model_live_count[asset]
+		loader.model_live_count[asset] = live + 1
 		if gpu_model_find(store, asset) == GPU_MODEL_INVALID {
 			// Request once; a failed asset is not retried until its record
 			// changes, and re-requesting it every frame would bump the DB
@@ -319,8 +412,9 @@ asset_residency_step :: proc(
 	candidates: [dynamic]Core.Asset_ID
 	defer delete(candidates)
 	for asset, _ in store.model_by_asset {
+		if loader.model_live_count[asset] > 0 do continue
 		last := loader.model_last_used[asset] // 0 when never referenced
-		if frame <= last + MODEL_RESIDENCY_GRACE_FRAMES do continue
+		if frame <= last + MODEL_UNREFERENCED_GRACE_FRAMES do continue
 		append(&candidates, asset)
 	}
 	if len(candidates) == 0 {
@@ -410,6 +504,7 @@ asset_evict_model :: proc(
 	_ = gpu_model_unregister(store, asset)
 	Core.asset_mark_unloaded(loader.db, asset)
 	delete_key(&loader.model_last_used, asset)
+	delete_key(&loader.model_live_count, asset)
 	return true
 }
 
@@ -1166,6 +1261,8 @@ btex_image_format :: proc(format: u32, flags: u32) -> (out: Maybe(Image_Format))
 		return srgb ? Image_Format.BC7_Srgb : Image_Format.BC7_Unorm
 	case formats.BTEX_FORMAT_BC5:
 		return Image_Format.BC5_Unorm
+	case formats.BTEX_FORMAT_BC1:
+		return srgb ? Image_Format.BC1_Srgb : Image_Format.BC1_Unorm
 	}
 	return nil
 }
@@ -2061,7 +2158,7 @@ loader_load_model :: proc(
 	}
 
 	// Model / mesh allocation tables + indirect commands.
-	loader_build_allocations(loader, store, gpu, model_id, first_mesh, slots[:], slot_materials[:])
+	loader_build_allocations(loader, store, gpu, record_id, model_id, first_mesh, slots[:], slot_materials[:])
 	fmt.printfln("[BF_GPU] model %q registered modelId=%d meshes=%d commands=%d", record_source, model_id, len(slots), len(gpu.indirect_commands))
 
 	Core.asset_set_refs(loader.db, record_id, nil)
@@ -2212,6 +2309,7 @@ loader_build_allocations :: proc(
 	loader: ^Asset_Loader,
 	store: ^GPU_Resource_Store,
 	gpu: ^GPU_Scene,
+	asset: Core.Asset_ID,
 	model_id: GPU_Model_ID,
 	first_mesh: GPU_Mesh_ID,
 	slots: []Model_Slot,
@@ -2237,10 +2335,16 @@ loader_build_allocations :: proc(
 		mesh_alloc_offset = u32(len(gpu.mesh_allocations.data)),
 		mesh_alloc_count  = u32(len(slots)) * ASSET_LOD_SLOTS,
 		lod_count         = baked_lods,
+		// Auto until a per-asset profile arrives from the editor.
+		lod_override      = Core.ASSET_LOD_AUTO,
 	}
 	append(&gpu.model_allocations.data, model_alloc)
 	gpu.model_allocations.dense_used = u32(len(gpu.model_allocations.data))
 	gpu_scene_mark_asset_dirty(gpu, .Global_Model_Allocation)
+
+	// Publish the real baked level count so the editor can list exactly the
+	// levels this asset has in the View LOD menu.
+	asset_lod_set_levels(asset, baked_lods)
 
 	for &slot, mesh_i in slots {
 		global_mesh_id := u32(first_mesh) + u32(mesh_i)

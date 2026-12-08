@@ -9,47 +9,30 @@
 // Wavefront-sized via specialization constant (constant_id = 0).
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-#include "../../../Includes/PushConstants/CullingCommandResetPC.glsl"
+#include "../../../Includes/PushConstants/ModelMeshCullingPC.glsl"
 
 layout(push_constant) uniform PushConstants {
-    CullingCommandResetPC pc;
+    ModelMeshCullingPC pc;
 };
 
 void main() {
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-
-    // 1. Boundary check against total indirect commands.
     uint id = gl_GlobalInvocationID.x;
 
-    // 1a. Reset the GPU-resident indirect draw count (prompt 05).
-    //     The culling chain then increments this slot from 0 for
-    //     each visible draw, so by draw time it holds the actual
-    //     number of draws the renderer must execute. The single
-    //     thread that owns id == 0 performs the reset; other threads
-    //     are no-ops for this slot.
-    if (id == 0 && BF_BUFFER_PRESENT(ctx.globalDrawCountBufferAddr)) {
-        GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr) = 0u;
-    }
-
-    // 1b. Reset the GPU-resident culling dispatch counts. The chunkless
-    //     path skips the chunk pass, so these must start at zero or the
-    //     mesh pass reads garbage as a group count.
+    // id 0 owns the scalar resets: draw count, dispatch counts, and stats.
     if (id == 0) {
+        if (BF_BUFFER_PRESENT(ctx.globalDrawCountBufferAddr)) {
+            GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr) = 0u;
+        }
         if (BF_BUFFER_PRESENT(ctx.staticChunkCountBufferAddr)) {
             GET_DISPATCH_CMD(ctx.staticChunkCountBufferAddr).groupCountX = 0u;
         }
         if (BF_BUFFER_PRESENT(ctx.modelCountBufferAddr)) {
             GET_DISPATCH_CMD(ctx.modelCountBufferAddr).groupCountX = 0u;
         }
-        // 1d. Reset the Morton path's visible-chunk dispatch count. The
-        //     Morton chunk culler atomically increments it and the Morton
-        //     model culler is dispatched indirectly from it.
         if (BF_BUFFER_PRESENT(ctx.mortonChunkVisibleIndirectDispatchBufferAddr)) {
             GET_DISPATCH_CMD(ctx.mortonChunkVisibleIndirectDispatchBufferAddr).groupCountX = 0u;
         }
-        // 1c. Clear this frame's culling counters. Same single-thread owner
-        //     as the dispatch counts; every culling pass then atomically
-        //     bumps the level it processed.
         if (BF_BUFFER_PRESENT(ctx.cullingStatsBufferAddr)) {
             for (uint s = 0u; s < CULLING_STAT_COUNT; ++s) {
                 (ctx.cullingStatsBufferAddr).data[s] = 0u;
@@ -57,26 +40,23 @@ void main() {
         }
     }
 
-    if (id >= ctx.globalIndirectCommandCount) return;
+    // Clear only the commands the loader actually published this frame. Rows
+    // are Gpu_Draw_Group (6 u32): commandIndex at 0, pipeline at 5.
+    if (id >= pc.activeCommandCount) return;
+    uint base = id * 6u;
+    uint cmd  = pc.activeCommandBufferAddr.data[base + 0u];
+    uint pipe = pc.activeCommandBufferAddr.data[base + 5u];
 
-    // 2. Reset Traditional Pipeline Commands.
-    //    The traditional region of the global indirect command buffer
-    //    uses VkDrawIndexedIndirectCommand (5 u32 = 20 bytes / slot),
-    //    matching the host-side GPU_Indirect_Command mirror in
-    //    BF_GPU/Gpu_Types.odin and the stride recorded in
-    //    vulkan_buffer_layout_kind.
-    if (id < ctx.globalTraditionalCommandsCount) {
-        GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(ctx.globalIndirectCommandBufferAddr, id) = 0u;
-    }
-    // 3. Reset Meshlet Pipeline Commands.
-    //    The meshlet region sits immediately after the traditional
-    //    region at byte offset (traditionalCount * 20) and uses
-    //    VkDrawMeshTasksIndirectCommandEXT (3 u32 = 12 bytes / slot).
-    else {
-        uint localCmdIndex = id - ctx.globalTraditionalCommandsCount;
-        GET_GLOBAL_MESHLET_GROUP_COUNT_X(
-            ctx.globalIndirectCommandBufferAddr,
-            ctx.globalTraditionalCommandsCount,
-            localCmdIndex) = 0u;
+    if (pipe == 0u) {
+        if (cmd < ctx.globalTraditionalCommandsCount) {
+            GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(ctx.globalIndirectCommandBufferAddr, cmd) = 0u;
+        }
+    } else {
+        if (cmd < ctx.globalMeshletCommandsCount) {
+            GET_GLOBAL_MESHLET_GROUP_COUNT_X(
+                ctx.globalIndirectCommandBufferAddr,
+                ctx.globalTraditionalCommandsCount,
+                cmd) = 0u;
+        }
     }
 }

@@ -243,6 +243,8 @@ Vulkan_Upload_Cursor :: struct {
 	revision:        u64,
 	dirty_slots:     [dynamic]u32, // slot indices needing upload
 	dirty_entities:  [dynamic]u32, // entity indices needing upload
+	// Arbitrary host-marked ranges (chunk mirrors and other array pools).
+	dirty_ranges:    [dynamic]Dirty_Range,
 	ranges:          [dynamic]Dirty_Range, // last computed ranges (diagnostics)
 	// Reused per-upload range scratch. Kept on the cursor so the hot path does
 	// not allocate a temporary list for every pool every frame.
@@ -364,6 +366,7 @@ vulkan_create_persistent_buffer :: proc(
 		revision        = ~u64(0), // force the first upload
 		dirty_slots     = make([dynamic]u32, 0, 256, context.allocator),
 		dirty_entities  = make([dynamic]u32, 0, 256, context.allocator),
+		dirty_ranges    = make([dynamic]Dirty_Range, 0, 64, context.allocator),
 		ranges          = make([dynamic]Dirty_Range, 0, 64, context.allocator),
 		scratch_ranges  = make([dynamic]Dirty_Range, 0, 64, context.allocator),
 		bytes           = 0,
@@ -394,6 +397,7 @@ vulkan_destroy_renderer_buffers :: proc(frame: ^Frame_Context_State) {
 		cursor := &VULKAN_UPLOAD_CURSORS[kind]
 		delete(cursor.dirty_slots)
 		delete(cursor.dirty_entities)
+		delete(cursor.dirty_ranges)
 		delete(cursor.ranges)
 		delete(cursor.scratch_ranges)
 		delete(cursor.last_upload)
@@ -431,6 +435,22 @@ vulkan_mark_slot_dirty :: proc(kind: Gpu_Buffer_Kind, slot: u32) {
 
 // vulkan_mark_entity_dirty records an entity index to re-upload for `kind`. Use
 // only for entity-indexed kinds (Transform_Sparse_Map, Model_Sparse_Map).
+// vulkan_mark_range_dirty marks [first, last) of an array pool for upload.
+// Used by the chunk mirrors, where the changed entries are contiguous but are
+// not addressed by slot or entity index.
+vulkan_mark_range_dirty :: proc(kind: Gpu_Buffer_Kind, first, last: u32) {
+	if first >= last do return
+	if int(kind) < 0 || int(kind) >= int(Gpu_Buffer_Kind.COUNT) do return
+	cursor := &VULKAN_UPLOAD_CURSORS[kind]
+	ensure_cursor_dirty_alloc(cursor)
+	append(&cursor.dirty_ranges, Dirty_Range{first = first, last = last})
+	if gpu_buffer_is_per_slot(kind) && persistent_buffers_double_buffered() {
+		other := &VULKAN_UPLOAD_CURSORS_OTHER[kind]
+		ensure_cursor_dirty_alloc(other)
+		append(&other.dirty_ranges, Dirty_Range{first = first, last = last})
+	}
+}
+
 vulkan_mark_entity_dirty :: proc(kind: Gpu_Buffer_Kind, entity: u32) {
 	if int(kind) < 0 || int(kind) >= int(Gpu_Buffer_Kind.COUNT) do return
 	cursor := &VULKAN_UPLOAD_CURSORS[kind]
@@ -453,6 +473,9 @@ ensure_cursor_dirty_alloc :: proc(cursor: ^Vulkan_Upload_Cursor) {
 	}
 	if cursor.dirty_entities.allocator.procedure == nil {
 		cursor.dirty_entities.allocator = context.allocator
+	}
+	if cursor.dirty_ranges.allocator.procedure == nil {
+		cursor.dirty_ranges.allocator = context.allocator
 	}
 	if cursor.ranges.allocator.procedure == nil {
 		cursor.ranges.allocator = context.allocator
@@ -478,6 +501,7 @@ vulkan_reset_dirty :: proc(kind: Gpu_Buffer_Kind) {
 	cursor := &VULKAN_UPLOAD_CURSORS[kind]
 	clear(&cursor.dirty_slots)
 	clear(&cursor.dirty_entities)
+	clear(&cursor.dirty_ranges)
 	clear(&cursor.ranges)
 	cursor.bytes = 0
 	cursor.copies = 0
@@ -633,6 +657,7 @@ vulkan_record_pool_upload :: proc(
 	if policy == .Gpu_Written {
 		clear(&cursor.dirty_slots)
 		clear(&cursor.dirty_entities)
+		clear(&cursor.dirty_ranges)
 		clear(&cursor.ranges)
 		cursor.bytes = 0
 		cursor.copies = 0
@@ -662,6 +687,7 @@ vulkan_record_pool_upload :: proc(
 		   mem.compare(cursor.last_upload[:], src) == 0 {
 			clear(&cursor.dirty_slots)
 			clear(&cursor.dirty_entities)
+			clear(&cursor.dirty_ranges)
 			clear(&cursor.ranges)
 			cursor.bytes = 0
 			cursor.copies = 0
@@ -694,6 +720,9 @@ vulkan_record_pool_upload :: proc(
 	if len(cursor.dirty_entities) > 0 {
 		append_ranges_from_dirty_indices(ranges_buf, cursor.dirty_entities[:])
 	}
+	if len(cursor.dirty_ranges) > 0 {
+		append(ranges_buf, ..cursor.dirty_ranges[:])
+	}
 
 	// Cap to the live pool so a stale dirty index cannot push past the buffer.
 	for &r in ranges_buf {
@@ -708,6 +737,7 @@ vulkan_record_pool_upload :: proc(
 		// Nothing changed this frame.
 		clear(&cursor.dirty_slots)
 		clear(&cursor.dirty_entities)
+		clear(&cursor.dirty_ranges)
 		clear(&cursor.ranges)
 		cursor.bytes = 0
 		cursor.copies = 0
@@ -776,6 +806,7 @@ vulkan_record_pool_upload :: proc(
 	cursor.last_uploaded_to = max(cursor.last_uploaded_to, count)
 	clear(&cursor.dirty_slots)
 	clear(&cursor.dirty_entities)
+	clear(&cursor.dirty_ranges)
 
 	// Update live metric on the entry; reflect the current dense count.
 	frame.buffers[kind].capacity = cursor.capacity

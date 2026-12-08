@@ -135,18 +135,35 @@ void bf_cull_body(FrameGlobalContext ctx) {
             CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_OCCLUSION_CULLED);
             continue;
         }
+        if (IsAABBOccludedPerspective(
+            worldCollider.aabbMin, worldCollider.aabbMax,
+            camera.view, camera.projVulkan, camera.params.x, camera.params.y,
+            depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+            CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_OCCLUSION_CULLED);
+            continue;
+        }
+
+        // Per-asset cull distance. The editor stores it per model asset, so all
+        // instances of an asset drop out together. A non-positive distance
+        // disables the cull.
+        float cameraDistance = length(worldCollider.center - camera.eye.xyz);
+        if (mAlloc.cullDistance > 0.0 && cameraDistance > mAlloc.cullDistance) {
+            continue;
+        }
+
+        // A model pinned to (or beyond the distance of) a billboard/imposter
+        // proxy skips its mesh draws; the proxy pass draws one quad instead.
+        if (BfProxyMode(mAlloc, cameraDistance) != 0u) {
+            continue;
+        }
 
         CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_VISIBLE);
 
-        // 9. Determine LOD from the cooked geometric error. Falls back to the
-        //    screen-size thresholds when the asset has no error data.
-        uint lod = CalculateLodFromScreenError(
-            addrs.lodDescriptors,
-            m,
-            screenSizePixels,
-            localMeshCollider.radius,
-            pc.lodBias,
-            min(pc.lodCount, mAlloc.lodCount)
+        // 9. Determine LOD from the per-asset profile (pin / distance table /
+        //    cooked error). BfSelectLod also walks down to a baked level.
+        uint lod = BfSelectLod(
+            mAlloc, addrs.lodDescriptors, m, screenSizePixels,
+            localMeshCollider.radius, cameraDistance, pc.lodBias, pc.lodCount
         );
         CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_LOD_0 + lod);
         

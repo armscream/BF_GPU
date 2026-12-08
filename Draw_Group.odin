@@ -251,21 +251,24 @@ draw_group_set_build_table :: proc(set: ^Draw_Group_Set, gpu: ^GPU_Scene) {
 	clear(&set.table)
 
 	for &alloc in gpu.mesh_allocations.data {
-		if alloc.active_types[PIPELINE_TRADITIONAL][0] == 0 do continue
-		command_index := alloc.indirect_indices[PIPELINE_TRADITIONAL][0]
-		if int(command_index) >= len(gpu.indirect_commands) do continue
+		for pipeline in 0 ..< PIPELINE_COUNT {
+			if alloc.active_types[pipeline][0] == 0 do continue
+			command_index := alloc.indirect_indices[pipeline][0]
+			if pipeline == PIPELINE_TRADITIONAL && int(command_index) >= len(gpu.indirect_commands) do continue
 
-		capacity := u32(ASSET_INSTANCE_CAPACITY)
-		if int(alloc.descriptor_index) < len(gpu.draw_descriptors.data) {
-			capacity = gpu.draw_descriptors.data[alloc.descriptor_index].max_instances
+			capacity := u32(ASSET_INSTANCE_CAPACITY)
+			if int(alloc.descriptor_index) < len(gpu.draw_descriptors.data) {
+				capacity = gpu.draw_descriptors.data[alloc.descriptor_index].max_instances
+			}
+			append(&set.table, Gpu_Draw_Group {
+				command_index     = command_index,
+				instance_offset   = alloc.instance_offsets[pipeline][0],
+				instance_capacity = capacity,
+				descriptor_index  = alloc.descriptor_index,
+				material_class    = alloc.material_class,
+				pipeline          = u32(pipeline),
+			})
 		}
-		append(&set.table, Gpu_Draw_Group {
-			command_index     = command_index,
-			instance_offset   = alloc.instance_offsets[PIPELINE_TRADITIONAL][0],
-			instance_capacity = capacity,
-			descriptor_index  = alloc.descriptor_index,
-			material_class    = alloc.material_class,
-		})
 	}
 }
 

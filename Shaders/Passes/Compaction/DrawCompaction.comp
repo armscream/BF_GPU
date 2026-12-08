@@ -33,6 +33,7 @@ struct DrawGroup {
     uint instanceCapacity;
     uint descriptorIndex;
     uint materialClass;
+    uint pipeline;
 };
 
 layout(buffer_reference, std430) readonly restrict buffer DrawGroupBuffer { DrawGroup data[]; };
@@ -54,6 +55,9 @@ void main() {
     if (group >= pc.groupCount) return;
 
     DrawGroup drawGroup = (pc.drawGroupBufferAddr).data[group];
+    // Meshlet rows live in the same table so the reset pass can clear their
+    // command slots, but compaction only emits traditional indexed draws.
+    if (drawGroup.pipeline != 0u) return;
     if (drawGroup.descriptorIndex == INVALID_INDEX) return;
 
     VkDrawIndexedIndirectCommand command =

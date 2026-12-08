@@ -162,11 +162,14 @@ Render_Removal :: struct {
 
 // Instances live in Render_Scene.chunk_instances as a flat list of GPU slot
 // indices; [first_instance, first_instance + instance_count) is this chunk's run.
+// `bounds` is the chunk's grid cell expanded to cover any member whose world
+// AABB crosses the cell, so the coarse GPU chunk cull is always conservative.
 Render_Chunk :: struct {
 	id:             Chunk_ID,
 	bounds:         mth.AABB,
 	first_instance: u32,
 	instance_count: u32,
+	flags:          ECS.Chunk_Flags,
 }
 
 // One Mat4 (64 B) per slot, mirrored into Gpu_Transform_Component.

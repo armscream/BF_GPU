@@ -5,6 +5,9 @@
 
 #include "../SharedGpuTypes.glsl"
 
+// Rows are the host Gpu_Draw_Group (6 u32): commandIndex at 0, pipeline at 5.
+layout(buffer_reference, std430) restrict buffer ActiveCommandTable { uint data[]; };
+
 struct ModelMeshCullingPC {
     FrameContextBuffer frameGlobalContextBufferAddr;
     uint lodCount;
@@ -12,6 +15,10 @@ struct ModelMeshCullingPC {
     // 1 when the GPU-built Morton path owns dynamic instances and the
     // BF_ECS chunk path must only emit static models (and vice versa).
     uint dynamicSplit;
+    // Only the reset pass reads these. Other culling passes ignore them.
+    ActiveCommandTable activeCommandBufferAddr;
+    uint activeCommandCount;
+    uint pad;
 };
 
 #endif

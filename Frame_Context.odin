@@ -61,6 +61,8 @@ Image_Format :: enum {
 	BC7_Unorm,
 	BC7_Srgb,
 	BC5_Unorm,
+	BC1_Unorm,
+	BC1_Srgb,
 }
 
 // Maps onto vk.ImageViewType.

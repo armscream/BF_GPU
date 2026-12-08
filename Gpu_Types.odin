@@ -9,6 +9,7 @@ package BF_GPU
 
 import "core:math"
 import "core:os"
+import Core "../../Core"
 import mth "../../Core/BF_Math"
 
 PIPELINE_TRADITIONAL :: 0
@@ -391,6 +392,9 @@ Gpu_Draw_Group :: struct {
 	// region of the compact list: opaque single-sided (cull back), opaque
 	// double-sided (no cull) and transparent each get their own region.
 	material_class:    u32,
+	// 0 = traditional, 1 = meshlet. The reset pass clears the command this row
+	// points at; compaction only consumes pipeline 0 rows.
+	pipeline:          u32,
 }
 
 // Mirrors Mesh.glsl::GpuMeshletDescriptor.
@@ -418,6 +422,24 @@ Gpu_Model_Allocation :: struct {
 	// LOD selector clamps against it so a model with fewer baked levels can
 	// never pick an inactive mesh-allocation slot.
 	lod_count:            u32,
+	// Per-model overrides mirrored from Core.Asset_LOD_Settings. Zero biases and
+	// distances keep the cooked-error heuristic; lod_override ASSET_LOD_AUTO
+	// leaves the selector free.
+	lod_bias:             f32,
+	cull_distance:        f32,
+	lod_override:         u32,
+	lod_distance:         [Core.LOD_DISTANCE_SLOTS]f32,
+	// Billboard/imposter proxy thresholds (0 disables) and the bindless texture
+	// indices a proxy pass samples. Resolved from the per-asset profile.
+	billboard_distance:   f32,
+	imposter_distance:    f32,
+	billboard_texture:    u32,
+	imposter_texture:     u32,
+	// proxy_mode is the resolved render mode: 0 = draw the mesh, 1 = draw the
+	// billboard proxy, 2 = draw the imposter proxy. Set from the pinned
+	// lod_override; the culling skips the mesh and a proxy pass draws the quad.
+	proxy_mode:           u32,
+	_pad0:                u32,
 }
 
 // Mirrors Culling.glsl::MeshAllocationInfo. 4 LODs per (model, mesh) slot;
@@ -439,6 +461,7 @@ Gpu_Mesh_Allocation :: struct {
 // world-space AABB.
 Gpu_Static_Chunk :: struct {
 	min_bounds:          mth.Vec3,
+	// Index into the chunk-local instance list (Static_Chunk_Instance_Index).
 	first_entity_index:  u32,
 	max_bounds:          mth.Vec3,
 	entity_count:        u32,
@@ -452,10 +475,11 @@ Gpu_Scene_AABB :: struct {
 
 // Animation types.
 
-// Mirrors Animation.glsl::GpuVertexSkinData.
+// Mirrors Animation.glsl::GpuVertexSkinData. Four joint indices packed as u8
+// and four weights packed as unorm8: 8 bytes per vertex.
 Gpu_Vertex_Skin_Data :: struct {
-	bone_indices: [4]u32,
-	bone_weights: [4]f32,
+	indices: u32,
+	weights: u32,
 }
 
 // Mirrors Animation.glsl::AnimationComponent.
@@ -1051,7 +1075,14 @@ PC_ModelMeshCulling :: struct {
 	lod_count:                        u32,
 	lod_bias:                         f32,
 	dynamic_split:                    u32,
+	// Active command table for the reset pass. Rows are Gpu_Draw_Group; the
+	// reset shader reads command_index (u32 offset 0) and pipeline (offset 5).
+	active_command_buffer_addr:       u64,
+	active_command_count:             u32,
+	_pad_reset:                       u32,
 }
+
+#assert(size_of(PC_ModelMeshCulling) == 40)
 
 PC_Hiz_Linearize_Depth :: struct {
 	frame_global_context_buffer_addr: u64,

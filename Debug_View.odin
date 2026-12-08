@@ -250,6 +250,12 @@ Debug_Line_Vertex :: struct {
 TERRAIN_MESH_MAX_VERTICES :: 131072
 TERRAIN_MESH_VERTEX_BYTES :: vk.DeviceSize(size_of(Debug_Line_Vertex) * TERRAIN_MESH_MAX_VERTICES)
 
+// Preview overlay meshes use the generic vertex-colour solid pipeline instead of
+// the terrain material. All extra layers share one buffer per frame slot,
+// concatenated at record time.
+PREVIEW_MESH_MAX_VERTICES :: 65536
+PREVIEW_MESH_VERTEX_BYTES :: vk.DeviceSize(size_of(Debug_Line_Vertex) * PREVIEW_MESH_MAX_VERTICES)
+
 // PC_Debug_Lines mirrors Shaders/Passes/Debug/Line.vert; the vec4 line
 // vertices make the std430 array stride 32 bytes on both sides.
 PC_Debug_Lines :: struct {
@@ -416,12 +422,18 @@ terrain_rebuild_generated :: proc(source: string) -> bool {
 		depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
 		depth_test             = true,
 		depth_write            = true,
+		// Match the prototype surface: do not overwrite coplanar scene geometry.
+		depth_compare          = .LESS,
+		depth_bias_constant    = 1.0,
+		depth_bias_slope       = 1.0,
 		cull_mode              = {},
 		front_face             = .CLOCKWISE,
 		samples                = vulkan_traditional_msaa_samples(),
 		blend_enable           = false,
 		line_list              = false,
-		uses_classic_sets      = true,
+		// Use the renderer's active descriptor backend (sets or buffers). The draw
+		// binds through vulkan_descriptor_bind_sets, which handles both.
+		uses_classic_sets      = false,
 	}
 
 	_ = vk.DeviceWaitIdle(VULKAN_STATE.device)
@@ -488,6 +500,20 @@ Debug_GPU_State :: struct {
 	mesh_pipeline:           rawptr,
 	mesh_buffers:            [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	mesh_mapped:             [MAX_FRAMES_IN_FLIGHT]rawptr,
+	// Indexed terrain mega mesh: one shared index buffer and one indirect args
+	// buffer per frame slot. The vertex buffer is mesh_buffers above.
+	terrain_index_buffers:   [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_index_mapped:    [MAX_FRAMES_IN_FLIGHT]rawptr,
+	terrain_args_buffers:    [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_args_mapped:     [MAX_FRAMES_IN_FLIGHT]rawptr,
+	terrain_uploaded_revision: [MAX_FRAMES_IN_FLIGHT]u64,
+	// Layout signature the slot's buffers currently hold. When it matches the
+	// current mesh layout, an upload only copies the changed chunk pages.
+	terrain_uploaded_layout:  [MAX_FRAMES_IN_FLIGHT]u64,
+	terrain_slot_draw_count: [MAX_FRAMES_IN_FLIGHT]u32,
+	// Generic preview meshes for overlay mesh layers 1..7.
+	preview_buffers:         [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	preview_mapped:          [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_pipeline:        rawptr,
 	terrain_wireframe_pipeline: rawptr,
 	// Terrain replay into the additive overdraw target (Terrain.vert + a step
@@ -637,20 +663,47 @@ Overlay_Mesh_State :: struct {
 @(private)
 OVERLAY_MESH: Overlay_Mesh_State
 
-overlay_mesh_set :: proc(vertices: [^]Core.Overlay_Line_Vertex, count: u32) -> bool {
+// Editor tools share the viewport through mesh layers, mirroring the line
+// layers. Layer 0 is the terrain surface (its own material); layers 1..7 are
+// generic vertex-colour previews drawn with the solid debug pipeline.
+OVERLAY_MESH_LAYER_COUNT :: 8
+OVERLAY_MESH_EXTRA_COUNT :: OVERLAY_MESH_LAYER_COUNT - 1
+
+@(private)
+Preview_Mesh_State :: struct {
+	lock:  sync.Mutex,
+	verts: [PREVIEW_MESH_MAX_VERTICES]Debug_Line_Vertex,
+	count: int,
+}
+
+@(private)
+OVERLAY_LAYER_MESH: [OVERLAY_MESH_EXTRA_COUNT]Preview_Mesh_State
+
+@(private)
+overlay_mesh_write :: proc(state: ^Overlay_Mesh_State, vertices: [^]Core.Overlay_Line_Vertex, count: u32) -> bool {
 	if count > 0 && vertices == nil do return false
-	n := min(int(count), TERRAIN_MESH_MAX_VERTICES)
-	sync.mutex_lock(&OVERLAY_MESH.lock)
-	OVERLAY_MESH.count = n
+	n := min(int(count), len(state.verts))
+	sync.mutex_lock(&state.lock)
+	state.count = n
 	for i in 0 ..< n {
 		v := vertices[i]
-		OVERLAY_MESH.verts[i] = Debug_Line_Vertex {
+		state.verts[i] = Debug_Line_Vertex {
 			position = {v.position[0], v.position[1], v.position[2], 1.0},
 			color    = v.color,
 		}
 	}
-	sync.mutex_unlock(&OVERLAY_MESH.lock)
+	sync.mutex_unlock(&state.lock)
 	return true
+}
+
+@(private)
+overlay_layer_mesh_state :: proc(layer: u32) -> ^Preview_Mesh_State {
+	if layer == 0 || layer >= OVERLAY_MESH_LAYER_COUNT do return nil
+	return &OVERLAY_LAYER_MESH[layer - 1]
+}
+
+overlay_mesh_set :: proc(vertices: [^]Core.Overlay_Line_Vertex, count: u32) -> bool {
+	return overlay_mesh_write(&OVERLAY_MESH, vertices, count)
 }
 
 overlay_mesh_clear :: proc() {
@@ -659,12 +712,87 @@ overlay_mesh_clear :: proc() {
 	sync.mutex_unlock(&OVERLAY_MESH.lock)
 }
 
+// overlay_layer_mesh_set replaces one mesh layer. Layer 0 is the terrain
+// surface; 1..7 are previews. A zero count clears the layer.
+overlay_layer_mesh_set :: proc(
+	layer: u32,
+	vertices: [^]Core.Overlay_Line_Vertex,
+	count: u32,
+) -> bool {
+	if layer == 0 do return overlay_mesh_set(vertices, count)
+	state := overlay_layer_mesh_state(layer)
+	if state == nil do return false
+	if count > 0 && vertices == nil do return false
+	n := min(int(count), len(state.verts))
+	sync.mutex_lock(&state.lock)
+	state.count = n
+	for i in 0 ..< n {
+		v := vertices[i]
+		state.verts[i] = Debug_Line_Vertex {
+			position = {v.position[0], v.position[1], v.position[2], 1.0},
+			color    = v.color,
+		}
+	}
+	sync.mutex_unlock(&state.lock)
+	return true
+}
+
+overlay_layer_mesh_clear :: proc(layer: u32) {
+	if layer == 0 {
+		overlay_mesh_clear()
+		return
+	}
+	state := overlay_layer_mesh_state(layer)
+	if state == nil do return
+	sync.mutex_lock(&state.lock)
+	state.count = 0
+	sync.mutex_unlock(&state.lock)
+}
+
+@(private)
+overlay_preview_mesh_count :: proc() -> int {
+	total := 0
+	for &state in OVERLAY_LAYER_MESH {
+		sync.mutex_lock(&state.lock)
+		total += state.count
+		sync.mutex_unlock(&state.lock)
+	}
+	return total
+}
+
+// overlay_preview_mesh_copy concatenates every preview layer into `dst`. The
+// caller owns dst and checks the returned count.
+@(private)
+overlay_preview_mesh_copy :: proc(dst: [^]Debug_Line_Vertex) -> int {
+	count := 0
+	for &state in OVERLAY_LAYER_MESH {
+		sync.mutex_lock(&state.lock)
+		for i in 0 ..< state.count {
+			if count >= PREVIEW_MESH_MAX_VERTICES do break
+			dst[count] = state.verts[i]
+			count += 1
+		}
+		sync.mutex_unlock(&state.lock)
+		if count >= PREVIEW_MESH_MAX_VERTICES do break
+	}
+	return count
+}
+
 @(private)
 overlay_mesh_count :: proc() -> int {
 	sync.mutex_lock(&OVERLAY_MESH.lock)
 	n := OVERLAY_MESH.count
 	sync.mutex_unlock(&OVERLAY_MESH.lock)
 	return n
+}
+
+// terrain_overlay_active reports whether the editor is drawing the authored
+// terrain surface into this frame. The surface writes the shared depth buffer
+// that the Hi-Z pyramid is rebuilt from, so while it is present the renderer
+// skips depth occlusion (the terrain is not ready to act as an occluder).
+terrain_overlay_active :: proc() -> bool {
+	if terrain_mesh_active() do return true
+	return overlay_mesh_count() >= 3
 }
 
 // Scene clip: the sub-rect of the window (normalized 0..1, top-left origin)
@@ -737,8 +865,7 @@ scene_clip_rect :: proc(extent: vk.Extent2D) -> vk.Rect2D {
 // vertex buffer per frame slot. Called after the traditional / post chain so
 // the HDR format is known. Failure disables only the chunk-bounds view.
 vulkan_debug_init :: proc() -> bool {
-	when ODIN_DEBUG {
-		st := &DEBUG_STATE
+	st := &DEBUG_STATE
 		if st.initialized do return true
 		if VULKAN_STATE.device == nil do return false
 
@@ -797,6 +924,7 @@ vulkan_debug_init :: proc() -> bool {
 		mesh_desc.name       = "BF_GPU.Debug.Solid"
 		mesh_desc.depth_test = true
 		mesh_desc.depth_write = true
+		mesh_desc.depth_compare = .LESS
 		mesh_desc.line_list  = false
 		if mesh := vulkan_create_graphics_pipeline(&mesh_desc); mesh != nil {
 			st.mesh_pipeline = mesh
@@ -825,6 +953,13 @@ vulkan_debug_init :: proc() -> bool {
 				depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
 				depth_test             = true,
 				depth_write            = true,
+				// Strict LESS: scene geometry is recorded before the editor surface, so
+				// a model that overlaps the terrain must win depth ties instead of the
+				// terrain overwriting it (the editor-only flicker/vanishing bug).
+				// The bias pushes the surface behind geometry that rests on it.
+				depth_compare          = .LESS,
+				depth_bias_constant    = 1.0,
+				depth_bias_slope       = 1.0,
 				cull_mode              = {},
 				front_face             = .CLOCKWISE,
 				samples                = vulkan_traditional_msaa_samples(),
@@ -935,19 +1070,66 @@ vulkan_debug_init :: proc() -> bool {
 					vulkan_destroy_buffer_now(&mesh_buf)
 				}
 			}
+
+			// Terrain mega mesh index + indirect args buffers. Optional: without
+			// them the indexed terrain path is skipped and the old overlay mesh
+			// path remains available.
+			index_buf, index_created := vulkan_create_buffer(
+				TERRAIN_INDEX_BYTES,
+				{.INDEX_BUFFER},
+				.CPU_TO_GPU,
+			)
+			if index_created {
+				index_mapped: rawptr
+				if vma.MapMemory(VULKAN_STATE.allocator, index_buf.allocation, &index_mapped) == .SUCCESS {
+					st.terrain_index_buffers[slot] = index_buf
+					st.terrain_index_mapped[slot] = index_mapped
+				} else {
+					vulkan_destroy_buffer_now(&index_buf)
+				}
+			}
+			args_buf, args_created := vulkan_create_buffer(
+				TERRAIN_ARGS_BYTES,
+				{.INDIRECT_BUFFER},
+				.CPU_TO_GPU,
+			)
+			if args_created {
+				args_mapped: rawptr
+				if vma.MapMemory(VULKAN_STATE.allocator, args_buf.allocation, &args_mapped) == .SUCCESS {
+					st.terrain_args_buffers[slot] = args_buf
+					st.terrain_args_mapped[slot] = args_mapped
+				} else {
+					vulkan_destroy_buffer_now(&args_buf)
+				}
+			}
+
+			// Preview-layer buffer: also optional, only the generic preview path
+			// skips when it is unavailable.
+			preview_buf, preview_created := vulkan_create_buffer(
+				PREVIEW_MESH_VERTEX_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.CPU_TO_GPU,
+			)
+			if preview_created {
+				preview_mapped: rawptr
+				if vma.MapMemory(VULKAN_STATE.allocator, preview_buf.allocation, &preview_mapped) == .SUCCESS {
+					st.preview_buffers[slot] = preview_buf
+					st.preview_mapped[slot] = preview_mapped
+				} else {
+					vulkan_destroy_buffer_now(&preview_buf)
+				}
+			}
 		}
 
 		if !ok {
 			vulkan_debug_shutdown()
-			log.warn("[BF_GPU/Vulkan] debug: line buffers unavailable; chunk bounds disabled")
+			log.warn("[BF_GPU/Vulkan] overlay: line buffers unavailable; overlays disabled")
 			return false
 		}
 
 		st.initialized = true
-		log.info("[BF_GPU/Vulkan] debug visualization ready (chunk-bounds line pass)")
+		log.info("[BF_GPU/Vulkan] overlay visualization ready (lines, terrain, previews)")
 		return true
-	}
-	return false
 }
 
 vulkan_debug_shutdown :: proc() {
@@ -964,6 +1146,24 @@ vulkan_debug_shutdown :: proc() {
 				vma.UnmapMemory(VULKAN_STATE.allocator, st.mesh_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.mesh_buffers[slot])
+		}
+		if st.preview_buffers[slot].allocation != nil {
+			if st.preview_mapped[slot] != nil {
+				vma.UnmapMemory(VULKAN_STATE.allocator, st.preview_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.preview_buffers[slot])
+		}
+		if st.terrain_index_buffers[slot].allocation != nil {
+			if st.terrain_index_mapped[slot] != nil {
+				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_index_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.terrain_index_buffers[slot])
+		}
+		if st.terrain_args_buffers[slot].allocation != nil {
+			if st.terrain_args_mapped[slot] != nil {
+				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_args_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.terrain_args_buffers[slot])
 		}
 	}
 	if st.terrain_pipeline != nil {
@@ -1012,8 +1212,7 @@ vulkan_debug_shutdown :: proc() {
 // its lock.
 @(private)
 debug_lines_build :: proc(slot: int, include_chunks: bool) -> (addr: u64, vertex_count: u32) {
-	when ODIN_DEBUG {
-		st := &DEBUG_STATE
+	st := &DEBUG_STATE
 		if !st.initialized || slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return 0, 0
 		if st.mapped[slot] == nil do return 0, 0
 
@@ -1064,14 +1263,11 @@ debug_lines_build :: proc(slot: int, include_chunks: bool) -> (addr: u64, vertex
 		// non-coherent heaps correct and is ignored when coherent.
 		_ = vma.FlushAllocation(VULKAN_STATE.allocator, st.buffers[slot].allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE))
 		return u64(st.buffers[slot].device_address), u32(count)
-	}
-	return 0, 0
 }
 
 // debug_record_lines draws the chunk-bounds and editor-overlay lines inside the
 // traditional HDR scope.
 debug_record_lines :: proc(cmd: vk.CommandBuffer) {
-	when ODIN_DEBUG {
 		if cmd == {} do return
 		include_chunks := MODULE_STATE_VALUE.debug.view == .ChunkBounds
 		if !include_chunks && overlay_lines_count() == 0 do return
@@ -1113,110 +1309,155 @@ debug_record_lines :: proc(cmd: vk.CommandBuffer) {
 		vk.CmdDraw(cmd, count, 1, 0, 0)
 
 		vk.CmdSetScissor(cmd, 0, 1, &scissor_rect)
-	}
 }
 
-// terrain_mesh_record draws the editor overlay triangle list (the terrain
-// surface) depth-tested inside the HDR scope. It runs before the debug line
-// pass so the grid drawn by those lines sits on top of the surface.
+// overlay_mesh_copy_terrain copies layer 0 (the terrain surface) into the
+// caller's slot buffer and returns its vertex count.
+@(private)
+overlay_mesh_copy_terrain :: proc(mapped: rawptr) -> int {
+	dst := cast([^]Debug_Line_Vertex)mapped
+	sync.mutex_lock(&OVERLAY_MESH.lock)
+	n := min(OVERLAY_MESH.count, TERRAIN_MESH_MAX_VERTICES)
+	for i in 0 ..< n do dst[i] = OVERLAY_MESH.verts[i]
+	sync.mutex_unlock(&OVERLAY_MESH.lock)
+	return n
+}
+
+// terrain_mesh_record draws layer 0 (the terrain surface) with its material
+// pipeline, then every preview layer with the generic vertex-colour solid
+// pipeline. Both are depth-tested inside the HDR scope. It runs before the line
+// pass so the grid drawn by those lines sits on top of the surfaces.
 terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
-	when ODIN_DEBUG {
-		if cmd == {} do return
-		st := &DEBUG_STATE
-		if !st.initialized || (st.mesh_pipeline == nil && st.terrain_pipeline == nil) do return
-		// Apply a pending graph-derived fragment before drawing this frame.
-		terrain_consume_generated()
-		if overlay_mesh_count() == 0 do return
+	if cmd == {} do return
+	st := &DEBUG_STATE
+	if !st.initialized do return
+	// Apply a pending graph-derived fragment before drawing this frame.
+	terrain_consume_generated()
 
-		slot := int(VULKAN_STATE.frame_index)
-		if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
-		if st.mesh_mapped[slot] == nil do return
+	slot := int(VULKAN_STATE.frame_index)
+	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
 
-		gpu := &MODULE_STATE_VALUE.gpu
-		camera_index := int(gpu.frame_active_camera)
-		if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return
-		view_proj := gpu.cameras.data[camera_index].view_proj_vulkan
+	gpu := &MODULE_STATE_VALUE.gpu
+	camera_index := int(gpu.frame_active_camera)
+	if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return
+	view_proj := gpu.cameras.data[camera_index].view_proj_vulkan
 
-		dst := cast([^]Debug_Line_Vertex)st.mesh_mapped[slot]
-		sync.mutex_lock(&OVERLAY_MESH.lock)
-		n := min(OVERLAY_MESH.count, TERRAIN_MESH_MAX_VERTICES)
-		for i in 0 ..< n do dst[i] = OVERLAY_MESH.verts[i]
-		sync.mutex_unlock(&OVERLAY_MESH.lock)
-		if n < 3 do return
-		_ = vma.FlushAllocation(
-			VULKAN_STATE.allocator,
-			st.mesh_buffers[slot].allocation,
-			0,
-			vk.DeviceSize(vk.WHOLE_SIZE),
-		)
+	// The 3D pass already renders at the viewport-cell resolution (the render
+	// extent *is* the clip), so the mesh fills it. Applying the window-normalised
+	// clip again would shrink and offset the surface inside the cell whenever
+	// the viewport resizes.
+	extent := vulkan_traditional_render_extent()
+	scissor_rect := vk.Rect2D{offset = {0, 0}, extent = extent}
+	vk.CmdSetScissor(cmd, 0, 1, &scissor_rect)
 
-		// The 3D pass already renders at the viewport-cell resolution (the render
-		// extent *is* the clip), so the mesh fills it. Applying the window-normalised
-		// clip again would shrink and offset the surface inside the cell whenever
-		// the viewport resizes.
-		extent := vulkan_traditional_render_extent()
-		scissor_rect := vk.Rect2D{offset = {0, 0}, extent = extent}
-		vk.CmdSetScissor(cmd, 0, 1, &scissor_rect)
+	// Layer 0: the terrain surface. The indexed mega mesh owns the path when it
+	// has content; the old non-indexed overlay is the fallback for tools that
+	// still publish through overlay_mesh_set.
+	indexed_drawn := false
+	if terrain_mesh_active() {
+		indexed_drawn = terrain_mesh_record_indirect(cmd)
+	}
+	if !indexed_drawn && st.mesh_mapped[slot] != nil && (st.terrain_pipeline != nil || st.mesh_pipeline != nil) {
+		n := overlay_mesh_copy_terrain(st.mesh_mapped[slot])
+		if n >= 3 {
+			_ = vma.FlushAllocation(
+				VULKAN_STATE.allocator,
+				st.mesh_buffers[slot].allocation,
+				0,
+				vk.DeviceSize(vk.WHOLE_SIZE),
+			)
 
-		debug_code := terrain_debug_code()
-		use_wireframe := debug_code == 1 && st.terrain_wireframe_pipeline != nil
-		use_generated := !use_wireframe && st.terrain_generated && st.terrain_generated_pipeline != nil
-		active_pipeline := st.terrain_pipeline
-		if use_wireframe {
-			active_pipeline = st.terrain_wireframe_pipeline
-		} else if use_generated {
-			active_pipeline = st.terrain_generated_pipeline
-		}
-		if active_pipeline != nil {
-			pipeline, layout := vulkan_pipeline_vk(active_pipeline)
-			if pipeline == {} || layout == {} do return
-			vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
-			// A generated material samples through the renderer's bindless arrays
-			// (set 1); the static terrain surface does not. Bind the shared
-			// persistent set before the push constants.
-			if use_generated {
-				sets := vulkan_descriptor_sets_get()
-				if sets.persistent[slot] != {} {
-					vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 1, 1, &sets.persistent[slot], 0, nil)
+			debug_code := terrain_debug_code()
+			use_wireframe := debug_code == 1 && st.terrain_wireframe_pipeline != nil
+			use_generated := !use_wireframe && st.terrain_generated && st.terrain_generated_pipeline != nil
+			active_pipeline := st.terrain_pipeline
+			if use_wireframe {
+				active_pipeline = st.terrain_wireframe_pipeline
+			} else if use_generated {
+				active_pipeline = st.terrain_generated_pipeline
+			}
+			drawn := false
+			if active_pipeline != nil {
+				pipeline, layout := vulkan_pipeline_vk(active_pipeline)
+				if pipeline != {} && layout != {} {
+					vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+					// A generated material samples through the renderer's bindless
+					// arrays (set 1); the static terrain surface does not. Bind all
+					// three sets through the backend helper so descriptor-buffer and
+					// descriptor-set devices both work; the static surface needs none.
+					if use_generated {
+						vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, slot)
+					}
+					mat: Terrain_Material
+					terrain_material_snapshot(&mat)
+					eye := gpu.cameras.data[camera_index].eye
+					pc := PC_Terrain {
+						vertex_buffer_addr = u64(st.mesh_buffers[slot].device_address),
+						eye_xy             = {eye.x, eye.y},
+						view_proj          = view_proj,
+						vertex_count       = u32(n),
+						eye_z              = eye.z,
+						debug_view         = u64(debug_code),
+						material0          = {mat.base_color.x, mat.base_color.y, mat.base_color.z, mat.grid_spacing},
+						material1          = {mat.grid_strength, TERRAIN_SUN.x, TERRAIN_SUN.y, TERRAIN_SUN.z},
+					}
+					vk.CmdPushConstants(
+						cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)),
+						transmute([^]u8)&pc,
+					)
+					vk.CmdDraw(cmd, u32(n), 1, 0, 0)
+					drawn = true
 				}
 			}
-			mat: Terrain_Material
-			terrain_material_snapshot(&mat)
-			eye := gpu.cameras.data[camera_index].eye
-			pc := PC_Terrain {
-				vertex_buffer_addr = u64(st.mesh_buffers[slot].device_address),
-				eye_xy             = {eye.x, eye.y},
-				view_proj          = view_proj,
-				vertex_count       = u32(n),
-				eye_z              = eye.z,
-				debug_view         = u64(debug_code),
-				material0          = {mat.base_color.x, mat.base_color.y, mat.base_color.z, mat.grid_spacing},
-				material1          = {mat.grid_strength, TERRAIN_SUN.x, TERRAIN_SUN.y, TERRAIN_SUN.z},
+			if !drawn && st.mesh_pipeline != nil {
+				// Fallback when the surface shaders are unavailable: the old baked
+				// vertex-colour debug solid.
+				pipeline, layout := vulkan_pipeline_vk(st.mesh_pipeline)
+				if pipeline != {} && layout != {} {
+					vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+					pc := PC_Debug_Lines {
+						vertex_buffer_addr = u64(st.mesh_buffers[slot].device_address),
+						view_proj          = view_proj,
+						vertex_count       = u32(n),
+					}
+					vk.CmdPushConstants(
+						cmd, layout, {.VERTEX, .FRAGMENT}, 0,
+						u32(size_of(PC_Debug_Lines)), transmute([^]u8)&pc,
+					)
+					vk.CmdDraw(cmd, u32(n), 1, 0, 0)
+				}
 			}
-			vk.CmdPushConstants(
-				cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)),
-				transmute([^]u8)&pc,
-			)
-		} else {
-			// Fallback when the surface shaders are unavailable: the old baked
-			// vertex-colour debug solid.
-			pipeline, layout := vulkan_pipeline_vk(st.mesh_pipeline)
-			if pipeline == {} || layout == {} do return
-			vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
-			pc := PC_Debug_Lines {
-				vertex_buffer_addr = u64(st.mesh_buffers[slot].device_address),
-				view_proj          = view_proj,
-				vertex_count       = u32(n),
-			}
-			vk.CmdPushConstants(
-				cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Debug_Lines)),
-				transmute([^]u8)&pc,
-			)
 		}
-		vk.CmdDraw(cmd, u32(n), 1, 0, 0)
-
-		vk.CmdSetScissor(cmd, 0, 1, &scissor_rect)
 	}
+
+	// Layers 1..7: generic preview meshes.
+	if st.preview_mapped[slot] != nil && st.mesh_pipeline != nil {
+		pn := overlay_preview_mesh_copy(cast([^]Debug_Line_Vertex)st.preview_mapped[slot])
+		if pn >= 3 {
+			_ = vma.FlushAllocation(
+				VULKAN_STATE.allocator,
+				st.preview_buffers[slot].allocation,
+				0,
+				vk.DeviceSize(vk.WHOLE_SIZE),
+			)
+			pipeline, layout := vulkan_pipeline_vk(st.mesh_pipeline)
+			if pipeline != {} && layout != {} {
+				vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+				pc := PC_Debug_Lines {
+					vertex_buffer_addr = u64(st.preview_buffers[slot].device_address),
+					view_proj          = view_proj,
+					vertex_count       = u32(pn),
+				}
+				vk.CmdPushConstants(
+					cmd, layout, {.VERTEX, .FRAGMENT}, 0,
+					u32(size_of(PC_Debug_Lines)), transmute([^]u8)&pc,
+				)
+				vk.CmdDraw(cmd, u32(pn), 1, 0, 0)
+			}
+		}
+	}
+
+	vk.CmdSetScissor(cmd, 0, 1, &scissor_rect)
 }
 
 // terrain_overdraw_record replays the terrain mesh into the additive overdraw
@@ -1224,15 +1465,21 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
 // filled by terrain_mesh_record earlier in the same frame.
 @(private)
 terrain_overdraw_record :: proc(cmd: vk.CommandBuffer) {
-	when ODIN_DEBUG {
 		st := &DEBUG_STATE
 		if cmd == {} || st.terrain_overdraw_pipeline == nil do return
-		n := overlay_mesh_count()
-		if n < 3 do return
-
 		slot := int(VULKAN_STATE.frame_index)
 		if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
 		if st.mesh_buffers[slot].allocation == nil do return
+
+		// The indexed mega mesh already built its indirect args in
+		// terrain_mesh_record; replay the same commands into the overdraw target.
+		if terrain_mesh_active() {
+			_ = terrain_mesh_record_overdraw(cmd)
+			return
+		}
+
+		n := overlay_mesh_count()
+		if n < 3 do return
 
 		gpu := &MODULE_STATE_VALUE.gpu
 		camera_index := int(gpu.frame_active_camera)
@@ -1255,6 +1502,5 @@ terrain_overdraw_record :: proc(cmd: vk.CommandBuffer) {
 			transmute([^]u8)&pc,
 		)
 		vk.CmdDraw(cmd, u32(n), 1, 0, 0)
-	}
 }
 

@@ -672,6 +672,30 @@ renderer_service_overlay_mesh_clear :: proc() {
 	overlay_mesh_clear()
 }
 
+renderer_service_terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
+	return terrain_mesh_set(desc)
+}
+
+renderer_service_terrain_mesh_clear :: proc() {
+	terrain_mesh_clear()
+}
+
+renderer_service_overlay_layer_mesh_set :: proc(
+	layer: u32,
+	vertices: [^]Core.Overlay_Line_Vertex,
+	count: u32,
+) -> bool {
+	return overlay_layer_mesh_set(layer, vertices, count)
+}
+
+renderer_service_overlay_layer_mesh_clear :: proc(layer: u32) {
+	overlay_layer_mesh_clear(layer)
+}
+
+renderer_service_set_preview_mode :: proc(active: bool) {
+	renderer_set_preview_mode(active)
+}
+
 renderer_service_set_scene_clip :: proc(rect: [4]f32) {
 	set_scene_clip(rect)
 }
@@ -738,6 +762,127 @@ renderer_service_texture_bindless_index :: proc(
 	return true
 }
 
+// model_source_basename returns the final path component of an asset source,
+// accepting both separators.
+@(private)
+model_source_basename :: proc(source: string) -> string {
+	for i := len(source) - 1; i >= 0; i -= 1 {
+		if source[i] == '/' || source[i] == '\\' do return source[i + 1:]
+	}
+	return source
+}
+
+// renderer_resolve_model_asset finds the interned model record for `source`.
+// An exact normalized match is preferred; a unique basename match then covers
+// maps that stored a root-prefixed or absolute path. Ambiguous matches fail so
+// a profile never lands on the wrong model.
+@(private)
+renderer_resolve_model_asset :: proc(db: ^Core.Asset_DB, source: string) -> Core.Asset_ID {
+	asset := Core.asset_find(db, .Model, source)
+	if asset != Core.ASSET_INVALID do return asset
+
+	base := model_source_basename(source)
+	if len(base) == 0 do return Core.ASSET_INVALID
+	found := Core.ASSET_INVALID
+	for &record in db.records {
+		if record.type != .Model do continue
+		if model_source_basename(record.source) != base do continue
+		if found != Core.ASSET_INVALID && found != record.id do return Core.ASSET_INVALID
+		found = record.id
+	}
+	return found
+}
+
+// renderer_service_set_asset_lod stores a per-model LOD/cull profile. It
+// resolves the model source through the shared asset DB, so the profile covers
+// every instance of that asset rather than one entity. The render stage folds
+// it into the model allocations on the next upload.
+renderer_service_set_asset_lod :: proc(
+	path: [^]u8,
+	len: u32,
+	settings: ^Core.Asset_LOD_Settings,
+) -> bool {
+	if path == nil || len == 0 || settings == nil do return false
+	db := MODULE_STATE_VALUE.asset_db
+	if !Core.asset_db_is_valid(db) do return false
+
+	source := string(path[:len])
+	asset := renderer_resolve_model_asset(db, source)
+	if asset == Core.ASSET_INVALID {
+		asset = Core.asset_intern(db, .Model, source)
+		if asset == Core.ASSET_INVALID do return false
+	}
+	set_asset_lod_settings(asset, settings^)
+	return true
+}
+
+// renderer_service_set_asset_lod_texture binds a billboard or imposter proxy
+// texture to a model's LOD profile. A zero-length texture path clears the slot.
+// The texture is interned and pinned so the proxy pass can resolve its bindless
+// slot without the residency scan evicting it.
+renderer_service_set_asset_lod_texture :: proc(
+	model_path: [^]u8,
+	model_len: u32,
+	kind: Core.Asset_LOD_Texture_Kind,
+	texture_path: [^]u8,
+	texture_len: u32,
+) -> bool {
+	if model_path == nil || model_len == 0 do return false
+	db := MODULE_STATE_VALUE.asset_db
+	if !Core.asset_db_is_valid(db) do return false
+
+	model_source := string(model_path[:model_len])
+	model_asset := renderer_resolve_model_asset(db, model_source)
+	if model_asset == Core.ASSET_INVALID {
+		model_asset = Core.asset_intern(db, .Model, model_source)
+		if model_asset == Core.ASSET_INVALID do return false
+	}
+
+	if texture_path == nil || texture_len == 0 {
+		set_asset_lod_texture_settings(model_asset, kind, Core.ASSET_INVALID)
+		return true
+	}
+
+	tex_source := string(texture_path[:texture_len])
+	tex_asset := Core.asset_find(db, .Texture, tex_source)
+	if tex_asset == Core.ASSET_INVALID {
+		tex_asset = Core.asset_intern(db, .Texture, tex_source)
+		if tex_asset == Core.ASSET_INVALID do return false
+	}
+	asset_loader_pin_texture(&MODULE_STATE_VALUE.asset_loader, tex_asset)
+	_ = Core.asset_request(db, tex_asset)
+	set_asset_lod_texture_settings(model_asset, kind, tex_asset)
+	return true
+}
+
+// renderer_service_reload_asset evicts a cooked model's GPU payload and
+// requeues it so a re-cook is picked up without a restart. The eviction runs on
+// the render thread; the call only stages the request.
+renderer_service_reload_asset :: proc(path: [^]u8, len: u32) -> bool {
+	if path == nil || len == 0 do return false
+	db := MODULE_STATE_VALUE.asset_db
+	if !Core.asset_db_is_valid(db) do return false
+
+	// Resolve only: a reload of a model that was never interned has nothing to
+	// refresh, and interning here would create a record that never loads.
+	asset := renderer_resolve_model_asset(db, string(path[:len]))
+	if asset == Core.ASSET_INVALID do return false
+	asset_loader_request_reload(&MODULE_STATE_VALUE.asset_loader, asset)
+	return true
+}
+
+// renderer_service_model_lod_levels reports how many LOD levels the model
+// actually baked. The loader publishes the count on the render thread; this
+// reads the thread-safe table so the editor can size its View LOD menu.
+renderer_service_model_lod_levels :: proc(path: [^]u8, len: u32) -> u32 {
+	if path == nil || len == 0 do return 0
+	db := MODULE_STATE_VALUE.asset_db
+	if !Core.asset_db_is_valid(db) do return 0
+	asset := renderer_resolve_model_asset(db, string(path[:len]))
+	if asset == Core.ASSET_INVALID do return 0
+	return asset_lod_get_levels(asset)
+}
+
 new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_Service_ABI {
 	svc := new(Core.Renderer_Service_ABI, allocator)
 	svc.camera_create     = renderer_service_camera_create
@@ -773,12 +918,21 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.overlay_layer_lines_clear = renderer_service_overlay_layer_lines_clear
 	svc.overlay_mesh_set    = renderer_service_overlay_mesh_set
 	svc.overlay_mesh_clear  = renderer_service_overlay_mesh_clear
+	svc.overlay_layer_mesh_set   = renderer_service_overlay_layer_mesh_set
+	svc.overlay_layer_mesh_clear = renderer_service_overlay_layer_mesh_clear
+	svc.set_preview_mode         = renderer_service_set_preview_mode
+	svc.terrain_mesh_set         = renderer_service_terrain_mesh_set
+	svc.terrain_mesh_clear       = renderer_service_terrain_mesh_clear
 	svc.set_scene_clip      = renderer_service_set_scene_clip
 	svc.set_viewport_visible = renderer_service_set_viewport_visible
 	svc.set_terrain_material = renderer_service_set_terrain_material
 	svc.set_terrain_shader_source = renderer_service_set_terrain_shader_source
 	svc.terrain_use_prototype = renderer_service_terrain_use_prototype
 	svc.texture_bindless_index = renderer_service_texture_bindless_index
+	svc.set_asset_lod       = renderer_service_set_asset_lod
+	svc.set_asset_lod_texture = renderer_service_set_asset_lod_texture
+	svc.reload_asset       = renderer_service_reload_asset
+	svc.model_lod_levels   = renderer_service_model_lod_levels
 	svc.instance           = cast(rawptr)svc
 	return svc
 }

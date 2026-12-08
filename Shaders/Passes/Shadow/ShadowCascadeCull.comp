@@ -93,6 +93,7 @@ void main()
     }
 
     ShadowDrawGroup drawGroup = (pc.drawGroupBufferAddr).data[group];
+    if (drawGroup.pipeline != 0u) return;
     if (drawGroup.descriptorIndex == INVALID_INDEX) return;
 
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);

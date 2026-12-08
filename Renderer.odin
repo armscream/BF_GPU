@@ -51,6 +51,9 @@ Module_State :: struct {
 	// BF_GPU_STAGE_TRACE=1 logs each DAG frame stage; frame-stall debugging only.
 	stage_trace: bool,
 	debug:       Renderer_Debug_Settings,
+	// Map-free preview: extraction draws no MapDB entities so an editor tool can
+	// show its own preview through the overlay layers. Scene passes still run.
+	preview_active: bool,
 	initialized: bool,
 	// aa_switch_pending is set when a live post-settings push changed the
 	// geometry sample count; consumed at the top of the next upload step.
@@ -820,6 +823,13 @@ renderer_set_extraction_scope :: proc(scope: Extraction_Scope) {
 	MODULE_STATE_VALUE.source.scope = scope
 }
 
+// renderer_set_preview_mode makes extraction skip every MapDB entity so an
+// editor tool can publish a map-free preview. Cameras, lights and the post chain
+// still run, so the overlays composite exactly as they do over a level.
+renderer_set_preview_mode :: proc(active: bool) {
+	MODULE_STATE_VALUE.preview_active = active
+}
+
 renderer_extraction_stats :: proc() -> Extraction_Stats {
 	return MODULE_STATE_VALUE.stats
 }
@@ -880,6 +890,16 @@ scene_extract_plan_step :: proc(raw_ctx: rawptr) {
 	s.source.particles = s.particles[:]
 	s.source.viewport_w = s.viewport_w
 	s.source.viewport_h = s.viewport_h
+
+	// Preview mode extracts an empty explicit set: no chunk walk, so no MapDB
+	// entity reaches the scene. Leaving preview restores the visible-chunk walk.
+	if s.preview_active {
+		s.source.scope = .Explicit_Entities
+		s.source.entities = nil
+	} else if s.source.scope == .Explicit_Entities {
+		s.source.scope = .Visible_Chunks
+		s.source.entities = nil
+	}
 
 	if !extraction_begin(&s.scene, &s.source) {
 		log.warn("[BF_GPU] scene extraction did not run (missing world or component bindings)")
@@ -1029,6 +1049,10 @@ render_upload_scene_step :: proc(raw_ctx: rawptr) {
 	s.upload_scene_ok = true
 	diag_finish_stage(&DIAGNOSTICS_STATE.cpu.gpu_scene_update, s.frame_ctx.frame_idx, update_begin_ns)
 
+	// Fold any per-asset LOD/cull profiles the editor published into the model
+	// allocations before this frame's buffers are uploaded.
+	asset_lod_apply(&s.gpu, &s.store)
+
 	// Refresh material texture slots from the store: materials may have been
 	// packed before their textures uploaded, leaving stale bindless slots.
 	_ = gpu_scene_refresh_material_textures(&s.gpu, &s.store)
@@ -1119,6 +1143,14 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		fc.enable_model_occlusion_culling      = 0
 		fc.enable_mesh_occlusion_culling       = 0
 		fc.enable_meshlet_occlusion_culling    = 0
+		vulkan_hiz_note_camera_cut()
+	}
+
+	// Terrain is now a deliberate occluder: it is drawn with a conservative
+	// positive depth bias before the pyramid is rebuilt. A terrain edit still
+	// invalidates the previous pyramid for one frame (see terrain_mesh_edited).
+	if terrain_mesh_edited() {
+		hiz_camera_valid = false
 		vulkan_hiz_note_camera_cut()
 	}
 

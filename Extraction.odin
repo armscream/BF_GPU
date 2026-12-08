@@ -372,6 +372,7 @@ Staged_Entity :: struct {
 Chunk_Plan :: struct {
 	id:       ECS.Chunk_ID,
 	bounds:   mth.AABB,
+	flags:    ECS.Chunk_Flags,
 	// Staging range reserved for this chunk: [first, first + capacity).
 	first:    u32,
 	capacity: u32,
@@ -535,6 +536,9 @@ plan_walk_visit :: proc(id: ECS.Chunk_ID, chunk: ^ECS.Chunk_Runtime, user_data: 
 	skip: bool
 	reuse_first: u32
 	reuse_count: u32
+	// Reused chunks keep the render bounds computed when they were last built
+	// (the grid cell expanded to cover overflowing instances).
+	reuse_bounds: mth.AABB = chunk.bounds
 	version := chunk.content_version
 	if walk.plan.skip_chunks && count > 0 {
 		if prev, ok := walk.plan.prev_index[id]; ok && prev < len(walk.scene.prev_chunks) {
@@ -542,6 +546,7 @@ plan_walk_visit :: proc(id: ECS.Chunk_ID, chunk: ^ECS.Chunk_Runtime, user_data: 
 			if cached, seen := walk.plan.chunk_versions[id]; seen && cached == version {
 				reuse_first = prev_chunk.first_instance
 				reuse_count = prev_chunk.instance_count
+				reuse_bounds = prev_chunk.bounds
 				skip = chunk_skip_allowed(walk.scene, reuse_first, reuse_count)
 			}
 		}
@@ -550,7 +555,8 @@ plan_walk_visit :: proc(id: ECS.Chunk_ID, chunk: ^ECS.Chunk_Runtime, user_data: 
 	if skip {
 		append(&walk.plan.chunks, Chunk_Plan {
 			id          = id,
-			bounds      = chunk.bounds,
+			bounds      = reuse_bounds,
+			flags       = chunk.flags,
 			first       = walk.total,
 			capacity    = 0,
 			emit        = true,
@@ -567,6 +573,7 @@ plan_walk_visit :: proc(id: ECS.Chunk_ID, chunk: ^ECS.Chunk_Runtime, user_data: 
 	append(&walk.plan.chunks, Chunk_Plan {
 		id       = id,
 		bounds   = chunk.bounds,
+		flags    = chunk.flags,
 		first    = walk.total,
 		capacity = count,
 		emit     = true,
@@ -706,40 +713,6 @@ extraction_parallel_chunk :: proc(user: rawptr, begin, end, worker_id: int) {
 	}
 }
 
-// merge_chunk_bounds fits a chunk's culling AABB to the union of its member
-// instances' world bounds. The ECS chunk bounds are the spatial grid cell, not
-// the models assigned to it; a model whose origin lands in a cell can extend
-// past that cell, so culling on the cell hid geometry that straddled a cell
-// edge (visible popping at the viewport border). Runs inside the single-threaded
-// merge, after the instance list is final, so it cannot race the loader.
-@(private)
-merge_chunk_bounds :: proc(
-	scene: ^Render_Scene,
-	first, count: u32,
-	fallback: mth.AABB,
-) -> mth.AABB {
-	lo := fallback.min
-	hi := fallback.max
-	seeded := false
-	f := int(first)
-	n := int(count)
-	if n > 0 && f >= 0 && f + n <= len(scene.chunk_instances) {
-		for i in f ..< f + n {
-			slot := int(scene.chunk_instances[i])
-			if slot < 0 || slot >= len(scene.spatial) do continue
-			b := scene.spatial[slot].bounds
-			if !seeded {
-				lo = b.min
-				hi = b.max
-				seeded = true
-			} else {
-				lo = mth.Vec3{min(lo.x, b.min.x), min(lo.y, b.min.y), min(lo.z, b.min.z)}
-				hi = mth.Vec3{max(hi.x, b.max.x), max(hi.y, b.max.y), max(hi.z, b.max.z)}
-			}
-		}
-	}
-	return mth.AABB{min = lo, max = hi}
-}
 
 // extraction_merge applies staged records in canonical chunk order, making slot
 // assignment deterministic regardless of how the parallel pass was scheduled.
@@ -765,9 +738,10 @@ extraction_merge :: proc(
 			count := u32(len(scene.chunk_instances)) - first
 			append(&scene.chunks, Render_Chunk {
 				id             = chunk.id,
-				bounds         = merge_chunk_bounds(scene, first, count, chunk.bounds),
+				bounds         = chunk.bounds,
 				first_instance = first,
 				instance_count = count,
+				flags          = chunk.flags,
 			})
 			stats.chunks_visited      += 1
 			stats.chunks_skipped      += 1
@@ -790,8 +764,14 @@ extraction_merge :: proc(
 		scene.pending_asset_count    += chunk.pending
 
 		first := u32(len(scene.chunk_instances))
+		// Start from the derived grid cell and expand to cover any instance whose
+		// world AABB crosses the cell. A chunk with no overflowing members keeps
+		// its exact cell bounds, so the coarse GPU cull stays tight; an overloaded
+		// chunk grows only as far as its content actually reaches.
+		bounds := chunk.bounds
 		for k in 0 ..< chunk.accepted {
 			staged := plan.staging[chunk.first + k]
+			bounds = aabb_union(bounds, staged.bounds)
 			id := extract_entity_apply(scene, staged)
 			if chunk.emit {
 				// Store the raw GPU slot index (not the +1 Render_Instance_ID)
@@ -810,9 +790,10 @@ extraction_merge :: proc(
 			count := u32(len(scene.chunk_instances)) - first
 			append(&scene.chunks, Render_Chunk {
 				id             = chunk.id,
-				bounds         = merge_chunk_bounds(scene, first, count, chunk.bounds),
+				bounds         = bounds,
 				first_instance = first,
 				instance_count = count,
+				flags          = chunk.flags,
 			})
 			// Commit the version this walk consumed. A chunk that produced no
 			// instances still caches its version, so the next frame replays
@@ -1230,6 +1211,20 @@ extract_entity_apply :: proc(scene: ^Render_Scene, staged: Staged_Entity) -> Ren
 @(private = "file")
 mat4_is_zero :: #force_inline proc(world: [16]f32) -> bool {
 	return world[0] == 0 && world[5] == 0 && world[10] == 0 && world[15] == 0
+}
+
+// aabb_union grows `a` to cover `b`. Used to widen a chunk's derived cell bounds
+// so the coarse GPU cull is always conservative for content that crosses cells.
+@(private = "file")
+aabb_union :: #force_inline proc(a, b: mth.AABB) -> mth.AABB {
+	out := a
+	out.min.x = min(out.min.x, b.min.x)
+	out.min.y = min(out.min.y, b.min.y)
+	out.min.z = min(out.min.z, b.min.z)
+	out.max.x = max(out.max.x, b.max.x)
+	out.max.y = max(out.max.y, b.max.y)
+	out.max.z = max(out.max.z, b.max.z)
+	return out
 }
 
 @(private = "file")

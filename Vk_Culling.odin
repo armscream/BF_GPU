@@ -398,6 +398,8 @@ vulkan_record_culling_passes :: proc(
 		lod_count                        = lod_count,
 		lod_bias                         = gpu.settings.lod_bias,
 		dynamic_split                    = dynamic_split ? 1 : 0,
+		active_command_buffer_addr       = frame.buffers[Gpu_Buffer_Kind.Global_Draw_Group].device_addr,
+		active_command_count             = u32(len(gpu.draw_groups.table)),
 	}
 	pc_bytes := transmute([^]u8)&pc
 	pc_size := u32(size_of(PC_ModelMeshCulling))
@@ -490,15 +492,13 @@ vulkan_culling_dispatch :: proc(
 	return true
 }
 
-// culling_reset_dispatch_count is the number of indirect-command slots the
-// reset pass must clear. It is the resident command count, not the live
-// instance count: a loaded mesh set has many more (mesh, lod) command slots
-// than instances, and any slot the dispatch misses keeps its previous
-// instanceCount and re-renders that many stale copies every frame.
+// culling_reset_dispatch_count is the number of active command rows the reset
+// pass must clear. The table already excludes evicted / inactive allocations,
+// so the pass scales with the live command set instead of every resident slot.
 @(private)
 culling_reset_dispatch_count :: proc(gpu: ^GPU_Scene) -> u32 {
 	if gpu == nil do return 1
-	return max(u32(len(gpu.indirect_commands)), 1)
+	return max(u32(len(gpu.draw_groups.table)), 1)
 }
 
 @(private)
@@ -513,6 +513,7 @@ vulkan_culling_dispatch_reset :: proc(
 	count := culling_reset_dispatch_count(&MODULE_STATE_VALUE.gpu)
 	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
 	groups := (count + workgroup - 1) / workgroup
+	if groups == 0 do groups = 1 // id 0 still resets the counts / stats
 	return vulkan_culling_dispatch(cmd_buffer, .Reset, pc_bytes, pc_size, frame_index, groups)
 }
 

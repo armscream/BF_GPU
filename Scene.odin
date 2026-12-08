@@ -18,6 +18,7 @@ import "core:math"
 import "core:os"
 import "core:simd"
 import "core:time"
+import Core "../../Core"
 import mth "../../Core/BF_Math"
 
 // Dense pools. One SoA slab per component kind; the GPU backend uploads these
@@ -193,7 +194,8 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	#partial switch kind {
 	case .Transform_Pool, .Transform_Sparse_Map, .Transform_Model_Link,
 	     .Model_Pool, .Model_Sparse_Map,
-	     .Animation_Pool, .Animation_Sparse_Map:
+	     .Animation_Pool, .Animation_Sparse_Map,
+	     .Static_Chunk_Data, .Static_Chunk_Instance_Index:
 		return .Dirty_Ranges
 	case .Model_Address, .Animation_Address:
 		return .Residency
@@ -486,6 +488,15 @@ GPU_Scene :: struct {
 	// flattened instance list they index.
 	static_chunks:               [dynamic]Gpu_Static_Chunk,
 	chunk_instances:             [dynamic]u32,
+	// Double-buffer scratch for gpu_scene_update_chunks: the new layout is built
+	// here, compared against the previous mirror, and swapped in so the upload
+	// pass can copy only changed ranges.
+	chunk_mirror_scratch:        [dynamic]Gpu_Static_Chunk,
+	chunk_instances_scratch:     [dynamic]u32,
+	// Signature of the last mirrored chunk layout (ids, ranges, flags and the
+	// flat instance list). When it matches, the mirror and its GPU upload are
+	// left untouched.
+	chunk_layout_signature:      u64,
 
 	sparse:                      Scene_Sparse_Maps,
 
@@ -634,6 +645,8 @@ gpu_scene_init :: proc(
 	gpu.pending_asset_uploads = make([dynamic]Pending_Asset_Upload, 0, 8192, allocator)
 	gpu.static_chunks = make([dynamic]Gpu_Static_Chunk, 0, 64, allocator)
 	gpu.chunk_instances = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
+	gpu.chunk_mirror_scratch = make([dynamic]Gpu_Static_Chunk, 0, 64, allocator)
+	gpu.chunk_instances_scratch = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
 
 	gpu.sparse.transforms.entity_to_dense = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.sparse.transforms.dense_to_entity = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
@@ -697,6 +710,8 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.pending_asset_uploads)
 	delete(gpu.static_chunks)
 	delete(gpu.chunk_instances)
+	delete(gpu.chunk_mirror_scratch)
+	delete(gpu.chunk_instances_scratch)
 
 	delete(gpu.sparse.transforms.entity_to_dense)
 	delete(gpu.sparse.transforms.dense_to_entity)
@@ -1290,7 +1305,10 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		if chunked {
 			chunk := scene.chunks[chunk_i]
 			chunk_bounds := aabb_to_culling_bounds(chunk.bounds)
-			if use_frustum && sphere_outside_frustum_cpu(chunk_bounds.centre, chunk_bounds.radius, frustum) {
+			// chunk.bounds already covers any member that crosses the cell, so the
+			// coarse test is authoritative for every chunk.
+			if use_frustum &&
+			   sphere_outside_frustum_cpu(chunk_bounds.centre, chunk_bounds.radius, frustum) {
 				gpu.cpu_bridge_stats.chunks_culled += 1
 				continue
 			}
@@ -1330,6 +1348,8 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 			if mesh_count > u32(available) do mesh_count = u32(available)
 
 			transform := gpu.transforms.data[slot].transform
+			// A proxy-mode model skips its mesh draws; the proxy pass covers it.
+			if instance_proxy_mode(gpu, model_id, model_alloc, transform) != 0 do continue
 			// Column lengths are the model-space -> world-space scale, cached by
 			// generation so a camera-only rebuild skips the square roots.
 			instance_scale := f32(1)
@@ -1394,22 +1414,47 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 					gpu.cpu_bridge_stats.meshes_culled += 1
 					continue
 				}
+
+				camera_distance := f32(0)
+				if main_camera != nil {
+					dx := world_center.x - main_camera.eye.x
+					dy := world_center.y - main_camera.eye.y
+					dz := world_center.z - main_camera.eye.z
+					camera_distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+				}
+				// Per-asset distance cull, matching GeometryMeshCulling.comp.
+				if model_alloc.cull_distance > 0 && camera_distance > model_alloc.cull_distance {
+					gpu.cpu_bridge_stats.meshes_culled += 1
+					continue
+				}
 				gpu.cpu_bridge_stats.meshes_visible += 1
 
 				lod: u32 = 0
 				if !force_lod0 && lod_count > 1 {
-					screen_size := cpu_screen_size_pixels(main_camera, world_center, world_radius, screen_w, screen_h)
-					errors: [ASSET_LOD_SLOTS]f32
-					if mesh_slot + int(ASSET_LOD_SLOTS) <= len(gpu.mesh_lod_errors) {
-						errors = gpu.mesh_lod_errors[mesh_slot]
+					if model_alloc.lod_override != Core.ASSET_LOD_AUTO {
+						lod = min(model_alloc.lod_override, lod_count - 1)
+					} else if model_alloc.lod_distance[0] > 0 {
+						lod = lod_count - 1
+						for l in 0 ..< int(lod_count) {
+							if camera_distance <= model_alloc.lod_distance[l] {
+								lod = u32(l)
+								break
+							}
+						}
+					} else {
+						screen_size := cpu_screen_size_pixels(main_camera, world_center, world_radius, screen_w, screen_h)
+						errors: [ASSET_LOD_SLOTS]f32
+						if mesh_slot + int(ASSET_LOD_SLOTS) <= len(gpu.mesh_lod_errors) {
+							errors = gpu.mesh_lod_errors[mesh_slot]
+						}
+						lod = lod_select_from_screen_error(
+							errors[:],
+							screen_size,
+							lod_local_radius,
+							gpu.settings.lod_bias + model_alloc.lod_bias,
+							lod_count,
+						)
 					}
-					lod = lod_select_from_screen_error(
-						errors[:],
-						screen_size,
-						lod_local_radius,
-						gpu.settings.lod_bias,
-						lod_count,
-					)
 				}
 
 				// Walk down to the nearest baked LOD so a mesh with fewer cooked
@@ -1650,24 +1695,88 @@ gpu_scene_clear_slot :: proc(gpu: ^GPU_Scene, removal: Render_Removal) {
 // The chunk set the renderer received this frame, mirrored into the GPU
 // static-chunk buffer. `chunk_instances` is the flattened per-chunk slot list.
 @(private = "file")
-gpu_scene_update_chunks :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
-	clear(&gpu.static_chunks)
-	clear(&gpu.chunk_instances)
-
+gpu_chunk_layout_signature :: proc(scene: ^Render_Scene) -> u64 {
+	hash: u64 = 14695981039346656037
+	for chunk in scene.chunks {
+		hash ~= u64(chunk.id); hash *= 1099511628211
+		hash ~= u64(chunk.first_instance); hash *= 1099511628211
+		hash ~= u64(chunk.instance_count); hash *= 1099511628211
+		hash ~= u64(transmute(u8)chunk.flags); hash *= 1099511628211
+	}
+	hash ~= u64(len(scene.chunk_instances)); hash *= 1099511628211
 	for slot in scene.chunk_instances {
-		append(&gpu.chunk_instances, slot)
+		hash ~= u64(slot); hash *= 1099511628211
+	}
+	return hash
+}
+
+@(private = "file")
+gpu_static_chunk_equal :: proc(a, b: Gpu_Static_Chunk) -> bool {
+	return a.min_bounds == b.min_bounds &&
+	       a.max_bounds == b.max_bounds &&
+	       a.first_entity_index == b.first_entity_index &&
+	       a.entity_count == b.entity_count
+}
+
+@(private = "file")
+gpu_scene_update_chunks :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
+	signature := gpu_chunk_layout_signature(scene)
+	if gpu.chunk_layout_signature == signature do return
+	gpu.chunk_layout_signature = signature
+
+	// Build the new mirror in scratch, then diff it against the previous frame.
+	next_chunks := &gpu.chunk_mirror_scratch
+	next_instances := &gpu.chunk_instances_scratch
+	clear(next_chunks)
+	clear(next_instances)
+	for slot in scene.chunk_instances {
+		append(next_instances, slot)
 	}
 	for chunk in scene.chunks {
-		append(
-			&gpu.static_chunks,
-			Gpu_Static_Chunk {
-				min_bounds = chunk.bounds.min,
-				first_entity_index = chunk.first_instance,
-				max_bounds = chunk.bounds.max,
-				entity_count = chunk.instance_count,
-			},
-		)
+		first := chunk.first_instance
+		append(next_chunks, Gpu_Static_Chunk {
+			min_bounds         = chunk.bounds.min,
+			first_entity_index = first,
+			max_bounds         = chunk.bounds.max,
+			entity_count       = chunk.instance_count,
+		})
 	}
+
+	// Static chunk rows: mark only the rows that changed. The buffer is small,
+	// but this keeps a one-chunk edit from touching every row.
+	old_chunks := gpu.static_chunks[:]
+	new_chunks := next_chunks[:]
+	row_count := max(len(old_chunks), len(new_chunks))
+	for i in 0 ..< row_count {
+		if i >= len(old_chunks) || i >= len(new_chunks) ||
+		   !gpu_static_chunk_equal(old_chunks[i], new_chunks[i]) {
+			if i < len(new_chunks) {
+				vulkan_mark_range_dirty(.Static_Chunk_Data, u32(i), u32(i + 1))
+			}
+		}
+	}
+
+	// Instance list: offsets shift when a chunk count changes, so mark from the
+	// first differing element to the end. A tail-only edit uploads only the tail.
+	old_instances := gpu.chunk_instances[:]
+	new_instances := next_instances[:]
+	limit := min(len(old_instances), len(new_instances))
+	first_diff := 0
+	for first_diff < limit && old_instances[first_diff] == new_instances[first_diff] {
+		first_diff += 1
+	}
+	if first_diff < len(old_instances) || len(old_instances) != len(new_instances) {
+		if len(new_instances) > first_diff {
+			vulkan_mark_range_dirty(
+				.Static_Chunk_Instance_Index,
+				u32(first_diff),
+				u32(len(new_instances)),
+			)
+		}
+	}
+
+	gpu.static_chunks, gpu.chunk_mirror_scratch = gpu.chunk_mirror_scratch, gpu.static_chunks
+	gpu.chunk_instances, gpu.chunk_instances_scratch = gpu.chunk_instances_scratch, gpu.chunk_instances
 	gpu.frame_static_chunk_count = u32(len(gpu.static_chunks))
 }
 

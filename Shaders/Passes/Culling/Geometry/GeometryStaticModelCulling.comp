@@ -63,6 +63,7 @@ void bf_cull_body(FrameGlobalContext ctx) {
     uint pureChunkId = rawChunkId & 0x7FFFFFFF;
 
     StaticChunk chunk = GET_STATIC_CHUNK(ctx.staticChunkDataBufferAddr, pureChunkId);
+    uint chunkFirstInstance = chunk.firstEntityIndex;
 
     // 2. Resolve Main Camera data
     uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.mainCameraEntity);
@@ -80,7 +81,7 @@ void bf_cull_body(FrameGlobalContext ctx) {
         // switch reuses freed slots), so the raw chunk offset is not a slot.
         uint denseIndex = GET_STATIC_CHUNK_INSTANCE(
             ctx.staticChunkInstanceIndexBufferAddr,
-            chunk.firstEntityIndex + i
+            chunkFirstInstance + i
         );
         TransformModelLink link = GET_TRANSFORM_MODEL_LINK(ctx.transformModelLinkBufferAddr, denseIndex);
         if (link.modelDenseIndex == INVALID_INDEX) continue;
@@ -138,6 +139,25 @@ void bf_cull_body(FrameGlobalContext ctx) {
             CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_OCCLUSION_CULLED);
             continue;
         }
+        if (IsAABBOccludedPerspective(
+            worldCollider.aabbMin, worldCollider.aabbMax,
+            camera.view, camera.projVulkan, camera.params.x, camera.params.y,
+            depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+            CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_OCCLUSION_CULLED);
+            continue;
+        }
+
+        // Per-asset cull distance, applied to the whole model proxy.
+        float modelDistance = length(worldCollider.center - camera.eye.xyz);
+        if (mAlloc.cullDistance > 0.0 && modelDistance > mAlloc.cullDistance) {
+            continue;
+        }
+
+        // A model pinned to (or beyond the distance of) a billboard/imposter
+        // proxy skips its mesh draws; the proxy pass draws one quad instead.
+        if (BfProxyMode(mAlloc, modelDistance) != 0u) {
+            continue;
+        }
 
         CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_VISIBLE);
 
@@ -145,18 +165,12 @@ void bf_cull_body(FrameGlobalContext ctx) {
         uint safeMeshCount = mAlloc.meshAllocationCount / 4;
         if (IsModelSimpleEnoughForFastPath(safeMeshCount, addrs.vertexCount)) 
         {
-            uint lodCount = min(pc.lodCount, mAlloc.lodCount);
-
             for(uint m = 0; m < safeMeshCount; ++m) {
                 // Select the LOD before touching the mesh allocation so the
                 // expensive per-mesh state is only fetched for the chosen slot.
-                uint lod = CalculateLodFromScreenError(
-                    addrs.lodDescriptors,
-                    m,
-                    screenSizePixels,
-                    localGlobalCollider.radius,
-                    pc.lodBias,
-                    lodCount
+                uint lod = BfSelectLod(
+                    mAlloc, addrs.lodDescriptors, m, screenSizePixels,
+                    localGlobalCollider.radius, modelDistance, pc.lodBias, pc.lodCount
                 );
                 CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_LOD_0 + lod);
 

@@ -111,6 +111,53 @@ float zFar, sampler2D depthPyramid, vec2 screenRes, bool enableDepthOcclusion, o
     return false;
 }
 
+// Conservative AABB HZB test. The box is kept when any corner is behind the
+// near plane, and the screen footprint samples the farthest of four HZB
+// texels, so a box straddling a visible gap is never rejected.
+bool IsAABBOccludedPerspective(vec3 worldMin, vec3 worldMax, mat4 view, mat4 proj, float zNear, float zFar, sampler2D depthPyramid, vec2 screenRes, bool enableDepthOcclusion, out float outScreenSizePixels) {
+    outScreenSizePixels = INFINITE_SCREEN_SIZE;
+    if (!enableDepthOcclusion) return false;
+
+    vec3 corners[8] = vec3[8](
+        vec3(worldMin.x, worldMin.y, worldMin.z),
+        vec3(worldMax.x, worldMin.y, worldMin.z),
+        vec3(worldMin.x, worldMax.y, worldMin.z),
+        vec3(worldMax.x, worldMax.y, worldMin.z),
+        vec3(worldMin.x, worldMin.y, worldMax.z),
+        vec3(worldMax.x, worldMin.y, worldMax.z),
+        vec3(worldMin.x, worldMax.y, worldMax.z),
+        vec3(worldMax.x, worldMax.y, worldMax.z));
+
+    vec2 uvMin = vec2(1e30);
+    vec2 uvMax = vec2(-1e30);
+    float nearest = 1e30;
+    for (int i = 0; i < 8; ++i) {
+        vec3 v = (view * vec4(corners[i], 1.0)).xyz;
+        if (-v.z <= zNear) return false;
+        vec4 clip = proj * vec4(v, 1.0);
+        vec2 ndc = clip.xy / clip.w;
+        vec2 uv = ndc * 0.5 + 0.5;
+        uvMin = min(uvMin, uv);
+        uvMax = max(uvMax, uv);
+        nearest = min(nearest, (-v.z - zNear) / (zFar - zNear));
+    }
+
+    uvMin = clamp(uvMin, vec2(0.0), vec2(1.0));
+    uvMax = clamp(uvMax, vec2(0.0), vec2(1.0));
+    vec2 sizePx = (uvMax - uvMin) * screenRes;
+    outScreenSizePixels = max(sizePx.x, sizePx.y);
+    if (outScreenSizePixels < 1.0) return true;
+
+    float lod = max(0.0, ceil(log2(outScreenSizePixels * 0.5)));
+    float d0 = SampleDepthPyramidTopDown(depthPyramid, uvMin, lod);
+    float d1 = SampleDepthPyramidTopDown(depthPyramid, vec2(uvMax.x, uvMin.y), lod);
+    float d2 = SampleDepthPyramidTopDown(depthPyramid, vec2(uvMin.x, uvMax.y), lod);
+    float d3 = SampleDepthPyramidTopDown(depthPyramid, uvMax, lod);
+    float maxDepth = max(max(d0, d1), max(d2, d3));
+
+    return nearest > maxDepth + 1e-5;
+}
+
 bool IsSphereOccludedOrtho(vec3 worldCenter, float radius, mat4 viewProj, sampler2D depthPyramid, vec2 screenRes, bool enableDepthOcclusion, out float outScreenSizePixels) {
     vec4 uv;
     float closestZ;
