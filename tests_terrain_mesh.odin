@@ -10,10 +10,10 @@ import "core:math"
 import "core:testing"
 
 @(private)
-testterrain_height :: proc(h: []f32, width: int, gx, gz: int) -> f32 {
-	x := clamp(gx, 0, width - 1)
-	z := clamp(gz, 0, width - 1)
-	return h[z * width + x]
+testterrain_height :: proc(h: []f32, base, width, lx, lz: int) -> f32 {
+	x := clamp(lx, 0, width - 1)
+	z := clamp(lz, 0, width - 1)
+	return h[base + z * width + x]
 }
 
 // testterrain_vertex mirrors Terrain.vert's grid decode + morph for one
@@ -36,10 +36,13 @@ testterrain_vertex :: proc(
 
 	gx := node.gp[0] + min(f32(i) * step, node.gp[2])
 	gz := node.gp[1] + min(f32(j) * step, node.gp[3])
+	base := int(node.page[0]) * width * width
+	bx := int(node.page[1])
+	bz := int(node.page[2])
 
 	p_fine := [3]f32{
 		origin[0] + gx * cell,
-		testterrain_height(h, width, int(gx), int(gz)),
+		testterrain_height(h, base, width, int(gx) - bx, int(gz) - bz),
 		origin[1] + gz * cell,
 	}
 
@@ -55,7 +58,7 @@ testterrain_vertex :: proc(
 	gzc := f32(math.floor(gz / coarse)) * coarse
 	p_coarse := [3]f32{
 		origin[0] + gxc * cell,
-		testterrain_height(h, width, int(gxc), int(gzc)),
+		testterrain_height(h, base, width, int(gxc) - bx, int(gzc) - bz),
 		origin[1] + gzc * cell,
 	}
 
@@ -63,11 +66,11 @@ testterrain_vertex :: proc(
 }
 
 @(private)
-testterrain_normal :: proc(h: []f32, width: int, cell: f32, gx, gz: int) -> [3]f32 {
-	hl := testterrain_height(h, width, gx - 1, gz)
-	hr := testterrain_height(h, width, gx + 1, gz)
-	hd := testterrain_height(h, width, gx, gz - 1)
-	hu := testterrain_height(h, width, gx, gz + 1)
+testterrain_normal :: proc(h: []f32, base, width: int, cell: f32, lx, lz: int) -> [3]f32 {
+	hl := testterrain_height(h, base, width, lx - 1, lz)
+	hr := testterrain_height(h, base, width, lx + 1, lz)
+	hd := testterrain_height(h, base, width, lx, lz - 1)
+	hu := testterrain_height(h, base, width, lx, lz + 1)
 	inv := 1.0 / max(2.0 * cell, 1e-6)
 	n := [3]f32{(hl - hr) * inv, 1.0, (hd - hu) * inv}
 	l := math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
@@ -94,9 +97,12 @@ testterrain_morph_normal :: proc(
 	step := max(node.grid[0], 1)
 	gx := node.gp[0] + min(f32(i) * step, node.gp[2])
 	gz := node.gp[1] + min(f32(j) * step, node.gp[3])
+	base := int(node.page[0]) * width * width
+	bx := int(node.page[1])
+	bz := int(node.page[2])
 
 	px := origin[0] + gx * cell
-	py := testterrain_height(h, width, int(gx), int(gz))
+	py := testterrain_height(h, base, width, int(gx) - bx, int(gz) - bz)
 	pz := origin[1] + gz * cell
 	dx := px - eye[0]
 	dy := py - eye[1]
@@ -108,8 +114,8 @@ testterrain_morph_normal :: proc(
 	coarse := step * 2
 	gxc := f32(math.floor(gx / coarse)) * coarse
 	gzc := f32(math.floor(gz / coarse)) * coarse
-	nf := testterrain_normal(h, width, cell, int(gx), int(gz))
-	nc := testterrain_normal(h, width, cell, int(gxc), int(gzc))
+	nf := testterrain_normal(h, base, width, cell, int(gx) - bx, int(gz) - bz)
+	nc := testterrain_normal(h, base, width, cell, int(gxc) - bx, int(gzc) - bz)
 	n := nf * (1 - k) + nc * k
 	l := math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
 	if l > 1e-8 do n = {n[0] / l, n[1] / l, n[2] / l}

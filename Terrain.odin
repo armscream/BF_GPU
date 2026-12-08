@@ -12,6 +12,7 @@ package BF_GPU
 
 import "core:log"
 import "core:math"
+import "core:mem"
 import "core:os"
 import "core:sync"
 import vma "../../dependencies/odin-vma"
@@ -19,17 +20,40 @@ import vk "vendor:vulkan"
 import Core "../../Core"
 import mth "../../Core/BF_Math"
 
-TERRAIN_INDEX_CAP :: 786_432
-TERRAIN_CHUNK_CAP :: 4_096
-// Tile grid axis cap: the editor caps terrain at 1024 cells / 16-cell tiles.
+// Page geometry. A page is a fixed block of tiles; each resident page owns one
+// height block in the GPU pool. The block carries a one-cell apron on every side
+// so central-difference normals and the LOD morph sample the neighbouring page's
+// real heights: page boundaries are watertight without depending on residency.
+TERRAIN_TILE_CELLS  :: 16
+TERRAIN_PAGE_TILES  :: 8
+TERRAIN_PAGE_CELLS  :: TERRAIN_TILE_CELLS * TERRAIN_PAGE_TILES
+TERRAIN_PAGE_APRON  :: 1
+TERRAIN_PAGE_WIDTH  :: TERRAIN_PAGE_CELLS + 2 * TERRAIN_PAGE_APRON + 1
+TERRAIN_PAGE_SAMPLES :: TERRAIN_PAGE_WIDTH * TERRAIN_PAGE_WIDTH
+
+// Residency window: an 8x8 page square around the camera, i.e. 64 tiles per
+// axis, which is exactly the cull's adjacent-LOD grid. Extra slots above the
+// window are grace slots: a page that leaves the window survives a few frames
+// so camera jitter does not re-upload it.
+TERRAIN_RESIDENT_PAGE_AXIS   :: 8
+TERRAIN_RESIDENT_PAGE_WINDOW :: TERRAIN_RESIDENT_PAGE_AXIS * TERRAIN_RESIDENT_PAGE_AXIS
+TERRAIN_RESIDENT_PAGE_CAP    :: 80
+TERRAIN_PAGE_GRACE_FRAMES    :: u64(30)
+
+// Chunk budget is one chunk per resident tile. The shared uniform LOD index
+// templates are independent of world size (341 cells over every LOD of a
+// 16-cell tile), so the index buffer no longer scales with the terrain.
+TERRAIN_CHUNK_CAP     :: 4_096
 TERRAIN_TILE_AXIS_MAX :: 64
-// Height field cap: 1024 cells + 1 sample per axis.
-TERRAIN_HEIGHT_WIDTH_MAX :: 1025
-TERRAIN_HEIGHT_CAP :: TERRAIN_HEIGHT_WIDTH_MAX * TERRAIN_HEIGHT_WIDTH_MAX
+TERRAIN_INDEX_CAP     :: 2_048
+
+#assert(TERRAIN_RESIDENT_PAGE_WINDOW * TERRAIN_PAGE_TILES * TERRAIN_PAGE_TILES <= TERRAIN_CHUNK_CAP)
+#assert(TERRAIN_RESIDENT_PAGE_CAP >= TERRAIN_RESIDENT_PAGE_WINDOW)
+#assert(TERRAIN_RESIDENT_PAGE_AXIS * TERRAIN_PAGE_TILES <= TERRAIN_TILE_AXIS_MAX)
 
 TERRAIN_INDEX_BYTES  :: vk.DeviceSize(size_of(u32) * TERRAIN_INDEX_CAP)
 TERRAIN_ARGS_BYTES   :: vk.DeviceSize(size_of(GPU_Indirect_Command) * TERRAIN_CHUNK_CAP)
-TERRAIN_HEIGHT_BYTES :: vk.DeviceSize(size_of(f32) * TERRAIN_HEIGHT_CAP)
+TERRAIN_HEIGHT_BYTES :: vk.DeviceSize(size_of(f32) * TERRAIN_PAGE_SAMPLES * TERRAIN_RESIDENT_PAGE_CAP)
 TERRAIN_NODE_BYTES   :: vk.DeviceSize(size_of(Terrain_Node) * TERRAIN_CHUNK_CAP)
 TERRAIN_ROOT_BYTES   :: vk.DeviceSize(size_of(Terrain_Root))
 
@@ -42,10 +66,21 @@ Terrain_HZB_Bounds :: struct {
 
 TERRAIN_BOUNDS_BYTES :: vk.DeviceSize(size_of(Terrain_HZB_Bounds) * TERRAIN_CHUNK_CAP)
 
-// Terrain_Chunk_Desc mirrors Core.Terrain_Mesh_Chunk (64 bytes) as the GPU cull
-// reads it: scalar-aligned per-LOD index arrays into the shared index buffer.
-TERRAIN_CHUNK_DESC_BYTES :: vk.DeviceSize(size_of(Core.Terrain_Mesh_Chunk) * TERRAIN_CHUNK_CAP)
-#assert(size_of(Core.Terrain_Mesh_Chunk) == 64)
+// Terrain_Cull_Chunk is the GPU cull's per-chunk input: the authored chunk plus
+// the page that owns its height block. TerrainCull.comp copies `page` into the
+// node so Terrain.vert can index the resident height slot.
+Terrain_Cull_Chunk :: struct {
+	coord:       [2]i32,
+	size:        [2]u32,
+	min_y:       f32,
+	max_y:       f32,
+	first_index: [Core.TERRAIN_MESH_LOD_COUNT]u32,
+	index_count: [Core.TERRAIN_MESH_LOD_COUNT]u32,
+	page:        [4]i32, // resident slot, block grid x0, block grid z0, block width
+}
+
+#assert(size_of(Terrain_Cull_Chunk) == 80)
+TERRAIN_CHUNK_DESC_BYTES :: vk.DeviceSize(size_of(Terrain_Cull_Chunk) * TERRAIN_CHUNK_CAP)
 
 // TerrainCull.comp push constant. One workgroup owns every chunk so the CDLOD
 // adjacency relax can run in shared memory.
@@ -69,7 +104,9 @@ PC_Terrain_Cull :: struct {
 	origin_x:                         f32,
 	origin_z:                         f32,
 	cell_size:                        f32,
-	chunk_edge:                       f32,
+	// Packed resident grid origin (tile coords, 16 bits each) so the cull's
+	// adjacency grid is local to the window instead of the whole world.
+	grid_min:                         u32,
 	tile_cells:                       f32,
 	authored_lod:                     f32,
 	lod0_distance:                    f32,
@@ -87,17 +124,18 @@ Terrain_Node :: struct {
 	gp:    [4]f32, // grid x0, grid z0, cells x, cells z
 	grid:  [4]f32, // step (cells), cols, rows, lod
 	morph: [4]f32, // morph band low/high (metres), reserved, reserved
+	page:  [4]f32, // resident slot, block grid x0, block grid z0, block width
 }
 
-#assert(size_of(Terrain_Node) == 48)
+#assert(size_of(Terrain_Node) == 64)
 
 // Terrain_Root is the header reached through the push constant's buffer
-// reference: the height field buffer, the node array buffer and the mesh
-// transform constants (u64,u64,vec4).
+// reference: the height page pool, the node array buffer and the mesh transform
+// constants (u64,u64,vec4). mesh.w is the page block width, not the world width.
 Terrain_Root :: struct {
 	heights: u64, // TerrainHeightBuffer device address
 	nodes:   u64, // TerrainNodeBuffer device address
-	mesh:    [4]f32, // origin.x, origin.z, cell_size, height_width
+	mesh:    [4]f32, // origin.x, origin.z, cell_size, page_block_width
 }
 
 #assert(size_of(Terrain_Root) == 32)
@@ -118,23 +156,63 @@ PC_Terrain_HZB :: struct {
 
 @(private)
 Terrain_Mesh_State :: struct {
-	lock:         sync.Mutex,
-	revision:     u64,
-	index_count:  int,
-	chunk_count:  int,
-	height_width: u32,
-	cell_size:    f32,
-	origin:       [3]f32,
-	chunk_edge:   f32,
-	lod_distance: f32,
-	auto_lod:     bool,
-	heights:      [TERRAIN_HEIGHT_CAP]f32,
-	indices:      [TERRAIN_INDEX_CAP]u32,
-	chunks:       [TERRAIN_CHUNK_CAP]Core.Terrain_Mesh_Chunk,
+	lock:            sync.Mutex,
+	revision:        u64,
+	index_count:     int,
+	chunk_count:     int,
+	cells:           u32,
+	// tile_axis is the dense row-major tile grid the editor publishes: chunk
+	// index == tile_z * tile_axis + tile_x.
+	tile_axis:       int,
+	tile_cells:      int,
+	height_width:    u32,
+	cell_size:       f32,
+	origin:          [3]f32,
+	chunk_edge:      f32,
+	lod_distance:    f32,
+	auto_lod:        bool,
+	index_signature: u64,
+	allocator:       mem.Allocator,
+	// heights is the authored whole-world source (the editor owns the document,
+	// so it is the streaming source); indices is the shared uniform LOD template.
+	heights:         []f32,
+	indices:         []u32,
+	chunks:          []Core.Terrain_Mesh_Chunk,
 }
 
 @(private)
 TERRAIN_MESH: Terrain_Mesh_State
+
+// Residency: a fixed pool of page slots. Each slot holds one page's height block
+// in every frame slot's height buffer, so GPU height memory is bounded by the
+// pool instead of the authored world size.
+@(private)
+Terrain_Page_Slot :: struct {
+	valid:     bool,
+	px:        i32,
+	pz:        i32,
+	last_used: u64,
+}
+
+@(private)
+TERRAIN_PAGE_SLOTS: [TERRAIN_RESIDENT_PAGE_CAP]Terrain_Page_Slot
+@(private)
+TERRAIN_RESIDENCY_FRAME: u64
+@(private)
+TERRAIN_RESIDENCY_GENERATION: u64
+@(private)
+TERRAIN_PAGE_LAYOUT: u64
+
+// Current resident window in page coordinates: [min, max). The chunk builder and
+// the cull's grid origin both derive from it.
+@(private)
+TERRAIN_WINDOW_MIN_X: i32
+@(private)
+TERRAIN_WINDOW_MIN_Z: i32
+@(private)
+TERRAIN_WINDOW_MAX_X: i32
+@(private)
+TERRAIN_WINDOW_MAX_Z: i32
 
 // Set per frame by the upload step. True only when the previous-frame Hi-Z
 // pyramid may cull terrain chunks: occlusion on, camera unchanged this frame,
@@ -204,19 +282,23 @@ terrain_hzb_track_camera :: proc(camera: ^Gpu_Camera) -> u32 {
 	return TERRAIN_HZB_SETTLED
 }
 
-// terrain_mesh_set copies the authored height field and LOD index templates
-// into the renderer's staging state. The GPU upload happens on the recording
-// thread, once per revision.
+// terrain_mesh_set copies the authored height field, LOD index templates and
+// per-tile chunks into the renderer's staging state. The renderer then streams
+// height pages to a bounded GPU pool by camera interest; the staging copy is the
+// source, so a world far larger than the GPU pool still renders.
 terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	if desc == nil do return false
-	if desc.height_width > TERRAIN_HEIGHT_WIDTH_MAX ||
-	   desc.index_count > TERRAIN_INDEX_CAP ||
-	   desc.chunk_count > TERRAIN_CHUNK_CAP {
-		log.warnf(
-			"[BF_GPU] terrain mesh rejected: height %d, %d indices, %d chunks (cap %d/%d/%d)",
-			desc.height_width, desc.index_count, desc.chunk_count,
-			TERRAIN_HEIGHT_WIDTH_MAX, TERRAIN_INDEX_CAP, TERRAIN_CHUNK_CAP,
-		)
+	if desc.index_count > TERRAIN_INDEX_CAP {
+		log.warnf("[BF_GPU] terrain rejected: %d indices (cap %d)", desc.index_count, TERRAIN_INDEX_CAP)
+		return false
+	}
+	if !(desc.cell_size > 0) {
+		log.warn("[BF_GPU] terrain rejected: non-positive cell size")
+		return false
+	}
+	tile_cells := int(desc.chunk_edge / desc.cell_size + 0.5)
+	if desc.chunk_count > 0 && tile_cells != TERRAIN_TILE_CELLS {
+		log.warnf("[BF_GPU] terrain rejected: chunk edge is %d cells (expected %d)", tile_cells, TERRAIN_TILE_CELLS)
 		return false
 	}
 	height_samples := int(desc.height_width) * int(desc.height_width)
@@ -224,18 +306,45 @@ terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	if desc.index_count > 0 && desc.indices == nil do return false
 	if desc.chunk_count > 0 && desc.chunks == nil do return false
 
+	cells: u32
+	if desc.height_width > 0 do cells = desc.height_width - 1
+	tile_axis: int
+	if cells > 0 {
+		tile_axis = int((cells + u32(TERRAIN_TILE_CELLS) - 1) / u32(TERRAIN_TILE_CELLS))
+	}
+
+	allocator := TERRAIN_MESH.allocator
+	if allocator.procedure == nil do allocator = context.allocator
+	heights := make([]f32, height_samples, allocator)
+	if height_samples > 0 do copy(heights, desc.heights[:height_samples])
+	indices := make([]u32, int(desc.index_count), allocator)
+	if desc.index_count > 0 do copy(indices, desc.indices[:int(desc.index_count)])
+	chunks := make([]Core.Terrain_Mesh_Chunk, int(desc.chunk_count), allocator)
+	if desc.chunk_count > 0 do copy(chunks, desc.chunks[:int(desc.chunk_count)])
+
+	signature := u64(14695981039346656037)
+	for v in indices do terrain_hash_mix(&signature, u64(v))
+
 	sync.mutex_lock(&TERRAIN_MESH.lock)
+	TERRAIN_MESH.allocator = allocator
+	delete(TERRAIN_MESH.heights, allocator)
+	delete(TERRAIN_MESH.indices, allocator)
+	delete(TERRAIN_MESH.chunks, allocator)
+	TERRAIN_MESH.heights = heights
+	TERRAIN_MESH.indices = indices
+	TERRAIN_MESH.chunks = chunks
+	TERRAIN_MESH.cells = cells
+	TERRAIN_MESH.tile_axis = tile_axis
+	TERRAIN_MESH.tile_cells = tile_cells
 	TERRAIN_MESH.height_width = desc.height_width
 	TERRAIN_MESH.cell_size = desc.cell_size
-	for i in 0 ..< height_samples do TERRAIN_MESH.heights[i] = desc.heights[i]
 	TERRAIN_MESH.index_count = int(desc.index_count)
-	for i in 0 ..< TERRAIN_MESH.index_count do TERRAIN_MESH.indices[i] = desc.indices[i]
 	TERRAIN_MESH.chunk_count = int(desc.chunk_count)
-	for i in 0 ..< TERRAIN_MESH.chunk_count do TERRAIN_MESH.chunks[i] = desc.chunks[i]
 	TERRAIN_MESH.origin = desc.origin
 	TERRAIN_MESH.chunk_edge = desc.chunk_edge
 	TERRAIN_MESH.lod_distance = desc.lod_distance
 	TERRAIN_MESH.auto_lod = desc.auto_lod
+	TERRAIN_MESH.index_signature = signature
 	TERRAIN_MESH.revision += 1
 	sync.mutex_unlock(&TERRAIN_MESH.lock)
 	return true
@@ -258,9 +367,18 @@ terrain_mesh_edited :: proc() -> bool {
 
 terrain_mesh_clear :: proc() {
 	sync.mutex_lock(&TERRAIN_MESH.lock)
+	delete(TERRAIN_MESH.heights, TERRAIN_MESH.allocator)
+	delete(TERRAIN_MESH.indices, TERRAIN_MESH.allocator)
+	delete(TERRAIN_MESH.chunks, TERRAIN_MESH.allocator)
+	TERRAIN_MESH.heights = nil
+	TERRAIN_MESH.indices = nil
+	TERRAIN_MESH.chunks = nil
 	TERRAIN_MESH.index_count = 0
 	TERRAIN_MESH.chunk_count = 0
+	TERRAIN_MESH.cells = 0
+	TERRAIN_MESH.tile_axis = 0
 	TERRAIN_MESH.height_width = 0
+	TERRAIN_MESH.allocator = {}
 	TERRAIN_MESH.revision += 1
 	sync.mutex_unlock(&TERRAIN_MESH.lock)
 }
@@ -268,7 +386,7 @@ terrain_mesh_clear :: proc() {
 @(private)
 terrain_mesh_active :: proc() -> bool {
 	sync.mutex_lock(&TERRAIN_MESH.lock)
-	active := TERRAIN_MESH.chunk_count > 0 && TERRAIN_MESH.index_count > 0
+	active := TERRAIN_MESH.chunk_count > 0 && TERRAIN_MESH.index_count > 0 && len(TERRAIN_MESH.heights) > 0
 	sync.mutex_unlock(&TERRAIN_MESH.lock)
 	return active
 }
@@ -279,82 +397,188 @@ terrain_hash_mix :: #force_inline proc(h: ^u64, v: u64) {
 	h^ *= 1099511628211
 }
 
-// terrain_mesh_layout_signature_locked hashes everything that decides the
-// shared index buffer contents (topology), but not the heights. An unchanged
-// signature means the index buffer need not be re-uploaded; a sculpt edit is a
-// height-only upload.
 @(private = "file")
-terrain_mesh_layout_signature_locked :: proc() -> u64 {
+terrain_page_layout_signature :: proc(cells: u32, tile_axis: int) -> u64 {
 	h := u64(14695981039346656037)
-	terrain_hash_mix(&h, u64(TERRAIN_MESH.chunk_count))
-	terrain_hash_mix(&h, u64(TERRAIN_MESH.index_count))
-	for i in 0 ..< TERRAIN_MESH.chunk_count {
-		chunk := &TERRAIN_MESH.chunks[i]
-		terrain_hash_mix(&h, u64(transmute(u32)chunk.coord[0]))
-		terrain_hash_mix(&h, u64(transmute(u32)chunk.coord[1]))
-		terrain_hash_mix(&h, u64(chunk.size[0]))
-		terrain_hash_mix(&h, u64(chunk.size[1]))
-		for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
-			terrain_hash_mix(&h, u64(chunk.first_index[lod]))
-			terrain_hash_mix(&h, u64(chunk.index_count[lod]))
-		}
-	}
+	terrain_hash_mix(&h, u64(cells))
+	terrain_hash_mix(&h, u64(tile_axis))
 	return h
 }
 
-// terrain_mesh_upload_slot copies the height field and, when the topology
-// changed, the shared LOD index buffer into this frame slot, then writes the root
-// header that points the vertex shader at both. A sculpt edit changes only
-// heights, so the index buffer stays put.
 @(private)
-terrain_mesh_upload_slot :: proc(slot: int) -> bool {
+terrain_page_in_window :: proc(px, pz: i32) -> bool {
+	return px >= TERRAIN_WINDOW_MIN_X && px < TERRAIN_WINDOW_MAX_X &&
+		pz >= TERRAIN_WINDOW_MIN_Z && pz < TERRAIN_WINDOW_MAX_Z
+}
+
+@(private)
+terrain_residency_reset :: proc() {
+	for &s in TERRAIN_PAGE_SLOTS do s = {}
+	TERRAIN_WINDOW_MIN_X = 0
+	TERRAIN_WINDOW_MIN_Z = 0
+	TERRAIN_WINDOW_MAX_X = 0
+	TERRAIN_WINDOW_MAX_Z = 0
+	TERRAIN_RESIDENCY_GENERATION += 1
+}
+
+// terrain_mesh_update_residency moves the resident page window to follow the
+// camera and allocates/evicts page slots. A page that leaves the window keeps
+// its slot for TERRAIN_PAGE_GRACE_FRAMES so small camera jitter does not
+// re-upload it; under pressure the least-recently-used slot is reused instead.
+// TERRAIN_RESIDENCY_GENERATION changes whenever the resident set changes, which
+// is what resets the GPU LOD hysteresis state.
+@(private)
+terrain_mesh_update_residency :: proc(eye_x, eye_z: f32, has_eye: bool) {
+	sync.mutex_lock(&TERRAIN_MESH.lock)
+	cells := TERRAIN_MESH.cells
+	cell := TERRAIN_MESH.cell_size
+	origin := TERRAIN_MESH.origin
+	chunk_count := TERRAIN_MESH.chunk_count
+	tile_axis := TERRAIN_MESH.tile_axis
+	if cells == 0 || !(cell > 0) || chunk_count == 0 {
+		sync.mutex_unlock(&TERRAIN_MESH.lock)
+		return
+	}
+
+	signature := terrain_page_layout_signature(cells, tile_axis)
+	if signature != TERRAIN_PAGE_LAYOUT {
+		TERRAIN_PAGE_LAYOUT = signature
+		terrain_residency_reset()
+	}
+	if !has_eye {
+		sync.mutex_unlock(&TERRAIN_MESH.lock)
+		return
+	}
+
+	page_axis := i32((cells + u32(TERRAIN_PAGE_CELLS) - 1) / u32(TERRAIN_PAGE_CELLS))
+	if page_axis < 1 do page_axis = 1
+	cam_px := clamp(i32(math.floor((eye_x - origin.x) / (cell * f32(TERRAIN_PAGE_CELLS)))), 0, page_axis - 1)
+	cam_pz := clamp(i32(math.floor((eye_z - origin.z) / (cell * f32(TERRAIN_PAGE_CELLS)))), 0, page_axis - 1)
+
+	axis := i32(TERRAIN_RESIDENT_PAGE_AXIS)
+	half := axis / 2
+	min_x := clamp(cam_px - half, 0, max(0, page_axis - axis))
+	min_z := clamp(cam_pz - half, 0, max(0, page_axis - axis))
+	max_x := min(min_x + axis, page_axis)
+	max_z := min(min_z + axis, page_axis)
+
+	if min_x != TERRAIN_WINDOW_MIN_X || min_z != TERRAIN_WINDOW_MIN_Z ||
+	   max_x != TERRAIN_WINDOW_MAX_X || max_z != TERRAIN_WINDOW_MAX_Z {
+		TERRAIN_WINDOW_MIN_X = min_x
+		TERRAIN_WINDOW_MIN_Z = min_z
+		TERRAIN_WINDOW_MAX_X = max_x
+		TERRAIN_WINDOW_MAX_Z = max_z
+		TERRAIN_RESIDENCY_GENERATION += 1
+	}
+
+	frame := TERRAIN_RESIDENCY_FRAME + 1
+	TERRAIN_RESIDENCY_FRAME = frame
+	for &s in TERRAIN_PAGE_SLOTS {
+		if s.valid && terrain_page_in_window(s.px, s.pz) do s.last_used = frame
+	}
+
+	for pz in min_z ..< max_z {
+		for px in min_x ..< max_x {
+			found := false
+			for &s in TERRAIN_PAGE_SLOTS {
+				if s.valid && s.px == px && s.pz == pz {
+					found = true
+					break
+				}
+			}
+			if found do continue
+
+			slot := -1
+			for &s, i in TERRAIN_PAGE_SLOTS {
+				if !s.valid {
+					slot = i
+					break
+				}
+			}
+			if slot < 0 {
+				oldest := -1
+				oldest_used := ~u64(0)
+				for &s, i in TERRAIN_PAGE_SLOTS {
+					if terrain_page_in_window(s.px, s.pz) do continue
+					if s.last_used < oldest_used {
+						oldest_used = s.last_used
+						oldest = i
+					}
+				}
+				if oldest < 0 {
+					for &s, i in TERRAIN_PAGE_SLOTS {
+						if s.last_used < oldest_used {
+							oldest_used = s.last_used
+							oldest = i
+						}
+					}
+				}
+				if oldest >= 0 {
+					TERRAIN_PAGE_SLOTS[oldest] = {}
+					slot = oldest
+				}
+			}
+			if slot < 0 do break
+			TERRAIN_PAGE_SLOTS[slot] = {valid = true, px = px, pz = pz, last_used = frame}
+			TERRAIN_RESIDENCY_GENERATION += 1
+		}
+	}
+
+	for &s in TERRAIN_PAGE_SLOTS {
+		if !s.valid || terrain_page_in_window(s.px, s.pz) do continue
+		if frame - s.last_used > TERRAIN_PAGE_GRACE_FRAMES {
+			s = {}
+			TERRAIN_RESIDENCY_GENERATION += 1
+		}
+	}
+	sync.mutex_unlock(&TERRAIN_MESH.lock)
+}
+
+// terrain_page_extract fills dst with one page's height block plus apron from the
+// authored whole-world grid. Samples outside the world clamp to the edge, so the
+// blocks at the world boundary duplicate their last row/column and every page is
+// self-contained for sampling and central-difference normals.
+terrain_page_extract :: proc(src: []f32, src_width, cells, px, pz: int, dst: []f32) {
+	block_x0 := px * TERRAIN_PAGE_CELLS - TERRAIN_PAGE_APRON
+	block_z0 := pz * TERRAIN_PAGE_CELLS - TERRAIN_PAGE_APRON
+	for lz in 0 ..< TERRAIN_PAGE_WIDTH {
+		gz := clamp(block_z0 + lz, 0, cells)
+		row := gz * src_width
+		drow := lz * TERRAIN_PAGE_WIDTH
+		for lx in 0 ..< TERRAIN_PAGE_WIDTH {
+			gx := clamp(block_x0 + lx, 0, cells)
+			dst[drow + lx] = src[row + gx]
+		}
+	}
+}
+
+// terrain_mesh_upload_slot streams the resident pages this frame slot lacks into
+// its height page pool, uploads the shared LOD index template when it changed and
+// builds the resident chunk descriptors the GPU cull consumes. Only in-window
+// pages contribute chunks, so the chunk budget stays bounded.
+@(private)
+terrain_mesh_upload_slot :: proc(slot: int) -> (chunk_count: u32, ok: bool) {
 	st := &DEBUG_STATE
-	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
+	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return 0, false
 	if st.terrain_index_mapped[slot] == nil ||
 	   st.terrain_height_mapped[slot] == nil ||
 	   st.terrain_root_mapped[slot] == nil ||
 	   st.terrain_chunk_mapped[slot] == nil {
-		return false
+		return 0, false
 	}
 
 	sync.mutex_lock(&TERRAIN_MESH.lock)
 	revision := TERRAIN_MESH.revision
-	if st.terrain_uploaded_revision[slot] == revision {
+	if TERRAIN_MESH.index_count == 0 || TERRAIN_MESH.chunk_count == 0 || len(TERRAIN_MESH.heights) == 0 {
 		sync.mutex_unlock(&TERRAIN_MESH.lock)
-		return true
+		return 0, true
 	}
+
 	nindices := min(TERRAIN_MESH.index_count, TERRAIN_INDEX_CAP)
-	width := int(TERRAIN_MESH.height_width)
-	if width < 0 do width = 0
-	samples := min(width * width, TERRAIN_HEIGHT_CAP)
-	layout := terrain_mesh_layout_signature_locked()
-
-	dst_indices := cast([^]u32)st.terrain_index_mapped[slot]
-	dst_heights := cast([^]f32)st.terrain_height_mapped[slot]
-	dst_chunks := cast([^]Core.Terrain_Mesh_Chunk)st.terrain_chunk_mapped[slot]
-	nchunks := min(TERRAIN_MESH.chunk_count, TERRAIN_CHUNK_CAP)
-
-	first_time := st.terrain_uploaded_revision[slot] == 0
-	index_changed := first_time || st.terrain_uploaded_layout[slot] != layout
-	if index_changed {
+	if st.terrain_slot_index_signature[slot] != TERRAIN_MESH.index_signature {
+		dst_indices := cast([^]u32)st.terrain_index_mapped[slot]
 		for i in 0 ..< nindices do dst_indices[i] = TERRAIN_MESH.indices[i]
-		st.terrain_uploaded_layout[slot] = layout
-	}
-	for i in 0 ..< samples do dst_heights[i] = TERRAIN_MESH.heights[i]
-	// The GPU cull reads the chunk AABBs and per-LOD index ranges; both change on
-	// a sculpt edit, so refresh them with the heights.
-	for i in 0 ..< nchunks do dst_chunks[i] = TERRAIN_MESH.chunks[i]
-
-	root := cast(^Terrain_Root)st.terrain_root_mapped[slot]
-	root.heights = u64(st.terrain_height_buffers[slot].device_address)
-	root.nodes = u64(st.terrain_node_buffers[slot].device_address)
-	root.mesh = {
-		TERRAIN_MESH.origin.x, TERRAIN_MESH.origin.z,
-		TERRAIN_MESH.cell_size, f32(width),
-	}
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
-
-	if index_changed && nindices > 0 {
+		st.terrain_slot_index_signature[slot] = TERRAIN_MESH.index_signature
 		_ = vma.FlushAllocation(
 			VULKAN_STATE.allocator,
 			st.terrain_index_buffers[slot].allocation,
@@ -362,30 +586,105 @@ terrain_mesh_upload_slot :: proc(slot: int) -> bool {
 			vk.DeviceSize(u64(nindices) * u64(size_of(u32))),
 		)
 	}
-	if samples > 0 {
+
+	dst_heights := cast([^]f32)st.terrain_height_mapped[slot]
+	src_width := int(TERRAIN_MESH.height_width)
+	cells := int(TERRAIN_MESH.cells)
+	tile_axis := TERRAIN_MESH.tile_axis
+	page_tiles := TERRAIN_PAGE_TILES
+	page_cells := TERRAIN_PAGE_CELLS
+
+	for &s, si in TERRAIN_PAGE_SLOTS {
+		if !s.valid || !terrain_page_in_window(s.px, s.pz) do continue
+		if st.terrain_slot_page_revision[slot][si] == revision &&
+		   st.terrain_slot_page_coord[slot][si].x == s.px &&
+		   st.terrain_slot_page_coord[slot][si].y == s.pz {
+			continue
+		}
+		base := si * TERRAIN_PAGE_SAMPLES
+		terrain_page_extract(
+			TERRAIN_MESH.heights, src_width, cells,
+			int(s.px), int(s.pz),
+			dst_heights[base:base + TERRAIN_PAGE_SAMPLES],
+		)
+		st.terrain_slot_page_revision[slot][si] = revision
+		st.terrain_slot_page_coord[slot][si] = {s.px, s.pz}
 		_ = vma.FlushAllocation(
 			VULKAN_STATE.allocator,
 			st.terrain_height_buffers[slot].allocation,
-			0,
-			vk.DeviceSize(u64(samples) * u64(size_of(f32))),
+			vk.DeviceSize(u64(base) * u64(size_of(f32))),
+			vk.DeviceSize(u64(TERRAIN_PAGE_SAMPLES) * u64(size_of(f32))),
 		)
 	}
+
+	chunks_dirty := st.terrain_slot_chunk_generation[slot] != TERRAIN_RESIDENCY_GENERATION ||
+		st.terrain_slot_chunk_revision[slot] != revision
+	n := 0
+	if chunks_dirty {
+		dst_chunks := cast([^]Terrain_Cull_Chunk)st.terrain_chunk_mapped[slot]
+		for &s, si in TERRAIN_PAGE_SLOTS {
+			if !s.valid || !terrain_page_in_window(s.px, s.pz) do continue
+			block_x0 := i32(s.px) * i32(page_cells) - i32(TERRAIN_PAGE_APRON)
+			block_z0 := i32(s.pz) * i32(page_cells) - i32(TERRAIN_PAGE_APRON)
+			for tz in 0 ..< page_tiles {
+				tile_z := int(s.pz) * page_tiles + tz
+				if tile_z < 0 || tile_z >= tile_axis do continue
+				for tx in 0 ..< page_tiles {
+					tile_x := int(s.px) * page_tiles + tx
+					if tile_x < 0 || tile_x >= tile_axis do continue
+					ci := tile_z * tile_axis + tile_x
+					if ci >= TERRAIN_MESH.chunk_count do continue
+					if n >= TERRAIN_CHUNK_CAP do break
+					src := &TERRAIN_MESH.chunks[ci]
+					dst_chunks[n] = Terrain_Cull_Chunk {
+						coord       = src.coord,
+						size        = src.size,
+						min_y       = src.min_y,
+						max_y       = src.max_y,
+						first_index = src.first_index,
+						index_count = src.index_count,
+						page        = {i32(si), block_x0, block_z0, i32(TERRAIN_PAGE_WIDTH)},
+					}
+					n += 1
+				}
+				if n >= TERRAIN_CHUNK_CAP do break
+			}
+			if n >= TERRAIN_CHUNK_CAP do break
+		}
+		st.terrain_slot_chunk_count[slot] = u32(n)
+	} else {
+		// Nothing in the resident set changed; the buffer already holds this list.
+		n = int(st.terrain_slot_chunk_count[slot])
+	}
+
+	root := cast(^Terrain_Root)st.terrain_root_mapped[slot]
+	root.heights = u64(st.terrain_height_buffers[slot].device_address)
+	root.nodes = u64(st.terrain_node_buffers[slot].device_address)
+	root.mesh = {
+		TERRAIN_MESH.origin.x, TERRAIN_MESH.origin.z,
+		TERRAIN_MESH.cell_size, f32(TERRAIN_PAGE_WIDTH),
+	}
+	sync.mutex_unlock(&TERRAIN_MESH.lock)
+
 	_ = vma.FlushAllocation(
 		VULKAN_STATE.allocator,
 		st.terrain_root_buffers[slot].allocation,
 		0,
 		TERRAIN_ROOT_BYTES,
 	)
-	if nchunks > 0 {
+	if chunks_dirty && n > 0 {
 		_ = vma.FlushAllocation(
 			VULKAN_STATE.allocator,
 			st.terrain_chunk_buffers[slot].allocation,
 			0,
-			vk.DeviceSize(u64(nchunks) * u64(size_of(Core.Terrain_Mesh_Chunk))),
+			vk.DeviceSize(u64(n) * u64(size_of(Terrain_Cull_Chunk))),
 		)
 	}
-	st.terrain_uploaded_revision[slot] = revision
-	return true
+	if chunks_dirty {
+		st.terrain_slot_chunk_generation[slot] = TERRAIN_RESIDENCY_GENERATION
+		st.terrain_slot_chunk_revision[slot] = revision
+	}
+	return u32(n), true
 }
 
 // terrain_distance_to_aabb is the distance from `eye` to the nearest point of the
@@ -517,19 +816,25 @@ terrain_mesh_prepare_frame :: proc() {
 		return
 	}
 
-	// Upload the slot's pages here so the GPU cull below and the draw read the
-	// same revision.
-	if !terrain_mesh_upload_slot(slot) do return
-	st.terrain_slot_upload_ok[slot] = true
+	// Keep residency around the active camera, then stream the pages this frame
+	// slot lacks. The GPU cull and the draw read the same uploaded set.
+	eye_x, eye_z: f32
+	has_eye := false
+	if cam_index := int(gpu.frame_active_camera); cam_index >= 0 && cam_index < len(gpu.cameras.data) {
+		eye_x = gpu.cameras.data[cam_index].eye.x
+		eye_z = gpu.cameras.data[cam_index].eye.z
+		has_eye = true
+	}
+	terrain_mesh_update_residency(eye_x, eye_z, has_eye)
 
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	nchunks := u32(min(TERRAIN_MESH.chunk_count, TERRAIN_CHUNK_CAP))
-	layout := terrain_mesh_layout_signature_locked()
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
+	nchunks, upload_ok := terrain_mesh_upload_slot(slot)
+	if !upload_ok do return
+	st.terrain_slot_upload_ok[slot] = true
 	st.terrain_slot_draw_count[slot] = nchunks
-	// Reset this slot's hysteresis state when the chunk layout changed.
-	if layout != st.terrain_lod_layout[slot] {
-		st.terrain_lod_layout[slot] = layout
+	// A changed resident set shifts the chunk indices the hysteresis state is keyed
+	// by, so clear it for this slot.
+	if st.terrain_slot_residency_gen[slot] != TERRAIN_RESIDENCY_GENERATION {
+		st.terrain_slot_residency_gen[slot] = TERRAIN_RESIDENCY_GENERATION
 		st.terrain_slot_reset_lod[slot] = true
 	}
 }
@@ -592,6 +897,12 @@ terrain_mesh_record_gpu_cull :: proc(
 		band_unit = authored_lod
 	}
 
+	// The cull's adjacency grid is local to the resident window: 8 pages of 8
+	// tiles is exactly TERRAIN_TILE_AXIS_MAX.
+	grid_min_x := u32(max(TERRAIN_WINDOW_MIN_X, 0)) * u32(TERRAIN_PAGE_TILES)
+	grid_min_z := u32(max(TERRAIN_WINDOW_MIN_Z, 0)) * u32(TERRAIN_PAGE_TILES)
+	grid_min := (grid_min_x & 0xFFFF) | ((grid_min_z & 0xFFFF) << 16)
+
 	pc := PC_Terrain_Cull {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		chunks_addr                      = u64(st.terrain_chunk_buffers[slot].device_address),
@@ -610,7 +921,7 @@ terrain_mesh_record_gpu_cull :: proc(
 		origin_x                         = origin.x,
 		origin_z                         = origin.z,
 		cell_size                        = cell,
-		chunk_edge                       = edge,
+		grid_min                         = grid_min,
 		tile_cells                       = f32(tile_cells),
 		authored_lod                     = authored_lod,
 		lod0_distance                    = lod0_distance,

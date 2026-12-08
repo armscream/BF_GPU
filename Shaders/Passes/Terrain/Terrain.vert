@@ -24,6 +24,7 @@ struct TerrainNode {
     vec4 gp;    // grid x0, grid z0, cells x, cells z
     vec4 grid;  // step (cells), cols, rows, lod
     vec4 morph; // morph band low/high (metres), reserved, reserved
+    vec4 page;  // height slot, block grid x0, block grid z0, block width
 };
 
 layout(buffer_reference, std430) readonly buffer TerrainNodeBuffer {
@@ -54,19 +55,22 @@ layout(location = 2) out vec3 v_normal;
 
 const float LOD_MORPH_MIN_SPAN = 1e-3;
 
-float terrain_height(TerrainHeightBuffer h, int width, int gx, int gz) {
-    int x = clamp(gx, 0, width - 1);
-    int z = clamp(gz, 0, width - 1);
-    return h.data[z * width + x];
+// Height samples live in a resident page pool: `base` selects the page's slot and
+// `lx`/`lz` are block-local. The block carries a one-cell apron, so normals and
+// the morph sample the neighbouring page's real heights at a seam.
+float terrain_height(TerrainHeightBuffer h, int base, int width, int lx, int lz) {
+    int x = clamp(lx, 0, width - 1);
+    int z = clamp(lz, 0, width - 1);
+    return h.data[base + z * width + x];
 }
 
 // Central-difference normal from the height field (matches the editor's CPU
 // normal bake; the fragment lights from it and the graph reads it unchanged).
-vec3 terrain_normal(TerrainHeightBuffer h, int width, float cell, int gx, int gz) {
-    float hl = terrain_height(h, width, gx - 1, gz);
-    float hr = terrain_height(h, width, gx + 1, gz);
-    float hd = terrain_height(h, width, gx, gz - 1);
-    float hu = terrain_height(h, width, gx, gz + 1);
+vec3 terrain_normal(TerrainHeightBuffer h, int base, int width, float cell, int lx, int lz) {
+    float hl = terrain_height(h, base, width, lx - 1, lz);
+    float hr = terrain_height(h, base, width, lx + 1, lz);
+    float hd = terrain_height(h, base, width, lx, lz - 1);
+    float hu = terrain_height(h, base, width, lx, lz + 1);
     float inv = 1.0 / max(2.0 * cell, 1e-6);
     return normalize(vec3((hl - hr) * inv, 1.0, (hd - hu) * inv));
 }
@@ -79,6 +83,10 @@ void main() {
     float oz = pc.terrain.mesh.y;
 
     TerrainNode node = pc.terrain.nodes.data[gl_InstanceIndex];
+
+    int pageBase = int(node.page.x) * width * width;
+    int blockX0 = int(node.page.y);
+    int blockZ0 = int(node.page.z);
 
     uint cols = uint(max(node.grid.y, 1.0));
     uint rows = uint(max(node.grid.z, 1.0));
@@ -94,10 +102,10 @@ void main() {
 
     vec3 pos_fine = vec3(
         ox + gx * cell,
-        terrain_height(heights, width, int(gx), int(gz)),
+        terrain_height(heights, pageBase, width, int(gx) - blockX0, int(gz) - blockZ0),
         oz + gz * cell
     );
-    vec3 nrm_fine = terrain_normal(heights, width, cell, int(gx), int(gz));
+    vec3 nrm_fine = terrain_normal(heights, pageBase, width, cell, int(gx) - blockX0, int(gz) - blockZ0);
 
     // Distance morph toward the next coarser grid: at k = 1 every odd grid
     // vertex snaps onto a coarse vertex, so the shared edge matches the
@@ -112,10 +120,10 @@ void main() {
 
     vec3 pos_coarse = vec3(
         ox + gxc * cell,
-        terrain_height(heights, width, int(gxc), int(gzc)),
+        terrain_height(heights, pageBase, width, int(gxc) - blockX0, int(gzc) - blockZ0),
         oz + gzc * cell
     );
-    vec3 nrm_coarse = terrain_normal(heights, width, cell, int(gxc), int(gzc));
+    vec3 nrm_coarse = terrain_normal(heights, pageBase, width, cell, int(gxc) - blockX0, int(gzc) - blockZ0);
 
     v_world = mix(pos_fine, pos_coarse, k);
     v_uv = v_world.xz;

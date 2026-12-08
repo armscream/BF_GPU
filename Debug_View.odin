@@ -706,18 +706,25 @@ Debug_GPU_State :: struct {
 	terrain_chunk_mapped:             [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_lod_buffers:              [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_candidate_count_buffers:  [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	terrain_uploaded_revision: [MAX_FRAMES_IN_FLIGHT]u64,
-	// Layout signature the slot's index buffer currently holds. When it matches
-	// the current mesh layout, an upload skips the index copy (height-only edit).
-	terrain_uploaded_layout:  [MAX_FRAMES_IN_FLIGHT]u64,
+	// Per frame-slot streaming cache. The height pool stores one block per
+	// resident page; page_coord/page_revision record what each residency slot
+	// currently holds so an unchanged page is not re-uploaded. chunk_generation
+	// and chunk_revision gate the chunk descriptor flush.
+	terrain_slot_page_coord:     [MAX_FRAMES_IN_FLIGHT][TERRAIN_RESIDENT_PAGE_CAP][2]i32,
+	terrain_slot_page_revision:  [MAX_FRAMES_IN_FLIGHT][TERRAIN_RESIDENT_PAGE_CAP]u64,
+	terrain_slot_index_signature: [MAX_FRAMES_IN_FLIGHT]u64,
+	terrain_slot_chunk_generation: [MAX_FRAMES_IN_FLIGHT]u64,
+	terrain_slot_chunk_revision:   [MAX_FRAMES_IN_FLIGHT]u64,
+	terrain_slot_chunk_count:      [MAX_FRAMES_IN_FLIGHT]u32,
 	terrain_slot_draw_count: [MAX_FRAMES_IN_FLIGHT]u32,
 	terrain_slot_hzb_compacted: [MAX_FRAMES_IN_FLIGHT]bool,
 	terrain_slot_upload_ok: [MAX_FRAMES_IN_FLIGHT]bool,
 	// The GPU cull runs once per frame (the first culling pass); later passes only
-	// compact. reset_lod asks the cull to zero the slot's hysteresis state.
+	// compact. reset_lod asks the cull to zero the slot's hysteresis state when
+	// the resident chunk set changed.
 	terrain_slot_cull_built: [MAX_FRAMES_IN_FLIGHT]bool,
 	terrain_slot_reset_lod:  [MAX_FRAMES_IN_FLIGHT]bool,
-	terrain_lod_layout:      [MAX_FRAMES_IN_FLIGHT]u64,
+	terrain_slot_residency_gen: [MAX_FRAMES_IN_FLIGHT]u64,
 	// Generic preview meshes for overlay mesh layers 1..7.
 	preview_buffers:         [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	preview_mapped:          [MAX_FRAMES_IN_FLIGHT]rawptr,
