@@ -703,12 +703,24 @@ renderer_service_texture_bindless_index :: proc(
 		asset = Core.asset_intern(db, .Texture, source)
 		if asset == Core.ASSET_INVALID do return false
 	}
+
+	// Terrain material textures are not referenced by a GPU material, so pin them
+	// or the residency scan evicts them before the editor can bind them.
+	asset_loader_pin_texture(&MODULE_STATE_VALUE.asset_loader, asset)
 	_ = Core.asset_request(db, asset)
 
 	store := renderer_resource_store()
 	id := gpu_texture_find(store, asset)
 	texture := gpu_texture_get(store, id)
-	if texture == nil || texture.bindless_index == 0 do return false
+	if texture == nil || texture.bindless_index == 0 {
+		// A record can claim Ready after its GPU copy was evicted; requeue it so
+		// the next loader pass reloads it instead of stalling forever.
+		if record := Core.asset_get(db, asset); record != nil && record.state == .Ready {
+			_ = Core.asset_mark_unloaded(db, asset)
+			_ = Core.asset_request(db, asset)
+		}
+		return false
+	}
 
 	out_index^ = texture.bindless_index
 	return true

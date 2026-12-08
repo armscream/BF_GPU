@@ -19,6 +19,7 @@ import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:time"
 import "../../Core"
 import mth "../../Core/BF_Math"
@@ -119,6 +120,11 @@ Asset_Loader :: struct {
 	// texture_upgrades marks textures uploaded with dropped top mips; they are
 	// re-read and replaced with the full chain on a later step.
 	texture_upgrades:   map[Core.Asset_ID]bool,
+	// pinned_textures are textures the editor needs to stay resident (terrain
+	// material samplers are not referenced by any GPU material, so the residency
+	// scan would otherwise evict them immediately).
+	pin_lock:         sync.Mutex,
+	pinned_textures:  map[Core.Asset_ID]bool,
 	initialized:      bool,
 }
 
@@ -144,6 +150,7 @@ asset_loader_init :: proc(
 	loader.material_last_used = make(map[Core.Asset_ID]u64, allocator)
 	loader.texture_last_used = make(map[GPU_Texture_ID]u64, allocator)
 	loader.texture_upgrades = make(map[Core.Asset_ID]bool, allocator)
+	loader.pinned_textures = make(map[Core.Asset_ID]bool, allocator)
 	loader.scratch_capacities = make([dynamic]u32, 0, 64, allocator)
 	atlas_env := os.get_env_alloc("BF_GPU_TEXTURE_ATLAS", context.temp_allocator)
 	loader.texture_atlas_enabled = !(atlas_env == "0" || atlas_env == "off" || atlas_env == "false")
@@ -166,6 +173,7 @@ asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
 	delete(loader.material_last_used)
 	delete(loader.texture_last_used)
 	delete(loader.texture_upgrades)
+	delete(loader.pinned_textures)
 	delete(loader.failed_generation)
 	delete(loader.scratch_capacities)
 	loader^ = {}
@@ -180,8 +188,21 @@ asset_loader_reset :: proc(loader: ^Asset_Loader) {
 	clear(&loader.material_last_used)
 	clear(&loader.texture_last_used)
 	clear(&loader.texture_upgrades)
+	sync.mutex_lock(&loader.pin_lock)
+	clear(&loader.pinned_textures)
+	sync.mutex_unlock(&loader.pin_lock)
 	loader.pending_cache_valid = false
 	loader.arena_stats_reported = false
+}
+
+// asset_loader_pin_texture marks a texture as editor-owned so the residency
+// scan never evicts it. Terrain material samplers have no GPU material that
+// references them, so without this they unload before the editor can apply them.
+asset_loader_pin_texture :: proc(loader: ^Asset_Loader, asset: Core.Asset_ID) {
+	if loader == nil || !loader.initialized || asset == Core.ASSET_INVALID do return
+	sync.mutex_lock(&loader.pin_lock)
+	loader.pinned_textures[asset] = true
+	sync.mutex_unlock(&loader.pin_lock)
 }
 
 // -------------------------------
@@ -472,11 +493,14 @@ asset_residency_evict_materials_and_textures :: proc(
 
 	tex: [dynamic]Core.Asset_ID
 	defer delete(tex)
+	sync.mutex_lock(&loader.pin_lock)
 	for asset, id in store.texture_by_asset {
+		if loader.pinned_textures[asset] do continue
 		last := loader.texture_last_used[id]
 		if frame <= last + TEXTURE_RESIDENCY_GRACE_FRAMES do continue
 		append(&tex, asset)
 	}
+	sync.mutex_unlock(&loader.pin_lock)
 	evicted = 0
 	for asset in tex {
 		if evicted >= TEXTURE_EVICT_PER_STEP do break
@@ -590,7 +614,7 @@ asset_loader_step :: proc(
 	// Replace reduced-mip copies admitted under pressure in earlier steps before
 	// staging new work, so upgrades do not compete with first-time uploads.
 	if loader.texture_atlas_enabled {
-		if loader_stage_texture_upgrades(loader, store, &texture_batch) > 0 {
+		if loader_stage_texture_upgrades(loader, store, backend, &texture_batch) > 0 {
 			if upgraded := loader_flush_texture_batch(loader, store, backend, &texture_batch); upgraded > 0 {
 				loaded += upgraded
 				// The material pool still points at the replaced reduced copies.
@@ -660,7 +684,7 @@ loader_pass :: proc(
 		#partial switch type {
 		case .Texture:
 			if loader.texture_atlas_enabled && texture_batch != nil {
-				result, size = loader_stage_texture(loader, store, texture_batch, record, budget)
+				result, size = loader_stage_texture(loader, store, backend, texture_batch, record, budget)
 			} else {
 				result, size = loader_load_texture(loader, store, backend, record)
 			}
@@ -826,6 +850,7 @@ loader_load_texture :: proc(
 		sampler   = btex_sampler(view.sampler),
 		usage     = {.Sampled, .Transfer_Dst},
 		virtual_texture = formats.btex_is_virtual(view.flags),
+		sparse = formats.btex_is_virtual(view.flags),
 	}
 	id, error_message := gpu_asset_sync_texture_report(store, backend, record_id, &cooked, 0, nil)
 	if id == GPU_TEXTURE_INVALID {
@@ -864,6 +889,7 @@ choose_reduced_mip_start :: proc(view: ^formats.Btex_View, budget_bytes: u64) ->
 loader_stage_texture :: proc(
 	loader: ^Asset_Loader,
 	store: ^GPU_Resource_Store,
+	backend: ^GPU_Backend,
 	batch: ^Texture_Batch,
 	record: ^Core.Asset_Record,
 	budget: ^Loader_Budget,
@@ -908,6 +934,12 @@ loader_stage_texture :: proc(
 			"unsupported .btex format %d", view.header.format,
 		))
 		return .Failed, u64(len(data))
+	}
+
+	// A virtual texture takes the standalone sparse path rather than an atlas
+	// layer: it needs its own image and bindless registration.
+	if formats.btex_is_virtual(view.flags) {
+		return loader_load_texture(loader, store, backend, record)
 	}
 
 	// Drop top mip levels when the full chain cannot fit this step's remaining
@@ -967,6 +999,7 @@ loader_stage_texture :: proc(
 loader_stage_texture_upgrades :: proc(
 	loader: ^Asset_Loader,
 	store: ^GPU_Resource_Store,
+	backend: ^GPU_Backend,
 	batch: ^Texture_Batch,
 ) -> int {
 	if len(loader.texture_upgrades) == 0 do return 0
@@ -984,7 +1017,7 @@ loader_stage_texture_upgrades :: proc(
 			delete_key(&loader.texture_upgrades, asset)
 			continue
 		}
-		result, _ := loader_stage_texture(loader, store, batch, record, nil, true)
+		result, _ := loader_stage_texture(loader, store, backend, batch, record, nil, true)
 		if result == .Failed {
 			delete_key(&loader.texture_upgrades, asset)
 		} else {
