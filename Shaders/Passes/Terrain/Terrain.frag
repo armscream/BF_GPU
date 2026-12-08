@@ -9,7 +9,7 @@
 // material only changes the values, so it never creates a shader variant.
 //
 // The normal comes from screen-space derivatives of the world position, so the
-// mesh carries no normal attribute and every LOD/skirt triangle lights right.
+// mesh carries no normal attribute and every LOD triangle lights right.
 
 struct TerrainVertex {
     vec4 position;
