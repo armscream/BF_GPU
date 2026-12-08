@@ -24,14 +24,32 @@ VT_STREAM_UPLOAD_CAP :: 16
 // slot it already has in the material's packed texture word.
 VT_PAGE_TABLE_CAPACITY :: DESCRIPTOR_BINDLESS_TEXTURES_MAX
 
+// Residency words for the mip-0 page bitmasks. One word covers 32 pages; 4 MiB
+// holds 8192 textures at the 4096-page maximum (a 4096 px texture at 64 px
+// granularity), so no texture runs out of room in practice.
+VT_RESIDENCY_WORD_CAPACITY :: 1 << 20
+
 Vulkan_Vt_Page_Table :: struct {
 	buffer: Vulkan_Buffer,
 	mapped: [^]Vt_Page_State,
 }
 
+// Vt_Residency_Info locates a texture's page bits inside the shared residency
+// buffer. `tiles_x` is 0 when the buffer was full, which tells the shader to
+// fall back to the conservative LOD floor.
+Vt_Residency_Info :: struct {
+	base:    u32,
+	tiles_x: u32,
+}
+
 Vulkan_Vt_Stream_State :: struct {
 	streamer:      Vt_Streamer,
 	page_tables:   [MAX_FRAMES_IN_FLIGHT]Vulkan_Vt_Page_Table,
+	// Single host-written buffer of mip-0 page bits shared by every texture.
+	residency:      Vulkan_Buffer,
+	residency_bits: [^]u32,
+	residency_next: u32,
+	residency_info: map[GPU_Texture_ID]Vt_Residency_Info,
 	// Slot -> image handle, so the pump never reads the descriptor map the
 	// loader thread is mutating.
 	texture_handles: map[GPU_Texture_ID]Gpu_Image_Handle,
@@ -73,6 +91,12 @@ vulkan_vt_page_table_addr :: proc(slot: int) -> u64 {
 	return u64(state.page_tables[slot].buffer.device_address)
 }
 
+vulkan_vt_residency_addr :: proc() -> u64 {
+	state := &VULKAN_VT_STREAM
+	if !state.initialized do return 0
+	return u64(state.residency.device_address)
+}
+
 // vulkan_vt_stream_init creates the page tables and streamer. Failure is
 // non-fatal: the shader path stays off because the address stays zero.
 vulkan_vt_stream_init :: proc() -> bool {
@@ -84,6 +108,32 @@ vulkan_vt_stream_init :: proc() -> bool {
 	vt_streamer_init(&state.streamer, VT_FEEDBACK_CAPACITY)
 	state.owned_sources = make([dynamic]Vt_Texture_Source)
 	state.texture_handles = make(map[GPU_Texture_ID]Gpu_Image_Handle, 16)
+	state.residency_info = make(map[GPU_Texture_ID]Vt_Residency_Info, 16)
+
+	residency_size := vk.DeviceSize(VT_RESIDENCY_WORD_CAPACITY * size_of(u32))
+	residency_buf, residency_ok := vulkan_create_buffer(
+		residency_size,
+		{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+		.CPU_ONLY,
+	)
+	if !residency_ok {
+		log.error("[BF_GPU/VT] residency buffer creation failed")
+		vulkan_vt_stream_shutdown()
+		return false
+	}
+	residency_raw: rawptr
+	if vma.MapMemory(VULKAN_STATE.allocator, residency_buf.allocation, &residency_raw) != .SUCCESS ||
+	   residency_raw == nil {
+		log.error("[BF_GPU/VT] residency buffer map failed")
+		vulkan_destroy_buffer_now(&residency_buf)
+		vulkan_vt_stream_shutdown()
+		return false
+	}
+	state.residency = residency_buf
+	state.residency_bits = cast([^]u32)residency_raw
+	for k in 0 ..< VT_RESIDENCY_WORD_CAPACITY {
+		state.residency_bits[k] = 0
+	}
 
 	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		size := vk.DeviceSize(VT_PAGE_TABLE_CAPACITY * size_of(Vt_Page_State))
@@ -128,6 +178,13 @@ vulkan_vt_stream_shutdown :: proc() {
 	}
 	delete(state.owned_sources)
 	delete(state.texture_handles)
+	delete(state.residency_info)
+	if state.residency_bits != nil && state.residency.allocation != nil && VULKAN_STATE.allocator != nil {
+		vma.UnmapMemory(VULKAN_STATE.allocator, state.residency.allocation)
+	}
+	if state.residency.buffer != {} {
+		vulkan_destroy_buffer_now(&state.residency)
+	}
 	vt_streamer_destroy(&state.streamer)
 	state^ = {}
 }
@@ -150,6 +207,7 @@ vulkan_vt_stream_register_texture :: proc(
 
 	gran := sparse.granularity.width
 	tile_bytes := u64(vulkan_sparse_tile_bytes(sparse))
+	tiles_x, _ := vt_tile_grid(sparse.width, sparse.height, gran)
 
 	sync.mutex_lock(&state.mutex)
 	defer sync.mutex_unlock(&state.mutex)
@@ -157,6 +215,18 @@ vulkan_vt_stream_register_texture :: proc(
 	key := GPU_Texture_ID(tex_index)
 	vt_streamer_register_geometry(&state.streamer, key, gran, sparse.mip0_tiles, tile_bytes)
 	vt_streamer_set_levels_above_zero(&state.streamer, key, true)
+
+	// Reserve this texture's page bits. Running out falls back to the whole-mip
+	// LOD floor, so registration still succeeds.
+	words := (sparse.mip0_tiles + 31) / 32
+	info := Vt_Residency_Info{}
+	if state.residency_next + words <= VT_RESIDENCY_WORD_CAPACITY {
+		info = Vt_Residency_Info{base = state.residency_next, tiles_x = tiles_x}
+		state.residency_next += words
+	} else {
+		log.warn("[BF_GPU/VT] residency bits exhausted; texture falls back to whole-mip LOD clamp")
+	}
+	state.residency_info[key] = info
 
 	src := Vt_Texture_Source {
 		mip_chain = make([]u8, len(view.mip_chain), state.streamer.allocator),
@@ -178,6 +248,8 @@ vulkan_vt_stream_register_texture :: proc(
 			lod_floor  = initial_floor,
 			tile_size  = gran,
 			mip_count  = sparse.mip_count,
+			residency_base = info.base,
+			tiles_x        = info.tiles_x,
 		}
 	}
 	fmt.printfln(
@@ -229,6 +301,12 @@ vulkan_vt_stream_pump :: proc() -> int {
 		if !ok || img == nil || img.sparse == nil do continue
 		offset := img.sparse.mip0_base + vk.DeviceSize(u.memory_offset)
 		if !vulkan_sparse_upload_tile(img, u.tile, offset, u.data) do continue
+		// Mark the page resident so the shader may sample mip 0 for it on the
+		// next frame. Bits are monotonic: pages are never evicted.
+		if info, known := state.residency_info[u.texture]; known && info.tiles_x > 0 {
+			word, bit := vt_page_bit(info.tiles_x, u32(u.tile.x), u32(u.tile.y))
+			state.residency_bits[info.base + word] |= bit
+		}
 		uploaded += 1
 	}
 

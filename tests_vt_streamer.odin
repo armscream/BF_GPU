@@ -94,6 +94,24 @@ vt_streamer_ingests_dedupes_and_plans :: proc(t: ^testing.T) {
 // vt_streamer_lod_floor_falls_back_to_mip1_when_levels_above_zero_are_bound
 // covers the streaming loader case: levels 1+ are uploaded up front, so the
 // shader clamps to 1 until every mip-0 page has landed.
+// vt_page_bit_maps_a_tile_to_its_residency_word_and_bit covers the shared
+// host/shader bit layout (tiles_x columns, row-major index, word/bit split).
+@(test)
+vt_page_bit_maps_tile_index :: proc(t: ^testing.T) {
+	word, bit := vt_page_bit(4, 0, 0)
+	testing.expect_value(t, word, u32(0))
+	testing.expect_value(t, bit, u32(1))
+
+	word, bit = vt_page_bit(4, 3, 0)
+	testing.expect_value(t, word, u32(0))
+	testing.expect_value(t, bit, u32(0x8))
+
+	// Row 8 of a 4-wide grid is tile index 32, the first bit of word 1.
+	word, bit = vt_page_bit(4, 0, 8)
+	testing.expect_value(t, word, u32(1))
+	testing.expect_value(t, bit, u32(1))
+}
+
 @(test)
 vt_streamer_lod_floor_uses_mip1_fallback :: proc(t: ^testing.T) {
 	src, chain, mips := vt_streamer_test_source()

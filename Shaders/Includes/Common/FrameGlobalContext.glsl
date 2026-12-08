@@ -37,10 +37,15 @@ struct VtPageState {
     uint lodFloor;
     uint tileSize;
     uint mipCount;
-    uint pad0;
-    uint pad1;
+    uint residencyBase;
+    uint tilesX;
 };
 layout(buffer_reference, std430) buffer VtPageTableBuffer { VtPageState data[]; };
+
+// One bit per mip-0 page of every streaming texture, allocated in a single
+// host-written buffer at registration. `residencyBase` is the first word for a
+// texture and `tilesX` its page columns, giving a tile's word and bit.
+layout(buffer_reference, std430) readonly buffer VtResidencyBuffer { uint data[]; };
 
 struct FrameGlobalContext {
     uvec2 textureMetadataBufferAddr;
@@ -302,6 +307,7 @@ struct FrameGlobalContext {
     // matches the host struct (culling compute proves that region is correct).
     VtFeedbackBuffer vtFeedbackBufferAddr;
     VtPageTableBuffer vtPageTableBufferAddr;
+    VtResidencyBuffer vtResidencyBufferAddr;
 
     	// Entity -> packed light reference (type in the top two bits, pool index in
     	// the low 30). Zero until the host uploads the light sparse map.

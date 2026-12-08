@@ -1020,6 +1020,11 @@ Gpu_Frame_Global_Context :: struct {
 	// uses it to clamp LOD and request mip-0 pages. Zero disables the VT path.
 	vt_page_table_buffer_addr: u64,
 
+	// Device address of the host-written virtual-texture residency bits: one bit
+	// per mip-0 page, addressed through Vt_Page_State.residency_base. The shader
+	// samples mip 0 only when the pages its footprint touches are set.
+	vt_residency_buffer_addr: u64,
+
 	// Entity -> packed Gpu_Light_Ref lookup. Uploaded per frame from the light
 	// pools; not read by the Stage 6 shading path (which indexes the pools
 	// directly), but it is the stable lookup point/spot shadow passes need.
@@ -1075,13 +1080,14 @@ Gpu_Frame_Global_Context :: struct {
 	cull_camera_entity:                       u32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1512)
+#assert(size_of(Gpu_Frame_Global_Context) == 1520)
 // Offsets of the virtual-texture addresses the material shader reads through
 // FrameGlobalContext; must match FrameGlobalContext.glsl (std430).
 #assert(offset_of(Gpu_Frame_Global_Context, culling_stats_buffer_addr) == 1352)
 #assert(offset_of(Gpu_Frame_Global_Context, vt_feedback_buffer_addr) == 1360)
 #assert(offset_of(Gpu_Frame_Global_Context, vt_page_table_buffer_addr) == 1368)
-#assert(offset_of(Gpu_Frame_Global_Context, light_sparse_map_buffer_addr) == 1376)
+#assert(offset_of(Gpu_Frame_Global_Context, vt_residency_buffer_addr) == 1376)
+#assert(offset_of(Gpu_Frame_Global_Context, light_sparse_map_buffer_addr) == 1384)
 // Task payload. Mirrors Payload/TaskPayload.glsl; carried through task/mesh
 // shader stages when MeshShaders == true.
 Gpu_Task_Payload :: struct {

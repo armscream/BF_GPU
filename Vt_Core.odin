@@ -192,18 +192,25 @@ vt_feedback_entry_offset :: #force_inline proc(index: u32) -> u64 {
 // sample. Mirrors VtPageState in FrameGlobalContext.glsl. `texture_id` is
 // VT_PAGE_STATE_INVALID for ordinary (non-virtual) textures.
 Vt_Page_State :: struct {
-	texture_id: u32,
-	width:      u32,
-	height:     u32,
-	lod_floor:  u32,
-	tile_size:  u32,
-	mip_count:  u32,
-	pad0:       u32,
-	pad1:       u32,
+	texture_id:     u32,
+	width:          u32,
+	height:         u32,
+	lod_floor:      u32,
+	tile_size:      u32,
+	mip_count:      u32,
+	residency_base: u32,
+	tiles_x:        u32,
 }
 #assert(size_of(Vt_Page_State) == 32)
 
 VT_PAGE_STATE_INVALID :: u32(0xFFFFFFFF)
+
+// vt_page_bit maps a mip-0 tile to the residency-buffer word and bit the host
+// sets and the shader tests. `tiles_x` is the mip-0 page column count.
+vt_page_bit :: #force_inline proc(tiles_x: u32, tile_x, tile_y: u32) -> (word, bit: u32) {
+	index := tile_y * tiles_x + tile_x
+	return index >> 5, u32(1) << (index & 31)
+}
 
 vt_feedback_to_request :: #force_inline proc(entry: Vt_Feedback_Entry) -> Vt_Residency_Request {
 	return Vt_Residency_Request {

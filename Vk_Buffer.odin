@@ -918,12 +918,14 @@ vulkan_upload_scene :: proc(
 	vulkan_vt_feedback_clear(int(VULKAN_STATE.frame_index))
 	frame.frame_ctx.vt_feedback_buffer_addr = vulkan_vt_feedback_addr(int(VULKAN_STATE.frame_index))
 	frame.frame_ctx.vt_page_table_buffer_addr = vulkan_vt_page_table_addr(int(VULKAN_STATE.frame_index))
+	frame.frame_ctx.vt_residency_buffer_addr = vulkan_vt_residency_addr()
 	if !VT_FB_ADDR_LOGGED {
 		VT_FB_ADDR_LOGGED = true
 		fmt.printfln(
-			"[BF_GPU/VT] feedback addr=0x%X page_table addr=0x%X",
+			"[BF_GPU/VT] feedback addr=0x%X page_table addr=0x%X residency addr=0x%X",
 			frame.frame_ctx.vt_feedback_buffer_addr,
 			frame.frame_ctx.vt_page_table_buffer_addr,
+			frame.frame_ctx.vt_residency_buffer_addr,
 		)
 	}
 
