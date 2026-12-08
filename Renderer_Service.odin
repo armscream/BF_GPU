@@ -649,6 +649,18 @@ renderer_service_overlay_lines_clear :: proc() {
 	overlay_lines_clear()
 }
 
+renderer_service_overlay_layer_lines_set :: proc(
+	layer: u32,
+	vertices: [^]Core.Overlay_Line_Vertex,
+	count: u32,
+) -> bool {
+	return overlay_layer_lines_set(layer, vertices, count)
+}
+
+renderer_service_overlay_layer_lines_clear :: proc(layer: u32) {
+	overlay_layer_lines_clear(layer)
+}
+
 renderer_service_overlay_mesh_set :: proc(
 	vertices: [^]Core.Overlay_Line_Vertex,
 	count: u32,
@@ -757,6 +769,8 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.environment_source     = renderer_service_environment_source
 	svc.overlay_lines_set   = renderer_service_overlay_lines_set
 	svc.overlay_lines_clear = renderer_service_overlay_lines_clear
+	svc.overlay_layer_lines_set   = renderer_service_overlay_layer_lines_set
+	svc.overlay_layer_lines_clear = renderer_service_overlay_layer_lines_clear
 	svc.overlay_mesh_set    = renderer_service_overlay_mesh_set
 	svc.overlay_mesh_clear  = renderer_service_overlay_mesh_clear
 	svc.set_scene_clip      = renderer_service_set_scene_clip

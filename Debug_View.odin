@@ -528,36 +528,100 @@ Overlay_Lines_State :: struct {
 @(private)
 OVERLAY_LINES: Overlay_Lines_State
 
-// overlay_lines_set replaces the editor overlay line set. Safe to call from a
-// tool system on any worker; the recording thread copies under the lock.
-overlay_lines_set :: proc(vertices: [^]Core.Overlay_Line_Vertex, count: u32) -> bool {
+// Editor tools share the viewport through line layers. Layer 0 is the level
+// tool's original single set; extra layers let splines, PCG and foliage publish
+// previews without overwriting it.
+OVERLAY_LINE_LAYER_COUNT :: 8
+OVERLAY_LINE_EXTRA_COUNT :: OVERLAY_LINE_LAYER_COUNT - 1
+
+@(private)
+OVERLAY_LAYER_LINES: [OVERLAY_LINE_EXTRA_COUNT]Overlay_Lines_State
+
+@(private)
+overlay_layer_lines_state :: proc(layer: u32) -> ^Overlay_Lines_State {
+	if layer == 0 do return &OVERLAY_LINES
+	if layer >= OVERLAY_LINE_LAYER_COUNT do return nil
+	return &OVERLAY_LAYER_LINES[layer - 1]
+}
+
+@(private)
+overlay_layer_lines_write :: proc(
+	state: ^Overlay_Lines_State,
+	vertices: [^]Core.Overlay_Line_Vertex,
+	count: u32,
+) -> bool {
+	if state == nil do return false
 	if count > 0 && vertices == nil do return false
 	n := min(int(count), OVERLAY_LINE_CAP)
-	sync.mutex_lock(&OVERLAY_LINES.lock)
-	OVERLAY_LINES.count = n
+	sync.mutex_lock(&state.lock)
+	state.count = n
 	for i in 0 ..< n {
 		v := vertices[i]
-		OVERLAY_LINES.verts[i] = Debug_Line_Vertex {
+		state.verts[i] = Debug_Line_Vertex {
 			position = {v.position[0], v.position[1], v.position[2], 1.0},
 			color    = v.color,
 		}
 	}
-	sync.mutex_unlock(&OVERLAY_LINES.lock)
+	sync.mutex_unlock(&state.lock)
 	return true
 }
 
+// overlay_layer_lines_set replaces one layer. Safe to call from a tool system on
+// any worker; the recording thread copies under the layer lock.
+overlay_layer_lines_set :: proc(
+	layer: u32,
+	vertices: [^]Core.Overlay_Line_Vertex,
+	count: u32,
+) -> bool {
+	return overlay_layer_lines_write(overlay_layer_lines_state(layer), vertices, count)
+}
+
+overlay_layer_lines_clear :: proc(layer: u32) {
+	state := overlay_layer_lines_state(layer)
+	if state == nil do return
+	sync.mutex_lock(&state.lock)
+	state.count = 0
+	sync.mutex_unlock(&state.lock)
+}
+
+// overlay_lines_set replaces layer 0, the level tool's original set.
+overlay_lines_set :: proc(vertices: [^]Core.Overlay_Line_Vertex, count: u32) -> bool {
+	return overlay_layer_lines_set(0, vertices, count)
+}
+
 overlay_lines_clear :: proc() {
-	sync.mutex_lock(&OVERLAY_LINES.lock)
-	OVERLAY_LINES.count = 0
-	sync.mutex_unlock(&OVERLAY_LINES.lock)
+	overlay_layer_lines_clear(0)
+}
+
+@(private)
+overlay_layer_lines_count :: proc(state: ^Overlay_Lines_State) -> int {
+	sync.mutex_lock(&state.lock)
+	n := state.count
+	sync.mutex_unlock(&state.lock)
+	return n
 }
 
 @(private)
 overlay_lines_count :: proc() -> int {
-	sync.mutex_lock(&OVERLAY_LINES.lock)
-	n := OVERLAY_LINES.count
-	sync.mutex_unlock(&OVERLAY_LINES.lock)
-	return n
+	total := overlay_layer_lines_count(&OVERLAY_LINES)
+	for &state in OVERLAY_LAYER_LINES do total += overlay_layer_lines_count(&state)
+	return total
+}
+
+@(private)
+overlay_layer_lines_copy :: proc(
+	state: ^Overlay_Lines_State,
+	dst: [^]Debug_Line_Vertex,
+	count: ^int,
+	capacity: int,
+) {
+	sync.mutex_lock(&state.lock)
+	for i in 0 ..< state.count {
+		if count^ >= capacity do break
+		dst[count^] = state.verts[i]
+		count^ += 1
+	}
+	sync.mutex_unlock(&state.lock)
 }
 
 // Editor overlay mesh: a world-space triangle list (the terrain surface).
@@ -991,13 +1055,10 @@ debug_lines_build :: proc(slot: int, include_chunks: bool) -> (addr: u64, vertex
 			}
 		}
 
-		sync.mutex_lock(&OVERLAY_LINES.lock)
-		for i in 0 ..< OVERLAY_LINES.count {
-			if count >= DEBUG_LINE_MAX_VERTICES do break
-			verts[count] = OVERLAY_LINES.verts[i]
-			count += 1
+		overlay_layer_lines_copy(&OVERLAY_LINES, verts, &count, DEBUG_LINE_MAX_VERTICES)
+		for &state in OVERLAY_LAYER_LINES {
+			overlay_layer_lines_copy(&state, verts, &count, DEBUG_LINE_MAX_VERTICES)
 		}
-		sync.mutex_unlock(&OVERLAY_LINES.lock)
 
 		// The mapping is usually coherent (CPU_TO_GPU); the explicit flush keeps
 		// non-coherent heaps correct and is ignored when coherent.
