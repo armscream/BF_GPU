@@ -25,9 +25,11 @@ void main() {
 
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
 
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.mainCameraEntity);
+    // Linearize with the camera that rendered the depth (active), matching the
+    // camera the culling passes project with.
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
     if (cameraIdx == INVALID_INDEX) {
-        // No resolvable main camera (early / invalid frame). Store far depth so
+        // No resolvable active camera (early / invalid frame). Store far depth so
         // the occlusion test below stays conservative instead of reading a
         // garbage camera out of bounds.
         imageStore(outImage, pos, vec4(1.0, 1.0, 0.0, 0.0));

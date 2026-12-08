@@ -82,7 +82,7 @@ culling_reset_count_covers_every_indirect_command_slot :: proc(t: ^testing.T) {
 frame_scalar_state_tiles_the_screen_and_publishes_lights :: proc(t: ^testing.T) {
 	state: Frame_Context_State
 	settings: GPU_Runtime_Settings
-	update_frame_scalar_state(&state, &settings, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1920, 1080, 1, 2, 3)
+	update_frame_scalar_state(&state, &settings, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1920, 1080, 1, 2, 3)
 
 	fc := &state.frame_ctx
 	testing.expect_value(t, fc.tile_size, FORWARD_PLUS_TILE_SIZE)
@@ -98,7 +98,7 @@ frame_scalar_state_tiles_the_screen_and_publishes_lights :: proc(t: ^testing.T) 
 	testing.expect_value(t, fc.enable_forward_plus_spot_lights, u32(1))
 
 	// A single-pixel viewport still owns one tile on each axis.
-	update_frame_scalar_state(&state, &settings, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0)
+	update_frame_scalar_state(&state, &settings, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0)
 	testing.expect_value(t, fc.tile_count_x, u32(1))
 	testing.expect_value(t, fc.tile_count_y, u32(1))
 	testing.expect_value(t, fc.enable_forward_plus_point_lights, u32(0))
@@ -178,6 +178,32 @@ lod_select_from_screen_error_guards_degenerate_inputs :: proc(t: ^testing.T) {
 	testing.expect_value(t, lod_select_from_screen_error(errors, 100.0, 0.0, 0.0, 4), u32(0))
 	testing.expect_value(t, lod_select_from_screen_error(errors, 0.0, 1.0, 0.0, 4), u32(0))
 	testing.expect_value(t, lod_select_from_screen_error(errors, 100000.0, 1.0, 0.0, 4), u32(0))
+}
+
+// asset_lod_proxy_mode is the CPU mirror of Culling.glsl::BfProxyMode. The mesh
+// suppress (GPU) and the proxy fill (CPU) must agree on the same thresholds, or
+// a model would either vanish (mesh skipped, no proxy) or draw twice.
+@(test)
+asset_lod_proxy_mode_matches_distance_and_pin_semantics :: proc(t: ^testing.T) {
+	// No pin, no thresholds: always the mesh.
+	alloc := Gpu_Model_Allocation{}
+	testing.expect_value(t, asset_lod_proxy_mode(alloc, 1_000.0), u32(0))
+
+	// Billboard at 50 m, imposter at 100 m. Thresholds are inclusive and the
+	// imposter wins once both are exceeded.
+	alloc.billboard_distance = 50.0
+	alloc.imposter_distance = 100.0
+	testing.expect_value(t, asset_lod_proxy_mode(alloc, 49.9), u32(0))
+	testing.expect_value(t, asset_lod_proxy_mode(alloc, 50.0), u32(1))
+	testing.expect_value(t, asset_lod_proxy_mode(alloc, 99.9), u32(1))
+	testing.expect_value(t, asset_lod_proxy_mode(alloc, 100.0), u32(2))
+
+	// A pinned mode wins over any distance threshold (editor preview).
+	alloc.proxy_mode = 1
+	testing.expect_value(t, asset_lod_proxy_mode(alloc, 0.0), u32(1))
+	testing.expect_value(t, asset_lod_proxy_mode(alloc, 1_000.0), u32(1))
+	alloc.proxy_mode = 2
+	testing.expect_value(t, asset_lod_proxy_mode(alloc, 0.0), u32(2))
 }
 
 @(test)
@@ -731,4 +757,74 @@ winding_flip_matches_triangle_normal_orientation :: proc(t: ^testing.T) {
 	cw := [3]u16{0, 2, 1}
 	view.indices = mem.slice_to_bytes(cw[:])
 	testing.expect(t, submesh_winding_flip(&view, dequant, lods[:]))
+}
+
+@(test)
+chunk_hierarchy_compacts_every_chunk_exactly_once :: proc(t: ^testing.T) {
+	h: Chunk_Hierarchy
+	chunk_hierarchy_init(&h, context.allocator)
+	defer chunk_hierarchy_destroy(&h)
+
+	chunks := make([]Gpu_Static_Chunk, 1000)
+	defer delete(chunks)
+	for i in 0 ..< len(chunks) {
+		x := f32(i % 20) * 2
+		z := f32((i / 20) % 20) * 2
+		y := f32(i / 400) * 4
+		chunks[i] = Gpu_Static_Chunk {
+			min_bounds = mth.Vec3{x, y, z},
+			max_bounds = mth.Vec3{x + 1, y + 1, z + 1},
+		}
+	}
+	chunk_hierarchy_build(&h, chunks)
+	testing.expect(t, h.valid)
+	testing.expect_value(t, h.chunk_count, len(chunks))
+
+	out: [dynamic]u32
+	defer delete(out)
+
+	// All-zero planes have signed distance 0, which never exceeds a positive
+	// radius, so this frustum keeps every subtree.
+	all_in := cpu_frustum_from_planes([6]mth.Vec4{})
+	count := chunk_hierarchy_compact(&h, all_in, &out)
+	testing.expect_value(t, int(count), len(chunks))
+
+	seen := make([]bool, len(chunks))
+	defer delete(seen)
+	for id in out {
+		testing.expect(t, int(id) < len(chunks), "candidate id out of range")
+		if int(id) < len(chunks) {
+			testing.expect(t, !seen[int(id)], "duplicate candidate chunk id")
+			seen[int(id)] = true
+		}
+	}
+	for i in 0 ..< len(chunks) {
+		testing.expectf(t, seen[i], "chunk %d dropped by the keep-all frustum", i)
+	}
+}
+
+@(test)
+chunk_hierarchy_rejects_fully_outside_subtree :: proc(t: ^testing.T) {
+	h: Chunk_Hierarchy
+	chunk_hierarchy_init(&h, context.allocator)
+	defer chunk_hierarchy_destroy(&h)
+
+	chunks := make([]Gpu_Static_Chunk, 64)
+	defer delete(chunks)
+	for i in 0 ..< len(chunks) {
+		chunks[i] = Gpu_Static_Chunk {
+			min_bounds = mth.Vec3{100 + f32(i), 0, 0},
+			max_bounds = mth.Vec3{101 + f32(i), 1, 1},
+		}
+	}
+	chunk_hierarchy_build(&h, chunks)
+
+	out: [dynamic]u32
+	defer delete(out)
+
+	// A single +X plane far to the right of every chunk rejects them all.
+	planes: [6]mth.Vec4
+	planes[0] = {1, 0, 0, 1000}
+	count := chunk_hierarchy_compact(&h, cpu_frustum_from_planes(planes), &out)
+	testing.expect_value(t, count, u32(0))
 }

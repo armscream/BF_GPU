@@ -46,7 +46,11 @@ layout(buffer_reference, std430) restrict buffer MortonValueBuffer {
 };
 
 layout(buffer_reference, std430) restrict buffer ChunkTransformIndicesBuffer { 
-    uint data[]; 
+    uint data[];
+};
+
+layout(buffer_reference, std430) restrict buffer ChunkClaimBuffer { 
+    uint data[];
 };
 
 
@@ -60,5 +64,6 @@ layout(buffer_reference, std430) restrict buffer ChunkTransformIndicesBuffer {
 #define GET_MORTON_KEY(addr, idx)       (addr).data[idx]
 #define GET_MORTON_VALUE(addr, idx)     (addr).data[idx]
 #define GET_CHUNK_TRANSFORM_IDX(addr, idx)     (addr).data[idx]
+#define GET_CHUNK_CLAIM(addr, idx)             (addr).data[idx]
 
 #endif

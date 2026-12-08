@@ -5,6 +5,10 @@
 
 #define INFINITE_SCREEN_SIZE 100000
 
+// Normalized-depth margin for the conservative occludee test (~1 m at 1 km),
+// large enough that borderline distances do not flip between pyramid slots.
+#define BF_HZB_CONSERVATIVE_DEPTH_MARGIN 0.001
+
 // The Hi-Z image is stored top-down (Vulkan depth row order), while the
 // projected UV bounds from ProjectSpherePerspective are y-up. Flip at the
 // single sample site so the two conventions cannot drift apart.
@@ -136,7 +140,12 @@ bool IsAABBOccludedPerspective(vec3 worldMin, vec3 worldMax, mat4 view, mat4 pro
         if (-v.z <= zNear) return false;
         vec4 clip = proj * vec4(v, 1.0);
         vec2 ndc = clip.xy / clip.w;
-        vec2 uv = ndc * 0.5 + 0.5;
+        // proj is the Vulkan projection with a flipped Y, so ndc.y is already
+        // top-down (v = 0 at the top). ProjectSpherePerspective instead yields
+        // y-up UVs, and SampleDepthPyramidTopDown expects y-up. Un-flip here so
+        // the box samples the pyramid upright instead of vertically mirrored
+        // (which falsely culled far terrain when looking down).
+        vec2 uv = vec2(ndc.x, -ndc.y) * 0.5 + 0.5;
         uvMin = min(uvMin, uv);
         uvMax = max(uvMax, uv);
         nearest = min(nearest, (-v.z - zNear) / (zFar - zNear));
@@ -186,7 +195,11 @@ bool IsAABBOccludedPerspectiveConservative(vec3 worldMin, vec3 worldMax, mat4 vi
         if (-v.z <= zNear) return false;
         vec4 clip = proj * vec4(v, 1.0);
         vec2 ndc = clip.xy / clip.w;
-        vec2 uv = ndc * 0.5 + 0.5;
+        // proj is the Vulkan projection with a flipped Y, so ndc.y is already
+        // top-down (v = 0 at the top). SampleDepthPyramidTopDown expects y-up
+        // UVs (as ProjectSpherePerspective produces), so un-flip to keep the
+        // box sampling the pyramid upright instead of vertically mirrored.
+        vec2 uv = vec2(ndc.x, -ndc.y) * 0.5 + 0.5;
         uvMin = min(uvMin, uv);
         uvMax = max(uvMax, uv);
         nearest = min(nearest, (-v.z - zNear) / (zFar - zNear));

@@ -318,6 +318,16 @@ struct FrameGlobalContext {
 	VisibleChunkList staticChunkCandidateIndexBufferAddr;
 	uint staticChunkCandidateCount;
 	uint staticChunkHierarchyEnabled;
+
+	// Per-render-slot claim table for multi-cell membership. The reset pass zeroes
+	// [0, staticChunkClaimCount); the static-model cull atomically claims a slot.
+	ChunkClaimBuffer staticChunkClaimBufferAddr;
+	uint staticChunkClaimCount;
+
+	// Entity for the culling camera. Normally the active camera entity; a frozen
+	// synthetic camera while the CullingBounds snapshot is pinned. Mirrors
+	// Gpu_Frame_Global_Context.cull_camera_entity.
+	uint cullCameraEntity;
 };
 
 #ifndef __cplusplus

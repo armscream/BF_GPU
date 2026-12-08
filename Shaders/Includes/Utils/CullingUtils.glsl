@@ -3,6 +3,7 @@
 
 #include "../Common/Material.glsl"
 #include "../Common/Mesh.glsl"
+#include "../Common/Culling.glsl"
 
 uint GetMaterialRenderType(Material mat) {
     bool isTransparent = IS_TRANSPARENT(mat);
@@ -130,6 +131,46 @@ bool IsModelSimpleEnoughForFastPath(uint meshCount, uint vertexCount) {
     const uint MAX_FAST_PATH_VERTICES = 4096u;
     
     return (meshCount <= MAX_FAST_PATH_MESHES && vertexCount < MAX_FAST_PATH_VERTICES);
+}
+
+// BfSelectLod chooses one mesh's LOD from the per-asset profile: a pinned
+// override wins, then an explicit world-distance table, then the cooked-error
+// heuristic with the model's own bias added to the global bias. It finally
+// walks down to the nearest baked level so a mesh that cooked fewer LODs than
+// its model is never dropped.
+uint BfSelectLod(
+    ModelAllocationInfo alloc,
+    LodDescriptorBuffer lodDescriptors,
+    uint meshIndex,
+    float screenSizePixels,
+    float localRadius,
+    float cameraDistance,
+    float globalBias,
+    uint sceneLodCount
+) {
+    uint count = min(sceneLodCount, alloc.lodCount);
+    if (count == 0u) count = 1u;
+
+    uint lod = count - 1u;
+    if (alloc.lodOverride != INVALID_INDEX) {
+        lod = min(alloc.lodOverride, count - 1u);
+    } else if (alloc.lodDistance[0] > 0.0) {
+        for (uint l = 0u; l < count; ++l) {
+            if (cameraDistance <= alloc.lodDistance[l]) { lod = l; break; }
+        }
+    } else {
+        lod = CalculateLodFromScreenError(
+            lodDescriptors, meshIndex, screenSizePixels, localRadius,
+            globalBias + alloc.lodBias, count
+        );
+    }
+
+    for (;;) {
+        GpuLodDescriptor desc = GET_LOD_DESCRIPTOR(lodDescriptors, meshIndex * LOD_ASSET_SLOTS + lod);
+        if (desc.indexCount > 0u || lod == 0u) break;
+        lod -= 1u;
+    }
+    return lod;
 }
 
 #endif

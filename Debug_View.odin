@@ -44,6 +44,7 @@ DEBUG_VIEW_NAMES := [Debug_View]string {
 	.Bloom            = "Bloom",
 	.Custom           = "Custom",
 	.Unlit            = "Unlit",
+	.CullingBounds    = "CullingBounds",
 }
 
 debug_view_name :: proc(view: Debug_View) -> string {
@@ -117,7 +118,133 @@ renderer_debug_settings :: proc(out: ^Renderer_Debug_Settings) {
 
 renderer_set_debug_view :: proc(view: Debug_View) {
 	when ODIN_DEBUG {
+		// Leaving the CullingBounds view releases the snapshot and the frozen
+		// terrain cull, so switching views does not leave the terrain pinned.
+		if view != .CullingBounds && MODULE_STATE_VALUE.debug.view == .CullingBounds {
+			CULLING_DEBUG_FROZEN = false
+			CULLING_DEBUG_FREEZE_PENDING = false
+		}
 		MODULE_STATE_VALUE.debug.view = view
+	}
+}
+
+// CullingBounds debug capture. The snapshot holds the culling frustum corners
+// and each instance's world AABB with its frustum state, so it can be frozen
+// while the editor camera flies around it.
+@(private)
+CULLING_DEBUG_MAX_BOXES :: 1024
+
+@(private)
+Culling_Debug_Box :: struct {
+	min, max: mth.Vec3,
+	// 0 = fully outside the frustum, 1 = straddling, 2 = fully inside.
+	state:    u8,
+}
+
+@(private)
+Culling_Debug_Snapshot :: struct {
+	frustum: [8]mth.Vec3,
+	valid:   bool,
+	boxes:   [CULLING_DEBUG_MAX_BOXES]Culling_Debug_Box,
+	count:   int,
+}
+
+@(private)
+CULLING_DEBUG_FROZEN: bool
+@(private)
+CULLING_DEBUG_SNAPSHOT: Culling_Debug_Snapshot
+// A frozen copy captured on the rising edge of `frozen`. Kept separate from the
+// live snapshot so a stray live capture can never clobber what is pinned.
+@(private)
+CULLING_DEBUG_FROZEN_SNAPSHOT: Culling_Debug_Snapshot
+@(private)
+CULLING_DEBUG_FREEZE_PENDING: bool
+
+renderer_set_culling_debug_frozen :: proc(frozen: bool) {
+	when ODIN_DEBUG {
+		if frozen && !CULLING_DEBUG_FROZEN do CULLING_DEBUG_FREEZE_PENDING = true
+		CULLING_DEBUG_FROZEN = frozen
+	}
+}
+
+renderer_get_culling_debug_frozen :: proc() -> bool {
+	when ODIN_DEBUG {
+		return CULLING_DEBUG_FROZEN
+	}
+	return false
+}
+
+// frustum_corners_from_planes returns the eight frustum corners (near 0..3,
+// far 4..7) by intersecting the plane triples. `inside` for each plane is
+// dot(n, p) - w > 0, matching the culling shaders.
+@(private)
+frustum_corners_from_planes :: proc(planes: [6]mth.Vec4) -> [8]mth.Vec3 {
+	corner :: #force_inline proc(a, b, c: mth.Vec4) -> mth.Vec3 {
+		n2xc3 := mth.vec3_cross(mth.Vec3{b[0], b[1], b[2]}, mth.Vec3{c[0], c[1], c[2]})
+		n3xc1 := mth.vec3_cross(mth.Vec3{c[0], c[1], c[2]}, mth.Vec3{a[0], a[1], a[2]})
+		n1xc2 := mth.vec3_cross(mth.Vec3{a[0], a[1], a[2]}, mth.Vec3{b[0], b[1], b[2]})
+		det := a[0] * n2xc3[0] + a[1] * n2xc3[1] + a[2] * n2xc3[2]
+		if abs(det) < 1e-9 do return {0, 0, 0}
+		inv := 1.0 / det
+		return {
+			(a[3] * n2xc3[0] + b[3] * n3xc1[0] + c[3] * n1xc2[0]) * inv,
+			(a[3] * n2xc3[1] + b[3] * n3xc1[1] + c[3] * n1xc2[1]) * inv,
+			(a[3] * n2xc3[2] + b[3] * n3xc1[2] + c[3] * n1xc2[2]) * inv,
+		}
+	}
+	// planes: 0 left, 1 right, 2 bottom, 3 top, 4 near, 5 far.
+	return [8]mth.Vec3 {
+		corner(planes[4], planes[0], planes[2]),
+		corner(planes[4], planes[1], planes[2]),
+		corner(planes[4], planes[1], planes[3]),
+		corner(planes[4], planes[0], planes[3]),
+		corner(planes[5], planes[0], planes[2]),
+		corner(planes[5], planes[1], planes[2]),
+		corner(planes[5], planes[1], planes[3]),
+		corner(planes[5], planes[0], planes[3]),
+	}
+}
+
+// aabb_frustum_state mirrors TestAABBFrustum: 0 outside, 1 intersect, 2 inside.
+@(private)
+aabb_frustum_state :: proc(min, max: mth.Vec3, planes: [6]mth.Vec4) -> u8 {
+	extents := mth.Vec3{(max[0] - min[0]) * 0.5, (max[1] - min[1]) * 0.5, (max[2] - min[2]) * 0.5}
+	center := mth.Vec3{(max[0] + min[0]) * 0.5, (max[1] + min[1]) * 0.5, (max[2] + min[2]) * 0.5}
+	intersecting := false
+	for plane in planes {
+		r := abs(plane[0]) * extents[0] + abs(plane[1]) * extents[1] + abs(plane[2]) * extents[2]
+		d := plane[0] * center[0] + plane[1] * center[1] + plane[2] * center[2] - plane[3]
+		if d < -r do return 0
+		if d < r do intersecting = true
+	}
+	return intersecting ? 1 : 2
+}
+
+@(private)
+culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
+	gpu := &MODULE_STATE_VALUE.gpu
+	scene := &MODULE_STATE_VALUE.scene
+	snap.count = 0
+	snap.valid = false
+
+	camera_index := int(gpu.frame_active_camera)
+	if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return
+	camera := &gpu.cameras.data[camera_index]
+
+	snap.frustum = frustum_corners_from_planes(camera.frustum)
+	snap.valid = true
+
+	for &instance, slot in scene.instances {
+		if .Live not_in instance.flags do continue
+		if slot >= len(gpu.culling) do continue
+		b := gpu.culling[slot].bounds
+		if snap.count >= CULLING_DEBUG_MAX_BOXES do break
+		snap.boxes[snap.count] = Culling_Debug_Box {
+			min   = b.min,
+			max   = b.max,
+			state = aabb_frustum_state(b.min, b.max, camera.frustum),
+		}
+		snap.count += 1
 	}
 }
 
@@ -524,6 +651,10 @@ Debug_GPU_State :: struct {
 	preview_mapped:          [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_pipeline:        rawptr,
 	terrain_wireframe_pipeline: rawptr,
+	// Depth-only sibling of terrain_pipeline, used by the Hi-Z depth prepass so
+	// the heightfield feeds the current-frame occlusion pyramid.
+	terrain_depth_pipeline: rawptr,
+	terrain_depth_shader:   rawptr,
 	// Terrain replay into the additive overdraw target (Terrain.vert + a step
 	// fragment), so the heightfield contributes to the Overdraw view.
 	terrain_overdraw_pipeline: rawptr,
@@ -980,6 +1111,28 @@ vulkan_debug_init :: proc() -> bool {
 				st.terrain_vertex_shader = tvert
 				st.terrain_fragment_shader = tfrag
 
+				// Depth-only sibling for the Hi-Z prepass. Terrain.vert only needs
+				// the vertex stream and viewProj, so an empty fragment suffices. It
+				// always targets a single-sample depth attachment (the prepass is
+				// skipped under MSAA).
+				if depth_frag := vulkan_backend_compile_shader_impl(
+					strings.clone_to_cstring("Passes/Terrain/TerrainDepth.frag", context.temp_allocator),
+					strings.clone_to_cstring("fragment", context.temp_allocator),
+				); depth_frag != nil {
+					dd := tdesc
+					dd.name            = "BF_GPU.Terrain.DepthPrepass"
+					dd.fragment_shader = depth_frag
+					dd.color_formats   = nil
+					dd.samples         = 1
+					if dp := vulkan_create_graphics_pipeline(&dd); dp != nil {
+						st.terrain_depth_pipeline = dp
+						st.terrain_depth_shader = depth_frag
+					} else {
+						vulkan_backend_destroy_shader_impl(depth_frag)
+						log.warn("[BF_GPU/Vulkan] terrain: depth prepass pipeline failed")
+					}
+				}
+
 				// Wireframe terrain for the viewport Wireframe view. It shares the
 				// prototype shaders and only flips the raster fill mode; it is absent
 				// when the device lacks fillModeNonSolid and the view degrades to lit.
@@ -1225,6 +1378,12 @@ vulkan_debug_shutdown :: proc() {
 	if st.terrain_wireframe_pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.terrain_wireframe_pipeline)
 	}
+	if st.terrain_depth_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_depth_pipeline)
+	}
+	if st.terrain_depth_shader != nil {
+		vulkan_backend_destroy_shader_impl(st.terrain_depth_shader)
+	}
 	if st.terrain_overdraw_pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.terrain_overdraw_pipeline)
 	}
@@ -1264,14 +1423,14 @@ vulkan_debug_shutdown :: proc() {
 // address. Runs on the frame-recording thread; the overlay set is copied under
 // its lock.
 @(private)
-debug_lines_build :: proc(slot: int, include_chunks: bool) -> (addr: u64, vertex_count: u32) {
+debug_lines_build :: proc(slot: int, view: Debug_View) -> (addr: u64, vertex_count: u32) {
 	st := &DEBUG_STATE
 		if !st.initialized || slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return 0, 0
 		if st.mapped[slot] == nil do return 0, 0
 
 		verts := cast([^]Debug_Line_Vertex)st.mapped[slot]
 		count := 0
-		if include_chunks {
+		if view == .ChunkBounds {
 			for chunk, i in MODULE_STATE_VALUE.scene.chunks {
 				if count + len(DEBUG_LINE_EDGES) * 2 > DEBUG_LINE_MAX_VERTICES do break
 
@@ -1307,6 +1466,67 @@ debug_lines_build :: proc(slot: int, include_chunks: bool) -> (addr: u64, vertex
 			}
 		}
 
+		if view == .CullingBounds {
+			// Unfrozen: capture live every frame so the frustum tracks the camera.
+			// Frozen: capture once on the rising edge into a separate snapshot and
+			// draw that untouched copy, so the camera can fly around it without any
+			// later capture overwriting the pinned frustum / AABBs.
+			snap: ^Culling_Debug_Snapshot
+			if CULLING_DEBUG_FROZEN {
+				if CULLING_DEBUG_FREEZE_PENDING {
+					// Pin the last live snapshot (the state at the freeze click), falling
+					// back to a fresh capture if we have never captured one.
+					if !CULLING_DEBUG_SNAPSHOT.valid do culling_debug_capture(&CULLING_DEBUG_SNAPSHOT)
+					CULLING_DEBUG_FROZEN_SNAPSHOT = CULLING_DEBUG_SNAPSHOT
+					CULLING_DEBUG_FREEZE_PENDING = false
+				}
+				snap = &CULLING_DEBUG_FROZEN_SNAPSHOT
+			} else {
+				culling_debug_capture(&CULLING_DEBUG_SNAPSHOT)
+				snap = &CULLING_DEBUG_SNAPSHOT
+			}
+			if snap.valid {
+				// Orange while pinned, yellow while live: an at-a-glance cue that the
+				// freeze toggle actually took effect.
+				frustum_color := CULLING_DEBUG_FROZEN ? [4]f32{4.0, 2.2, 0.4, 1.0} : [4]f32{4.0, 3.5, 0.5, 1.0}
+				for edge in DEBUG_LINE_EDGES {
+					if count + 2 > DEBUG_LINE_MAX_VERTICES do break
+					for ci in edge {
+						c := snap.frustum[ci]
+						verts[count] = Debug_Line_Vertex {
+							position = {c[0], c[1], c[2], 1.0},
+							color    = frustum_color,
+						}
+						count += 1
+					}
+				}
+				for bi in 0 ..< snap.count {
+					if count + len(DEBUG_LINE_EDGES) * 2 > DEBUG_LINE_MAX_VERTICES do break
+					box := snap.boxes[bi]
+					color := [4]f32{0.6, 3.0, 0.8, 1.0} // inside
+					switch box.state {
+					case 0: color = {4.0, 0.6, 0.6, 1.0} // outside
+					case 1: color = {4.0, 2.4, 0.5, 1.0} // straddling
+					}
+					corners := [8][3]f32 {
+						{box.min[0], box.min[1], box.min[2]}, {box.max[0], box.min[1], box.min[2]},
+						{box.max[0], box.max[1], box.min[2]}, {box.min[0], box.max[1], box.min[2]},
+						{box.min[0], box.min[1], box.max[2]}, {box.max[0], box.min[1], box.max[2]},
+						{box.max[0], box.max[1], box.max[2]}, {box.min[0], box.max[1], box.max[2]},
+					}
+					for edge in DEBUG_LINE_EDGES {
+						for ci in edge {
+							verts[count] = Debug_Line_Vertex {
+								position = {corners[ci][0], corners[ci][1], corners[ci][2], 1.0},
+								color    = color,
+							}
+							count += 1
+						}
+					}
+				}
+			}
+		}
+
 		overlay_layer_lines_copy(&OVERLAY_LINES, verts, &count, DEBUG_LINE_MAX_VERTICES)
 		for &state in OVERLAY_LAYER_LINES {
 			overlay_layer_lines_copy(&state, verts, &count, DEBUG_LINE_MAX_VERTICES)
@@ -1322,8 +1542,9 @@ debug_lines_build :: proc(slot: int, include_chunks: bool) -> (addr: u64, vertex
 // traditional HDR scope.
 debug_record_lines :: proc(cmd: vk.CommandBuffer) {
 		if cmd == {} do return
-		include_chunks := MODULE_STATE_VALUE.debug.view == .ChunkBounds
-		if !include_chunks && overlay_lines_count() == 0 do return
+		view := MODULE_STATE_VALUE.debug.view
+		include_overlay := view == .ChunkBounds || view == .CullingBounds
+		if !include_overlay && overlay_lines_count() == 0 do return
 		st := &DEBUG_STATE
 		if !st.initialized || st.pipeline == nil do return
 
@@ -1333,7 +1554,7 @@ debug_record_lines :: proc(cmd: vk.CommandBuffer) {
 		view_proj := gpu.cameras.data[camera_index].view_proj_vulkan
 
 		slot := int(VULKAN_STATE.frame_index)
-		addr, count := debug_lines_build(slot, include_chunks)
+		addr, count := debug_lines_build(slot, view)
 		if addr == 0 || count == 0 do return
 
 		pipeline, layout := vulkan_pipeline_vk(st.pipeline)

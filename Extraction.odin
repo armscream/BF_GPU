@@ -389,6 +389,18 @@ Chunk_Plan :: struct {
 	reuse_count:  u32,
 	// Content version observed by the plan; merge commits it to the cache.
 	version:      u64,
+	// How many entries of the previous frame's list were cross-cell spills. Merge
+	// copies the base entries verbatim and re-resolves only this tail.
+	prev_spill_count: u32,
+
+	// Emitted chunk bounds: the exact grid cell, expanded only for instances that
+	// span too many cells to be listed in each one.
+	render_bounds: mth.AABB,
+	// Fresh cross-cell spill entries, resolved to render slots during merge and
+	// laid out at [spill_first, spill_first + spill_count).
+	spill_first: u32,
+	spill_count: u32,
+	spill_fill:  u32,
 
 	not_renderable: u32,
 	hidden:         u32,
@@ -404,11 +416,17 @@ Extraction_Plan :: struct {
 	chunks:        [dynamic]Chunk_Plan,
 	staging:       [dynamic]Staged_Entity,
 	staging_count: u32,
+	// Render slot each staging entry resolved to, parallel to `staging`.
+	slot_of:       [dynamic]u32,
+	// Fresh spill slots grouped by target chunk (see Chunk_Plan.spill_first).
+	spill_slots:   [dynamic]u32,
 	// Persistent across frames: last content version consumed per chunk, and
 	// the previous frame's chunk id -> index into scene.prev_chunks. Both keep
 	// their capacity across `clear(&plan.chunks)`.
 	chunk_versions: map[ECS.Chunk_ID]u64,
 	prev_index:     map[ECS.Chunk_ID]int,
+	// Chunk id -> plan index for this frame's emitted chunks.
+	chunk_by_id:    map[ECS.Chunk_ID]int,
 	// False when the caller disabled the chunk cache (A/B or a project that
 	// mutates components without touching the chunk).
 	skip_chunks:    bool,
@@ -419,8 +437,11 @@ extraction_plan_init :: proc(plan: ^Extraction_Plan, allocator := context.alloca
 	plan.allocator = allocator
 	plan.chunks = make([dynamic]Chunk_Plan, 0, 64, allocator)
 	plan.staging = make([dynamic]Staged_Entity, 0, 1024, allocator)
+	plan.slot_of = make([dynamic]u32, 0, 1024, allocator)
+	plan.spill_slots = make([dynamic]u32, 0, 64, allocator)
 	plan.chunk_versions = make(map[ECS.Chunk_ID]u64, 64, allocator)
 	plan.prev_index = make(map[ECS.Chunk_ID]int, 64, allocator)
+	plan.chunk_by_id = make(map[ECS.Chunk_ID]int, 64, allocator)
 	plan.skip_chunks = extraction_chunk_cache_enabled()
 }
 
@@ -428,8 +449,11 @@ extraction_plan_destroy :: proc(plan: ^Extraction_Plan) {
 	if plan == nil || plan.allocator.procedure == nil do return
 	delete(plan.chunks)
 	delete(plan.staging)
+	delete(plan.slot_of)
+	delete(plan.spill_slots)
 	delete(plan.chunk_versions)
 	delete(plan.prev_index)
+	delete(plan.chunk_by_id)
 	plan^ = {}
 }
 
@@ -504,6 +528,24 @@ Plan_Walk :: struct {
 	scene:  ^Render_Scene,
 	index:  ^ECS.Chunk_Index,
 	total:  u32,
+	// True when the visible set gained a chunk since last frame. A newly visible
+	// cell can overlap a skipped neighbour's instances, so every chunk must be
+	// re-walked once to publish those spills instead of replaying.
+	force_walk: bool,
+}
+
+// plan_new_chunk_visit marks a full walk when any emitted chunk has no previous
+// frame list. `prev_index` was rebuilt from last frame's emitted chunks.
+@(private = "file")
+plan_new_chunk_visit :: proc(id: ECS.Chunk_ID, runtime: ^ECS.Chunk_Runtime, user_data: rawptr) -> bool {
+	_ = runtime
+	check := cast(^Plan_Walk)user_data
+	if check == nil do return false
+	if _, ok := check.plan.prev_index[id]; !ok {
+		check.force_walk = true
+		return false
+	}
+	return true
 }
 
 // chunk_skip_allowed vetoes replay for a chunk with instances still waiting on
@@ -536,34 +578,41 @@ plan_walk_visit :: proc(id: ECS.Chunk_ID, chunk: ^ECS.Chunk_Runtime, user_data: 
 	skip: bool
 	reuse_first: u32
 	reuse_count: u32
-	// Reused chunks keep the render bounds computed when they were last built
-	// (the grid cell expanded to cover overflowing instances).
+	prev_spill: u32
+	// Reused chunks keep the render bounds computed when they were last built.
 	reuse_bounds: mth.AABB = chunk.bounds
 	version := chunk.content_version
-	if walk.plan.skip_chunks && count > 0 {
+	if walk.plan.skip_chunks && !walk.force_walk {
 		if prev, ok := walk.plan.prev_index[id]; ok && prev < len(walk.scene.prev_chunks) {
 			prev_chunk := walk.scene.prev_chunks[prev]
-			if cached, seen := walk.plan.chunk_versions[id]; seen && cached == version {
-				reuse_first = prev_chunk.first_instance
-				reuse_count = prev_chunk.instance_count
-				reuse_bounds = prev_chunk.bounds
-				skip = chunk_skip_allowed(walk.scene, reuse_first, reuse_count)
+			// Recorded even when the chunk itself has no members: an empty cell can
+			// still receive spills from neighbours and must carry them forward.
+			prev_spill = prev_chunk.spill_count
+			if count > 0 {
+				if cached, seen := walk.plan.chunk_versions[id]; seen && cached == version {
+					reuse_first = prev_chunk.first_instance
+					reuse_count = prev_chunk.instance_count
+					reuse_bounds = prev_chunk.bounds
+					skip = chunk_skip_allowed(walk.scene, reuse_first, reuse_count)
+				}
 			}
 		}
 	}
 
 	if skip {
 		append(&walk.plan.chunks, Chunk_Plan {
-			id          = id,
-			bounds      = reuse_bounds,
-			flags       = chunk.flags,
-			first       = walk.total,
-			capacity    = 0,
-			emit        = true,
-			skip        = true,
-			reuse_first = reuse_first,
-			reuse_count = reuse_count,
-			version     = version,
+			id               = id,
+			bounds           = reuse_bounds,
+			render_bounds    = reuse_bounds,
+			flags            = chunk.flags,
+			first            = walk.total,
+			capacity         = 0,
+			emit             = true,
+			skip             = true,
+			reuse_first      = reuse_first,
+			reuse_count      = reuse_count,
+			prev_spill_count = prev_spill,
+			version          = version,
 		})
 		return true
 	}
@@ -571,13 +620,15 @@ plan_walk_visit :: proc(id: ECS.Chunk_ID, chunk: ^ECS.Chunk_Runtime, user_data: 
 	// Greedy balance is gone: the parallel pass is dynamically work-stolen, so
 	// chunk order only affects staging layout, not scheduling.
 	append(&walk.plan.chunks, Chunk_Plan {
-		id       = id,
-		bounds   = chunk.bounds,
-		flags    = chunk.flags,
-		first    = walk.total,
-		capacity = count,
-		emit     = true,
-		version  = version,
+		id               = id,
+		bounds           = chunk.bounds,
+		render_bounds    = chunk.bounds,
+		flags            = chunk.flags,
+		first            = walk.total,
+		capacity         = count,
+		emit             = true,
+		prev_spill_count = prev_spill,
+		version          = version,
 	})
 	walk.total += count
 	return true
@@ -609,15 +660,23 @@ extraction_plan :: proc(
 		if index != nil {
 			walk := Plan_Walk{plan = plan, scene = scene, index = index}
 			state := src.scope == .Visible_Chunks ? ECS.Chunk_State.Visible : ECS.Chunk_State.Active
+			if plan.skip_chunks {
+				// A chunk new to this frame's plan can overlap a skipped neighbour's
+				// instances; walk everything once so those spills are published.
+				ECS.chunk_index_for_each_state(
+					index, state, plan_new_chunk_visit, cast(rawptr)&walk,
+				)
+			}
 			ECS.chunk_index_for_each_state(index, state, plan_walk_visit, cast(rawptr)&walk)
 			total = walk.total
 		}
 	case .Explicit_Entities:
 		append(&plan.chunks, Chunk_Plan {
-			id       = ECS.CHUNK_INVALID,
-			first    = 0,
-			capacity = u32(len(src.entities)),
-			emit     = false,
+			id            = ECS.CHUNK_INVALID,
+			render_bounds = mth.AABB{},
+			first         = 0,
+			capacity      = u32(len(src.entities)),
+			emit          = false,
 		})
 		total = u32(len(src.entities))
 	}
@@ -714,8 +773,87 @@ extraction_parallel_chunk :: proc(user: rawptr, begin, end, worker_id: int) {
 }
 
 
+// MULTI_CELL_MAX_CELLS bounds the per-instance cell scan. An instance whose AABB
+// spans more cells keeps the old content-expanded home bounds instead of being
+// listed in every cell, which would make the merge walk unbounded.
+MULTI_CELL_MAX_CELLS :: 256
+
+@(private = "file")
+vec3_finite :: #force_inline proc(v: mth.Vec3) -> bool {
+	return abs(v.x) < 1e30 && abs(v.y) < 1e30 && abs(v.z) < 1e30
+}
+
+// spill_cell_range returns the inclusive cell coordinate range an AABB covers.
+// ok is false when the AABB is not finite or spans too many cells to list
+// individually; the caller then falls back to expanding the home chunk bounds.
+@(private = "package")
+spill_cell_range :: proc(
+	bounds: mth.AABB,
+	chunk_size: f32,
+) -> (
+	lo, hi: [3]i64,
+	ok: bool,
+) {
+	if chunk_size <= 0 do return
+	if !vec3_finite(bounds.min) || !vec3_finite(bounds.max) do return
+
+	// Clamp before the float -> integer cell conversion: an AABB outside the
+	// packed coordinate range would otherwise overflow the cast (undefined
+	// before the encoder's own clamp runs).
+	xz := f32(ECS.CHUNK_XZ_MAX) * chunk_size
+	y := f32(ECS.CHUNK_Y_MAX) * chunk_size
+	min := mth.Vec3 {
+		math.clamp(bounds.min.x, -xz, xz),
+		math.clamp(bounds.min.y, -y, y),
+		math.clamp(bounds.min.z, -xz, xz),
+	}
+	max := mth.Vec3 {
+		math.clamp(bounds.max.x, -xz, xz),
+		math.clamp(bounds.max.y, -y, y),
+		math.clamp(bounds.max.z, -xz, xz),
+	}
+
+	lo_id := ECS.chunk_calculate_from_position(min, chunk_size)
+	hi_id := ECS.chunk_calculate_from_position(max, chunk_size)
+	lo[0], lo[1], lo[2] = ECS.chunk_calculate_coords(lo_id)
+	hi[0], hi[1], hi[2] = ECS.chunk_calculate_coords(hi_id)
+	for axis in 0 ..< 3 {
+		if hi[axis] < lo[axis] do return
+	}
+
+	sx := u64(hi[0] - lo[0] + 1)
+	sy := u64(hi[1] - lo[1] + 1)
+	sz := u64(hi[2] - lo[2] + 1)
+	limit := u64(MULTI_CELL_MAX_CELLS)
+	if sx > limit || sy > limit || sz > limit do return
+	if sx * sy * sz > limit do return
+	ok = true
+	return
+}
+
+@(private = "file")
+slot_origin_chunk :: #force_inline proc(scene: ^Render_Scene, slot: u32) -> ECS.Chunk_ID {
+	if int(slot) >= len(scene.origins) do return ECS.CHUNK_INVALID
+	return scene.origins[slot].chunk
+}
+
+// plan_chunk_skipped reports whether `id` is an emitted chunk this frame that
+// replayed its previous list. A spill from such a chunk is still valid because
+// its ECS content did not change.
+@(private = "file")
+plan_chunk_skipped :: #force_inline proc(plan: ^Extraction_Plan, id: ECS.Chunk_ID) -> bool {
+	index, ok := plan.chunk_by_id[id]
+	if !ok do return false
+	return plan.chunks[index].skip
+}
+
 // extraction_merge applies staged records in canonical chunk order, making slot
 // assignment deterministic regardless of how the parallel pass was scheduled.
+//
+// Multi-cell membership: an instance is listed in every cell its world AABB
+// overlaps, so a chunk's own bounds stay the exact grid cell. Duplicates across
+// cells are collapsed at draw time by the GPU claim buffer. Instances that span
+// too many cells keep the old content-expanded home bounds instead.
 extraction_merge :: proc(
 	scene: ^Render_Scene,
 	src: ^Extraction_Source,
@@ -723,13 +861,134 @@ extraction_merge :: proc(
 ) -> (stats: Extraction_Stats) {
 	if !render_scene_is_valid(scene) || plan == nil do return stats
 
+	chunk_size: f32 = 0
+	if index := ECS.world_chunk_index(src.world); index != nil {
+		chunk_size = index.settings.chunk_size
+	}
+
+	// Chunk id -> plan index for every emitted chunk. Spill targets and the
+	// skipped-source tests resolve through this map.
+	clear(&plan.chunk_by_id)
+	for &chunk, i in plan.chunks {
+		if chunk.emit do plan.chunk_by_id[chunk.id] = i
+	}
+
+	// Phase 1: apply each walked chunk's entities once. Slots and change sets are
+	// per entity, not per cell, so a straddling instance is written a single time.
+	if len(plan.slot_of) < int(plan.staging_count) {
+		resize(&plan.slot_of, int(plan.staging_count))
+	}
+	for &chunk in plan.chunks {
+		chunk.spill_first = 0
+		chunk.spill_count = 0
+		chunk.spill_fill  = 0
+		if chunk.skip do continue
+		for k in 0 ..< chunk.accepted {
+			staged := plan.staging[chunk.first + k]
+			id := extract_entity_apply(scene, staged)
+			if chunk.emit {
+				plan.slot_of[chunk.first + k] = render_instance_index(id)
+			}
+			switch staged.class {
+			case .New:     append(&scene.added, id)
+			case .Updated: append(&scene.updated, id)
+			case .Retained, .Unchanged:
+				// No change set entry; the slot stays live.
+			}
+		}
+	}
+
+	// Phase 2: count fresh cross-cell spills. An instance whose AABB spans too
+	// many cells expands its home chunk's bounds instead (bounded merge work).
+	if chunk_size > 0 {
+		for &chunk in plan.chunks {
+			if chunk.skip || !chunk.emit do continue
+			for k in 0 ..< chunk.accepted {
+				staged := plan.staging[chunk.first + k]
+				lo, hi, ok := spill_cell_range(staged.bounds, chunk_size)
+				if !ok {
+					chunk.render_bounds = aabb_union(chunk.render_bounds, staged.bounds)
+					continue
+				}
+				for cz in lo[2] ..= hi[2] {
+					for cy in lo[1] ..= hi[1] {
+						for cx in lo[0] ..= hi[0] {
+							target_id := ECS.chunk_calculate_from_coords(cx, cy, cz)
+							if target_id == chunk.id do continue
+							target, found := plan.chunk_by_id[target_id]
+							if !found do continue
+							plan.chunks[target].spill_count += 1
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Phase 3: prefix the spill ranges and fill them with the resolved slots.
+	spill_total: u32 = 0
+	for &chunk in plan.chunks {
+		chunk.spill_first = spill_total
+		spill_total += chunk.spill_count
+		chunk.spill_fill = chunk.spill_first
+	}
+	if int(spill_total) > len(plan.spill_slots) {
+		resize(&plan.spill_slots, int(spill_total))
+	}
+	if chunk_size > 0 {
+		for &chunk in plan.chunks {
+			if chunk.skip || !chunk.emit do continue
+			for k in 0 ..< chunk.accepted {
+				staged := plan.staging[chunk.first + k]
+				lo, hi, ok := spill_cell_range(staged.bounds, chunk_size)
+				if !ok do continue
+				slot := plan.slot_of[chunk.first + k]
+				for cz in lo[2] ..= hi[2] {
+					for cy in lo[1] ..= hi[1] {
+						for cx in lo[0] ..= hi[0] {
+							target_id := ECS.chunk_calculate_from_coords(cx, cy, cz)
+							if target_id == chunk.id do continue
+							target, found := plan.chunk_by_id[target_id]
+							if !found do continue
+							plan.spill_slots[plan.chunks[target].spill_fill] = slot
+							plan.chunks[target].spill_fill += 1
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Phase 4: emit chunks. A skipped chunk replays its previous list minus the
+	// entries owned by walked chunks (those re-add themselves through fresh
+	// spills). A walked chunk rebuilds its own list and carries forward the
+	// spills from skipped sources, whose content is unchanged.
 	for &chunk in plan.chunks {
 		if chunk.skip {
 			// Unchanged: replay the previous instance list so every slot stays live
-			// without re-reading the ECS. No change-set entries are produced.
+			// without re-reading the ECS. The own (base) entries are copied verbatim;
+			// only the spill tail can reference a source that changed this frame.
 			first := u32(len(scene.chunk_instances))
-			for k in 0 ..< chunk.reuse_count {
+			prev_spill := min(chunk.prev_spill_count, chunk.reuse_count)
+			base_count := chunk.reuse_count - prev_spill
+			for k in 0 ..< base_count {
 				slot := scene.prev_chunk_instances[chunk.reuse_first + k]
+				append(&scene.chunk_instances, slot)
+				if int(slot) < len(scene.instances) {
+					scene.instances[slot].last_seen_frame = scene.frame_index
+				}
+			}
+			spill_start := u32(len(scene.chunk_instances))
+			for k in base_count ..< chunk.reuse_count {
+				slot := scene.prev_chunk_instances[chunk.reuse_first + k]
+				if !plan_chunk_skipped(plan, slot_origin_chunk(scene, slot)) do continue
+				append(&scene.chunk_instances, slot)
+				if int(slot) < len(scene.instances) {
+					scene.instances[slot].last_seen_frame = scene.frame_index
+				}
+			}
+			for k in 0 ..< chunk.spill_count {
+				slot := plan.spill_slots[chunk.spill_first + k]
 				append(&scene.chunk_instances, slot)
 				if int(slot) < len(scene.instances) {
 					scene.instances[slot].last_seen_frame = scene.frame_index
@@ -738,9 +997,10 @@ extraction_merge :: proc(
 			count := u32(len(scene.chunk_instances)) - first
 			append(&scene.chunks, Render_Chunk {
 				id             = chunk.id,
-				bounds         = chunk.bounds,
+				bounds         = chunk.render_bounds,
 				first_instance = first,
 				instance_count = count,
+				spill_count    = u32(len(scene.chunk_instances)) - spill_start,
 				flags          = chunk.flags,
 			})
 			stats.chunks_visited      += 1
@@ -763,43 +1023,52 @@ extraction_merge :: proc(
 		stats.pending_assets         += chunk.pending
 		scene.pending_asset_count    += chunk.pending
 
+		if !chunk.emit do continue
+
 		first := u32(len(scene.chunk_instances))
-		// Start from the derived grid cell and expand to cover any instance whose
-		// world AABB crosses the cell. A chunk with no overflowing members keeps
-		// its exact cell bounds, so the coarse GPU cull stays tight; an overloaded
-		// chunk grows only as far as its content actually reaches.
-		bounds := chunk.bounds
 		for k in 0 ..< chunk.accepted {
-			staged := plan.staging[chunk.first + k]
-			bounds = aabb_union(bounds, staged.bounds)
-			id := extract_entity_apply(scene, staged)
-			if chunk.emit {
-				// Store the raw GPU slot index (not the +1 Render_Instance_ID)
-				// so the GPU-side upload is a flat memcpy of u32s.
-				append(&scene.chunk_instances, render_instance_index(id))
+			// Store the raw GPU slot index (not the +1 Render_Instance_ID) so the
+			// GPU-side upload is a flat memcpy of u32s.
+			append(&scene.chunk_instances, plan.slot_of[chunk.first + k])
+		}
+		spill_start := u32(len(scene.chunk_instances))
+		if prev, ok := plan.prev_index[chunk.id]; ok && prev < len(scene.prev_chunks) {
+			prev_chunk := scene.prev_chunks[prev]
+			tail := min(chunk.prev_spill_count, prev_chunk.instance_count)
+			begin := prev_chunk.first_instance + prev_chunk.instance_count - tail
+			end := prev_chunk.first_instance + prev_chunk.instance_count
+			for k in begin ..< end {
+				slot := scene.prev_chunk_instances[k]
+				source := slot_origin_chunk(scene, slot)
+				if source == chunk.id do continue
+				if !plan_chunk_skipped(plan, source) do continue
+				append(&scene.chunk_instances, slot)
+				if int(slot) < len(scene.instances) {
+					scene.instances[slot].last_seen_frame = scene.frame_index
+				}
 			}
-			switch staged.class {
-			case .New:     append(&scene.added, id)
-			case .Updated: append(&scene.updated, id)
-			case .Retained, .Unchanged:
-				// No change set entry; the slot stays live.
+		}
+		for k in 0 ..< chunk.spill_count {
+			slot := plan.spill_slots[chunk.spill_first + k]
+			append(&scene.chunk_instances, slot)
+			if int(slot) < len(scene.instances) {
+				scene.instances[slot].last_seen_frame = scene.frame_index
 			}
 		}
 
-		if chunk.emit {
-			count := u32(len(scene.chunk_instances)) - first
-			append(&scene.chunks, Render_Chunk {
-				id             = chunk.id,
-				bounds         = bounds,
-				first_instance = first,
-				instance_count = count,
-				flags          = chunk.flags,
-			})
-			// Commit the version this walk consumed. A chunk that produced no
-			// instances still caches its version, so the next frame replays
-			// the (empty) list instead of re-reading it.
-			plan.chunk_versions[chunk.id] = chunk.version
-		}
+		count := u32(len(scene.chunk_instances)) - first
+		append(&scene.chunks, Render_Chunk {
+			id             = chunk.id,
+			bounds         = chunk.render_bounds,
+			first_instance = first,
+			instance_count = count,
+			spill_count    = u32(len(scene.chunk_instances)) - spill_start,
+			flags          = chunk.flags,
+		})
+		// Commit the version this walk consumed. A chunk that produced no
+		// instances still caches its version, so the next frame replays
+		// the (empty) list instead of re-reading it.
+		plan.chunk_versions[chunk.id] = chunk.version
 	}
 
 	sweep_begin := time.tick_now()
@@ -1213,8 +1482,9 @@ mat4_is_zero :: #force_inline proc(world: [16]f32) -> bool {
 	return world[0] == 0 && world[5] == 0 && world[10] == 0 && world[15] == 0
 }
 
-// aabb_union grows `a` to cover `b`. Used to widen a chunk's derived cell bounds
-// so the coarse GPU cull is always conservative for content that crosses cells.
+// aabb_union grows `a` to cover `b`. Used only for the oversized-instance
+// fallback that keeps a home chunk's bounds content-expanded; normal instances
+// are listed in every cell they overlap instead.
 @(private = "file")
 aabb_union :: #force_inline proc(a, b: mth.AABB) -> mth.AABB {
 	out := a

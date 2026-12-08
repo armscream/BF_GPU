@@ -427,18 +427,21 @@ vulkan_compile_glsl_to_spirv :: proc(
 		command = args[:],
 	}
 
-	_, _, stderr, exec_err := os.process_exec(desc, context.temp_allocator)
+	state, _, stderr, exec_err := os.process_exec(desc, context.temp_allocator)
 	if exec_err != nil {
 		log.errorf("[BF_GPU/Vulkan] glslangValidator exec failed: %v", exec_err)
 		return nil, false
 	}
 
-	if len(stderr) > 0 {
+	// glslangValidator prints the shader filename to stderr on success, so the
+	// exit code (not stderr being empty) decides whether the compile worked.
+	if !state.exited || state.exit_code != 0 {
 		log.errorf(
-			"[BF_GPU/Vulkan] glslangValidator failed for %s (stage %s, defines %q):\n%s",
+			"[BF_GPU/Vulkan] glslangValidator failed for %s (stage %s, defines %q, exit %d):\n%s",
 			path,
 			stage_ext,
 			defines,
+			state.exit_code,
 			string(stderr),
 		)
 		return nil, false

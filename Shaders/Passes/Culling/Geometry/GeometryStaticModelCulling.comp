@@ -66,12 +66,12 @@ void bf_cull_body(FrameGlobalContext ctx) {
     uint chunkFirstInstance = chunk.firstEntityIndex;
 
     // 2. Resolve Main Camera data
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.mainCameraEntity);
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.cullCameraEntity);
     CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
 
     float screenSizePixels = 0.0;
     vec2 screenRes = vec2(ctx.screenWidth, ctx.screenHeight);
-    bool enableDepthOcclusion = (ctx.enableModelOcclusionCulling == 1);
+    bool enableDepthOcclusion = (ctx.enableModelOcclusionCulling == 1) && (pc.disableOcclusion == 0);
 
     // 3. Collaborative processing of all entities within the chunk
     for (uint i = gl_LocalInvocationID.x; i < chunk.entityCount; i += gl_WorkGroupSize.x) 
@@ -97,6 +97,15 @@ void bf_cull_body(FrameGlobalContext ctx) {
         // walk emits only static models so an instance is never processed
         // by both cluster systems.
         if (pc.dynamicSplit != 0 && (modelComp.flags & GPU_INSTANCE_FLAG_STATIC) == 0) continue;
+
+        // Multi-cell membership lists a straddling instance in every cell its
+        // AABB overlaps. The first cell to claim the slot draws it; the rest
+        // bail out. The reset pass zeroed this table for the run.
+        if (BF_BUFFER_PRESENT(ctx.staticChunkClaimBufferAddr) && denseIndex < ctx.staticChunkClaimCount) {
+            if (atomicExchange(GET_CHUNK_CLAIM(ctx.staticChunkClaimBufferAddr, denseIndex), 1u) != 0u) {
+                continue;
+            }
+        }
 
         CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_CANDIDATES);
         
@@ -134,22 +143,18 @@ void bf_cull_body(FrameGlobalContext ctx) {
             }
         }
 
-        // 5. Occlusion Culling Test. A skinned model animates through the
-        // palette while this test runs against the bind-pose collider and the
-        // previous frame's depth pyramid, so a tightly fitting collider flips
-        // the self-occlusion result every frame (visible flicker). Keep the
-        // screen-size result for LOD but never occlude a skinned model.
+        // 5. Occlusion Culling Test. Never occlude a skinned model (its collider
+        // is bind-pose while the palette animates). Use the conservative box
+        // test (no sub-pixel cull, border kept, depth margin) so a model
+        // straddling the screen edge is not dropped.
         bool skinned = addrs.skinModelIndex != 0xFFFFFFFFu;
-        bool sphereOccluded = IsSphereOccludedPerspective(worldCollider.center, worldCollider.radius, camera.view, camera.projVulkan, camera.params.x, camera.params.y, depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels);
-        if (!skinned && sphereOccluded) {
-            CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_OCCLUSION_CULLED);
-            continue;
-        }
-        bool aabbOccluded = IsAABBOccludedPerspective(
+        screenSizePixels = CalculateSphereScreenSizePerspective(
+            worldCollider.center, worldCollider.radius,
+            camera.view, camera.projVulkan, camera.params.x, screenRes);
+        if (!skinned && enableDepthOcclusion && IsAABBOccludedPerspectiveConservative(
             worldCollider.aabbMin, worldCollider.aabbMax,
             camera.view, camera.projVulkan, camera.params.x, camera.params.y,
-            depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels);
-        if (!skinned && aabbOccluded) {
+            depthPyramid, screenRes, BF_HZB_CONSERVATIVE_DEPTH_MARGIN)) {
             CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_OCCLUSION_CULLED);
             continue;
         }

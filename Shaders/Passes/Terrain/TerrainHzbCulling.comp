@@ -44,7 +44,7 @@ void main() {
 
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
     // The pyramid is built from the camera the traditional pass renders with.
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.cullCameraEntity);
     CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
 
     vec4 boundsMin = pc.boundsAddr.data[i * 2u];
@@ -63,7 +63,7 @@ void main() {
         camera.params.y,
         depthPyramid,
         vec2(ctx.screenWidth, ctx.screenHeight),
-        0.001);
+        BF_HZB_CONSERVATIVE_DEPTH_MARGIN);
 
     if (occluded) return;
 

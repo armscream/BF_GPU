@@ -205,6 +205,11 @@ sanitize_gpu_settings :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Set
 	out.post            = post_settings_sanitize(settings.post)
 	out.particle_budget  = particle_budget_sanitize(settings.particle_budget)
 	out.particle_quality = particle_quality_sanitize(settings.particle_quality)
+	if out.terrain_view_distance < 0 do out.terrain_view_distance = 0
+	if out.terrain_lod0_chunks < 0 do out.terrain_lod0_chunks = 0
+	if out.terrain_lod_count > u32(Core.TERRAIN_MESH_LOD_COUNT) {
+		out.terrain_lod_count = u32(Core.TERRAIN_MESH_LOD_COUNT)
+	}
 	if out.frame_rate_limit > 1000 do out.frame_rate_limit = 1000
 	if out.lod_count == 0 do out.lod_count = DEFAULT_GPU_LOD_COUNT
 	return out
@@ -1087,8 +1092,13 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	hiz_camera_valid := true
 	vulkan_hiz_clear_camera_cut_flag()
 	if s.settings.hiz_occlusion && !s.gpu.cpu_visibility && vulkan_hiz_initialized() {
-		if int(s.gpu.frame_main_camera) < len(s.gpu.cameras.data) {
-			camera := &s.gpu.cameras.data[s.gpu.frame_main_camera]
+		if vulkan_traditional_hzb_prepass_available() {
+			// The pyramid is rebuilt from this frame's depth before culling, so a
+			// moving camera is fine; the stale-snapshot checks do not apply.
+			vulkan_hiz_invalidate_camera()
+		} else if int(s.gpu.frame_active_camera) < len(s.gpu.cameras.data) {
+			// The pyramid is built from the active camera's render, so match it.
+			camera := &s.gpu.cameras.data[s.gpu.frame_active_camera]
 			hiz_camera_valid = vulkan_hiz_camera_matches(camera)
 			vulkan_hiz_snapshot_camera(camera)
 		}
@@ -1121,6 +1131,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		&s.settings,
 		s.gpu.frame_main_camera_entity,
 	s.gpu.frame_active_camera_entity,
+	s.gpu.frame_cull_camera_entity,
 		command_count,
 		traditional_count,
 		meshlet_count,
@@ -1172,16 +1183,18 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		terrain_camera = &s.gpu.cameras.data[s.gpu.frame_active_camera]
 	}
 	terrain_settled := terrain_hzb_track_camera(terrain_camera)
+	// The prepass path culls against this frame's pyramid, so it needs no settled
+	// camera; the fallback path still waits for the slot ring to catch up.
+	terrain_pyramid_fresh := vulkan_traditional_hzb_prepass_available()
 	TERRAIN_HZB_ALLOWED = s.settings.hiz_occlusion &&
 		hiz_camera_valid &&
 		terrain_hzb_env_enabled() &&
 		terrain_mesh_active() &&
-		terrain_settled >= u32(MAX_FRAMES_IN_FLIGHT) &&
+		(terrain_pyramid_fresh || terrain_settled >= u32(MAX_FRAMES_IN_FLIGHT)) &&
 		!s.gpu.cpu_visibility &&
 		!vulkan_async_compute_active() &&
 		vulkan_hiz_initialized() &&
-		s.gpu.frame_active_camera != INVALID_INDEX &&
-		s.gpu.frame_active_camera == s.gpu.frame_main_camera
+		s.gpu.frame_active_camera != INVALID_INDEX
 	terrain_mesh_prepare_frame()
 
 	// Point / spot lighting needs the tile lists the Forward+ compute pass

@@ -51,7 +51,7 @@ void bf_cull_body(FrameGlobalContext ctx) {
     StaticChunk chunk = GET_STATIC_CHUNK(ctx.mortonChunkDataBufferAddr, chunkId);
 
     // 2. Resolve Main Camera data
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.mainCameraEntity);
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.cullCameraEntity);
     CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
 
     // 3. Frustum Culling Test
@@ -65,14 +65,16 @@ void bf_cull_body(FrameGlobalContext ctx) {
     }
 
     // 4. Occlusion Culling Test
-    float screenSizePixels = 0.0;
+    // Conservative for the same reason as the static-chunk pass: the sphere
+    // test sub-pixel-culled distant cells against a stale pyramid, so they
+    // flickered in and out as the camera moved.
     vec2 screenRes = vec2(ctx.screenWidth, ctx.screenHeight);
-    bool enableDepthOcclusion = (ctx.enableChunkOcclusionCulling == 1);
+    bool enableDepthOcclusion = (ctx.enableChunkOcclusionCulling == 1) && (pc.disableOcclusion == 0);
 
-    vec3 sphereCenter = (chunk.minBounds + chunk.maxBounds) * 0.5;
-    float sphereRadius = length(chunk.maxBounds - sphereCenter);
-
-    if (IsSphereOccludedPerspective(sphereCenter, sphereRadius, camera.view, camera.projVulkan, camera.params.x, camera.params.y, depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+    if (enableDepthOcclusion && IsAABBOccludedPerspectiveConservative(
+        chunk.minBounds, chunk.maxBounds,
+        camera.view, camera.projVulkan, camera.params.x, camera.params.y,
+        depthPyramid, screenRes, BF_HZB_CONSERVATIVE_DEPTH_MARGIN)) {
         CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_OCCLUSION_CULLED);
         return;
     }

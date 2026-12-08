@@ -1051,9 +1051,20 @@ Gpu_Frame_Global_Context :: struct {
 	static_chunk_candidate_index_buffer_addr: u64,
 	static_chunk_candidate_count:             u32,
 	static_chunk_hierarchy_enabled:           u32,
+
+	// Per-render-slot claim table for multi-cell membership. The reset pass zeroes
+	// [0, static_chunk_claim_count); the static-model cull atomically claims a
+	// slot so an instance listed in several cells is drawn once.
+	static_chunk_claim_buffer_addr:           u64,
+	static_chunk_claim_count:                 u32,
+	// Entity the culling passes resolve to get their cull camera. Normally the
+	// active camera entity; while the CullingBounds snapshot is frozen it points
+	// at a synthetic camera holding the captured matrices, so geometry is culled
+	// against the frozen frustum while shading keeps using the live active camera.
+	cull_camera_entity:                       u32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1480)
+#assert(size_of(Gpu_Frame_Global_Context) == 1496)
 // Task payload. Mirrors Payload/TaskPayload.glsl; carried through task/mesh
 // shader stages when MeshShaders == true.
 Gpu_Task_Payload :: struct {
@@ -1098,7 +1109,9 @@ PC_ModelMeshCulling :: struct {
 	// reset shader reads command_index (u32 offset 0) and pipeline (offset 5).
 	active_command_buffer_addr:       u64,
 	active_command_count:             u32,
-	_pad_reset:                       u32,
+	// 1 disables every occlusion test in the culling chain (used by the
+	// depth-prepass cull that builds the full frustum-visible list).
+	disable_occlusion:                u32,
 }
 
 #assert(size_of(PC_ModelMeshCulling) == 40)
@@ -1302,6 +1315,12 @@ GPU_Runtime_Settings :: struct {
 	particles_enabled: bool,
 	particle_budget:   u32,
 	particle_quality:  u32,
+	// Terrain draw distance / LOD override (see Core.Graphics_Settings).
+	// terrain_quality is a Core.Terrain_Quality value; .Off hides terrain.
+	terrain_quality:       u8,
+	terrain_view_distance: f32,
+	terrain_lod0_chunks:   f32,
+	terrain_lod_count:     u32,
 	post: Post_Settings,
 }
 

@@ -170,13 +170,19 @@ Render_Removal :: struct {
 
 // Instances live in Render_Scene.chunk_instances as a flat list of GPU slot
 // indices; [first_instance, first_instance + instance_count) is this chunk's run.
-// `bounds` is the chunk's grid cell expanded to cover any member whose world
-// AABB crosses the cell, so the coarse GPU chunk cull is always conservative.
+// `bounds` is the exact grid cell. An instance whose AABB crosses cells is listed
+// in every cell it overlaps (multi-cell membership), so the GPU dedups it with
+// the per-slot claim table; only instances spanning too many cells expand this
+// chunk's bounds instead.
 Render_Chunk :: struct {
 	id:             Chunk_ID,
 	bounds:         mth.AABB,
 	first_instance: u32,
 	instance_count: u32,
+	// Trailing entries in [first_instance, first_instance + instance_count) that
+	// belong to other chunks (multi-cell spills). Replay copies the base range
+	// verbatim and only re-resolves the spill tail when a source chunk changed.
+	spill_count:    u32,
 	flags:          ECS.Chunk_Flags,
 }
 

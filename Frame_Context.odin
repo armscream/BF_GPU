@@ -279,6 +279,11 @@ Gpu_Buffer_Kind :: enum {
 	// out of order still resolves the right transform / model / link.
 	Static_Chunk_Instance_Index,
 
+	// Per-render-slot claim tokens for multi-cell membership. The reset pass
+	// clears it and the static-model cull atomically claims each slot so an
+	// instance listed in several cells draws once.
+	Static_Chunk_Claim,
+
 	// Host-written candidate chunk ids for one frame. The static-chunk culling
 	// pass reads these instead of indexing every chunk when the host octree
 	// compaction is active (see Chunk_Hierarchy.odin).
@@ -430,6 +435,7 @@ gctx_buffer_addrs := []Gpu_Buffer_Kind {
 	.Particle_Instance,
 	.Particle_Indirect,
 	.Static_Chunk_Instance_Index,
+	.Static_Chunk_Claim,
 	.Static_Chunk_Candidate_Index,
 	.Global_Meshlet_Indirect_Command,
 	.Global_Meshlet_Draw_Descriptor,
@@ -495,9 +501,10 @@ refresh_frame_addresses :: proc(state: ^Frame_Context_State) {
 		case 49: fc.particle_instance_buffer_addr = addr
 		case 50: fc.particle_indirect_buffer_addr = addr
 		case 51: fc.static_chunk_instance_index_buffer_addr = addr
-		case 52: fc.static_chunk_candidate_index_buffer_addr = addr
-		case 53: fc.global_meshlet_command_buffer_addr = addr
-		case 54: fc.global_meshlet_draw_desc_buffer_addr = addr
+		case 52: fc.static_chunk_claim_buffer_addr = addr
+		case 53: fc.static_chunk_candidate_index_buffer_addr = addr
+		case 54: fc.global_meshlet_command_buffer_addr = addr
+		case 55: fc.global_meshlet_draw_desc_buffer_addr = addr
 		}
 	}
 }
@@ -510,7 +517,7 @@ enable_flag :: #force_inline proc(b: bool) -> u32 { return b ? 1 : 0 }
 update_frame_scalar_state :: proc(
 	state: ^Frame_Context_State,
 	settings: ^GPU_Runtime_Settings,
-	main_camera, active_camera: u32,
+	main_camera, active_camera, cull_camera: u32,
 	traditional_cmd_count, meshlet_cmd_count, indirect_cmd_count: u32,
 	static_chunk_count, model_count, all_transforms, static_transforms: u32,
 	screen_w, screen_h: f32,
@@ -523,6 +530,7 @@ update_frame_scalar_state :: proc(
 
 	fc.main_camera_entity   = main_camera
 	fc.active_camera_entity = active_camera
+	fc.cull_camera_entity   = cull_camera
 
 	fc.global_indirect_command_count     = indirect_cmd_count
 	fc.global_traditional_commands_count = traditional_cmd_count

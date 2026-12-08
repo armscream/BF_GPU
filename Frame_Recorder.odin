@@ -12,7 +12,10 @@ import "core:log"
 import vk "vendor:vulkan"
 
 // FRAME_RECORDER_MAX_PASSES bounds the fixed pass table.
-FRAME_RECORDER_MAX_PASSES :: 16
+//
+// The Hi-Z depth-prepass path records the culling + compaction chain twice and
+// adds a prepass, so the table needs headroom over the old 16.
+FRAME_RECORDER_MAX_PASSES :: 24
 
 // FRAME_RECORDER_MAX_RESOURCE_REFS bounds the reads / writes declared by a
 // single pass. Declarations describe intent for diagnostics only.

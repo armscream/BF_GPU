@@ -368,45 +368,58 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_morton(ctx)) do return false
 	}
 
-	// GPU culling: reset indirect commands, run the static-chunk ->
-	// static-model -> mesh chain, and finish with the compute -> graphics
-	// barrier the recorder inserts from the pass's sync_after.
-	if !SCENE_HIDDEN && gpu != nil && ctx != nil && vulkan_culling_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx)) do return false
+	// Animation / skinning / particles resolve into the leading compute segment
+	// before the culling chain: the Hi-Z depth prepass samples skinned vertices,
+	// so the palettes must be ready before it is recorded.
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_anim_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_anim_blend(ctx)) do return false
+	}
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.anim_graphs) > 0 && vulkan_anim_sm_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_anim_state(ctx)) do return false
+	}
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_skin_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_skin(ctx)) do return false
+	}
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.particle_emitters) > 0 && vulkan_particles_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_particles(ctx)) do return false
 	}
 
-	// Draw compaction: turn the sparse candidate commands into the dense
-	// list the indirect-count draws consume. Skipped on the CPU visibility
-	// path, which draws its per-command list directly.
+	// CullingBounds freeze: freeze the culling camera so the culled set stays put
+	// while the view camera flies around it. Occlusion (and its depth prepass) are
+	// disabled in this mode because the prepass renders from the live shading
+	// camera and would mismatch the frozen cull frustum.
+	frozen_cull := !SCENE_HIDDEN && gpu != nil && ctx != nil && renderer_get_culling_debug_frozen()
+
+	// Hi-Z depth prepass (roadmap #1): render opaque depth with occlusion off,
+	// rebuild the pyramid from that current-frame depth, then cull again with
+	// occlusion on. Every occlusion decision then uses this frame's geometry
+	// instead of a MAX_FRAMES_IN_FLIGHT-old pyramid.
+	hzb_prepass := !frozen_cull && !SCENE_HIDDEN && gpu != nil && ctx != nil &&
+		vulkan_traditional_hzb_prepass_available()
+
+	// First culling pass: with the prepass it disables occlusion to produce the
+	// full frustum-visible list the prepass renders; otherwise it is the final
+	// cull. While frozen it is frustum-only against the frozen cull camera.
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && vulkan_culling_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx, hzb_prepass || frozen_cull)) do return false
+	}
+
+	// Draw compaction: turn the sparse candidate commands into the dense list the
+	// indirect-count draws consume. Skipped on the CPU visibility path.
 	if !SCENE_HIDDEN && gpu != nil && ctx != nil && !gpu.cpu_visibility && vulkan_compaction_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_compaction(ctx)) do return false
 	}
 
-	// Animation blend resolution: turn each slot's authored blend program into
-	// the packed clip slots the palette pass samples. Runs before the palette
-	// pass in the same compute segment.
-	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_anim_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_anim_blend(ctx)) do return false
-	}
-
-	// State machine resolution: advances the carried per-slot state and
-	// overwrites the blend pass's direct fallback for state-driven slots. Must
-	// follow the blend pass and precede the palette pass.
-	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.anim_graphs) > 0 && vulkan_anim_sm_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_anim_state(ctx)) do return false
-	}
-
-	// Batched skinning palettes. Runs in the leading compute segment, before
-	// the shadow / shading passes that sample the palette through the vertex
-	// shader.
-	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_skin_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_skin(ctx)) do return false
-	}
-
-	// GPU particles: reset the buckets and simulate emitters in the leading
-	// compute segment. The traditional pass draws the compacted instances.
-	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.particle_emitters) > 0 && vulkan_particles_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_particles(ctx)) do return false
+	if hzb_prepass {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_depth_prepass(ctx)) do return false
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_hiz(ctx)) do return false
+		// Re-cull against the freshly built pyramid for the shading draws.
+		if vulkan_culling_initialized() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx, false)) do return false
+		}
+		if !gpu.cpu_visibility && vulkan_compaction_initialized() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_compaction(ctx)) do return false
+		}
 	}
 
 	// Directional shadow map. Rendered before the shading pass that samples
@@ -438,11 +451,10 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, post_chain_pass_decl(ctx, image_index)) do return false
 	}
 
-	// Hi-Z depth pyramid: rebuilt at the end of every frame from the depth the
-	// traditional pass wrote, including capture mode and frames where the
-	// traditional record fell back to a clear. Next frame's culling chain
-	// samples it; skipped only when the CPU visibility bridge owns culling.
-	if !SCENE_HIDDEN && gpu != nil && !gpu.cpu_visibility && vulkan_hiz_initialized() {
+	// Hi-Z end-of-frame rebuild: only the fallback path (MSAA / mesh shaders /
+	// prepass disabled) still builds next frame's pyramid here. The prepass path
+	// built this frame's pyramid above.
+	if !hzb_prepass && !SCENE_HIDDEN && gpu != nil && !gpu.cpu_visibility && vulkan_hiz_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_hiz(ctx)) do return false
 	}
 

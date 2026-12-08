@@ -488,6 +488,10 @@ vulkan_apply_pending_aa_mode :: proc() {
 
 	vk.DeviceWaitIdle(VULKAN_STATE.device)
 
+	// The proxy pass bakes the sample count; tear it down so it lazily re-inits
+	// against the new targets on the next recorded frame.
+	vulkan_imposter_shutdown()
+
 	// The debug line pipeline is drawn inside the geometry scope and bakes the
 	// same sample count.
 	vulkan_debug_shutdown()
@@ -1597,6 +1601,177 @@ traditional_shading_flags :: proc() -> u32 {
 	return flags
 }
 
+// vulkan_traditional_base_pc builds the per-frame push-constant block both the
+// shading pass and the Hi-Z depth prepass start from.
+@(private)
+vulkan_traditional_base_pc :: proc(frame_ctx: ^Frame_Context_State) -> PC_Traditional_Meshlet_Pass {
+	pc := PC_Traditional_Meshlet_Pass {
+		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+		base_descriptor_offset           = 0,
+		material_render_type             = 0,
+		disable_cone_culling             = 1,
+		shadow_enabled                   = vulkan_shadow_bindless() != INVALID_INDEX ? 1 : 0,
+		shadow_pcf_taps                  = MODULE_STATE_VALUE.settings.shadow_pcf_taps,
+		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(int(VULKAN_STATE.frame_index)),
+		shadow_cascade_index             = 0,
+		override_entity                  = INVALID_INDEX,
+		debug_view                       = debug_view_geometry_code(),
+		shading_flags                    = traditional_shading_flags(),
+	}
+	if indirect_count_compaction_active(frame_ctx) {
+		pc.compact_descriptor_buffer_addr =
+			frame_ctx.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command_Descriptor].device_addr
+	}
+	return pc
+}
+
+@(private)
+HZB_PREPASS_ENV_READ: bool
+@(private)
+HZB_PREPASS_ENV: bool
+
+// hzb_prepass_env_enabled lets BF_GPU_HZB_PREPASS=0 fall back to the
+// end-of-frame pyramid while debugging the prepass path.
+@(private)
+hzb_prepass_env_enabled :: proc() -> bool {
+	if !HZB_PREPASS_ENV_READ {
+		HZB_PREPASS_ENV_READ = true
+		env := os.get_env_alloc("BF_GPU_HZB_PREPASS", context.temp_allocator)
+		HZB_PREPASS_ENV = !(env == "0" || env == "off" || env == "false")
+	}
+	return HZB_PREPASS_ENV
+}
+
+// vulkan_traditional_hzb_prepass_available reports whether this frame should
+// render a depth prepass so the Hi-Z pyramid is built from the current frame.
+// MSAA and the mesh-shader path fall back to the end-of-frame pyramid.
+// Static per frame: the culling and pass-order decisions all read it once.
+vulkan_traditional_hzb_prepass_available :: proc() -> bool {
+	if !MODULE_STATE_VALUE.settings.hiz_occlusion do return false
+	if !MODULE_STATE_VALUE.settings.depth_prepass do return false
+	if !vulkan_hiz_initialized() do return false
+	if !vulkan_culling_initialized() do return false
+	if !vulkan_compaction_initialized() do return false
+	if !vulkan_traditional_initialized() do return false
+	if !vulkan_traditional_geometry_ready() do return false
+	if VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass == nil do return false
+	if vulkan_traditional_msaa_active() do return false
+	if vulkan_meshlet_initialized() do return false
+	if MODULE_STATE_VALUE.gpu.cpu_visibility do return false
+	if render_probe_skip_geometry() do return false
+	if !hzb_prepass_env_enabled() do return false
+	return true
+}
+
+// vulkan_traditional_record_hzb_prepass renders the opaque bucket into the
+// scene depth attachment before the Hi-Z pass, using the prepass cull's
+// frustum-only compact list. It is a superset of the shade list, so the depth
+// it writes is never farther than the geometry the shading pass will draw.
+// The traditional pass clears and re-renders depth afterwards; only Hi-Z reads
+// this result.
+vulkan_traditional_record_hzb_prepass :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+) -> bool {
+	if !vulkan_traditional_hzb_prepass_available() do return true
+	if cmd_buffer == {} || frame_ctx == nil do return false
+
+	st := &POST_CHAIN_STATE
+	if st.hdr.image == {} do return true
+	depth_image := VULKAN_TRADITIONAL_STATE.depth_image
+	depth_view := VULKAN_TRADITIONAL_STATE.depth_image_view
+	if depth_image == {} || depth_view == {} do return true
+
+	pipeline, layout := vulkan_pipeline_vk(VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass)
+	if pipeline == {} || layout == {} do return true
+
+	fid := int(VULKAN_STATE.frame_index)
+	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT do return true
+
+	vulkan_traditional_transition_depth_image(
+		cmd_buffer,
+		depth_image,
+		.UNDEFINED,
+		.DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+	)
+
+	render_viewport := vk.Viewport {
+		x        = 0.0,
+		y        = 0.0,
+		width    = cast(f32)st.render_extent.width,
+		height   = cast(f32)st.render_extent.height,
+		minDepth = 0.0,
+		maxDepth = 1.0,
+	}
+	render_scissor := vk.Rect2D{offset = vk.Offset2D{x = 0, y = 0}, extent = st.render_extent}
+	vk.CmdSetViewport(cmd_buffer, 0, 1, &render_viewport)
+	vk.CmdSetScissor(cmd_buffer, 0, 1, &render_scissor)
+	if VULKAN_TRADITIONAL_STATE.identity_index_buffer != {} {
+		vk.CmdBindIndexBuffer(
+			cmd_buffer,
+			VULKAN_TRADITIONAL_STATE.identity_index_buffer,
+			0,
+			.UINT32,
+		)
+	}
+
+	depth_attachment := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = depth_view,
+		imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		loadOp      = .CLEAR,
+		storeOp     = .STORE,
+		clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
+	}
+	render_info := vk.RenderingInfo {
+		sType = .RENDERING_INFO,
+		renderArea = vk.Rect2D {
+			offset = vk.Offset2D{x = 0, y = 0},
+			extent = st.render_extent,
+		},
+		layerCount           = 1,
+		colorAttachmentCount = 0,
+		pColorAttachments    = nil,
+		pDepthAttachment     = &depth_attachment,
+		pStencilAttachment   = &depth_attachment,
+	}
+	vk.CmdBeginRendering(cmd_buffer, &render_info)
+	vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
+
+	base_pc := vulkan_traditional_base_pc(frame_ctx)
+	split_opaque := !MODULE_STATE_VALUE.gpu.cpu_visibility && indirect_count_compaction_active(frame_ctx)
+	ok := vulkan_traditional_draw_pass(
+		cmd_buffer, frame_ctx, pipeline, layout, base_pc,
+		TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
+	)
+	if ok && split_opaque {
+		ok = vulkan_traditional_draw_pass(
+			cmd_buffer, frame_ctx, pipeline, layout, base_pc,
+			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE,
+		)
+	}
+	// Terrain is drawn by the traditional pass, not the compact map list, so
+	// replay it depth-only here to put the heightfield in the pyramid.
+	if ok {
+		_ = terrain_mesh_record_depth_prepass(cmd_buffer)
+	}
+	vk.CmdEndRendering(cmd_buffer)
+	if !ok {
+		log.error("[BF_GPU/Vulkan] traditional: Hi-Z depth prepass draw failed")
+		return false
+	}
+
+	// Attachment -> sampled. Also publishes the depth writes to the Hi-Z
+	// linearize compute dispatch that runs next.
+	vulkan_traditional_transition_depth_image(
+		cmd_buffer,
+		depth_image,
+		.DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		.DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+	)
+	return true
+}
+
 // vulkan_record_traditional_passes records the geometry half of the frame:
 // optional depth prepass, opaque + depth-tested sky + transparent, then the
 // selection outline. The post chain (AO, bloom, composite, FXAA, present) is
@@ -1630,11 +1805,16 @@ vulkan_record_traditional_passes :: proc(
 		depth_view  = VULKAN_TRADITIONAL_STATE.depth_msaa_view
 	}
 
-	// 1. Depth+stencil: UNDEFINED -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL. The prepass
-	// below opens its own depth-only scope when it runs; either way the geometry
-	// scope consumes the same layout and the scene depth carries the stencil the
-	// selection outline marks.
-	vulkan_traditional_transition_depth_image(cmd_buffer, depth_image, .UNDEFINED, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+	// 1. Depth+stencil -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL. The prepass below
+	// opens its own depth-only scope when it runs; either way the geometry scope
+	// consumes the same layout and the scene depth carries the stencil the
+	// selection outline marks. When the Hi-Z prepass already sampled this depth,
+	// it is in the read-only layout and the WAR is synchronized here.
+	depth_old_layout: vk.ImageLayout = .UNDEFINED
+	if vulkan_traditional_hzb_prepass_available() {
+		depth_old_layout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL
+	}
+	vulkan_traditional_transition_depth_image(cmd_buffer, depth_image, depth_old_layout, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
 	if msaa do VULKAN_TRADITIONAL_STATE.depth_msaa_layout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL
 
 	// Wireframe swaps in the fillModeNonSolid pipelines when the view is
@@ -1711,22 +1891,7 @@ vulkan_record_traditional_passes :: proc(
 		vk.CmdBindIndexBuffer(cmd_buffer, VULKAN_TRADITIONAL_STATE.identity_index_buffer, 0, .UINT32)
 	}
 
-	base_pc := PC_Traditional_Meshlet_Pass {
-		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
-		base_descriptor_offset           = 0,
-		material_render_type             = 0,
-		disable_cone_culling             = 1,
-		shadow_enabled                   = vulkan_shadow_bindless() != INVALID_INDEX ? 1 : 0,
-		shadow_pcf_taps                  = MODULE_STATE_VALUE.settings.shadow_pcf_taps,
-		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(int(VULKAN_STATE.frame_index)),
-		shadow_cascade_index             = 0,
-		override_entity                  = INVALID_INDEX,
-		debug_view                       = debug_view_geometry_code(),
-		shading_flags                    = traditional_shading_flags(),
-	}
-	if indirect_count_compaction_active(frame_ctx) {
-		base_pc.compact_descriptor_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command_Descriptor].device_addr
-	}
+	base_pc := vulkan_traditional_base_pc(frame_ctx)
 
 	fid := int(VULKAN_STATE.frame_index)
 	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT {
@@ -1861,6 +2026,13 @@ vulkan_record_traditional_passes :: proc(
 			log.error("[BF_GPU/Vulkan] traditional: opaque dispatch failed")
 			return false
 		}
+	}
+
+	// Billboard/imposter proxies. Models pinned to a proxy render mode have their
+	// meshes skipped by the culling; this draws one camera-facing quad each, drawn
+	// with the opaque bucket so the sky depth-tests against it.
+	if !render_probe_skip_geometry() {
+		vulkan_imposter_record(cmd_buffer, frame_ctx)
 	}
 
 	// Sky after the opaque bucket, depth-tested against it, so pixels the
@@ -2114,6 +2286,12 @@ vulkan_traditional_prepare_transparent :: proc() -> bool {
 
 		alloc_index := int(component.model_index) - 1
 		if alloc_index >= len(gpu.model_allocations.data) do continue
+		// A proxy-mode model draws through the proxy pass, not the transparent
+		// bucket.
+		if slot < len(gpu.transforms.data) &&
+		   instance_proxy_mode(gpu, u32(component.model_index), gpu.model_allocations.data[alloc_index], gpu.transforms.data[slot].transform) != 0 {
+			continue
+		}
 		mesh_alloc_index := int(gpu.model_allocations.data[alloc_index].mesh_alloc_offset)
 		if mesh_alloc_index >= len(gpu.mesh_allocations.data) do continue
 		mesh_alloc := gpu.mesh_allocations.data[mesh_alloc_index]
@@ -2399,6 +2577,11 @@ vulkan_traditional_transition_depth_image :: proc(
 	if old_layout == .UNDEFINED {
 		src_stage = {.TOP_OF_PIPE}
 		src_access = {}
+	} else if old_layout == .DEPTH_STENCIL_READ_ONLY_OPTIMAL {
+		// The depth was last sampled (the Hi-Z linearize); wait for those reads
+		// before reusing it as an attachment (WAR).
+		src_stage = {.FRAGMENT_SHADER, .COMPUTE_SHADER}
+		src_access = {.SHADER_READ, .DEPTH_STENCIL_ATTACHMENT_READ}
 	}
 
 	#partial switch new_layout {

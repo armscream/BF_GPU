@@ -146,7 +146,7 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 	case .Global_Instance_Index,
 	     .Camera_Visible_Index, .Model_Visible_Index,
 	     .Static_Chunk_Visible_Index, .Static_Chunk_Count, .Model_Count,
-	     .Static_Chunk_Instance_Index:
+	     .Static_Chunk_Instance_Index, .Static_Chunk_Claim:
 		return .Visibility
 	case .Global_Indirect_Command, .Global_Draw_Count,
 	     .Global_Compact_Indirect_Command, .Global_Compact_Indirect_Command_Descriptor,
@@ -227,7 +227,8 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	     .Morton_Keys, .Morton_Values, .Morton_Chunk_Data,
 	     .Morton_Chunk_Indirect_Dispatch, .Morton_Chunk_Indirect_Draw,
 	     .Morton_Chunk_Visible_Indirect_Dispatch,
-	     .Morton_Chunk_Visible_Index, .Morton_Chunk_Transforms_Index:
+	     .Morton_Chunk_Visible_Index, .Morton_Chunk_Transforms_Index,
+	     .Static_Chunk_Claim:
 		return .Gpu_Written
 	case .Global_Draw_Group, .Static_Chunk_Candidate_Index:
 		return .Per_Frame
@@ -530,6 +531,9 @@ GPU_Scene :: struct {
 	// the main camera through the camera sparse map.
 	frame_main_camera_entity:   u32,
 	frame_active_camera_entity: u32,
+	// Camera entity the culling passes resolve. Normally the active camera; a
+	// synthetic frozen-camera entity while the CullingBounds snapshot is pinned.
+	frame_cull_camera_entity:   u32,
 	frame_traditional_cmd_count: u32,
 	frame_meshlet_cmd_count:     u32,
 	frame_indirect_cmd_count:    u32,
@@ -553,6 +557,8 @@ GPU_Scene :: struct {
 	frame_static_chunk_count:    u32,
 	frame_static_transforms:     u32,
 	frame_all_transforms:        u32,
+	// Highest render slot index + 1 the claim buffer must cover.
+	frame_instance_slots:        u32,
 	frame_model_count:           u32,
 	frame_pending_assets:        u32,
 
@@ -582,6 +588,11 @@ GPU_Scene :: struct {
 	// Persistent per-command instance counters for the CPU visibility bridge,
 	// sized to indirect_commands and zeroed on reuse instead of reallocated.
 	cpu_visibility_counts:       [dynamic]u32,
+	// Per-slot claim epochs used by the CPU paths to collapse the duplicate
+	// chunk-list entries multi-cell membership produces. A slot is processed only
+	// when its stored epoch differs from the current run's epoch.
+	cpu_claim:                   [dynamic]u32,
+	cpu_claim_epoch:             u32,
 }
 
 //* Lifecycle.
@@ -613,6 +624,7 @@ gpu_scene_init :: proc(
 	gpu.frame_active_camera = INVALID_INDEX
 	gpu.frame_main_camera_entity = INVALID_INDEX
 	gpu.frame_active_camera_entity = INVALID_INDEX
+	gpu.frame_cull_camera_entity = INVALID_INDEX
 
 	gpu.transforms.data = make([dynamic]Gpu_Transform_Component, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.models.data = make([dynamic]Gpu_Model_Component, 0, STREAM_POOL_CAPACITY, allocator)
@@ -664,6 +676,7 @@ gpu_scene_init :: proc(
 	gpu.chunk_instances_scratch = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
 	chunk_hierarchy_init(&gpu.chunk_hierarchy, allocator)
 	gpu.chunk_candidates = make([dynamic]u32, 0, 64, allocator)
+	gpu.cpu_claim = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
 
 	gpu.sparse.transforms.entity_to_dense = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.sparse.transforms.dense_to_entity = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
@@ -733,6 +746,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.chunk_instances_scratch)
 	chunk_hierarchy_destroy(&gpu.chunk_hierarchy)
 	delete(gpu.chunk_candidates)
+	delete(gpu.cpu_claim)
 
 	delete(gpu.sparse.transforms.entity_to_dense)
 	delete(gpu.sparse.transforms.dense_to_entity)
@@ -1240,16 +1254,44 @@ gpu_scene_refresh_chunk_candidates :: proc(gpu: ^GPU_Scene) {
 	   !gpu.settings.frustum_culling ||
 	   !chunk_hierarchy_env_enabled() ||
 	   len(gpu.static_chunks) < CHUNK_HIERARCHY_MIN_CHUNKS ||
-	   gpu.frame_main_camera == INVALID_INDEX ||
-	   int(gpu.frame_main_camera) >= len(gpu.cameras.data) ||
+	   gpu.frame_active_camera == INVALID_INDEX ||
+	   int(gpu.frame_active_camera) >= len(gpu.cameras.data) ||
 	   !gpu.chunk_hierarchy.valid {
 		return
 	}
-	camera := &gpu.cameras.data[int(gpu.frame_main_camera)]
+	camera := &gpu.cameras.data[int(gpu.frame_active_camera)]
 	frustum := cpu_frustum_from_planes(camera.frustum)
 	count := chunk_hierarchy_compact(&gpu.chunk_hierarchy, frustum, &gpu.chunk_candidates)
 	gpu.frame_chunk_hierarchy = true
 	gpu.frame_chunk_candidates = count
+}
+
+// gpu_cpu_claim_begin starts a new claim run. Slots are claimed by storing the
+// run epoch, so the table never needs clearing; it only grows.
+@(private = "file")
+gpu_cpu_claim_begin :: proc(gpu: ^GPU_Scene, slot_count: int) {
+	if gpu.cpu_claim.allocator.procedure == nil {
+		gpu.cpu_claim = make([dynamic]u32, 0, slot_count, context.allocator)
+	}
+	gpu.cpu_claim_epoch += 1
+	if gpu.cpu_claim_epoch == 0 {
+		for &c in gpu.cpu_claim do c = 0
+		gpu.cpu_claim_epoch = 1
+	}
+	if len(gpu.cpu_claim) < slot_count {
+		old := len(gpu.cpu_claim)
+		resize(&gpu.cpu_claim, slot_count)
+		for i in old ..< len(gpu.cpu_claim) do gpu.cpu_claim[i] = 0
+	}
+}
+
+// gpu_cpu_claim returns true the first time `slot` is seen in the current run.
+@(private = "file")
+gpu_cpu_claim :: #force_inline proc(gpu: ^GPU_Scene, slot: u32) -> bool {
+	if int(slot) >= len(gpu.cpu_claim) do return true
+	if gpu.cpu_claim[slot] == gpu.cpu_claim_epoch do return false
+	gpu.cpu_claim[slot] = gpu.cpu_claim_epoch
+	return true
 }
 
 // gpu_scene_build_cpu_visibility mirrors the GPU visibility + LOD selection on
@@ -1269,13 +1311,19 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		return
 	}
 
-	main_camera: ^Gpu_Camera = nil
-	if gpu.frame_main_camera != INVALID_INDEX && int(gpu.frame_main_camera) < len(gpu.cameras.data) {
-		main_camera = &gpu.cameras.data[gpu.frame_main_camera]
+	// Multi-cell membership lists an instance in every cell its AABB overlaps;
+	// the claim keeps the bridge from emitting it once per cell.
+	gpu_cpu_claim_begin(gpu, len(scene.instances))
+
+	// Cull against the camera the geometry is rendered with (active), matching
+	// Traditional.vert and the Hi-Z linearize.
+	active_camera: ^Gpu_Camera = nil
+	if gpu.frame_active_camera != INVALID_INDEX && int(gpu.frame_active_camera) < len(gpu.cameras.data) {
+		active_camera = &gpu.cameras.data[gpu.frame_active_camera]
 	}
-	use_frustum := main_camera != nil
+	use_frustum := active_camera != nil
 	planes: [6]mth.Vec4
-	if use_frustum do planes = main_camera.frustum
+	if use_frustum do planes = active_camera.frustum
 	frustum := cpu_frustum_from_planes(planes)
 
 	// The GPU selector uses the internal render extent, not the swapchain.
@@ -1297,7 +1345,7 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	// Static-camera cache: if nothing the bridge reads moved, keep the previous
 	// instance list / command counts; the upload path then skips the copy too.
 	key := cpu_bridge_key(
-		gpu, scene, main_camera,
+		gpu, scene, active_camera,
 		screen_w, screen_h, gpu.settings.lod_bias,
 		lod_count_setting, force_lod0,
 	)
@@ -1383,6 +1431,7 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 			slot := slot_idx
 			if chunked do slot = int(scene.chunk_instances[slot_idx])
 			if slot < 0 || slot >= len(scene.instances) || slot >= len(gpu.culling) do continue
+			if !gpu_cpu_claim(gpu, u32(slot)) do continue
 
 			instance := scene.instances[slot]
 			if .Live not_in instance.flags || .Pending_Asset in instance.flags do continue
@@ -1476,10 +1525,10 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 				}
 
 				camera_distance := f32(0)
-				if main_camera != nil {
-					dx := world_center.x - main_camera.eye.x
-					dy := world_center.y - main_camera.eye.y
-					dz := world_center.z - main_camera.eye.z
+				if active_camera != nil {
+					dx := world_center.x - active_camera.eye.x
+					dy := world_center.y - active_camera.eye.y
+					dz := world_center.z - active_camera.eye.z
 					camera_distance = math.sqrt(dx * dx + dy * dy + dz * dz)
 				}
 				// Per-asset distance cull, matching GeometryMeshCulling.comp.
@@ -1502,7 +1551,7 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 							}
 						}
 					} else {
-						screen_size := cpu_screen_size_pixels(main_camera, world_center, world_radius, screen_w, screen_h)
+						screen_size := cpu_screen_size_pixels(active_camera, world_center, world_radius, screen_w, screen_h)
 						errors: [ASSET_LOD_SLOTS]f32
 						if mesh_slot + int(ASSET_LOD_SLOTS) <= len(gpu.mesh_lod_errors) {
 							errors = gpu.mesh_lod_errors[mesh_slot]
@@ -1762,6 +1811,14 @@ gpu_chunk_layout_signature :: proc(scene: ^Render_Scene) -> u64 {
 		hash ~= u64(chunk.first_instance); hash *= 1099511628211
 		hash ~= u64(chunk.instance_count); hash *= 1099511628211
 		hash ~= u64(transmute(u8)chunk.flags); hash *= 1099511628211
+		// Oversized-instance fallback expands a cell's bounds without changing its
+		// instance list, so the bounds are part of the layout too.
+		hash ~= u64(transmute(u32)chunk.bounds.min.x); hash *= 1099511628211
+		hash ~= u64(transmute(u32)chunk.bounds.min.y); hash *= 1099511628211
+		hash ~= u64(transmute(u32)chunk.bounds.min.z); hash *= 1099511628211
+		hash ~= u64(transmute(u32)chunk.bounds.max.x); hash *= 1099511628211
+		hash ~= u64(transmute(u32)chunk.bounds.max.y); hash *= 1099511628211
+		hash ~= u64(transmute(u32)chunk.bounds.max.z); hash *= 1099511628211
 	}
 	hash ~= u64(len(scene.chunk_instances)); hash *= 1099511628211
 	for slot in scene.chunk_instances {
@@ -1854,13 +1911,13 @@ gpu_scene_update_culling_stats :: proc(
 ) {
 	if gpu == nil || scene == nil do return
 
-	// Use the exact main-camera entry the FrameGlobalContext uses.
-	main_camera: ^Gpu_Camera = nil
-	if gpu.frame_main_camera != INVALID_INDEX &&
-	   int(gpu.frame_main_camera) < len(gpu.cameras.data) {
-		main_camera = &gpu.cameras.data[gpu.frame_main_camera]
+	// Use the exact active-camera entry the render and FrameGlobalContext use.
+	active_camera: ^Gpu_Camera = nil
+	if gpu.frame_active_camera != INVALID_INDEX &&
+	   int(gpu.frame_active_camera) < len(gpu.cameras.data) {
+		active_camera = &gpu.cameras.data[gpu.frame_active_camera]
 	}
-	if main_camera == nil {
+	if active_camera == nil {
 		// No camera: report all-zero counters rather than stale values.
 		gpu.frame_culling = CULLING_STATS_DEFAULT
 		return
@@ -1871,10 +1928,15 @@ gpu_scene_update_culling_stats :: proc(
 		gpu,
 		scene,
 		store,
-		main_camera.frustum,
+		active_camera.frustum,
 		gpu.settings.mesh_shaders,
 	)
 }
+
+@(private = "file")
+CULLING_FROZEN_CAMERA: Gpu_Camera
+@(private = "file")
+CULLING_FROZEN_CAMERA_VALID: bool
 
 @(private = "file")
 gpu_scene_update_cameras :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
@@ -1890,6 +1952,38 @@ gpu_scene_update_cameras :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.frame_active_camera = scene.active_camera
 	gpu.frame_main_camera_entity = u32(scene.main_camera_entity.ix)
 	gpu.frame_active_camera_entity = u32(scene.active_camera_entity.ix)
+
+	// CullingBounds freeze: append a synthetic camera holding the matrices
+	// captured when the freeze started, and point the culling passes at it. The
+	// shading pass keeps resolving activeCameraEntity, so the view camera is free
+	// to move while the culled set stays fixed to the frozen frustum.
+	gpu.frame_cull_camera_entity = gpu.frame_active_camera_entity
+	if renderer_get_culling_debug_frozen() {
+		if !CULLING_FROZEN_CAMERA_VALID &&
+		   scene.active_camera != INVALID_INDEX &&
+		   int(scene.active_camera) < len(gpu.cameras.data) {
+			CULLING_FROZEN_CAMERA = gpu.cameras.data[scene.active_camera]
+			CULLING_FROZEN_CAMERA_VALID = true
+		}
+		if CULLING_FROZEN_CAMERA_VALID {
+			// Pick an entity id one past every real camera entity, so it never
+			// collides with a live camera and stays stable across frozen frames
+			// (sparse_map_clear keeps the array length, so using len() would grow
+			// the map every frame).
+			max_entity: u32 = 0
+			for camera in scene.cameras {
+				max_entity = max(max_entity, u32(camera.entity.ix))
+			}
+			entity := max_entity + 1
+			dense := u32(len(gpu.cameras.data))
+			append(&gpu.cameras.data, CULLING_FROZEN_CAMERA)
+			sparse_map_assign(&gpu.sparse.cameras, entity, dense)
+			gpu.cameras.dense_used = u32(len(gpu.cameras.data))
+			gpu.frame_cull_camera_entity = entity
+		}
+	} else {
+		CULLING_FROZEN_CAMERA_VALID = false
+	}
 }
 
 @(private = "file")
@@ -2068,6 +2162,7 @@ gpu_scene_update_counts :: proc(
 	gpu.frame_model_count = scene.live_count
 	gpu.frame_all_transforms = scene.live_count
 	gpu.frame_static_transforms = scene.static_count
+	gpu.frame_instance_slots = u32(len(scene.instances))
 	gpu.frame_pending_assets = scene.pending_asset_count
 }
 
@@ -2532,6 +2627,7 @@ culling_stats_evaluate :: proc(
 	culling_stats_clear(stats)
 	stats.meshlet_active = meshlet_active
 	frustum := cpu_frustum_from_planes(camera_planes)
+	gpu_cpu_claim_begin(gpu, len(scene.instances))
 
 	// Render_Chunk.first_instance / .instance_count already partition the flat
 	// chunk_instances slot list; the hot path stays allocator-free.
@@ -2552,6 +2648,7 @@ culling_stats_evaluate :: proc(
 		}
 		for slot_idx in slot_first ..< slot_last {
 			slot := scene.chunk_instances[slot_idx]
+			if !gpu_cpu_claim(gpu, slot) do continue
 
 			// Model level: evaluate the frustum test once; the same decision
 			// gates the mesh and meshlet counters.

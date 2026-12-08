@@ -67,7 +67,9 @@ void bf_cull_body(FrameGlobalContext ctx) {
     uint transformIdx = GET_SPARSE_INDEX(ctx.transformSparseMapBufferAddr, pureEntityId);
     TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformIdx);
 
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.mainCameraEntity);
+    // Cull against the cull camera: the active camera normally, or the frozen
+    // synthetic camera while the CullingBounds snapshot is pinned.
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.cullCameraEntity);
     CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
 
     // 4. Resolve Model allocation and addresses
@@ -102,7 +104,7 @@ void bf_cull_body(FrameGlobalContext ctx) {
     }
 
     vec2 screenRes = vec2(ctx.screenWidth, ctx.screenHeight);
-    bool enableDepthOcclusion = (ctx.enableMeshOcclusionCulling == 1);
+    bool enableDepthOcclusion = (ctx.enableMeshOcclusionCulling == 1) && (pc.disableOcclusion == 0);
 
     // 6. Collaborative Loop: Process all meshes of the current model
     for (uint m = localThreadId; m < addrs.meshCount; m += gl_WorkGroupSize.x) {
@@ -129,22 +131,17 @@ void bf_cull_body(FrameGlobalContext ctx) {
             }
         }
 
-        // 8. Occlusion Culling using Main Camera HZB. Skinned models use a
-        // bind-pose collider while the animated depth trails the pyramid, so a
-        // tight collider makes the test flip each frame (flicker). Keep the
-        // screen-size result for LOD but never occlude a skinned mesh.
-        float screenSizePixels = 0.0;
+        // 8. Occlusion Culling. Never occlude a skinned mesh. Use the
+        // conservative box test (no sub-pixel cull, border kept, depth margin)
+        // so a mesh straddling the screen edge is not dropped.
+        float screenSizePixels = CalculateSphereScreenSizePerspective(
+            worldCollider.center, worldCollider.radius,
+            camera.view, camera.projVulkan, camera.params.x, screenRes);
         bool skinned = addrs.skinModelIndex != 0xFFFFFFFFu;
-        bool sphereOccluded = IsSphereOccludedPerspective(worldCollider.center, worldCollider.radius, camera.view, camera.projVulkan, camera.params.x, camera.params.y, depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels);
-        if (!skinned && sphereOccluded) {
-            CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_OCCLUSION_CULLED);
-            continue;
-        }
-        bool aabbOccluded = IsAABBOccludedPerspective(
+        if (!skinned && enableDepthOcclusion && IsAABBOccludedPerspectiveConservative(
             worldCollider.aabbMin, worldCollider.aabbMax,
             camera.view, camera.projVulkan, camera.params.x, camera.params.y,
-            depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels);
-        if (!skinned && aabbOccluded) {
+            depthPyramid, screenRes, BF_HZB_CONSERVATIVE_DEPTH_MARGIN)) {
             CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_OCCLUSION_CULLED);
             continue;
         }

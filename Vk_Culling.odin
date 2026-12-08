@@ -429,6 +429,10 @@ vulkan_record_culling_passes :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
 	gpu: ^GPU_Scene,
+	// Depth-prepass mode: run frustum + LOD but no occlusion, producing the full
+	// frustum-visible list the prepass renders. The shade pass re-runs with
+	// occlusion enabled against the freshly built pyramid.
+	disable_occlusion: bool = false,
 ) -> bool {
 	if cmd_buffer == nil do return false
 	if !VULKAN_CULLING_STATE.initialized do return true // no-op, but not an error
@@ -459,6 +463,7 @@ vulkan_record_culling_passes :: proc(
 		dynamic_split                    = dynamic_split ? 1 : 0,
 		active_command_buffer_addr       = frame.buffers[Gpu_Buffer_Kind.Global_Draw_Group].device_addr,
 		active_command_count             = u32(len(gpu.draw_groups.table)),
+		disable_occlusion                = disable_occlusion ? 1 : 0,
 	}
 	pc_bytes := transmute([^]u8)&pc
 	pc_size := u32(size_of(PC_ModelMeshCulling))
@@ -527,8 +532,11 @@ vulkan_record_culling_passes :: proc(
 	}
 
 	// 5. Terrain-as-occludee: compact this frame's terrain candidate args against
-	//    the Hi-Z pyramid. No-op when the path is disabled or terrain is idle.
-	_ = terrain_mesh_record_hzb_cull(cmd_buffer, frame)
+	//    the Hi-Z pyramid. Skipped in prepass mode (the pyramid is not rebuilt
+	//    yet); the shade pass runs it against the fresh pyramid.
+	if !disable_occlusion {
+		_ = terrain_mesh_record_hzb_cull(cmd_buffer, frame)
+	}
 
 	return true
 }
@@ -581,7 +589,9 @@ vulkan_culling_dispatch_terrain_hzb :: proc(
 @(private)
 culling_reset_dispatch_count :: proc(gpu: ^GPU_Scene) -> u32 {
 	if gpu == nil do return 1
-	return max(u32(len(gpu.draw_groups.table)), 1)
+	// The reset pass also clears the multi-cell claim table, so it must cover
+	// every render slot as well as the active command rows.
+	return max(max(u32(len(gpu.draw_groups.table)), gpu.frame_instance_slots), 1)
 }
 
 @(private)
@@ -752,6 +762,7 @@ CULLING_WRITE_KINDS :: []Gpu_Buffer_Kind {
 	.Model_Visible_Index,
 	.Static_Chunk_Visible_Index,
 	.Static_Chunk_Count,
+	.Static_Chunk_Claim,
 	.Model_Count,
 	.Morton_Chunk_Visible_Indirect_Dispatch,
 	.Morton_Chunk_Visible_Index,
@@ -764,7 +775,7 @@ culling_stage_barrier :: proc(cmd_buffer: vk.CommandBuffer, frame: ^Frame_Contex
 		return
 	}
 
-	barriers: [10]vk.BufferMemoryBarrier2 // len(CULLING_WRITE_KINDS)
+	barriers: [11]vk.BufferMemoryBarrier2 // len(CULLING_WRITE_KINDS)
 	count := 0
 	for kind in CULLING_WRITE_KINDS {
 		buffer := vulkan_frame_buffer_vk(frame, kind)

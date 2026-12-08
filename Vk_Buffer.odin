@@ -94,6 +94,7 @@ vulkan_buffer_layout_init :: proc() {
 		.Static_Chunk_Visible_Index             = {capacity = 256,  stride = 4},
 		.Static_Chunk_Count                     = {capacity = 1,    stride = 4},
 		.Static_Chunk_Instance_Index            = {capacity = 65_536, stride = 4},
+		.Static_Chunk_Claim                     = {capacity = 16_384, stride = 4},
 		.Static_Chunk_Candidate_Index           = {capacity = 512,  stride = 4},
 
 		.Model_Address                         = {capacity = 16_384, stride = size_of(Gpu_Model_Addresses)},
@@ -1075,6 +1076,14 @@ vulkan_upload_scene :: proc(
 			4,
 		)
 	}
+	// Multi-cell claim table: one u32 per render slot. GPU-owned, so only the
+	// backing buffer is sized here; the reset pass clears it every cull run.
+	if gpu.frame_instance_slots > 0 {
+		ok &= vulkan_pool_reserve(
+			cmd_buffer, frame, gpu, .Static_Chunk_Claim, gpu.frame_instance_slots, 4,
+		)
+	}
+	frame.frame_ctx.static_chunk_claim_count = gpu.frame_instance_slots
 
 	// Hierarchical chunk candidates, decided in render_upload_scene_step. The
 	// shader falls back to direct indexing when the enabled flag is zero.

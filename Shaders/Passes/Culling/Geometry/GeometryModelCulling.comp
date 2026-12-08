@@ -74,7 +74,7 @@ void bf_cull_body(FrameGlobalContext ctx)
 
     // 3. Resolve Transform and Main Camera data
     TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformDenseIndex);
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.mainCameraEntity);
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.cullCameraEntity);
     CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
 
     // 4. Resolve Model metadata and addresses
@@ -113,13 +113,33 @@ void bf_cull_body(FrameGlobalContext ctx)
         }
     }
 
-    // 6. Occlusion Culling Test
-    float screenSizePixels = 0.0;
+    // 6. Occlusion Culling Test. Never occlude a skinned model. Use the
+    // conservative box test so a model straddling the screen edge is not
+    // dropped.
     vec2 screenRes = vec2(ctx.screenWidth, ctx.screenHeight);
-    bool enableDepthOcclusion = (ctx.enableModelOcclusionCulling == 1);
+    bool enableDepthOcclusion = (ctx.enableModelOcclusionCulling == 1) && (pc.disableOcclusion == 0);
 
-    if (IsSphereOccludedPerspective(worldCollider.center, worldCollider.radius, camera.view, camera.projVulkan, camera.params.x, camera.params.y, depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+    bool skinned = addrs.skinModelIndex != 0xFFFFFFFFu;
+    float screenSizePixels = CalculateSphereScreenSizePerspective(
+        worldCollider.center, worldCollider.radius,
+        camera.view, camera.projVulkan, camera.params.x, screenRes);
+    if (!skinned && enableDepthOcclusion && IsAABBOccludedPerspectiveConservative(
+        worldCollider.aabbMin, worldCollider.aabbMax,
+        camera.view, camera.projVulkan, camera.params.x, camera.params.y,
+        depthPyramid, screenRes, BF_HZB_CONSERVATIVE_DEPTH_MARGIN)) {
         CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_OCCLUSION_CULLED);
+        return;
+    }
+
+    // Per-asset cull distance, applied to the whole model proxy.
+    float modelDistance = length(worldCollider.center - camera.eye.xyz);
+    if (mAlloc.cullDistance > 0.0 && modelDistance > mAlloc.cullDistance) {
+        return;
+    }
+
+    // A model pinned to (or beyond the distance of) a billboard/imposter proxy
+    // skips its mesh draws; the proxy pass draws one quad instead.
+    if (BfProxyMode(mAlloc, modelDistance) != 0u) {
         return;
     }
 
@@ -129,16 +149,10 @@ void bf_cull_body(FrameGlobalContext ctx)
     uint safeMeshCount = mAlloc.meshAllocationCount / 4;
     if (IsModelSimpleEnoughForFastPath(safeMeshCount, addrs.vertexCount))
     {
-        uint lodCount = min(pc.lodCount, mAlloc.lodCount);
-
         for(uint m = 0; m < safeMeshCount; ++m) {
-            uint lod = CalculateLodFromScreenError(
-                addrs.lodDescriptors,
-                m,
-                screenSizePixels,
-                localGlobalCollider.radius,
-                pc.lodBias,
-                lodCount
+            uint lod = BfSelectLod(
+                mAlloc, addrs.lodDescriptors, m, screenSizePixels,
+                localGlobalCollider.radius, modelDistance, pc.lodBias, pc.lodCount
             );
 
             CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_CANDIDATES);

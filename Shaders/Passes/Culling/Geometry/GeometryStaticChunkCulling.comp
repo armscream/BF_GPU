@@ -57,7 +57,7 @@ void bf_cull_body(FrameGlobalContext ctx) {
     StaticChunk chunk = GET_STATIC_CHUNK(ctx.staticChunkDataBufferAddr, chunkId);
 
     // 2. Resolve Main Camera data
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.mainCameraEntity);
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.cullCameraEntity);
     CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
 
     // 3. Frustum Culling Test
@@ -72,24 +72,17 @@ void bf_cull_body(FrameGlobalContext ctx) {
     }
 
     // 4. Occlusion Culling Test
-    float screenSizePixels = 0.0;
+    // Chunks are the landscape backdrop, so use the conservative AABB test: no
+    // sub-pixel rejection, border-crossing cells kept and a real depth margin.
+    // The aggressive sphere/AABB path culled distant sub-pixel cells against
+    // the MAX_FRAMES_IN_FLIGHT-old pyramid, toggling them as the camera moved.
     vec2 screenRes = vec2(ctx.screenWidth, ctx.screenHeight);
-    bool enableDepthOcclusion = (ctx.enableChunkOcclusionCulling == 1);
+    bool enableDepthOcclusion = (ctx.enableChunkOcclusionCulling == 1) && (pc.disableOcclusion == 0);
 
-    vec3 sphereCenter = (chunk.minBounds + chunk.maxBounds) * 0.5;
-    float sphereRadius = length(chunk.maxBounds - sphereCenter);
-
-    if (IsSphereOccludedPerspective(sphereCenter, sphereRadius, camera.view, camera.projVulkan, camera.params.x, camera.params.y, depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
-        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_OCCLUSION_CULLED);
-        return;
-    }
-
-    // Tighter conservative AABB test. Sphere rejection above is cheap, but a
-    // cell is a box; the AABB test rejects long cells the sphere keeps.
-    if (IsAABBOccludedPerspective(
+    if (enableDepthOcclusion && IsAABBOccludedPerspectiveConservative(
         chunk.minBounds, chunk.maxBounds,
         camera.view, camera.projVulkan, camera.params.x, camera.params.y,
-        depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+        depthPyramid, screenRes, BF_HZB_CONSERVATIVE_DEPTH_MARGIN)) {
         CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_OCCLUSION_CULLED);
         return;
     }

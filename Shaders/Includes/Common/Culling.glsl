@@ -21,7 +21,37 @@ struct ModelAllocationInfo {
     uint meshAllocationOffset;
     uint meshAllocationCount;
     uint lodCount; // baked LOD levels for this model
+    // Per-model overrides from Core.Asset_LOD_Settings. A leading
+    // lodDistance[0] of zero keeps the cooked-error selector; lodBias is
+    // added to the frame bias. cullDistance <= 0 disables the distance cull;
+    // lodOverride != INVALID_INDEX pins the level.
+    float lodBias;
+    float cullDistance;
+    uint lodOverride;
+    float lodDistance[4];
+    // Billboard/imposter proxy thresholds (0 disables) and bindless texture
+    // indices. The geometry LOD selector keeps the coarsest baked level until a
+    // proxy pass consumes these.
+    float billboardDistance;
+    float imposterDistance;
+    uint billboardTexture;
+    uint imposterTexture;
+    // 0 = mesh, 1 = billboard proxy, 2 = imposter proxy. Non-zero skips the
+    // mesh draws; a proxy pass renders the quad.
+    uint proxyMode;
+    uint _padProxy;
 };
+
+// BfProxyMode resolves the proxy render mode for one instance at `distance`:
+// 0 = mesh, 1 = billboard, 2 = imposter. A pinned proxyMode wins; otherwise the
+// billboard/imposter distance thresholds (0 disables) pick the mode. The CPU
+// keeps an identical helper so the mesh suppress and proxy draw agree.
+uint BfProxyMode(ModelAllocationInfo a, float distance) {
+    if (a.proxyMode != 0u) return a.proxyMode;
+    if (a.imposterDistance > 0.0 && distance >= a.imposterDistance) return 2u;
+    if (a.billboardDistance > 0.0 && distance >= a.billboardDistance) return 1u;
+    return 0u;
+}
 
 struct MeshAllocationInfo { 
     uint descriptorIndex; 

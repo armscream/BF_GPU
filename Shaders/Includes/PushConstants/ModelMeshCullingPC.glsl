@@ -18,7 +18,9 @@ struct ModelMeshCullingPC {
     // Only the reset pass reads these. Other culling passes ignore them.
     ActiveCommandTable activeCommandBufferAddr;
     uint activeCommandCount;
-    uint pad;
+    // 1 forces every occlusion test off (depth-prepass cull builds the full
+    // frustum-visible draw list); frustum + LOD selection still run.
+    uint disableOcclusion;
 };
 
 #endif

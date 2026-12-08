@@ -67,12 +67,12 @@ void bf_cull_body(FrameGlobalContext ctx) {
     StaticChunk chunk = GET_STATIC_CHUNK(ctx.mortonChunkDataBufferAddr, pureChunkId);
 
     // 2. Resolve Main Camera data
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.mainCameraEntity);
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.cullCameraEntity);
     CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
 
     float screenSizePixels = 0.0;
     vec2 screenRes = vec2(ctx.screenWidth, ctx.screenHeight);
-    bool enableDepthOcclusion = (ctx.enableModelOcclusionCulling == 1);
+    bool enableDepthOcclusion = (ctx.enableModelOcclusionCulling == 1) && (pc.disableOcclusion == 0);
 
     // 3. Collaborative processing of all entities within the chunk
     for (uint i = gl_LocalInvocationID.x; i < chunk.entityCount; i += gl_WorkGroupSize.x) 
@@ -129,9 +129,30 @@ void bf_cull_body(FrameGlobalContext ctx) {
             }
         }
 
-        // 6. Occlusion Culling Test
-        if (IsSphereOccludedPerspective(worldCollider.center, worldCollider.radius, camera.view, camera.projVulkan, camera.params.x, camera.params.y, depthPyramid, screenRes, enableDepthOcclusion, screenSizePixels)) {
+        // 6. Occlusion Culling Test. Never occlude a skinned model. Use the
+        // conservative box test so a model straddling the screen edge is not
+        // dropped.
+        bool skinned = addrs.skinModelIndex != 0xFFFFFFFFu;
+        screenSizePixels = CalculateSphereScreenSizePerspective(
+            worldCollider.center, worldCollider.radius,
+            camera.view, camera.projVulkan, camera.params.x, screenRes);
+        if (!skinned && enableDepthOcclusion && IsAABBOccludedPerspectiveConservative(
+            worldCollider.aabbMin, worldCollider.aabbMax,
+            camera.view, camera.projVulkan, camera.params.x, camera.params.y,
+            depthPyramid, screenRes, BF_HZB_CONSERVATIVE_DEPTH_MARGIN)) {
             CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MODEL_OCCLUSION_CULLED);
+            continue;
+        }
+
+        // Per-asset cull distance, applied to the whole model proxy.
+        float modelDistance = length(worldCollider.center - camera.eye.xyz);
+        if (mAlloc.cullDistance > 0.0 && modelDistance > mAlloc.cullDistance) {
+            continue;
+        }
+
+        // A model pinned to (or beyond the distance of) a billboard/imposter
+        // proxy skips its mesh draws; the proxy pass draws one quad instead.
+        if (BfProxyMode(mAlloc, modelDistance) != 0u) {
             continue;
         }
 
@@ -141,16 +162,10 @@ void bf_cull_body(FrameGlobalContext ctx) {
         uint safeMeshCount = mAlloc.meshAllocationCount / 4;
         if (IsModelSimpleEnoughForFastPath(safeMeshCount, addrs.vertexCount)) 
         {
-            uint lodCount = min(pc.lodCount, mAlloc.lodCount);
-
             for(uint m = 0; m < safeMeshCount; ++m) {
-                uint lod = CalculateLodFromScreenError(
-                    addrs.lodDescriptors,
-                    m,
-                    screenSizePixels,
-                    localGlobalCollider.radius,
-                    pc.lodBias,
-                    lodCount
+                uint lod = BfSelectLod(
+                    mAlloc, addrs.lodDescriptors, m, screenSizePixels,
+                    localGlobalCollider.radius, modelDistance, pc.lodBias, pc.lodCount
                 );
                 CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_LOD_0 + lod);
 

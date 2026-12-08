@@ -5,6 +5,7 @@
 #include "../../../Includes/Common/IndirectCommand.glsl"
 #include "../../../Includes/Common/Culling.glsl"
 #include "../../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../../Includes/Common/StaticChunk.glsl"
 
 // Wavefront-sized via specialization constant (constant_id = 0).
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -18,6 +19,12 @@ layout(push_constant) uniform PushConstants {
 void main() {
     FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
     uint id = gl_GlobalInvocationID.x;
+
+    // Multi-cell membership: zero this run's claim table before the chunk/model
+    // passes read it. The barrier after this dispatch orders the clear.
+    if (BF_BUFFER_PRESENT(ctx.staticChunkClaimBufferAddr) && id < ctx.staticChunkClaimCount) {
+        GET_CHUNK_CLAIM(ctx.staticChunkClaimBufferAddr, id) = 0u;
+    }
 
     // id 0 owns the scalar resets: draw count, dispatch counts, and stats.
     if (id == 0) {

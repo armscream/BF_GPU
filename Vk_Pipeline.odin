@@ -83,11 +83,14 @@ Pipeline_Audit_State :: struct {
 PIPELINE_AUDIT: Pipeline_Audit_State
 
 // pipeline_audit_raster_key folds the static raster/blend/depth state into a
-// hash. Dynamic state (viewport, scissor, bias, blend constants) is excluded.
+// hash. Dynamic state (viewport, scissor, blend constants) is excluded.
 pipeline_audit_raster_key :: proc(d: ^Graphics_Pipeline_Description) -> u64 {
 	h := PIPELINE_KEY_HASHER_SEED
 	h = hash_combine_u64(h, u64(d.depth_test))
 	h = hash_combine_u64(h, u64(d.depth_write))
+	h = hash_combine_u64(h, u64(transmute(u32)d.depth_compare))
+	h = hash_combine_u64(h, u64(transmute(u32)d.depth_bias_constant))
+	h = hash_combine_u64(h, u64(transmute(u32)d.depth_bias_slope))
 	h = hash_combine_u64(h, u64(transmute(u32)d.cull_mode))
 	h = hash_combine_u64(h, u64(transmute(u32)d.front_face))
 	h = hash_combine_u64(h, u64(transmute(u32)d.polygon_mode))
@@ -192,6 +195,16 @@ Graphics_Pipeline_Description :: struct {
 	// standard viewport / scissor / depth-bias / blend-constant set.
 	depth_test:        bool,
 	depth_write:       bool,
+	// depth_compare overrides the compare op while depth_test is on. The zero
+	// value means LESS_OR_EQUAL (the default every material pipeline uses). The
+	// editor terrain surface sets LESS so a model drawn before it wins depth ties
+	// instead of flickering where the two surfaces meet or quantize together.
+	depth_compare:     vk.CompareOp,
+	// depth_bias_constant/depth_bias_slope push fragments along the view depth
+	// (positive is farther). Non-zero enables depthBiasEnable. The editor terrain
+	// surface biases itself behind scene geometry so models resting on it win.
+	depth_bias_constant: f32,
+	depth_bias_slope:    f32,
 	cull_mode:         vk.CullModeFlags,
 	front_face:        vk.FrontFace,
 	samples:           u32,
@@ -263,6 +276,9 @@ pipeline_key :: proc(d: ^Graphics_Pipeline_Description) -> u64 {
 	h = hash_combine_u64(h, u64(d.depth_test))
 	h = hash_combine_u64(h, u64(d.depth_write))
 	// bit_set / enum values are 4-byte backed; promote through u64.
+	h = hash_combine_u64(h, u64(transmute(u32)d.depth_compare))
+	h = hash_combine_u64(h, u64(transmute(u32)d.depth_bias_constant))
+	h = hash_combine_u64(h, u64(transmute(u32)d.depth_bias_slope))
 	h = hash_combine_u64(h, u64(transmute(u32)d.cull_mode))
 	h = hash_combine_u64(h, u64(transmute(u32)d.front_face))
 	h = hash_combine_u64(h, u64(transmute(u32)d.polygon_mode))
@@ -620,10 +636,10 @@ vulkan_build_graphics_pipeline :: proc(
 		polygonMode              = d.polygon_mode,
 		cullMode                 = d.cull_mode,
 		frontFace                = d.front_face,
-		depthBiasEnable          = false,
-		depthBiasConstantFactor  = 0.0,
+		depthBiasEnable          = b32(d.depth_bias_constant != 0 || d.depth_bias_slope != 0),
+		depthBiasConstantFactor  = d.depth_bias_constant,
 		depthBiasClamp           = 0.0,
-		depthBiasSlopeFactor     = 0.0,
+		depthBiasSlopeFactor     = d.depth_bias_slope,
 		lineWidth                = 1.0,
 	}
 
@@ -648,7 +664,7 @@ vulkan_build_graphics_pipeline :: proc(
 		sType                 = .PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
 		depthTestEnable       = b32(d.depth_test),
 		depthWriteEnable      = b32(d.depth_write),
-		depthCompareOp        = .LESS_OR_EQUAL if d.depth_test else .ALWAYS,
+		depthCompareOp        = .LESS_OR_EQUAL if d.depth_test && d.depth_compare == .NEVER else (d.depth_compare if d.depth_test else .ALWAYS),
 		depthBoundsTestEnable = false,
 		stencilTestEnable     = b32(d.stencil_test),
 		front                 = stencil_state,

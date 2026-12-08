@@ -32,12 +32,15 @@ bool TestConeCullingLight(GpuMeshletCollider collider, vec3 lightDir) {
 
 uint TestSphereFrustum(vec3 center, float radius, vec4 planes[6]) {
     bool isIntersecting = false;
+    // Expand by a small relative epsilon so an object resting on a frustum plane
+    // is not culled by floating-point noise (edge-of-screen popping).
+    float r = radius * 1.0005 + 1e-4;
     for(int i = 0; i < 6; ++i) {
         vec4 plane = planes[i];
         float dist = dot(plane.xyz, center) - plane.w;
         
-        if(dist < -radius) return INTERSECTION_OUTSIDE;
-        if(dist < radius) isIntersecting = true;
+        if(dist < -r) return INTERSECTION_OUTSIDE;
+        if(dist < r) isIntersecting = true;
     }
     return isIntersecting ? INTERSECTION_INTERSECT : INTERSECTION_INSIDE;
 }
@@ -51,9 +54,12 @@ uint TestAABBFrustum(vec3 aabbMin, vec3 aabbMax, vec4 planes[6]) {
         vec4 plane = planes[i];
         float r = dot(extents, abs(plane.xyz));
         float dist = dot(plane.xyz, center) - plane.w;
+        // Same relative epsilon as the sphere test: a box touching the plane is
+        // kept.
+        float re = r * 1.0005 + 1e-4;
         
-        if (dist < -r) return INTERSECTION_OUTSIDE;
-        if (dist < r) isIntersecting = true;
+        if (dist < -re) return INTERSECTION_OUTSIDE;
+        if (dist < re) isIntersecting = true;
     }
     return isIntersecting ? INTERSECTION_INTERSECT : INTERSECTION_INSIDE;
 }

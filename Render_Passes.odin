@@ -50,14 +50,33 @@ render_record_morton :: proc(rec: ^Frame_Recorder) -> bool {
 }
 
 @(private)
-render_record_culling :: proc(rec: ^Frame_Recorder) -> bool {
+render_record_culling_prepass :: proc(rec: ^Frame_Recorder) -> bool {
 	if rec.ctx == nil || rec.gpu == nil do return true
 	if !vulkan_culling_initialized() do return true
 	return vulkan_record_culling_passes(
 		frame_recorder_command_buffer(rec),
 		rec.ctx,
 		rec.gpu,
+		true,
 	)
+}
+
+@(private)
+render_record_culling_shade :: proc(rec: ^Frame_Recorder) -> bool {
+	if rec.ctx == nil || rec.gpu == nil do return true
+	if !vulkan_culling_initialized() do return true
+	return vulkan_record_culling_passes(
+		frame_recorder_command_buffer(rec),
+		rec.ctx,
+		rec.gpu,
+		false,
+	)
+}
+
+@(private)
+render_record_depth_prepass :: proc(rec: ^Frame_Recorder) -> bool {
+	if rec.ctx == nil do return true
+	return vulkan_traditional_record_hzb_prepass(frame_recorder_command_buffer(rec), rec.ctx)
 }
 
 @(private)
@@ -283,15 +302,22 @@ render_pass_morton :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 
 // render_pass_culling runs the reset + chunk / model / mesh culling chain.
 // The recorder owns the compute -> indirect-draw edge that follows it.
-render_pass_culling :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
+render_pass_culling :: proc(ctx: ^Frame_Context_State, disable_occlusion: bool = false) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name        = "BF_GPU.Culling",
 		phase       = .Frame,
 		queue       = .Compute,
 		sync_after  = .Compute_To_Graphics,
-		record      = render_record_culling,
+		record      = render_record_culling_shade,
 		timer       = .Culling_End,
 		timer_valid = true,
+	}
+	if disable_occlusion {
+		pass.name   = "BF_GPU.Culling.Prepass"
+		pass.record = render_record_culling_prepass
+		// The prepass cull feeds a graphics prepass, so its edge belongs to the
+		// prepass pass; a compute->indirect edge here would only add a wait.
+		pass.timer_valid = false
 	}
 
 	stage: vk.PipelineStageFlags2 = {.COMPUTE_SHADER}
@@ -314,6 +340,7 @@ render_pass_culling :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		.Model_Visible_Index,
 		.Static_Chunk_Visible_Index,
 		.Static_Chunk_Count,
+		.Static_Chunk_Claim,
 		.Model_Count,
 		.Morton_Chunk_Visible_Indirect_Dispatch,
 		.Morton_Chunk_Visible_Index,
@@ -321,6 +348,53 @@ render_pass_culling :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	for kind in writes {
 		render_declare_buffer(&pass, ctx, kind, true, stage, {.SHADER_WRITE})
 	}
+	return pass
+}
+
+// render_pass_depth_prepass renders the opaque bucket into the depth attachment
+// before the Hi-Z pyramid is rebuilt, so culling can run against a pile built
+// from the current frame rather than a MAX_FRAMES_IN_FLIGHT-old one. It uses the
+// prepass cull's (frustum-only) compact list. The traditional pass re-clears and
+// re-renders depth; this image is only consumed by Hi-Z.
+render_pass_depth_prepass :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
+	pass := Frame_Pass_Desc {
+		name       = "BF_GPU.DepthPrepass.HZB",
+		phase      = .Frame,
+		// Depth writes must be visible to the Hi-Z compute linearize pass.
+		sync_after = .Graphics_To_Compute,
+		record     = render_record_depth_prepass,
+	}
+
+	stage: vk.PipelineStageFlags2 = {.DRAW_INDIRECT, .VERTEX_SHADER}
+	reads := []Gpu_Buffer_Kind {
+		.Global_Compact_Indirect_Command,
+		.Global_Compact_Indirect_Command_Descriptor,
+		.Global_Compact_Draw_Count,
+		.Global_Instance_Index,
+		.Skin_Model,
+		.Skin_Instance,
+		.Skin_Instance_Sparse_Map,
+		.Skin_Palette,
+	}
+	for kind in reads {
+		render_declare_buffer(
+			&pass,
+			ctx,
+			kind,
+			false,
+			stage,
+			{.INDIRECT_COMMAND_READ, .SHADER_READ},
+		)
+	}
+	render_declare_image(
+		&pass,
+		VULKAN_TRADITIONAL_STATE.depth_image,
+		{.DEPTH, .STENCIL},
+		.DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		{.EARLY_FRAGMENT_TESTS, .LATE_FRAGMENT_TESTS},
+		{.DEPTH_STENCIL_ATTACHMENT_WRITE},
+		true,
+	)
 	return pass
 }
 
