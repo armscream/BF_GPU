@@ -707,11 +707,12 @@ Debug_GPU_State :: struct {
 	terrain_lod_buffers:              [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_candidate_count_buffers:  [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	// Per frame-slot streaming cache. The height pool stores one block per
-	// resident page; page_coord/page_revision record what each residency slot
-	// currently holds so an unchanged page is not re-uploaded. chunk_generation
-	// and chunk_revision gate the chunk descriptor flush.
+	// resident page; page_coord/page_hash record what content each residency slot
+	// currently holds so an unchanged page is not re-uploaded (a sculpt stroke only
+	// re-uploads the pages whose samples changed). chunk_generation and
+	// chunk_revision gate the chunk descriptor flush.
 	terrain_slot_page_coord:     [MAX_FRAMES_IN_FLIGHT][TERRAIN_RESIDENT_PAGE_CAP][2]i32,
-	terrain_slot_page_revision:  [MAX_FRAMES_IN_FLIGHT][TERRAIN_RESIDENT_PAGE_CAP]u64,
+	terrain_slot_page_hash:      [MAX_FRAMES_IN_FLIGHT][TERRAIN_RESIDENT_PAGE_CAP]u64,
 	terrain_slot_index_signature: [MAX_FRAMES_IN_FLIGHT]u64,
 	terrain_slot_chunk_generation: [MAX_FRAMES_IN_FLIGHT]u64,
 	terrain_slot_chunk_revision:   [MAX_FRAMES_IN_FLIGHT]u64,
@@ -1461,6 +1462,12 @@ vulkan_debug_init :: proc() -> bool {
 					vulkan_destroy_buffer_now(&preview_buf)
 				}
 			}
+		}
+
+		// Force the first page upload for every slot: a real page hash will not match
+		// the sentinel, so the content-hash gate starts from "not uploaded".
+		for s in 0 ..< MAX_FRAMES_IN_FLIGHT {
+			for i in 0 ..< TERRAIN_RESIDENT_PAGE_CAP do st.terrain_slot_page_hash[s][i] = ~u64(0)
 		}
 
 		st.initialized = true

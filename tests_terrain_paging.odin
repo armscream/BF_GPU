@@ -5,8 +5,14 @@
 package BF_GPU
 
 import "core:math"
+import "core:sync"
 import "core:testing"
 import Core "../../Core"
+
+// The residency tests mutate package-global terrain state, so they must not run
+// concurrently with each other under the parallel test runner.
+@(private)
+TEST_TERRAIN_PAGING_MUTEX: sync.Mutex
 
 @(private)
 testterrain_paging_reset :: proc() {
@@ -155,19 +161,21 @@ terrain_page_apron_clamps_at_world_edge :: proc(t: ^testing.T) {
 // page that leaves the window evicts after its grace period.
 @(test)
 terrain_residency_window_is_bounded_and_evicts :: proc(t: ^testing.T) {
-	// Ten pages per axis is wider than the 8-page window, so the window slides.
-	cells := u32(TERRAIN_PAGE_CELLS) * 10
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+	// Twenty pages per axis is wider than the 16-page window, so the window slides.
+	cells := u32(TERRAIN_PAGE_CELLS) * 20
 	desc, heights, indices, chunks := testterrain_paging_desc(cells, 1)
 	defer delete(heights)
 	defer delete(indices)
 	defer delete(chunks)
-	defer terrain_mesh_clear()
 	testterrain_paging_reset()
 
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
 
-	// Eye at the centre of page (0,0): the window is the first 8x8 pages.
-	terrain_mesh_update_residency(64, 64, true)
+	// Eye at the centre of page (0,0): the window is the first 16x16 pages.
+	terrain_mesh_update_residency(64, 64, 0, true)
 	testing.expect_value(t, TERRAIN_WINDOW_MIN_X, i32(0))
 	testing.expect_value(t, TERRAIN_WINDOW_MAX_X, i32(TERRAIN_RESIDENT_PAGE_AXIS))
 	testing.expect(t, testterrain_window_fully_resident(), "window resident")
@@ -178,19 +186,19 @@ terrain_residency_window_is_bounded_and_evicts :: proc(t: ^testing.T) {
 	generation := TERRAIN_RESIDENCY_GENERATION
 	testing.expect(t, generation > 0, "residency changed")
 
-	// Eye at the centre of page (9,9): the window clamps to pages 2..10 and the
+	// Eye at the centre of page (19,19): the window clamps to pages 4..20 and the
 	// pool stays bounded while the far corner loads.
-	eye := f32(9 * TERRAIN_PAGE_CELLS + TERRAIN_PAGE_CELLS / 2)
+	eye := f32(19 * TERRAIN_PAGE_CELLS + TERRAIN_PAGE_CELLS / 2)
 	for _ in 0 ..< 40 {
-		terrain_mesh_update_residency(eye, eye, true)
+		terrain_mesh_update_residency(eye, eye, 0, true)
 		testing.expect(
 			t,
 			testterrain_resident_count() <= TERRAIN_RESIDENT_PAGE_CAP,
 			"page pool bounded",
 		)
 	}
-	testing.expect_value(t, TERRAIN_WINDOW_MIN_X, i32(2))
-	testing.expect_value(t, TERRAIN_WINDOW_MAX_X, i32(10))
+	testing.expect_value(t, TERRAIN_WINDOW_MIN_X, i32(4))
+	testing.expect_value(t, TERRAIN_WINDOW_MAX_X, i32(20))
 	testing.expect(t, testterrain_window_fully_resident(), "far window resident")
 	testing.expect(t, TERRAIN_RESIDENCY_GENERATION > generation, "window moved")
 
@@ -199,9 +207,112 @@ terrain_residency_window_is_bounded_and_evicts :: proc(t: ^testing.T) {
 
 	// Moving back loads the near window again from the authored source.
 	for _ in 0 ..< 40 {
-		terrain_mesh_update_residency(64, 64, true)
+		terrain_mesh_update_residency(64, 64, 0, true)
 	}
 	testing.expect_value(t, TERRAIN_WINDOW_MIN_X, i32(0))
 	testing.expect(t, testterrain_window_fully_resident(), "near window resident")
 	testing.expect_value(t, testterrain_resident_count(), TERRAIN_RESIDENT_PAGE_WINDOW)
+}
+
+// The runtime view-distance setting sizes the resident window: a short view
+// loads a smaller block, and disabling the distance cull keeps the full block.
+@(test)
+terrain_residency_follows_view_distance :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+	cells := u32(TERRAIN_PAGE_CELLS) * 20
+	desc, heights, indices, chunks := testterrain_paging_desc(cells, 1)
+	defer delete(heights)
+	defer delete(indices)
+	defer delete(chunks)
+	testterrain_paging_reset()
+
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+
+	// page_world is TERRAIN_PAGE_CELLS metres here, so 64 m fits inside one page
+	// of margin: the window stays at the 4-page minimum block.
+	for _ in 0 ..< 40 do terrain_mesh_update_residency(64, 64, 64, true)
+	testing.expect_value(
+		t, TERRAIN_WINDOW_MAX_X - TERRAIN_WINDOW_MIN_X, i32(4),
+	)
+	testing.expect(t, testterrain_window_fully_resident(), "small window resident")
+	testing.expect_value(t, testterrain_resident_count(), 16)
+
+	// A view distance that needs more than the cap restores the full block.
+	for _ in 0 ..< 40 do terrain_mesh_update_residency(64, 64, 1_024, true)
+	testing.expect_value(
+		t, TERRAIN_WINDOW_MAX_X - TERRAIN_WINDOW_MIN_X, i32(TERRAIN_RESIDENT_PAGE_AXIS),
+	)
+	testing.expect(t, testterrain_window_fully_resident(), "full window resident")
+
+	// A disabled distance cull (<= 0) keeps the full block, matching the old
+	// fixed-window behaviour.
+	for _ in 0 ..< 40 do terrain_mesh_update_residency(64, 64, 0, true)
+	testing.expect_value(
+		t, TERRAIN_WINDOW_MAX_X - TERRAIN_WINDOW_MIN_X, i32(TERRAIN_RESIDENT_PAGE_AXIS),
+	)
+}
+
+// A 10 km world far wider than the resident window streams as the camera walks:
+// the window follows, the pool stays bounded, and the visible block stays
+// fully resident at every step. This exercises residency/eviction, not the GPU
+// draw, so it is the headless half of the Stage 3 walk test.
+@(test)
+terrain_streaming_walks_ten_kilometres :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+	// 2560 cells at 5 m = 12.8 km on a side; 40 tiles, 20 pages per axis, so
+	// the 16-page window only ever holds part of the world.
+	cells := u32(2560)
+	desc, heights, indices, chunks := testterrain_paging_desc(cells, 5)
+	defer delete(heights)
+	defer delete(indices)
+	defer delete(chunks)
+	testterrain_paging_reset()
+
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+
+	span := f32(cells) * f32(desc.cell_size)
+	for step in 0 ..= 64 {
+		eye := span * f32(step) / 64.0
+		terrain_mesh_update_residency(eye, eye, 0, true)
+		count := testterrain_resident_count()
+		testing.expect(t, count <= TERRAIN_RESIDENT_PAGE_CAP, "resident pool bounded")
+		testing.expect(t, testterrain_window_fully_resident(), "window resident across the walk")
+	}
+}
+
+// The per-page content hash is what lets a stroke skip unchanged pages: an
+// interior edit moves only its page, an edit on a page boundary moves both
+// neighbours because the apron samples are shared.
+@(test)
+terrain_page_hash_tracks_changed_page :: proc(t: ^testing.T) {
+	cells := TERRAIN_PAGE_CELLS * 2
+	width := cells + 1
+	h := make([]f32, width * width)
+	defer delete(h)
+	for z in 0 ..< width {
+		for x in 0 ..< width {
+			h[z * width + x] = f32(x) * 0.5 + f32(z) * 0.25
+		}
+	}
+
+	h00 := terrain_page_hash(h, width, cells, 0, 0)
+	h10 := terrain_page_hash(h, width, cells, 1, 0)
+
+	// Interior of page 0: page 1's block only reaches one apron cell in.
+	hidx := (TERRAIN_PAGE_CELLS / 2) * width + TERRAIN_PAGE_CELLS / 2
+	h[hidx] += 10
+	testing.expect(t, terrain_page_hash(h, width, cells, 0, 0) != h00, "page 0 hash moved")
+	testing.expect(t, terrain_page_hash(h, width, cells, 1, 0) == h10, "page 1 hash unchanged")
+
+	// The shared boundary sample is in both blocks' aprons, so it dirties both.
+	seam := (TERRAIN_PAGE_CELLS / 2) * width + TERRAIN_PAGE_CELLS
+	after0 := terrain_page_hash(h, width, cells, 0, 0)
+	after1 := terrain_page_hash(h, width, cells, 1, 0)
+	h[seam] -= 3
+	testing.expect(t, terrain_page_hash(h, width, cells, 0, 0) != after0, "left page dirtied by seam")
+	testing.expect(t, terrain_page_hash(h, width, cells, 1, 0) != after1, "right page dirtied by seam")
 }

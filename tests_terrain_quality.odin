@@ -16,19 +16,20 @@ graphics_settings_terrain_quality_maps_presets :: proc(t: ^testing.T) {
 	// chunk_edge = 1 makes metres == chunks, so the table is asserted exactly.
 	Core.graphics_settings_set_terrain_quality(&settings, .Low, 1.0)
 	testing.expect_value(t, settings.terrain_quality, Core.Terrain_Quality.Low)
-	testing.expect_value(t, settings.terrain_lod0_chunks, f32(1))
-	testing.expect_value(t, settings.terrain_lod_count, u32(4))
-	testing.expect_value(t, settings.terrain_view_distance, f32(16))
-	testing.expect_value(t, settings.fog_max_distance, f32(16))
+	testing.expect_value(t, settings.terrain_lod0_chunks, f32(0.25))
+	testing.expect_value(t, settings.terrain_lod_count, u32(5))
+	testing.expect_value(t, settings.terrain_view_distance, f32(4))
+	testing.expect_value(t, settings.fog_max_distance, f32(4))
 
 	Core.graphics_settings_set_terrain_quality(&settings, .Medium, 1.0)
-	testing.expect_value(t, settings.terrain_lod0_chunks, f32(2))
-	testing.expect_value(t, settings.terrain_view_distance, f32(24))
+	testing.expect_value(t, settings.terrain_lod0_chunks, f32(0.5))
+	testing.expect_value(t, settings.terrain_view_distance, f32(6))
+	testing.expect_value(t, settings.terrain_lod_count, u32(6))
 
 	Core.graphics_settings_set_terrain_quality(&settings, .High, 1.0)
-	testing.expect_value(t, settings.terrain_lod0_chunks, f32(2))
-	testing.expect_value(t, settings.terrain_view_distance, f32(64))
-	testing.expect_value(t, settings.terrain_lod_count, u32(5))
+	testing.expect_value(t, settings.terrain_lod0_chunks, f32(0.5))
+	testing.expect_value(t, settings.terrain_view_distance, f32(16))
+	testing.expect_value(t, settings.terrain_lod_count, u32(7))
 
 	Core.graphics_settings_set_terrain_quality(&settings, .Off, 1.0)
 	testing.expect_value(t, settings.terrain_lod0_chunks, f32(0))
@@ -46,7 +47,7 @@ graphics_settings_terrain_quality_maps_presets :: proc(t: ^testing.T) {
 	Core.graphics_settings_set_terrain_quality(&settings, .Low, 0)
 	testing.expect_value(
 		t, settings.terrain_view_distance,
-		f32(16) * Core.TERRAIN_QUALITY_DEFAULT_CHUNK_EDGE,
+		f32(4) * Core.TERRAIN_QUALITY_DEFAULT_CHUNK_EDGE,
 	)
 }
 
@@ -149,4 +150,6 @@ terrain_runtime_config_maps_settings :: proc(t: ^testing.T) {
 	empty := terrain_runtime_config(&GPU_Runtime_Settings{})
 	testing.expect(t, !empty.use_runtime)
 	testing.expect(t, !empty.hidden)
+	// Authored (lod_count 0) uses every published level, so it still coarsens.
+	testing.expect_value(t, empty.lod_count, u32(Core.TERRAIN_MESH_LOD_COUNT))
 }

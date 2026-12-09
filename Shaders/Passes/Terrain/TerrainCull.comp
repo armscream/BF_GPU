@@ -20,7 +20,7 @@
 
 #define TERRAIN_CHUNK_CAP 4096
 #define TERRAIN_TILE_AXIS_MAX 64
-#define TERRAIN_LOD_COUNT 5
+#define TERRAIN_LOD_COUNT 7
 #define TERRAIN_LOD_HYSTERESIS 0.1
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -272,6 +272,10 @@ void main() {
                 bandLo = pc.bandUnit * float(1u << uint(lod - 1));
                 bandHi = pc.bandUnit * float(1u << uint(lod));
             }
+            // The coarsest level has no coarser neighbour to morph toward;
+            // morphing it would collapse its vertices onto a grid larger than the
+            // tile. Keep it at its own step.
+            if (lod >= lodCount - 1) { bandLo = 1e30; bandHi = 1e30; }
         }
 
         uint slot = atomicAdd(sCount, 1u);

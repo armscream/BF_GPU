@@ -24,28 +24,37 @@ import mth "../../Core/BF_Math"
 // height block in the GPU pool. The block carries a one-cell apron on every side
 // so central-difference normals and the LOD morph sample the neighbouring page's
 // real heights: page boundaries are watertight without depending on residency.
-TERRAIN_TILE_CELLS  :: 16
-TERRAIN_PAGE_TILES  :: 8
+//
+// A tile is a big LOD node (64 cells) so it carries seven doubling LOD levels:
+// step 1,2,4,8,16,32,64. Near detail stays at one sample per cell while distant
+// terrain coarsens four times further than a 16-cell tile could, and the larger
+// tile cuts the chunk count per unit area, which is what lets the residency
+// window grow. A page stays 128 cells, so height blocks and page seams are
+// unchanged.
+TERRAIN_TILE_CELLS  :: 64
+TERRAIN_PAGE_TILES  :: 2
 TERRAIN_PAGE_CELLS  :: TERRAIN_TILE_CELLS * TERRAIN_PAGE_TILES
 TERRAIN_PAGE_APRON  :: 1
 TERRAIN_PAGE_WIDTH  :: TERRAIN_PAGE_CELLS + 2 * TERRAIN_PAGE_APRON + 1
 TERRAIN_PAGE_SAMPLES :: TERRAIN_PAGE_WIDTH * TERRAIN_PAGE_WIDTH
 
-// Residency window: an 8x8 page square around the camera, i.e. 64 tiles per
-// axis, which is exactly the cull's adjacent-LOD grid. Extra slots above the
-// window are grace slots: a page that leaves the window survives a few frames
-// so camera jitter does not re-upload it.
-TERRAIN_RESIDENT_PAGE_AXIS   :: 8
+// Residency window: a 16x16 page square around the camera. A page is 128 cells,
+// so the window covers 2048 cells per axis (twice the old 8x8 block). With
+// 64-cell tiles the window is 32x32 tiles, which still fits the chunk budget.
+// The window follows the runtime view-distance setting within this bound. Extra
+// slots above the window are grace slots: a page that leaves the window survives
+// a few frames so camera jitter does not re-upload it.
+TERRAIN_RESIDENT_PAGE_AXIS   :: 16
 TERRAIN_RESIDENT_PAGE_WINDOW :: TERRAIN_RESIDENT_PAGE_AXIS * TERRAIN_RESIDENT_PAGE_AXIS
-TERRAIN_RESIDENT_PAGE_CAP    :: 80
+TERRAIN_RESIDENT_PAGE_CAP    :: 288
 TERRAIN_PAGE_GRACE_FRAMES    :: u64(30)
 
-// Chunk budget is one chunk per resident tile. The shared uniform LOD index
-// templates are independent of world size (341 cells over every LOD of a
-// 16-cell tile), so the index buffer no longer scales with the terrain.
+// One chunk per resident tile. With 64-cell tiles a 16-page window is 32x32
+// tiles (1024 chunks); the template holds every LOD of one tile, including the
+// coarsest step-64 quad.
 TERRAIN_CHUNK_CAP     :: 4_096
 TERRAIN_TILE_AXIS_MAX :: 64
-TERRAIN_INDEX_CAP     :: 2_048
+TERRAIN_INDEX_CAP     :: 32_768
 
 #assert(TERRAIN_RESIDENT_PAGE_WINDOW * TERRAIN_PAGE_TILES * TERRAIN_PAGE_TILES <= TERRAIN_CHUNK_CAP)
 #assert(TERRAIN_RESIDENT_PAGE_CAP >= TERRAIN_RESIDENT_PAGE_WINDOW)
@@ -79,7 +88,7 @@ Terrain_Cull_Chunk :: struct {
 	page:        [4]i32, // resident slot, block grid x0, block grid z0, block width
 }
 
-#assert(size_of(Terrain_Cull_Chunk) == 80)
+#assert(size_of(Terrain_Cull_Chunk) == 96)
 TERRAIN_CHUNK_DESC_BYTES :: vk.DeviceSize(size_of(Terrain_Cull_Chunk) * TERRAIN_CHUNK_CAP)
 
 // TerrainCull.comp push constant. One workgroup owns every chunk so the CDLOD
@@ -203,6 +212,14 @@ TERRAIN_RESIDENCY_GENERATION: u64
 @(private)
 TERRAIN_PAGE_LAYOUT: u64
 
+// Per-page content hashes of the staged height blocks (index pz*axis + px), so
+// the upload step re-uploads only pages whose samples changed instead of every
+// resident page on each sculpt stroke.
+@(private)
+TERRAIN_PAGE_HASH: []u64
+@(private)
+TERRAIN_PAGE_HASH_AXIS: int
+
 // Current resident window in page coordinates: [min, max). The chunk builder and
 // the cull's grid origin both derive from it.
 @(private)
@@ -322,6 +339,17 @@ terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	chunks := make([]Core.Terrain_Mesh_Chunk, int(desc.chunk_count), allocator)
 	if desc.chunk_count > 0 do copy(chunks, desc.chunks[:int(desc.chunk_count)])
 
+	// Hash each page block so the upload step can skip unchanged pages.
+	page_axis: int
+	if cells > 0 do page_axis = int((cells + u32(TERRAIN_PAGE_CELLS) - 1) / u32(TERRAIN_PAGE_CELLS))
+	page_hashes := make([]u64, page_axis * page_axis, allocator)
+	for pz in 0 ..< page_axis {
+		for px in 0 ..< page_axis {
+			page_hashes[pz * page_axis + px] =
+				terrain_page_hash(heights, int(desc.height_width), int(cells), px, pz)
+		}
+	}
+
 	signature := u64(14695981039346656037)
 	for v in indices do terrain_hash_mix(&signature, u64(v))
 
@@ -330,6 +358,9 @@ terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	delete(TERRAIN_MESH.heights, allocator)
 	delete(TERRAIN_MESH.indices, allocator)
 	delete(TERRAIN_MESH.chunks, allocator)
+	delete(TERRAIN_PAGE_HASH, allocator)
+	TERRAIN_PAGE_HASH = page_hashes
+	TERRAIN_PAGE_HASH_AXIS = page_axis
 	TERRAIN_MESH.heights = heights
 	TERRAIN_MESH.indices = indices
 	TERRAIN_MESH.chunks = chunks
@@ -370,6 +401,9 @@ terrain_mesh_clear :: proc() {
 	delete(TERRAIN_MESH.heights, TERRAIN_MESH.allocator)
 	delete(TERRAIN_MESH.indices, TERRAIN_MESH.allocator)
 	delete(TERRAIN_MESH.chunks, TERRAIN_MESH.allocator)
+	delete(TERRAIN_PAGE_HASH, TERRAIN_MESH.allocator)
+	TERRAIN_PAGE_HASH = nil
+	TERRAIN_PAGE_HASH_AXIS = 0
 	TERRAIN_MESH.heights = nil
 	TERRAIN_MESH.indices = nil
 	TERRAIN_MESH.chunks = nil
@@ -427,8 +461,12 @@ terrain_residency_reset :: proc() {
 // re-upload it; under pressure the least-recently-used slot is reused instead.
 // TERRAIN_RESIDENCY_GENERATION changes whenever the resident set changes, which
 // is what resets the GPU LOD hysteresis state.
+//
+// `view_distance` is the runtime graphics view-distance setting (metres; <= 0
+// disables the distance cull). The window is sized to cover it so a small view
+// distance loads fewer pages and a large one loads the full supported block.
 @(private)
-terrain_mesh_update_residency :: proc(eye_x, eye_z: f32, has_eye: bool) {
+terrain_mesh_update_residency :: proc(eye_x, eye_z, view_distance: f32, has_eye: bool) {
 	sync.mutex_lock(&TERRAIN_MESH.lock)
 	cells := TERRAIN_MESH.cells
 	cell := TERRAIN_MESH.cell_size
@@ -455,7 +493,16 @@ terrain_mesh_update_residency :: proc(eye_x, eye_z: f32, has_eye: bool) {
 	cam_px := clamp(i32(math.floor((eye_x - origin.x) / (cell * f32(TERRAIN_PAGE_CELLS)))), 0, page_axis - 1)
 	cam_pz := clamp(i32(math.floor((eye_z - origin.z) / (cell * f32(TERRAIN_PAGE_CELLS)))), 0, page_axis - 1)
 
+	// Size the window from the runtime view distance, in pages. One page of extra
+	// margin each side keeps the eye's own (up to one-page offset) cell covered.
 	axis := i32(TERRAIN_RESIDENT_PAGE_AXIS)
+	if view_distance > 0 {
+		page_world := cell * f32(TERRAIN_PAGE_CELLS)
+		if page_world > 0 {
+			half_pages := i32(math.ceil(view_distance / page_world)) + 1
+			axis = clamp(2 * half_pages, 1, i32(TERRAIN_RESIDENT_PAGE_AXIS))
+		}
+	}
 	half := axis / 2
 	min_x := clamp(cam_px - half, 0, max(0, page_axis - axis))
 	min_z := clamp(cam_pz - half, 0, max(0, page_axis - axis))
@@ -534,6 +581,25 @@ terrain_mesh_update_residency :: proc(eye_x, eye_z: f32, has_eye: bool) {
 	sync.mutex_unlock(&TERRAIN_MESH.lock)
 }
 
+// terrain_page_hash hashes a page's block exactly as terrain_page_extract reads
+// it, so the upload step can tell whether a page's GPU content actually changed
+// and skip re-uploading it. The apron samples are included: an edit on a page
+// boundary dirties both neighbours.
+terrain_page_hash :: proc(src: []f32, src_width, cells, px, pz: int) -> u64 {
+	h := u64(14695981039346656037)
+	block_x0 := px * TERRAIN_PAGE_CELLS - TERRAIN_PAGE_APRON
+	block_z0 := pz * TERRAIN_PAGE_CELLS - TERRAIN_PAGE_APRON
+	for lz in 0 ..< TERRAIN_PAGE_WIDTH {
+		gz := clamp(block_z0 + lz, 0, cells)
+		row := gz * src_width
+		for lx in 0 ..< TERRAIN_PAGE_WIDTH {
+			gx := clamp(block_x0 + lx, 0, cells)
+			terrain_hash_mix(&h, u64(transmute(u32) src[row + gx]))
+		}
+	}
+	return h
+}
+
 // terrain_page_extract fills dst with one page's height block plus apron from the
 // authored whole-world grid. Samples outside the world clamp to the edge, so the
 // blocks at the world boundary duplicate their last row/column and every page is
@@ -593,10 +659,17 @@ terrain_mesh_upload_slot :: proc(slot: int) -> (chunk_count: u32, ok: bool) {
 	tile_axis := TERRAIN_MESH.tile_axis
 	page_tiles := TERRAIN_PAGE_TILES
 	page_cells := TERRAIN_PAGE_CELLS
+	hash_axis := TERRAIN_PAGE_HASH_AXIS
+	page_hashes := TERRAIN_PAGE_HASH
 
 	for &s, si in TERRAIN_PAGE_SLOTS {
 		if !s.valid || !terrain_page_in_window(s.px, s.pz) do continue
-		if st.terrain_slot_page_revision[slot][si] == revision &&
+		hash := u64(0)
+		if hash_axis > 0 {
+			pi := int(s.pz) * hash_axis + int(s.px)
+			if pi >= 0 && pi < len(page_hashes) do hash = page_hashes[pi]
+		}
+		if st.terrain_slot_page_hash[slot][si] == hash &&
 		   st.terrain_slot_page_coord[slot][si].x == s.px &&
 		   st.terrain_slot_page_coord[slot][si].y == s.pz {
 			continue
@@ -607,7 +680,7 @@ terrain_mesh_upload_slot :: proc(slot: int) -> (chunk_count: u32, ok: bool) {
 			int(s.px), int(s.pz),
 			dst_heights[base:base + TERRAIN_PAGE_SAMPLES],
 		)
-		st.terrain_slot_page_revision[slot][si] = revision
+		st.terrain_slot_page_hash[slot][si] = hash
 		st.terrain_slot_page_coord[slot][si] = {s.px, s.pz}
 		_ = vma.FlushAllocation(
 			VULKAN_STATE.allocator,
@@ -753,10 +826,13 @@ Terrain_Runtime_Config :: struct {
 @(private)
 TERRAIN_FIRST_INSTANCE_WARNED: bool
 
-// terrain_runtime_config snapshots the current runtime terrain policy.
+// terrain_runtime_config snapshots the current runtime terrain policy. A zero
+// `terrain_lod_count` means "authored" (Inherit/Custom without an LOD override):
+// it uses every published level so the authored mesh LOD distance still coarsens
+// instead of collapsing to LOD0.
 terrain_runtime_config :: proc(settings: ^GPU_Runtime_Settings) -> Terrain_Runtime_Config {
 	if settings == nil do return {}
-	return Terrain_Runtime_Config {
+	cfg := Terrain_Runtime_Config {
 		hidden        = settings.terrain_quality == u8(Core.Terrain_Quality.Off),
 		use_runtime   = settings.terrain_lod0_chunks > 0 &&
 			settings.terrain_quality != u8(Core.Terrain_Quality.Off),
@@ -764,6 +840,8 @@ terrain_runtime_config :: proc(settings: ^GPU_Runtime_Settings) -> Terrain_Runti
 		lod0_chunks   = settings.terrain_lod0_chunks,
 		lod_count     = settings.terrain_lod_count,
 	}
+	if cfg.lod_count == 0 do cfg.lod_count = u32(Core.TERRAIN_MESH_LOD_COUNT)
+	return cfg
 }
 
 // terrain_mesh_bind_pipeline selects the prototype / wireframe / generated
@@ -807,7 +885,8 @@ terrain_mesh_prepare_frame :: proc() {
 	if st.terrain_args_mapped[slot] == nil do return
 
 	gpu := &MODULE_STATE_VALUE.gpu
-	if terrain_runtime_config(&gpu.settings).hidden do return
+	cfg := terrain_runtime_config(&gpu.settings)
+	if cfg.hidden do return
 	if !VULKAN_STATE.draw_indirect_first_instance_available {
 		if !TERRAIN_FIRST_INSTANCE_WARNED {
 			TERRAIN_FIRST_INSTANCE_WARNED = true
@@ -825,7 +904,7 @@ terrain_mesh_prepare_frame :: proc() {
 		eye_z = gpu.cameras.data[cam_index].eye.z
 		has_eye = true
 	}
-	terrain_mesh_update_residency(eye_x, eye_z, has_eye)
+	terrain_mesh_update_residency(eye_x, eye_z, cfg.view_distance, has_eye)
 
 	nchunks, upload_ok := terrain_mesh_upload_slot(slot)
 	if !upload_ok do return
