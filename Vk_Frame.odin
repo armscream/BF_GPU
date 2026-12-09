@@ -640,9 +640,9 @@ vulkan_submit_compute :: proc(frame: ^Vulkan_Frame) -> bool {
 	VULKAN_STATE.compute_timeline_value += 1
 	signal_value := VULKAN_STATE.compute_timeline_value
 
-	wait_semaphores: [2]vk.Semaphore
-	wait_stages: [2]vk.PipelineStageFlags
-	wait_values: [2]u64
+	wait_semaphores: [3]vk.Semaphore
+	wait_stages: [3]vk.PipelineStageFlags
+	wait_values: [3]u64
 	wait_count: u32 = 0
 	if VULKAN_STATE.dedicated_transfer_queue_available &&
 	   VULKAN_STATE.transfer_timeline != cast(vk.Semaphore)0 &&
@@ -659,6 +659,16 @@ vulkan_submit_compute :: proc(frame: ^Vulkan_Frame) -> bool {
 		wait_semaphores[wait_count] = VULKAN_STATE.compute_timeline
 		wait_stages[wait_count] = {.TRANSFER, .COMPUTE_SHADER}
 		wait_values[wait_count] = VULKAN_STATE.compute_timeline_value - 1
+		wait_count += 1
+	}
+	// The upload pass records the streamed page copies, which target pages the
+	// batched vkQueueBindSparse just bound. Wait on its timeline instead of
+	// stalling the host on a fence.
+	bind_sem, bind_value := vulkan_vt_bind_wait()
+	if bind_value > 0 && bind_sem != {} {
+		wait_semaphores[wait_count] = bind_sem
+		wait_stages[wait_count] = {.TRANSFER, .COMPUTE_SHADER}
+		wait_values[wait_count] = bind_value
 		wait_count += 1
 	}
 
@@ -732,9 +742,9 @@ vulkan_submit_graphics :: proc(frame: ^Vulkan_Frame, image_index: u32, compute_w
 	//
 	// Arrays are sized to 3 unconditionally so the dedicated paths can
 	// populate higher indices; shorter lists are reported through the counts.
-	wait_semaphores: [4]vk.Semaphore
-	wait_stages: [4]vk.PipelineStageFlags
-	wait_values: [4]u64
+	wait_semaphores: [5]vk.Semaphore
+	wait_stages: [5]vk.PipelineStageFlags
+	wait_values: [5]u64
 	wait_count: u32 = 0
 	if !render_probe_no_acquire_wait() {
 		wait_semaphores[wait_count] = frame.image_available
@@ -755,6 +765,17 @@ vulkan_submit_graphics :: proc(frame: ^Vulkan_Frame, image_index: u32, compute_w
 		wait_stages[wait_count] = {.DRAW_INDIRECT, .VERTEX_SHADER, .FRAGMENT_SHADER, .COMPUTE_SHADER}
 		wait_values[wait_count] = compute_wait_value
 		wait_count += 1
+	} else {
+		// No compute submission carried the upload pass, so this graphics
+		// submission records the streamed page copies directly and must wait on
+		// the batched sparse bind.
+		bind_sem, bind_value := vulkan_vt_bind_wait()
+		if bind_value > 0 && bind_sem != {} {
+			wait_semaphores[wait_count] = bind_sem
+			wait_stages[wait_count] = {.TRANSFER, .VERTEX_SHADER, .FRAGMENT_SHADER, .COMPUTE_SHADER}
+			wait_values[wait_count] = bind_value
+			wait_count += 1
+		}
 	}
 	// Without a dedicated compute queue the state pass records on graphics and
 	// updates the single persistent state buffer in place; order it behind the

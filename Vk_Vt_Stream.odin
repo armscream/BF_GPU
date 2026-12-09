@@ -139,6 +139,12 @@ Vulkan_Vt_Stream_State :: struct {
 	residency:   [MAX_FRAMES_IN_FLIGHT]Vulkan_Vt_Residency,
 	staging:     [MAX_FRAMES_IN_FLIGHT]Vulkan_Vt_Stage,
 	pending:     Vt_Frame_Pending,
+	// Timeline signalled by each batched vkQueueBindSparse. The frame submission
+	// that records the page copies waits on `pending_bind_value`, so the CPU
+	// never blocks on the bind.
+	bind_timeline:      vk.Semaphore,
+	bind_timeline_value: u64,
+	pending_bind_value:  u64,
 	residency_next: u32,
 	residency_info: map[GPU_Texture_ID]Vt_Residency_Info,
 	// Slot -> image handle, so the pump never reads the descriptor map the
@@ -188,6 +194,14 @@ vulkan_vt_residency_addr :: proc(slot: int) -> u64 {
 	return u64(state.residency[slot].device.device_address)
 }
 
+// vulkan_vt_bind_wait returns the bind timeline and the value the next frame
+// submission must wait on (0 when this frame bound no pages).
+vulkan_vt_bind_wait :: proc() -> (sem: vk.Semaphore, value: u64) {
+	state := &VULKAN_VT_STREAM
+	if !state.initialized do return {}, 0
+	return state.bind_timeline, state.pending_bind_value
+}
+
 // vulkan_vt_stream_init creates the device-local page tables, residency bits,
 // staging buffers and host mirrors, then pushes the initial contents so the
 // shader never reads uninitialized device memory. Failure is non-fatal: the
@@ -206,6 +220,21 @@ vulkan_vt_stream_init :: proc() -> bool {
 	state.pending.tile_copies = make([dynamic]Vt_Tile_Copy, 0, VT_STREAM_UPLOAD_CAP)
 	state.pending.transitions = make([dynamic]Vt_Transition, 0, 8)
 	state.pending.dirty_keys = make([dynamic]GPU_Texture_ID, 0, 16)
+
+	sem_type := vk.SemaphoreTypeCreateInfo {
+		sType         = .SEMAPHORE_TYPE_CREATE_INFO,
+		semaphoreType = .TIMELINE,
+		initialValue  = 0,
+	}
+	sem_info := vk.SemaphoreCreateInfo {
+		sType = .SEMAPHORE_CREATE_INFO,
+		pNext = &sem_type,
+	}
+	if vk.CreateSemaphore(VULKAN_STATE.device, &sem_info, nil, &state.bind_timeline) != .SUCCESS {
+		log.error("[BF_GPU/VT] bind timeline creation failed")
+		vulkan_vt_stream_shutdown()
+		return false
+	}
 
 	table_bytes := u64(VT_PAGE_TABLE_CAPACITY * size_of(Vt_Page_State))
 	residency_bytes := u64(VT_RESIDENCY_WORD_CAPACITY * size_of(u32))
@@ -314,6 +343,9 @@ vulkan_vt_stream_shutdown :: proc() {
 	delete(state.pending.tile_copies)
 	delete(state.pending.transitions)
 	delete(state.pending.dirty_keys)
+	if state.bind_timeline != {} && VULKAN_STATE.device != nil {
+		vk.DestroySemaphore(VULKAN_STATE.device, state.bind_timeline, nil)
+	}
 	for src in state.owned_sources {
 		delete(src.mip_chain)
 		delete(src.mips)
@@ -502,6 +534,7 @@ vulkan_vt_stream_pump :: proc() -> int {
 	clear(&state.pending.tile_copies)
 	clear(&state.pending.transitions)
 	clear(&state.pending.dirty_keys)
+	state.pending_bind_value = 0
 
 	uploads: [dynamic]Vt_Streamer_Upload
 	defer delete(uploads)
@@ -575,7 +608,12 @@ vulkan_vt_stream_pump :: proc() -> int {
 		for g, i in groups {
 			bind_groups[i] = Vt_Bind_Group{image = g.image, binds = g.binds[:]}
 		}
-		if !vulkan_sparse_bind_tiles(bind_groups) {
+		state.bind_timeline_value += 1
+		bind_value := state.bind_timeline_value
+		if vulkan_sparse_bind_tiles(bind_groups, state.bind_timeline, bind_value) {
+			state.pending_bind_value = bind_value
+		} else {
+			state.bind_timeline_value -= 1
 			log.error("[BF_GPU/VT] batched sparse bind failed; skipping this frame's tiles")
 			clear(&resolved)
 		}

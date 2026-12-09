@@ -19,12 +19,19 @@ Vt_Bind_Group :: struct {
 	binds: []vk.SparseImageMemoryBind,
 }
 
-// vulkan_sparse_bind_tiles submits one vkQueueBindSparse covering every group,
-// then waits so the copies recorded afterwards target the newly bound pages.
-// Batching replaces one bind + fence wait per tile with one per frame.
-vulkan_sparse_bind_tiles :: proc(groups: []Vt_Bind_Group) -> bool {
+// vulkan_sparse_bind_tiles submits one vkQueueBindSparse covering every group and
+// signals `signal_sem` at `signal_value` (a timeline semaphore) instead of
+// waiting on a fence. The queue submission that records the page copies waits on
+// that value, so the CPU never blocks on the bind. Batching replaces one bind per
+// tile with one per frame.
+vulkan_sparse_bind_tiles :: proc(
+	groups: []Vt_Bind_Group,
+	signal_sem: vk.Semaphore,
+	signal_value: u64,
+) -> bool {
 	if len(groups) == 0 do return true
 	if !VULKAN_STATE.sparse_binding_queue_available do return false
+	if signal_sem == {} || signal_value == 0 do return false
 
 	infos := make([]vk.SparseImageMemoryBindInfo, len(groups), context.temp_allocator)
 	active := 0
@@ -39,25 +46,23 @@ vulkan_sparse_bind_tiles :: proc(groups: []Vt_Bind_Group) -> bool {
 	}
 	if active == 0 do return true
 
+	signal_semaphores := [1]vk.Semaphore{signal_sem}
+	signal_values := [1]u64{signal_value}
+	timeline_info := vk.TimelineSemaphoreSubmitInfo {
+		sType                     = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
+		signalSemaphoreValueCount = 1,
+		pSignalSemaphoreValues    = &signal_values[0],
+	}
 	bind_info := vk.BindSparseInfo {
-		sType          = .BIND_SPARSE_INFO,
-		imageBindCount = u32(active),
-		pImageBinds    = raw_data(infos),
+		sType                = .BIND_SPARSE_INFO,
+		pNext                = &timeline_info,
+		imageBindCount       = u32(active),
+		pImageBinds          = raw_data(infos),
+		signalSemaphoreCount = 1,
+		pSignalSemaphores    = &signal_semaphores[0],
 	}
-	fence_info := vk.FenceCreateInfo {sType = .FENCE_CREATE_INFO}
-	fence: vk.Fence
-	if res := vk.CreateFence(VULKAN_STATE.device, &fence_info, nil, &fence); res != .SUCCESS {
-		fmt.eprintfln("[BF_GPU/VT] CreateFence(bind batch) failed: %v", res)
-		return false
-	}
-	defer vk.DestroyFence(VULKAN_STATE.device, fence, nil)
-
-	if res := vk.QueueBindSparse(VULKAN_STATE.graphics_queue, 1, &bind_info, fence); res != .SUCCESS {
+	if res := vk.QueueBindSparse(VULKAN_STATE.graphics_queue, 1, &bind_info, {}); res != .SUCCESS {
 		fmt.eprintfln("[BF_GPU/VT] QueueBindSparse(batch) failed: %v (images=%d)", res, active)
-		return false
-	}
-	if res := vk.WaitForFences(VULKAN_STATE.device, 1, &fence, true, ~u64(0)); res != .SUCCESS {
-		fmt.eprintfln("[BF_GPU/VT] WaitForFences(bind batch) failed: %v", res)
 		return false
 	}
 	return true
