@@ -929,6 +929,10 @@ vulkan_upload_scene :: proc(
 		)
 	}
 
+	// Record the streamed tile and dirty page-table/residency copies the pump
+	// staged into this upload pass; no separate submit is made for them.
+	vulkan_vt_record_frame_uploads(cmd_buffer)
+
 	ok := true
 
 	// Transform pool + sparse map.

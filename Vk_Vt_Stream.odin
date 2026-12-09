@@ -8,10 +8,10 @@
 // bind-all.
 //
 // The page table and residency bits are read per fragment, so they live in
-// device-local memory, not the host-visible feedback buffer. Each frame slot has
-// its own copy; the pump copies only that slot's dirty ranges through a small
-// staging buffer while the slot is idle, and the shader reads that slot's
-// addresses from the frame context.
+// device-local memory. Each frame slot has its own copy. The pump batches every
+// sparse bind into one vkQueueBindSparse, stages the tile bytes and dirty table
+// ranges into that slot's staging buffer, and the frame's existing upload pass
+// records the copies -- no per-tile or per-table submit.
 
 package BF_GPU
 
@@ -23,8 +23,7 @@ import formats "../../Shared/Asset_Formats"
 import vma "../../dependencies/odin-vma"
 import vk "vendor:vulkan"
 
-// Tile uploads performed per frame. Each upload is a bind + blocking copy, so
-// the cap bounds the frame stall while the mip streams in.
+// Tile uploads performed per frame.
 VT_STREAM_UPLOAD_CAP :: 16
 
 // One page-table entry per bindless texture slot, so a shader can index by the
@@ -36,12 +35,80 @@ VT_PAGE_TABLE_CAPACITY :: DESCRIPTOR_BINDLESS_TEXTURES_MAX
 // granularity), so no texture runs out of room in practice.
 VT_RESIDENCY_WORD_CAPACITY :: 1 << 20
 
-// Vt_Copy is one staging-to-device buffer copy gathered into a single submit.
-Vt_Copy :: struct {
+// Per-slot staging buffer. Holds a full page table (256 KiB), a frame of tile
+// bytes (16 x 4 KiB) and the dirty residency ranges. Residency that does not fit
+// stays dirty and uploads on a later frame.
+VT_STAGE_BYTES :: 1 << 20
+
+// Vt_Sync_Copy is one host-pointer buffer copy, used only for the one-time
+// initial seeding of the device-local tables.
+Vt_Sync_Copy :: struct {
 	dst:        vk.Buffer,
 	src:        rawptr,
 	size:       u64,
 	dst_offset: u64,
+}
+
+// Vt_Staged_Copy is one buffer copy recorded in the frame upload pass; the
+// source bytes already sit at `staging_offset` in the slot's staging buffer.
+Vt_Staged_Copy :: struct {
+	dst:            vk.Buffer,
+	staging_offset: u64,
+	size:           u64,
+	dst_offset:     u64,
+}
+
+// Vt_Tile_Copy is one mip-0 page copy recorded in the frame upload pass.
+Vt_Tile_Copy :: struct {
+	image:          vk.Image,
+	aspect:         vk.ImageAspectFlags,
+	level:          u32,
+	x0, y0:         u32,
+	ew, eh:         u32,
+	staging_offset: u64,
+}
+
+// Vt_Transition is one image subresource layout transition bracketing a batch of
+// tile copies. `first` selects UNDEFINED as the source layout.
+Vt_Transition :: struct {
+	image:  vk.Image,
+	aspect: vk.ImageAspectFlags,
+	level:  u32,
+	first:  bool,
+}
+
+Vt_Frame_Pending :: struct {
+	buffer_copies: [dynamic]Vt_Staged_Copy,
+	tile_copies:   [dynamic]Vt_Tile_Copy,
+	transitions:   [dynamic]Vt_Transition,
+	dirty_keys:    [dynamic]GPU_Texture_ID,
+}
+
+// Vt_Bind_Accum collects one image's sparse page binds for the batched submit.
+@(private)
+Vt_Bind_Accum :: struct {
+	image:  vk.Image,
+	aspect: vk.ImageAspectFlags,
+	binds:  [dynamic]vk.SparseImageMemoryBind,
+}
+
+// Vt_Resolved_Tile is one planned upload resolved to an image and page rect.
+@(private)
+Vt_Resolved_Tile :: struct {
+	image:   vk.Image,
+	sparse:  ^Sparse_Image,
+	aspect:  vk.ImageAspectFlags,
+	level:   u32,
+	x0, y0:  u32,
+	ew, eh:  u32,
+	data:    []u8,
+	texture: GPU_Texture_ID,
+	tile:    Vt_Tile,
+}
+
+Vulkan_Vt_Stage :: struct {
+	buffer: Vulkan_Buffer,
+	mapped: [^]u8,
 }
 
 Vulkan_Vt_Page_Table :: struct {
@@ -70,6 +137,8 @@ Vulkan_Vt_Stream_State :: struct {
 	streamer:    Vt_Streamer,
 	page_tables: [MAX_FRAMES_IN_FLIGHT]Vulkan_Vt_Page_Table,
 	residency:   [MAX_FRAMES_IN_FLIGHT]Vulkan_Vt_Residency,
+	staging:     [MAX_FRAMES_IN_FLIGHT]Vulkan_Vt_Stage,
+	pending:     Vt_Frame_Pending,
 	residency_next: u32,
 	residency_info: map[GPU_Texture_ID]Vt_Residency_Info,
 	// Slot -> image handle, so the pump never reads the descriptor map the
@@ -119,10 +188,10 @@ vulkan_vt_residency_addr :: proc(slot: int) -> u64 {
 	return u64(state.residency[slot].device.device_address)
 }
 
-// vulkan_vt_stream_init creates the device-local page tables and residency bits
-// plus their host mirrors, then pushes the initial contents so the shader never
-// reads uninitialized device memory. Failure is non-fatal: the shader path stays
-// off because the published addresses stay zero.
+// vulkan_vt_stream_init creates the device-local page tables, residency bits,
+// staging buffers and host mirrors, then pushes the initial contents so the
+// shader never reads uninitialized device memory. Failure is non-fatal: the
+// shader path stays off because the published addresses stay zero.
 vulkan_vt_stream_init :: proc() -> bool {
 	if !vulkan_vt_stream_enabled() do return false
 	state := &VULKAN_VT_STREAM
@@ -133,6 +202,10 @@ vulkan_vt_stream_init :: proc() -> bool {
 	state.owned_sources = make([dynamic]Vt_Texture_Source)
 	state.texture_handles = make(map[GPU_Texture_ID]Gpu_Image_Handle, 16)
 	state.residency_info = make(map[GPU_Texture_ID]Vt_Residency_Info, 16)
+	state.pending.buffer_copies = make([dynamic]Vt_Staged_Copy, 0, 32)
+	state.pending.tile_copies = make([dynamic]Vt_Tile_Copy, 0, VT_STREAM_UPLOAD_CAP)
+	state.pending.transitions = make([dynamic]Vt_Transition, 0, 8)
+	state.pending.dirty_keys = make([dynamic]GPU_Texture_ID, 0, 16)
 
 	table_bytes := u64(VT_PAGE_TABLE_CAPACITY * size_of(Vt_Page_State))
 	residency_bytes := u64(VT_RESIDENCY_WORD_CAPACITY * size_of(u32))
@@ -168,11 +241,30 @@ vulkan_vt_stream_init :: proc() -> bool {
 			device = bits,
 			host   = make([]u32, VT_RESIDENCY_WORD_CAPACITY),
 		}
+
+		stage_buf, stage_ok := vulkan_create_buffer(
+			vk.DeviceSize(VT_STAGE_BYTES),
+			{.TRANSFER_SRC},
+			.CPU_ONLY,
+		)
+		if !stage_ok {
+			log.errorf("[BF_GPU/VT] staging %d creation failed", i)
+			vulkan_vt_stream_shutdown()
+			return false
+		}
+		mapped: rawptr
+		if vma.MapMemory(VULKAN_STATE.allocator, stage_buf.allocation, &mapped) != .SUCCESS || mapped == nil {
+			log.errorf("[BF_GPU/VT] staging %d map failed", i)
+			vulkan_destroy_buffer_now(&stage_buf)
+			vulkan_vt_stream_shutdown()
+			return false
+		}
+		state.staging[i] = Vulkan_Vt_Stage{buffer = stage_buf, mapped = cast([^]u8)mapped}
 	}
 
 	// Seed every slot's device copy from the zeroed/invalid host mirrors.
 	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
-		copies := [2]Vt_Copy {
+		copies := [2]Vt_Sync_Copy {
 			{
 				dst = state.page_tables[i].device.buffer,
 				src = rawptr(raw_data(state.page_tables[i].host)),
@@ -211,6 +303,17 @@ vulkan_vt_stream_shutdown :: proc() {
 		delete(bits.host)
 		bits = {}
 	}
+	for &stage in state.staging {
+		if stage.mapped != nil && stage.buffer.allocation != nil && VULKAN_STATE.allocator != nil {
+			vma.UnmapMemory(VULKAN_STATE.allocator, stage.buffer.allocation)
+		}
+		if stage.buffer.buffer != {} do vulkan_destroy_buffer_now(&stage.buffer)
+		stage = {}
+	}
+	delete(state.pending.buffer_copies)
+	delete(state.pending.tile_copies)
+	delete(state.pending.transitions)
+	delete(state.pending.dirty_keys)
 	for src in state.owned_sources {
 		delete(src.mip_chain)
 		delete(src.mips)
@@ -223,10 +326,9 @@ vulkan_vt_stream_shutdown :: proc() {
 }
 
 // vulkan_vt_sync_copies gathers every region into one staging buffer, records a
-// copy per region into a scratch command buffer, and submits + waits so the
-// device buffers are current before the frame records. A trailing barrier makes
-// the writes visible to the shading stages.
-vulkan_vt_sync_copies :: proc(copies: []Vt_Copy) -> bool {
+// copy per region into a scratch command buffer, and submits + waits. Used only
+// to seed the device-local tables once at startup.
+vulkan_vt_sync_copies :: proc(copies: []Vt_Sync_Copy) -> bool {
 	if len(copies) == 0 do return true
 	total: u64
 	for c in copies do total += c.size
@@ -267,7 +369,14 @@ vulkan_vt_sync_copies :: proc(copies: []Vt_Copy) -> bool {
 		vk.CmdCopyBuffer(cmd, staging, c.dst, 1, &region)
 		offset += c.size
 	}
+	vulkan_vt_write_barrier(cmd)
 
+	if !vulkan_end_command_buffer(cmd) do return false
+	return vulkan_submit_graphics_and_wait(cmd)
+}
+
+@(private)
+vulkan_vt_write_barrier :: proc(cmd: vk.CommandBuffer) {
 	barrier := vk.MemoryBarrier2 {
 		sType         = .MEMORY_BARRIER_2,
 		srcStageMask  = {.TRANSFER},
@@ -276,14 +385,11 @@ vulkan_vt_sync_copies :: proc(copies: []Vt_Copy) -> bool {
 		dstAccessMask = {.SHADER_READ},
 	}
 	dep := vk.DependencyInfo {
-		sType                = .DEPENDENCY_INFO,
-		memoryBarrierCount   = 1,
-		pMemoryBarriers      = &barrier,
+		sType              = .DEPENDENCY_INFO,
+		memoryBarrierCount = 1,
+		pMemoryBarriers    = &barrier,
 	}
 	vk.CmdPipelineBarrier2(cmd, &dep)
-
-	if !vulkan_end_command_buffer(cmd) do return false
-	return vulkan_submit_graphics_and_wait(cmd)
 }
 
 // vulkan_vt_stream_register_texture wires a freshly created sparse streaming
@@ -381,10 +487,10 @@ vulkan_vt_stream_sample :: proc(slot: int) -> u32 {
 	return queued
 }
 
-// vulkan_vt_stream_pump binds + uploads this step's claimed mip-0 tiles, sets
-// their residency bits in every host mirror, and copies this slot's dirty table
-// and residency ranges to device memory. It runs while the slot is idle (the
-// frame's timeline wait has completed).
+// vulkan_vt_stream_pump plans this step's mip-0 tiles, binds every page in one
+// vkQueueBindSparse, stages the tile bytes and dirty table ranges into the
+// current slot's staging buffer, and queues the copies for the frame's upload
+// pass. It runs after image acquire and before recording, while the slot is idle.
 vulkan_vt_stream_pump :: proc() -> int {
 	state := &VULKAN_VT_STREAM
 	if !state.initialized do return 0
@@ -392,38 +498,112 @@ vulkan_vt_stream_pump :: proc() -> int {
 	sync.mutex_lock(&state.mutex)
 	defer sync.mutex_unlock(&state.mutex)
 
+	clear(&state.pending.buffer_copies)
+	clear(&state.pending.tile_copies)
+	clear(&state.pending.transitions)
+	clear(&state.pending.dirty_keys)
+
 	uploads: [dynamic]Vt_Streamer_Upload
 	defer delete(uploads)
 	planned := vt_streamer_plan(&state.streamer, VT_STREAM_UPLOAD_CAP, &uploads)
 
 	slot := int(VULKAN_STATE.frame_index)
 	slot_bit := u32(1) << u32(slot)
+	stage := &state.staging[slot]
 
-	uploaded := 0
+	// Resolve each tile to its image and build the sparse-bind group.
+	groups: [dynamic]Vt_Bind_Accum
+	defer {
+		for &g in groups do delete(g.binds)
+		delete(groups)
+	}
+	resolved: [dynamic]Vt_Resolved_Tile
+	defer delete(resolved)
+
 	for u in uploads {
-		defer delete(u.data, state.streamer.allocator)
 		handle, found := state.texture_handles[u.texture]
 		if !found do continue
 		img, ok := VULKAN_IMAGE_MAP[handle]
 		if !ok || img == nil || img.sparse == nil do continue
-		offset := img.sparse.mip0_base + vk.DeviceSize(u.memory_offset)
-		if !vulkan_sparse_upload_tile(img, u.tile, offset, u.data) do continue
+		sparse := img.sparse
+		offset := sparse.mip0_base + vk.DeviceSize(u.memory_offset)
 
-		// Mark the page resident in every slot's host mirror; pages are never
-		// evicted, so the bits are monotonic.
-		if info, known := state.residency_info[u.texture]; known && info.tiles_x > 0 {
-			word, bit := vt_page_bit(info.tiles_x, u32(u.tile.x), u32(u.tile.y))
-			for &res in state.residency {
-				res.host[info.base + word] |= bit
+		level := u32(u.tile.mip)
+		mw := max(sparse.width >> level, 1)
+		mh := max(sparse.height >> level, 1)
+		x0 := u32(u.tile.x) * sparse.granularity.width
+		y0 := u32(u.tile.y) * sparse.granularity.height
+		if x0 >= mw || y0 >= mh do continue
+		ew := min(sparse.granularity.width, mw - x0)
+		eh := min(sparse.granularity.height, mh - y0)
+
+		gi := -1
+		for &g, i in groups {
+			if g.image == sparse.image {
+				gi = i
+				break
 			}
-			info.dirty_slots = 0b111
-			state.residency_info[u.texture] = info
 		}
-		uploaded += 1
+		if gi < 0 {
+			append(&groups, Vt_Bind_Accum{image = sparse.image, aspect = sparse.aspect})
+			gi = len(groups) - 1
+		}
+		append(&groups[gi].binds, vk.SparseImageMemoryBind {
+			subresource  = {aspectMask = sparse.aspect, mipLevel = level, arrayLayer = 0},
+			offset       = {i32(x0), i32(y0), 0},
+			extent       = {ew, eh, 1},
+			memory       = sparse.memory,
+			memoryOffset = offset,
+		})
+		append(&resolved, Vt_Resolved_Tile {
+			image   = sparse.image,
+			sparse  = sparse,
+			aspect  = sparse.aspect,
+			level   = level,
+			x0      = x0,
+			y0      = y0,
+			ew      = ew,
+			eh      = eh,
+			data    = u.data,
+			texture = u.texture,
+			tile    = u.tile,
+		})
 	}
 
-	// Fallback textures (residency buffer exhausted) use the whole-mip floor. It
-	// only changes when the streamer newly completes mip 0, so this is rare.
+	if len(resolved) > 0 {
+		bind_groups := make([]Vt_Bind_Group, len(groups), context.temp_allocator)
+		for g, i in groups {
+			bind_groups[i] = Vt_Bind_Group{image = g.image, binds = g.binds[:]}
+		}
+		if !vulkan_sparse_bind_tiles(bind_groups) {
+			log.error("[BF_GPU/VT] batched sparse bind failed; skipping this frame's tiles")
+			clear(&resolved)
+		}
+	}
+
+	// Transitions are per (image, level); the first one for a level starts at
+	// UNDEFINED because the loader bound only the levels above zero.
+	for r in resolved {
+		found := false
+		for &tr in state.pending.transitions {
+			if tr.image == r.image && tr.level == r.level {
+				found = true
+				break
+			}
+		}
+		if !found {
+			first := !r.sparse.mip_layout_init[r.level]
+			if first do r.sparse.mip_layout_init[r.level] = true
+			append(&state.pending.transitions, Vt_Transition {
+				image  = r.image,
+				aspect = r.aspect,
+				level  = r.level,
+				first  = first,
+			})
+		}
+	}
+
+	// Fallback textures (residency buffer exhausted) use the whole-mip floor.
 	for tex_index, info in state.residency_info {
 		if info.tiles_x > 0 do continue
 		floor := u32(vt_streamer_lod_floor(&state.streamer, GPU_Texture_ID(tex_index)))
@@ -436,43 +616,146 @@ vulkan_vt_stream_pump :: proc() -> int {
 		}
 	}
 
-	// Gather this slot's dirty device ranges.
-	copies: [dynamic]Vt_Copy
-	defer delete(copies)
-	dirty_keys: [dynamic]GPU_Texture_ID
-	defer delete(dirty_keys)
+	stage_offset: u64 = 0
+	stage_bytes := u64(VT_STAGE_BYTES)
 
+	// Page table first: it always has to fit.
 	if state.page_tables[slot].dirty {
-		append(&copies, Vt_Copy {
-			dst        = state.page_tables[slot].device.buffer,
-			src        = rawptr(raw_data(state.page_tables[slot].host)),
-			size       = u64(VT_PAGE_TABLE_CAPACITY * size_of(Vt_Page_State)),
-			dst_offset = 0,
+		table_bytes := u64(VT_PAGE_TABLE_CAPACITY * size_of(Vt_Page_State))
+		src := cast([^]u8)raw_data(state.page_tables[slot].host)
+		copy(stage.mapped[int(stage_offset):int(stage_offset + table_bytes)], src[:int(table_bytes)])
+		append(&state.pending.buffer_copies, Vt_Staged_Copy {
+			dst            = state.page_tables[slot].device.buffer,
+			staging_offset = stage_offset,
+			size           = table_bytes,
+			dst_offset     = 0,
 		})
-	}
-	for tex_index, info in state.residency_info {
-		if info.tiles_x == 0 || (info.dirty_slots & slot_bit) == 0 do continue
-		append(&dirty_keys, tex_index)
-		append(&copies, Vt_Copy {
-			dst        = state.residency[slot].device.buffer,
-			src        = rawptr(&state.residency[slot].host[info.base]),
-			size       = u64(info.words) * 4,
-			dst_offset = u64(info.base) * 4,
-		})
+		stage_offset += table_bytes
 	}
 
-	if len(copies) > 0 && vulkan_vt_sync_copies(copies[:]) {
-		state.page_tables[slot].dirty = false
-		for key in dirty_keys {
-			info := state.residency_info[key]
-			info.dirty_slots &~= slot_bit
-			state.residency_info[key] = info
+	// Tile bytes.
+	uploaded := 0
+	for r in resolved {
+		size := u64(len(r.data))
+		if size == 0 || stage_offset + size > stage_bytes do continue
+		copy(stage.mapped[int(stage_offset):int(stage_offset + size)], r.data)
+		append(&state.pending.tile_copies, Vt_Tile_Copy {
+			image          = r.image,
+			aspect         = r.aspect,
+			level          = r.level,
+			x0             = r.x0,
+			y0             = r.y0,
+			ew             = r.ew,
+			eh             = r.eh,
+			staging_offset = stage_offset,
+		})
+		stage_offset += size
+		uploaded += 1
+
+		if info, known := state.residency_info[r.texture]; known && info.tiles_x > 0 {
+			word, bit := vt_page_bit(info.tiles_x, u32(r.tile.x), u32(r.tile.y))
+			for &res in state.residency {
+				res.host[info.base + word] |= bit
+			}
+			info.dirty_slots = 0b111
+			state.residency_info[r.texture] = info
 		}
 	}
 
+	// Dirty residency ranges, as many as fit this frame.
+	for tex_index, info in state.residency_info {
+		if info.tiles_x == 0 || (info.dirty_slots & slot_bit) == 0 do continue
+		size := u64(info.words) * 4
+		if stage_offset + size > stage_bytes do continue
+		src := cast([^]u8)raw_data(state.residency[slot].host[info.base:])
+		copy(stage.mapped[int(stage_offset):int(stage_offset + size)], src[:int(size)])
+		append(&state.pending.buffer_copies, Vt_Staged_Copy {
+			dst            = state.residency[slot].device.buffer,
+			staging_offset = stage_offset,
+			size           = size,
+			dst_offset     = u64(info.base) * 4,
+		})
+		append(&state.pending.dirty_keys, tex_index)
+		stage_offset += size
+	}
+
+	// Data slices are staged; release them.
+	for u in uploads do delete(u.data, state.streamer.allocator)
+
 	if uploaded > 0 && state.pump_logs < 8 {
 		state.pump_logs += 1
-		fmt.printfln("[BF_GPU/VT] streamed %d tile(s) (planned %d)", uploaded, planned)
+		fmt.printfln("[BF_GPU/VT] staged %d tile(s) (planned %d)", uploaded, planned)
 	}
 	return uploaded
+}
+
+// vulkan_vt_record_frame_uploads records the pump's staged tile and buffer copies
+// into the frame's existing upload pass, so nothing is submitted separately.
+vulkan_vt_record_frame_uploads :: proc(cmd: vk.CommandBuffer) {
+	state := &VULKAN_VT_STREAM
+	if !state.initialized do return
+	pending := &state.pending
+	if len(pending.transitions) == 0 && len(pending.tile_copies) == 0 && len(pending.buffer_copies) == 0 {
+		return
+	}
+	sync.mutex_lock(&state.mutex)
+	defer sync.mutex_unlock(&state.mutex)
+	slot := int(VULKAN_STATE.frame_index)
+	stage := state.staging[slot].buffer.buffer
+
+	for tr in pending.transitions {
+		vulkan_image_barrier(
+			cmd, tr.image,
+			tr.first ? vk.PipelineStageFlags2{.TOP_OF_PIPE} : vk.PipelineStageFlags2{.ALL_COMMANDS},
+			{},
+			{.COPY}, {.TRANSFER_WRITE},
+			tr.first ? vk.ImageLayout.UNDEFINED : vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL,
+			.TRANSFER_DST_OPTIMAL,
+			tr.aspect, tr.level, 1,
+		)
+	}
+	for tc in pending.tile_copies {
+		region := vk.BufferImageCopy {
+			bufferOffset     = vk.DeviceSize(tc.staging_offset),
+			bufferRowLength  = 0,
+			bufferImageHeight = 0,
+			imageSubresource = {aspectMask = tc.aspect, mipLevel = tc.level, baseArrayLayer = 0, layerCount = 1},
+			imageOffset      = {i32(tc.x0), i32(tc.y0), 0},
+			imageExtent      = {tc.ew, tc.eh, 1},
+		}
+		vk.CmdCopyBufferToImage(cmd, stage, tc.image, .TRANSFER_DST_OPTIMAL, 1, &region)
+	}
+	for tr in pending.transitions {
+		vulkan_image_barrier(
+			cmd, tr.image,
+			{.COPY}, {.TRANSFER_WRITE}, {.ALL_COMMANDS}, {.SHADER_READ},
+			.TRANSFER_DST_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL,
+			tr.aspect, tr.level, 1,
+		)
+	}
+
+	for bc in pending.buffer_copies {
+		region := vk.BufferCopy {
+			srcOffset = vk.DeviceSize(bc.staging_offset),
+			dstOffset = vk.DeviceSize(bc.dst_offset),
+			size      = vk.DeviceSize(bc.size),
+		}
+		vk.CmdCopyBuffer(cmd, stage, bc.dst, 1, &region)
+	}
+	if len(pending.buffer_copies) > 0 do vulkan_vt_write_barrier(cmd)
+
+	// The copies are now in the frame command buffer; the host dirty flags move
+	// with them. The staging buffer is not reused until this slot cycles, after
+	// its submission completed.
+	state.page_tables[slot].dirty = false
+	slot_bit := u32(1) << u32(slot)
+	for key in pending.dirty_keys {
+		info := state.residency_info[key]
+		info.dirty_slots &~= slot_bit
+		state.residency_info[key] = info
+	}
+	clear(&pending.transitions)
+	clear(&pending.tile_copies)
+	clear(&pending.buffer_copies)
+	clear(&pending.dirty_keys)
 }

@@ -262,12 +262,11 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	vulkan_culling_stats_sample(int(VULKAN_STATE.frame_index))
 	vulkan_compact_count_sample(int(VULKAN_STATE.frame_index))
 
-	// Virtual-texture streaming: consume the completed slot's feedback, then
-	// bind + upload this frame's tile budget and refresh the LOD floors the
-	// shading pass reads.
+	// Virtual-texture streaming: consume the completed slot's feedback. The
+	// upload pump runs after image acquire below so a skipped frame never claims
+	// pages that will not be recorded.
 	if vulkan_vt_stream_initialized() {
 		vulkan_vt_stream_sample(int(VULKAN_STATE.frame_index))
-		vulkan_vt_stream_pump()
 	}
 
 	// Reclaim staging buffers whose async transfer has completed.
@@ -317,6 +316,13 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		return vulkan_frame_fail_code("acquire", i32(acquire_result))
 	}
 	if prof do p4 = time.tick_now()
+
+	// Virtual-texture streaming: bind this frame's pages in one vkQueueBindSparse
+	// and stage the tile + dirty-table copies for the upload pass. Acquire has
+	// succeeded, so the copies are guaranteed to be recorded and submitted.
+	if vulkan_vt_stream_initialized() {
+		vulkan_vt_stream_pump()
+	}
 
 	// This slot owns its physical copy of the per-frame buffers. Swap the active
 	// set in and refresh the address mirror before recording, so this frame

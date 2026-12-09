@@ -9,10 +9,61 @@
 
 package BF_GPU
 
-import "core:log"
+import "core:fmt"
 import vk "vendor:vulkan"
 import formats "../../Shared/Asset_Formats"
 
+// Vt_Bind_Group is one image's page binds inside a single vkQueueBindSparse.
+Vt_Bind_Group :: struct {
+	image: vk.Image,
+	binds: []vk.SparseImageMemoryBind,
+}
+
+// vulkan_sparse_bind_tiles submits one vkQueueBindSparse covering every group,
+// then waits so the copies recorded afterwards target the newly bound pages.
+// Batching replaces one bind + fence wait per tile with one per frame.
+vulkan_sparse_bind_tiles :: proc(groups: []Vt_Bind_Group) -> bool {
+	if len(groups) == 0 do return true
+	if !VULKAN_STATE.sparse_binding_queue_available do return false
+
+	infos := make([]vk.SparseImageMemoryBindInfo, len(groups), context.temp_allocator)
+	active := 0
+	for g in groups {
+		if len(g.binds) == 0 do continue
+		infos[active] = vk.SparseImageMemoryBindInfo {
+			image     = g.image,
+			bindCount = u32(len(g.binds)),
+			pBinds    = raw_data(g.binds),
+		}
+		active += 1
+	}
+	if active == 0 do return true
+
+	bind_info := vk.BindSparseInfo {
+		sType          = .BIND_SPARSE_INFO,
+		imageBindCount = u32(active),
+		pImageBinds    = raw_data(infos),
+	}
+	fence_info := vk.FenceCreateInfo {sType = .FENCE_CREATE_INFO}
+	fence: vk.Fence
+	if res := vk.CreateFence(VULKAN_STATE.device, &fence_info, nil, &fence); res != .SUCCESS {
+		fmt.eprintfln("[BF_GPU/VT] CreateFence(bind batch) failed: %v", res)
+		return false
+	}
+	defer vk.DestroyFence(VULKAN_STATE.device, fence, nil)
+
+	if res := vk.QueueBindSparse(VULKAN_STATE.graphics_queue, 1, &bind_info, fence); res != .SUCCESS {
+		fmt.eprintfln("[BF_GPU/VT] QueueBindSparse(batch) failed: %v (images=%d)", res, active)
+		return false
+	}
+	if res := vk.WaitForFences(VULKAN_STATE.device, 1, &fence, true, ~u64(0)); res != .SUCCESS {
+		fmt.eprintfln("[BF_GPU/VT] WaitForFences(bind batch) failed: %v", res)
+		return false
+	}
+	return true
+}
+
+// vulkan_vt_stream_selftest re-streams the first `sample` mip-0 tiles of a
 // vulkan_sparse_upload_tile binds `tile` at `memory_offset` and copies the
 // tightly packed `data` into the sparse image. The level starts UNDEFINED on its
 // first page (the loader only bound the levels above zero); it is transitioned
