@@ -57,9 +57,11 @@ uint CalculateLodFromScreenSize(float screenSizePixels, float lodBias, uint lodC
 #endif
 
 // A cooked LOD is acceptable when using it displaces the surface by at most
-// one pixel. `targetError` is meshopt's *relative* deviation (fraction of the
-// mesh extent), not a model-space distance; see CalculateLodFromScreenError.
-#define LOD_MAX_SCREEN_ERROR_PIXELS 1.0
+// this many pixels. 1px was too strict for Bistro's large merged meshes (a
+// single wall spanning the viewport can never satisfy a 1px whole-mesh budget),
+// so they stayed at LOD0. 2px still reads as crisp at 1080p and lets those
+// meshes drop a level.
+#define LOD_MAX_SCREEN_ERROR_PIXELS 2.0
 
 // CalculateLodFromScreenError selects the coarsest cooked LOD whose projected
 // geometric error stays inside the pixel budget. `meshIndex` is the model-local

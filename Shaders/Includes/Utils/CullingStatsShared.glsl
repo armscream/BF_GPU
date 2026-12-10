@@ -8,10 +8,10 @@
 // in a helper called from main, then reset before and flush after it:
 //
 //     void main() {
-//         FrameGlobalContext ctx = GET_FRAME_CONTEXT(...);
+//         FrameContextBuffer ctx = ...;
 //         bf_cull_stats_reset();
 //         bf_cull_body(ctx);
-//         bf_cull_stats_flush(ctx.cullingStatsBufferAddr);
+//         bf_cull_stats_flush(ctx.data.cullingStatsBufferAddr);
 //     }
 //
 // Keeping the body in a helper means an early `return` lands back in main, so

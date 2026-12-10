@@ -54,6 +54,16 @@ TEXTURE_EVICT_PER_STEP :: 8
 // Reduced-mip textures re-upload their full chain a few at a time; upgrades
 // bypass the byte budget, so cap them per step.
 TEXTURE_UPGRADE_PER_STEP :: 4
+// VRAM kept free for render targets, Hi-Z, shadow maps, swapchain and geometry
+// arenas. Reduced-mip texture admission kicks in when device-local headroom
+// drops below this.
+TEXTURE_VRAM_RESERVE :: u64(1024 * 1024 * 1024)
+// A single texture may claim at most 1/TEXTURE_VRAM_SHARE of the headroom above
+// the reserve, so a burst admits many reduced textures instead of one giant one.
+TEXTURE_VRAM_SHARE :: u64(8)
+// Tightest per-texture mip budget: enough for the smallest cooked chain. While
+// the budget sits here, full-chain upgrades are deferred.
+TEXTURE_MIP_MIN_BUDGET :: u64(64 * 1024)
 // Usage scans walk every registered material / mesh; amortise them.
 RESIDENCY_SCAN_INTERVAL :: u64(15)
 
@@ -61,6 +71,13 @@ RESIDENCY_SCAN_INTERVAL :: u64(15)
 Retiring_Model_Payload :: struct {
 	handle: Gpu_Buffer_Handle,
 	frame:  u64,
+}
+
+// Prefetch_Entry is one file the gather stage read ahead of the upload step.
+// `path` is a loader-owned clone; `data` is owned by the prefetch allocator.
+Prefetch_Entry :: struct {
+	path: string,
+	data: []u8,
 }
 
 // One Gpu_Mesh_Allocation per supported LOD per (model, mesh).
@@ -90,10 +107,6 @@ Asset_Loader :: struct {
 	// arena_stats_reported records that the one-shot arena usage summary was
 	// written after the first streaming batch settled.
 	arena_stats_reported: bool,
-	instance_cursor:  u32, // next free instance-index slot for indirect draws
-	// Persistent scratch for loader_build_allocations so a model load does not
-	// build a fresh temp array just to pass per-model capacities.
-	scratch_capacities: [dynamic]u32,
 	// texture_atlas_enabled selects the texture2DArray packing path; disabled by
 	// BF_GPU_TEXTURE_ATLAS=0 falls back to one VkImage per texture.
 	texture_atlas_enabled: bool,
@@ -102,6 +115,40 @@ Asset_Loader :: struct {
 	// .bmesh re-reads and retains a full copy per model (Bistro: thousands of
 	// models * 267 MB), which exhausts memory during streaming.
 	bmesh_cache:       map[string][]u8,
+	// bmesh_views caches the parsed metadata of a shared .bmesh. Parsing per
+	// model re-copied every submesh's metadata (Bistro: 3389 models * ~1.3 MB),
+	// which made streaming O(models x submeshes).
+	bmesh_views:       map[string]formats.Bmesh_View,
+	// bmodel_cache shares one merged .bmodel file's bytes across every cell
+	// ("<source>#<index>") that references it. A merged file stores one model per
+	// spatial cell; without this cache each cell re-reads the whole file (Bistro:
+	// 281 MB), so streaming N cells cost N x file size instead of O(file).
+	bmodel_cache:      map[string][]u8,
+	// bmodel_views caches the parsed metadata of a shared merged .bmodel. Parsing
+	// per cell re-copied every cell's mesh table, which is the same O(cells x
+	// metadata) trap the .bmesh view cache exists to avoid.
+	bmodel_views:      map[string]formats.Bmodel_View,
+	// bmesh_lock serializes the shared .bmodel / .bmesh read and parse caches.
+	// The gather workers decode models in parallel, and several cells of one
+	// merged file may hit the cache at once; the first miss pays the read while
+	// the rest wait, then hit the cache. Holding it across the read is deliberate:
+	// it keeps one large merged file from being read four times concurrently.
+	bmesh_lock:        sync.Mutex,
+	// decoded_parts holds models the gather stage has decoded and packed but not
+	// yet committed to the GPU. Each partition owns its own list (only the owning
+	// gather system writes it); the upload stage drains every list after the stage
+	// barrier. This is the hand-off that moves the expensive per-model packing off
+	// the upload step and onto the worker pool.
+	decoded_parts:     [GATHER_PARTITIONS][dynamic]Decoded_Model,
+	// Prefetch gather: earlier DAG stages (BF_GPU.Asset_Gather.*) read queued
+	// asset files into per-partition buffers in parallel so the upload step never
+	// blocks on file I/O. The stage barrier orders gather before upload; entries
+	// are taken (and copied into loader.allocator) by read_asset_file /
+	// loader_read_bmesh.
+	prefetch_parts:   [GATHER_PARTITIONS][dynamic]Prefetch_Entry,
+	prefetch_locks:   [GATHER_PARTITIONS]sync.Mutex,
+	prefetch_alloc:   runtime.Allocator,
+	prefetch_enabled: bool,
 	// pending_cache memoizes asset_loader_has_pending against the asset DB
 	// generation, so an idle loader stops rescanning every record each frame.
 	// The DB generation moves on every request / state change, which is exactly
@@ -125,6 +172,11 @@ Asset_Loader :: struct {
 	// texture_upgrades marks textures uploaded with dropped top mips; they are
 	// re-read and replaced with the full chain on a later step.
 	texture_upgrades:   map[Core.Asset_ID]bool,
+	// texture_mip_budget is this step's per-texture chain byte cap derived from
+	// the device-local VRAM headroom. When it is small the loader admits
+	// reduced-mip copies (and defers upgrades) so a large map cannot exhaust VRAM
+	// in one burst. 0 means "unknown; use the step byte budget only".
+	texture_mip_budget: u64,
 	// pinned_textures are textures the editor needs to stay resident (terrain
 	// material samplers are not referenced by any GPU material, so the residency
 	// scan would otherwise evict them immediately).
@@ -155,6 +207,15 @@ asset_loader_init :: proc(
 	loader.budget_ms = budget_ms > 0 ? budget_ms : DEFAULT_ASSET_BUDGET_MS
 	loader.failed_generation = make(map[Core.Asset_ID]u32, allocator)
 	loader.bmesh_cache = make(map[string][]u8, allocator)
+	loader.bmesh_views = make(map[string]formats.Bmesh_View, allocator)
+	loader.bmodel_cache = make(map[string][]u8, allocator)
+	loader.bmodel_views = make(map[string]formats.Bmodel_View, allocator)
+	for i in 0 ..< GATHER_PARTITIONS {
+		loader.prefetch_parts[i] = make([dynamic]Prefetch_Entry, 0, 64, allocator)
+		loader.decoded_parts[i] = make([dynamic]Decoded_Model, 0, 16, allocator)
+	}
+	loader.prefetch_alloc = runtime.heap_allocator()
+	loader.prefetch_enabled = true
 	loader.model_last_used = make(map[Core.Asset_ID]u64, allocator)
 	loader.model_live_count = make(map[Core.Asset_ID]u32, allocator)
 	loader.retiring_payloads = make([dynamic]Retiring_Model_Payload, 0, 32, allocator)
@@ -162,7 +223,6 @@ asset_loader_init :: proc(
 	loader.texture_last_used = make(map[GPU_Texture_ID]u64, allocator)
 	loader.texture_upgrades = make(map[Core.Asset_ID]bool, allocator)
 	loader.pinned_textures = make(map[Core.Asset_ID]bool, allocator)
-	loader.scratch_capacities = make([dynamic]u32, 0, 64, allocator)
 	loader.reload_queue = make([dynamic]Core.Asset_ID, 0, 8, allocator)
 	atlas_env := os.get_env_alloc("BF_GPU_TEXTURE_ATLAS", context.temp_allocator)
 	loader.texture_atlas_enabled = !(atlas_env == "0" || atlas_env == "off" || atlas_env == "false")
@@ -170,16 +230,65 @@ asset_loader_init :: proc(
 	return true
 }
 
+// loader_clear_shared_asset_caches frees the shared merged .bmodel / .bmesh
+// byte and parse caches. Callers must destroy any decoded-but-uncommitted
+// models first: their slots borrow views from these caches.
+@(private)
+loader_clear_shared_asset_caches :: proc(loader: ^Asset_Loader) {
+	sync.mutex_lock(&loader.bmesh_lock)
+	defer sync.mutex_unlock(&loader.bmesh_lock)
+
+	for key, data in loader.bmesh_cache {
+		delete(data, loader.allocator)
+		delete(key, loader.allocator)
+	}
+	clear(&loader.bmesh_cache)
+	for key, data in loader.bmodel_cache {
+		delete(data, loader.allocator)
+		delete(key, loader.allocator)
+	}
+	clear(&loader.bmodel_cache)
+
+	for key, view in loader.bmesh_views {
+		view := view
+		formats.bmesh_view_destroy(&view)
+		delete(key, loader.allocator)
+	}
+	clear(&loader.bmesh_views)
+	for key, view in loader.bmodel_views {
+		view := view
+		formats.bmodel_view_destroy(&view)
+		delete(key, loader.allocator)
+	}
+	clear(&loader.bmodel_views)
+}
+
 asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
 	if loader == nil || !loader.initialized do return
 	if loader.node_buffer != Gpu_Buffer_Handle(0) && backend != nil && backend.destroy_buffer != nil {
 		backend.destroy_buffer(loader.node_buffer)
 	}
-	for key, data in loader.bmesh_cache {
-		delete(data, loader.allocator)
-		delete(key, loader.allocator)
+	// Destroy decoded models first: their slots borrow the cached views.
+	for p in 0 ..< GATHER_PARTITIONS {
+		for &decoded in loader.decoded_parts[p] {
+			decoded_model_destroy(loader, &decoded)
+		}
+		delete(loader.decoded_parts[p])
 	}
+	loader_clear_shared_asset_caches(loader)
 	delete(loader.bmesh_cache)
+	delete(loader.bmodel_cache)
+	delete(loader.bmesh_views)
+	delete(loader.bmodel_views)
+	for p in 0 ..< GATHER_PARTITIONS {
+		sync.mutex_lock(&loader.prefetch_locks[p])
+		for &entry in loader.prefetch_parts[p] {
+			if len(entry.path) > 0 do delete(entry.path, loader.allocator)
+			if entry.data != nil do delete(entry.data, loader.prefetch_alloc)
+		}
+		delete(loader.prefetch_parts[p])
+		sync.mutex_unlock(&loader.prefetch_locks[p])
+	}
 	delete(loader.model_last_used)
 	delete(loader.model_live_count)
 	delete(loader.retiring_payloads)
@@ -188,7 +297,6 @@ asset_loader_destroy :: proc(loader: ^Asset_Loader, backend: ^GPU_Backend) {
 	delete(loader.texture_upgrades)
 	delete(loader.pinned_textures)
 	delete(loader.failed_generation)
-	delete(loader.scratch_capacities)
 	delete(loader.reload_queue)
 	loader^ = {}
 }
@@ -211,6 +319,19 @@ asset_loader_reset :: proc(loader: ^Asset_Loader) {
 	sync.mutex_unlock(&loader.reload_lock)
 	loader.pending_cache_valid = false
 	loader.arena_stats_reported = false
+	// A DB replacement invalidates any buffered read-ahead bytes.
+	loader_clear_prefetch(loader)
+	// Drop any decoded-but-uncommitted models; their slots may borrow a .bmesh
+	// view the reset/reload is about to invalidate.
+	for p in 0 ..< GATHER_PARTITIONS {
+		for &decoded in loader.decoded_parts[p] {
+			decoded_model_destroy(loader, &decoded)
+		}
+		clear(&loader.decoded_parts[p])
+	}
+	// A project / asset-root swap can repoint every source, so the shared file
+	// caches must not survive it.
+	loader_clear_shared_asset_caches(loader)
 }
 
 // asset_loader_pin_texture marks a texture as editor-owned so the residency
@@ -279,14 +400,17 @@ asset_loader_drain_reloads :: proc(
 
 	// The re-cooked mesh may share its .bmesh with models that are still
 	// resident; drop the decode cache so the next load reads the new bytes.
-	keys := make([dynamic]string, 0, len(loader.bmesh_cache), loader.allocator)
-	defer delete(keys)
-	for key in loader.bmesh_cache do append(&keys, key)
-	for key in keys {
-		delete(loader.bmesh_cache[key], loader.allocator)
-		delete(key, loader.allocator)
+	// Destroy any decoded-but-uncommitted models first: their slots borrow the
+	// .bmesh views this is about to free.
+	loader_clear_prefetch(loader)
+	for p in 0 ..< GATHER_PARTITIONS {
+		for &decoded in loader.decoded_parts[p] {
+			decoded_model_destroy(loader, &decoded)
+		}
+		clear(&loader.decoded_parts[p])
 	}
-	clear(&loader.bmesh_cache)
+	// Re-cooked bytes and views must be re-read and re-parsed, not reused.
+	loader_clear_shared_asset_caches(loader)
 }
 
 // -------------------------------
@@ -396,7 +520,9 @@ asset_residency_step :: proc(
 				_ = Core.asset_request(loader.db, asset)
 			}
 		}
-		// A material override is a separate asset dependency.
+		// A material override is a separate asset dependency. Once its container
+		// resolves, pull only the bound material's textures instead of the whole
+		// shared .bmat set.
 		if instance.gpu_material_override == GPU_MATERIAL_INVALID {
 			if override := origin.material_override.id;
 			   override != Core.ASSET_INVALID {
@@ -404,6 +530,8 @@ asset_residency_step :: proc(
 					_ = Core.asset_request(loader.db, override)
 				}
 			}
+		} else {
+			loader_request_material_textures(loader, store, instance.gpu_material_override)
 		}
 	}
 
@@ -461,6 +589,9 @@ asset_evict_model :: proc(
 		gpu.model_addresses.data[u32(model_id)].is_ready = 0
 		gpu_scene_mark_asset_dirty(gpu, .Model_Address)
 	}
+	// Any copies still queued for this model are abandoned; clearing the counter
+	// stops a later release from re-publishing an evicted address table.
+	delete_key(&gpu.pending_model_uploads, model_id)
 	alloc_index := int(model_id) - 1
 	if alloc_index >= 0 && alloc_index < len(gpu.model_allocations.data) {
 		alloc := &gpu.model_allocations.data[alloc_index]
@@ -667,7 +798,6 @@ asset_loader_step :: proc(
 	store: ^GPU_Resource_Store,
 	backend: ^GPU_Backend,
 	gpu: ^GPU_Scene,
-	settings: ^GPU_Runtime_Settings,
 	scene: ^Render_Scene = nil,
 ) -> int {
 	if loader == nil || !loader.initialized do return 0
@@ -693,6 +823,10 @@ asset_loader_step :: proc(
 	// cached answer matches the DB generation, so an idle scene pays almost
 	// nothing here.
 	if !asset_loader_has_pending(loader) && len(loader.texture_upgrades) == 0 do return 0
+
+	// Derive this step's per-texture mip cap from the device-local VRAM headroom
+	// so a texture-heavy map admits reduced mips instead of exhausting the device.
+	loader_refresh_texture_memory_budget(loader)
 
 	// One submission for every upload this step performs, so a scene load does not
 	// flood the validation submission count with one submit per texture.
@@ -720,7 +854,7 @@ asset_loader_step :: proc(
 
 	// Pass 1: textures (leaf assets), then pack them into atlases before the
 	// material pass resolves texture references.
-	loaded += loader_pass(loader, store, backend, gpu, settings, .Texture, &budget, &texture_batch)
+	loaded += loader_pass(loader, store, backend, gpu, .Texture, &budget, &texture_batch)
 	if loader.texture_atlas_enabled {
 		loaded += loader_flush_texture_batch(loader, store, backend, &texture_batch)
 	}
@@ -729,12 +863,13 @@ asset_loader_step :: proc(
 	// uploading textures must not starve the pass that registers the material
 	// containers models depend on.
 	material_budget := Loader_Budget{start = time.tick_now()}
-	loaded += loader_pass(loader, store, backend, gpu, settings, .Material, &material_budget)
-	// Pass 3: models (packed geometry), capped per step. Budgeted separately for
-	// the same reason: a flood of texture uploads must not prevent models whose
-	// material is ready from registering.
+	loaded += loader_pass(loader, store, backend, gpu, .Material, &material_budget)
+	// Pass 3: models. The gather stage already decoded and packed the queued
+	// models on the worker pool, so this step only allocates arenas, queues the
+	// copies and registers the GPU tables. Budgeted separately so a flood of
+	// texture uploads cannot starve model registration.
 	model_budget := Loader_Budget{start = time.tick_now()}
-	loaded += loader_pass(loader, store, backend, gpu, settings, .Model, &model_budget, nil, LOADER_MODEL_STEP_CAP)
+	loaded += loader_commit_models(loader, store, backend, gpu, &model_budget)
 	budget.bytes += material_budget.bytes + model_budget.bytes
 
 	if upload_batch && backend.flush_upload_batch != nil {
@@ -754,11 +889,9 @@ loader_pass :: proc(
 	store: ^GPU_Resource_Store,
 	backend: ^GPU_Backend,
 	gpu: ^GPU_Scene,
-	settings: ^GPU_Runtime_Settings,
 	type: Core.Asset_Type,
 	budget: ^Loader_Budget,
 	texture_batch: ^Texture_Batch = nil,
-	item_cap: u32 = 0,
 ) -> int {
 	db := loader.db
 	loaded := 0
@@ -793,8 +926,6 @@ loader_pass :: proc(
 			}
 		case .Material:
 			result, size = loader_load_material(loader, store, gpu, record)
-		case .Model:
-			result, size = loader_load_model(loader, store, backend, gpu, settings, record)
 		case .Mesh:
 			// Mesh GPU payloads are owned by the model block.
 			result = .Ready
@@ -810,7 +941,6 @@ loader_pass :: proc(
 			budget.bytes += size
 			Core.asset_mark_ready(db, record_id)
 			loaded += 1
-			if item_cap > 0 && uint(loaded) >= uint(item_cap) do return loaded
 		case .Pending:
 			// Leave the record Queued so the next step retries it. Do not
 			// memoize: the dependency may land on the very next pass.
@@ -862,8 +992,37 @@ asset_root_path :: proc(loader: ^Asset_Loader, source: string) -> (path: string,
 	return joined, true
 }
 
+// split_model_cell_source splits an optional "<file>#<index>" cell address off a
+// model source. A merged .bmodel stores one BMODEL_Model entry per spatial cell;
+// the map references each as "<source>#<index>". With no suffix, the index is 0
+// and the returned file source is the input unchanged.
+@(private)
+split_model_cell_source :: proc(source: string) -> (file_source: string, cell_index: u32) {
+	hash := strings.last_index_byte(source, '#')
+	if hash <= 0 || hash + 1 >= len(source) do return source, 0
+	value: u32
+	for c in source[hash + 1:] {
+		if c < '0' || c > '9' do return source, 0
+		value = value * 10 + u32(c - '0')
+	}
+	return source[:hash], value
+}
+
 @(private)
 read_asset_file :: proc(loader: ^Asset_Loader, source: string) -> (out_data: []u8, out_path: string, ok: bool) {
+	// Prefetch is keyed by source; take before resolving so a gathered file skips
+	// the path join (and the upload step never touches the disk for it).
+	if prefetched, found := loader_take_prefetched(loader, source); found {
+		resolved, path_ok := asset_root_path(loader, source)
+		if !path_ok {
+			delete(prefetched, loader.prefetch_alloc)
+			return nil, "", false
+		}
+		data := make([]u8, len(prefetched), loader.allocator)
+		copy(data, prefetched)
+		delete(prefetched, loader.prefetch_alloc)
+		return data, resolved, true
+	}
 	resolved, path_ok := asset_root_path(loader, source)
 	if !path_ok do return nil, "", false
 	file_data, err := os.read_entire_file(resolved, loader.allocator)
@@ -887,12 +1046,116 @@ loader_read_bmesh :: proc(
 	if !path_ok do return nil, false, false
 	defer delete(resolved, loader.allocator)
 
+	sync.mutex_lock(&loader.bmesh_lock)
+	defer sync.mutex_unlock(&loader.bmesh_lock)
+
 	if cached, found := loader.bmesh_cache[resolved]; found do return cached, true, false
 
-	file_data, err := os.read_entire_file(resolved, loader.allocator)
-	if err != nil do return nil, false, false
+	file_data: []u8
+	if prefetched, found := loader_take_prefetched(loader, source); found {
+		file_data = make([]u8, len(prefetched), loader.allocator)
+		copy(file_data, prefetched)
+		delete(prefetched, loader.prefetch_alloc)
+	} else {
+		read, err := os.read_entire_file(resolved, loader.allocator)
+		if err != nil do return nil, false, false
+		file_data = read
+	}
 	loader.bmesh_cache[strings.clone(resolved, loader.allocator)] = file_data
 	return file_data, true, true
+}
+
+// loader_get_bmesh_view parses a shared .bmesh once and caches the view keyed
+// by its source. The returned view borrows the cached arrays; callers must not
+// destroy it.
+@(private)
+loader_get_bmesh_view :: proc(
+	loader: ^Asset_Loader,
+	source: string,
+	data: []u8,
+) -> (view: formats.Bmesh_View, ok: bool) {
+	sync.mutex_lock(&loader.bmesh_lock)
+	defer sync.mutex_unlock(&loader.bmesh_lock)
+	if cached, found := loader.bmesh_views[source]; found do return cached, true
+	parsed, parse_ok := formats.bmesh_view_parse(data, loader.allocator)
+	if !parse_ok do return {}, false
+	loader.bmesh_views[strings.clone(source, loader.allocator)] = parsed
+	return parsed, true
+}
+
+// loader_read_bmodel returns the shared bytes for a merged .bmodel, reading and
+// caching the file on first use. Every cell ("<source>#<index>") of one merged
+// file shares this allocation, so the file is read once instead of once per
+// cell. `newly_read` is true only on the first read so the streaming budget
+// charges the shared payload once; `shared` is false when the file is not a
+// .bmodel (a legacy .bmesh-as-model), in which case the returned bytes are
+// owned by the caller.
+@(private)
+loader_read_bmodel :: proc(
+	loader: ^Asset_Loader,
+	source: string,
+) -> (data: []u8, newly_read: bool, shared: bool, ok: bool) {
+	resolved, path_ok := asset_root_path(loader, source)
+	if !path_ok do return nil, false, false, false
+	defer delete(resolved, loader.allocator)
+
+	// Hold the shared-cache lock across the read so the four gather partitions
+	// land on one copy: the first cell of a merged file reads it once and the
+	// rest hit the cache.
+	sync.mutex_lock(&loader.bmesh_lock)
+	defer sync.mutex_unlock(&loader.bmesh_lock)
+
+	if cached, found := loader.bmodel_cache[resolved]; found {
+		return cached, false, true, true
+	}
+
+	file_data: []u8
+	if prefetched, found := loader_take_prefetched(loader, source); found {
+		file_data = make([]u8, len(prefetched), loader.allocator)
+		copy(file_data, prefetched)
+		delete(prefetched, loader.prefetch_alloc)
+	} else {
+		read, err := os.read_entire_file(resolved, loader.allocator)
+		if err != nil do return nil, false, false, false
+		file_data = read
+	}
+
+	// Only .bmodel files are shared across cells. Anything else keeps the legacy
+	// single-mesh path, which transfers ownership of the bytes into the model.
+	magic := formats.BMODEL_MAGIC
+	is_bmodel := len(file_data) >= len(magic)
+	if is_bmodel {
+		for i in 0 ..< len(magic) {
+			if file_data[i] != magic[i] {
+				is_bmodel = false
+				break
+			}
+		}
+	}
+	if !is_bmodel {
+		return file_data, true, false, true
+	}
+
+	loader.bmodel_cache[strings.clone(resolved, loader.allocator)] = file_data
+	return file_data, true, true, true
+}
+
+// loader_get_bmodel_view parses a shared merged .bmodel once and caches the
+// view keyed by its file source. The returned view borrows the cached arrays;
+// callers must not destroy it.
+@(private)
+loader_get_bmodel_view :: proc(
+	loader: ^Asset_Loader,
+	source: string,
+	data: []u8,
+) -> (view: formats.Bmodel_View, ok: bool) {
+	sync.mutex_lock(&loader.bmesh_lock)
+	defer sync.mutex_unlock(&loader.bmesh_lock)
+	if cached, found := loader.bmodel_views[source]; found do return cached, true
+	parsed, parse_ok := formats.bmodel_view_parse(data, loader.allocator)
+	if !parse_ok do return {}, false
+	loader.bmodel_views[strings.clone(source, loader.allocator)] = parsed
+	return parsed, true
 }
 
 // -------------------------------
@@ -994,6 +1257,28 @@ loader_load_texture :: proc(
 // choose_reduced_mip_start returns the first mip level to upload so the tail of
 // the chain fits `budget_bytes`; 0 when the full chain already fits or cannot be
 // reduced further.
+// loader_refresh_texture_memory_budget derives this step's per-texture mip byte
+// cap from the device-local VRAM headroom. 0 means "unknown; use the step byte
+// budget only". A value at TEXTURE_MIP_MIN_BUDGET means VRAM is tight: admit the
+// coarsest mips and skip upgrades until headroom returns.
+@(private)
+loader_refresh_texture_memory_budget :: proc(loader: ^Asset_Loader) {
+	used, budget, ok := vulkan_device_local_budget()
+	if !ok || budget == 0 {
+		loader.texture_mip_budget = 0
+		return
+	}
+	headroom := budget > used ? budget - used : 0
+	if headroom <= TEXTURE_VRAM_RESERVE {
+		loader.texture_mip_budget = TEXTURE_MIP_MIN_BUDGET
+		return
+	}
+	loader.texture_mip_budget = max(
+		(headroom - TEXTURE_VRAM_RESERVE) / TEXTURE_VRAM_SHARE,
+		TEXTURE_MIP_MIN_BUDGET,
+	)
+}
+
 @(private)
 choose_reduced_mip_start :: proc(view: ^formats.Btex_View, budget_bytes: u64) -> int {
 	mip_count := int(view.header.mip_count)
@@ -1075,6 +1360,12 @@ loader_stage_texture :: proc(
 		if budget != nil && loader.budget_bytes > budget.bytes {
 			remaining = loader.budget_bytes - budget.bytes
 		}
+		// Memory pressure: cap the chain by the device-local VRAM headroom so a
+		// large map admits reduced mips instead of exhausting the device. The
+		// upgrade pass restores full resolution once headroom returns.
+		if loader.texture_mip_budget > 0 {
+			remaining = loader.texture_mip_budget if remaining == 0 else min(remaining, loader.texture_mip_budget)
+		}
 		start_level = choose_reduced_mip_start(&view, remaining)
 	}
 
@@ -1128,6 +1419,9 @@ loader_stage_texture_upgrades :: proc(
 	batch: ^Texture_Batch,
 ) -> int {
 	if len(loader.texture_upgrades) == 0 do return 0
+	// Do not spend headroom on upgrades while VRAM is tight; the reduced copies
+	// stay in place until memory frees.
+	if loader.texture_mip_budget == TEXTURE_MIP_MIN_BUDGET do return 0
 	assets: [dynamic]Core.Asset_ID
 	defer delete(assets)
 	for asset in loader.texture_upgrades do append(&assets, asset)
@@ -1345,6 +1639,33 @@ btex_address_mode :: proc(mode: u32) -> Sampler_Address_Mode {
 // Materials.
 // -------------------------------
 
+// loader_request_material_textures queues the textures a resolved material
+// references. Called when a material is bound to a mesh or an instance override
+// so a shared .bmat only streams the textures its live materials actually use.
+@(private)
+loader_request_material_textures :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	material_id: GPU_Material_ID,
+) {
+	if material_id == GPU_MATERIAL_INVALID do return
+	mat := gpu_material_get(store, material_id)
+	if mat == nil do return
+	refs := [4]Core.Asset_Ref {
+		mat.source_base_colour,
+		mat.source_normal,
+		mat.source_orm,
+		mat.source_emissive,
+	}
+	for ref in refs {
+		if ref.id == Core.ASSET_INVALID do continue
+		if gpu_texture_find(store, ref.id) != GPU_TEXTURE_INVALID do continue
+		// A texture that failed is treated as absent rather than retried forever.
+		if rec := Core.asset_get(loader.db, ref.id); rec != nil && rec.state == .Failed do continue
+		_ = Core.asset_request(loader.db, ref.id)
+	}
+}
+
 @(private)
 loader_load_material :: proc(
 	loader: ^Asset_Loader,
@@ -1376,8 +1697,12 @@ loader_load_material :: proc(
 	}
 	defer formats.bmat_view_destroy(&view)
 
-	// Intern and request every texture referenced by every material in the
-	// container: a .bmat is shared by all primitives of the cooked map.
+	// Intern every texture referenced by every material in the container so the
+	// source refs resolve, but do not request them here. A .bmat is shared by the
+	// whole cooked map and can reference hundreds of textures; requesting them at
+	// registration loaded the entire file's texture set even when a scene used one
+	// material. loader_request_material_textures pulls a material's textures once
+	// a model (or override) actually binds it.
 	texture_refs := make(
 		[][formats.BMAT_SLOT_COUNT]Core.Asset_Ref,
 		len(view.materials),
@@ -1385,10 +1710,6 @@ loader_load_material :: proc(
 	)
 	defer delete(texture_refs, loader.allocator)
 
-	// Request every referenced texture, but do not defer the container on them:
-	// a .bmat is shared by the whole cooked map and can reference hundreds of
-	// textures. Registration packs the slots that are resident now as INVALID;
-	// gpu_scene_refresh_material_textures backfills each slot as its texture lands.
 	for &material, material_index in view.materials {
 		for slot in 0 ..< formats.BMAT_SLOT_COUNT {
 			source := formats.bmat_texture_source(&view, &material, slot)
@@ -1396,11 +1717,6 @@ loader_load_material :: proc(
 			id := Core.asset_intern(loader.db, .Texture, source)
 			if id == Core.ASSET_INVALID do continue
 			texture_refs[material_index][slot] = Core.Asset_Ref{id = id}
-			if gpu_texture_find(store, id) != GPU_TEXTURE_INVALID do continue
-			// A texture that failed is treated as absent: the material registers
-			// with that slot unbound rather than blocking on it.
-			if ref := Core.asset_get(loader.db, id); ref != nil && ref.state == .Failed do continue
-			Core.asset_request(loader.db, id)
 		}
 	}
 
@@ -1466,6 +1782,12 @@ Model_Slot :: struct {
 	// Name baked into the .bmesh submesh; resolves the material in the shared
 	// .bmat container.
 	material_name:  string,
+	// mesh_key / material_source are owned clones produced by the decode stage so
+	// the commit stage can intern the per-slot mesh and material assets without
+	// borrowing the (destroyed) .bmodel view. Empty material_source means the
+	// .bmodel carries no material reference for this slot.
+	mesh_key:        string,
+	material_source: string,
 	// Material index inside the shared .bmat container (primary key; name is
 	// the fallback).
 	material_index: u32,
@@ -1498,6 +1820,9 @@ Model_Slot :: struct {
 	index_count:    u32,
 	bytes:          []u8,
 	view:           formats.Bmesh_View,
+	// owns_view marks a view this load parsed itself (legacy direct .bmesh).
+	// Cached shared-bmesh views are borrowed and destroyed by the loader.
+	owns_view:      bool,
 	vertex_base:    u32,
 	index_base:     u32, // in u32 index units
 	bounds_min:     mth.Vec3,
@@ -1669,75 +1994,186 @@ submesh_winding_flip :: proc(
 	return disagree > agree
 }
 
+// Decoded_Model is one model fully decoded and packed on a gather worker,
+// awaiting GPU commit on the upload stage. The CPU-heavy work (reading the
+// .bmodel/.bmesh, rebasing indices, packing vertex/attribute/meshlet blobs) runs
+// in the four parallel Asset_Gather systems; the upload step only allocates
+// arenas, queues the copies and registers the GPU tables. Splitting here keeps
+// the DB and GPU mutation serial (asset_intern appends records, so it cannot run
+// on four workers) while the packing runs on the worker pool.
+Decoded_Model :: struct {
+	record_id:     Core.Asset_ID,
+	source:        string, // owned clone of the record source
+	status:        Loader_Result,
+	error:         string, // owned; only meaningful when status == .Failed
+	total_bytes:   u64,    // decode-side charge (file + newly read shared .bmesh)
+	payload_bytes: u64,    // packed GPU payload size
+
+	// slots owns the array and the per-slot cloned strings. slot.view borrows
+	// the shared .bmesh cache (or legacy_bytes for a direct-.bmesh model).
+	slots:        [dynamic]Model_Slot,
+	legacy_bytes: []u8,   // owned; backs the legacy direct-.bmesh view
+	skel_source:  string, // owned clone
+
+	model_flags:    u32,
+	model_min:      mth.Vec3,
+	model_max:      mth.Vec3,
+	global_min:     mth.Vec3,
+	global_max:     mth.Vec3,
+	total_vertices: u32,
+	total_indices:  u32,
+
+	pos_blob:            []u8,
+	attr_blob:           []u8,
+	index_blob:          []u8,
+	meta_blob:           []u8,
+	meshlet_descriptors: []formats.Gpu_Meshlet_Descriptor,
+	meshlet_colliders:   []formats.Gpu_Meshlet_Collider,
+	meshlet_vertices:    []u32,
+	meshlet_triangles:   []u8,
+	meshlet_draws:       []formats.Gpu_Meshlet_Draw_Descriptor,
+}
+
+// model_slots_destroy frees the per-slot owned strings and any owned view, then
+// the array itself. Used both by a finished decode and by its failure paths so a
+// partially built slot list never leaks its clones.
 @(private)
-loader_load_model :: proc(
+model_slots_destroy :: proc(loader: ^Asset_Loader, slots: ^[dynamic]Model_Slot) {
+	for &slot in slots {
+		if len(slot.mesh_key) > 0 do delete(slot.mesh_key, loader.allocator)
+		if len(slot.material_source) > 0 do delete(slot.material_source, loader.allocator)
+		if len(slot.material_name) > 0 do delete(slot.material_name, loader.allocator)
+		if slot.owns_view do formats.bmesh_view_destroy(&slot.view)
+	}
+	delete(slots^)
+}
+
+// decoded_model_destroy frees everything a Decoded_Model owns.
+@(private)
+decoded_model_destroy :: proc(loader: ^Asset_Loader, d: ^Decoded_Model) {
+	if d == nil do return
+	model_slots_destroy(loader, &d.slots)
+	if d.legacy_bytes != nil do delete(d.legacy_bytes, loader.allocator)
+	if len(d.source) > 0 do delete(d.source, loader.allocator)
+	if len(d.error) > 0 do delete(d.error, loader.allocator)
+	if len(d.skel_source) > 0 do delete(d.skel_source, loader.allocator)
+	if d.pos_blob != nil do delete(d.pos_blob, loader.allocator)
+	if d.attr_blob != nil do delete(d.attr_blob, loader.allocator)
+	if d.index_blob != nil do delete(d.index_blob, loader.allocator)
+	if d.meta_blob != nil do delete(d.meta_blob, loader.allocator)
+	if d.meshlet_descriptors != nil do delete(d.meshlet_descriptors, loader.allocator)
+	if d.meshlet_colliders != nil do delete(d.meshlet_colliders, loader.allocator)
+	if d.meshlet_vertices != nil do delete(d.meshlet_vertices, loader.allocator)
+	if d.meshlet_triangles != nil do delete(d.meshlet_triangles, loader.allocator)
+	if d.meshlet_draws != nil do delete(d.meshlet_draws, loader.allocator)
+	d^ = {}
+}
+
+// loader_decode_model reads and packs one model on a gather worker. It performs
+// no DB interning and no GPU work: the result is a CPU-only Decoded_Model the
+// upload step commits later. A decode failure is reported through the returned
+// status/error so the serial commit stage owns the DB mutation.
+@(private)
+loader_decode_model :: proc(
 	loader: ^Asset_Loader,
 	store: ^GPU_Resource_Store,
-	backend: ^GPU_Backend,
 	gpu: ^GPU_Scene,
-	settings: ^GPU_Runtime_Settings,
 	record: ^Core.Asset_Record,
-) -> (result: Loader_Result, bytes: u64) {
-	// Snapshot identity up front: interning each mesh / material source appends to
-	// db.records, which can reallocate / dangle `record`.
+	meshlets_enabled: bool,
+) -> (decoded: Decoded_Model) {
 	record_id := record.id
 	record_source := record.source
+	// A merged .bmodel carries one BMODEL_Model per spatial cell; the map
+	// addresses a cell with a "#<index>" suffix on the shared source. Resolve the
+	// file part for I/O and decode only the referenced cell.
+	file_source, cell_index := split_model_cell_source(record_source)
+
+	decoded.record_id = record_id
+	decoded.source = strings.clone(record_source, loader.allocator)
+	decoded.status = .Ready
+	decoded.model_min = mth.Vec3{1e30, 1e30, 1e30}
+	decoded.model_max = mth.Vec3{-1e30, -1e30, -1e30}
+	decoded.global_min = mth.Vec3{1e30, 1e30, 1e30}
+	decoded.global_max = mth.Vec3{-1e30, -1e30, -1e30}
 
 	if gpu_model_find(store, record_id) != GPU_MODEL_INVALID {
-		return .Ready, 0
+		// Already resident (a reload edge can requeue without evicting); the empty
+		// slot set makes the commit a no-op.
+		return
 	}
 
-	model_bytes, model_path, read_ok := read_asset_file(loader, record_source)
+	// Merged .bmodel bytes are shared (and owned) by the loader's cache, so the
+	// whole file is read and parsed once for all of its cells. A legacy
+	// .bmesh-as-model read is owned by this call and transferred below.
+	model_bytes, newly_read, shared, read_ok := loader_read_bmodel(loader, file_source)
 	if !read_ok {
-		loader_fail(loader, record_id, record_source, "could not read model file")
-		return .Failed, 0
+		decoded.status = .Failed
+		decoded.error = strings.clone("could not read model file", loader.allocator)
+		return
 	}
-	defer delete(model_bytes, loader.allocator)
-	defer delete(model_path, loader.allocator)
+	keep_bytes := false
+	defer if !keep_bytes && !shared { delete(model_bytes, loader.allocator) }
 
 	slots := make([dynamic]Model_Slot, 0, 8, loader.allocator)
-	defer {
-		for &slot in slots do formats.bmesh_view_destroy(&slot.view)
-		delete(slots)
+	keep_slots := false
+	defer if !keep_slots {
+		model_slots_destroy(loader, &slots)
+		// A legacy model transfers the parsed view's backing bytes here; if the
+		// decode fails after that, free them with the slot list.
+		if keep_bytes && decoded.legacy_bytes != nil {
+			delete(decoded.legacy_bytes, loader.allocator)
+			decoded.legacy_bytes = nil
+		}
 	}
 
-	model_min := mth.Vec3{1e30, 1e30, 1e30}
-	model_max := mth.Vec3{-1e30, -1e30, -1e30}
-	model_flags: u32 = 0
-	total_bytes := u64(len(model_bytes))
+	// Charge the shared merged file once, not once per cell; otherwise a 281 MB
+	// file exhausts the whole step budget for every cell it holds.
+	total_bytes: u64
+	if newly_read do total_bytes = u64(len(model_bytes))
 
-	view, bmodel_parsed := formats.bmodel_view_parse(model_bytes, loader.allocator)
-	// The view owns copies that `defer` destroys when this block exits; the
-	// skeleton source points into model_bytes, so capture it here before the
-	// skin loader runs later.
-	skel_source: string
+	// The view is owned by the loader's cache (shared files) or parsed locally
+	// (legacy files); only the legacy branch transfers the backing bytes.
+	view: formats.Bmodel_View
+	bmodel_parsed: bool
+	if shared do view, bmodel_parsed = loader_get_bmodel_view(loader, file_source, model_bytes)
 	if bmodel_parsed {
-		defer formats.bmodel_view_destroy(&view)
-		skel_source = formats.bmodel_skeleton_source(&view, 0)
+		decoded.skel_source = strings.clone(formats.bmodel_skeleton_source(&view, int(cell_index)), loader.allocator)
 		if len(view.models) == 0 {
-			loader_fail(loader, record_id, record_source, "empty .bmodel")
-			return .Failed, total_bytes
+			decoded.status = .Failed
+			decoded.error = strings.clone("empty .bmodel", loader.allocator)
+			decoded.total_bytes = total_bytes
+			return
 		}
-		model := view.models[0]
-		model_flags = model.flags
-		model_min = mth.Vec3{model.bounds_min[0], model.bounds_min[1], model.bounds_min[2]}
-		model_max = mth.Vec3{model.bounds_max[0], model.bounds_max[1], model.bounds_max[2]}
+		if int(cell_index) >= len(view.models) {
+			decoded.status = .Failed
+			decoded.error = strings.clone("model cell index is out of range", loader.allocator)
+			decoded.total_bytes = total_bytes
+			return
+		}
+		model := view.models[cell_index]
+		decoded.model_flags = model.flags
+		decoded.model_min = mth.Vec3{model.bounds_min[0], model.bounds_min[1], model.bounds_min[2]}
+		decoded.model_max = mth.Vec3{model.bounds_max[0], model.bounds_max[1], model.bounds_max[2]}
 
 		for entry in view.meshes[model.mesh_offset:][:model.mesh_count] {
 			source := formats.bmodel_mesh_source(&view, entry)
 			mesh_bytes, mesh_ok, mesh_new := loader_read_bmesh(loader, source)
 			if !mesh_ok {
-				loader_fail(loader, record_id, record_source, "could not read a referenced .bmesh")
-				return .Failed, total_bytes
+				decoded.status = .Failed
+				decoded.error = strings.clone("could not read a referenced .bmesh", loader.allocator)
+				decoded.total_bytes = total_bytes
+				return
 			}
 			// Charge the shared .bmesh only when it is first read. Charging it per
 			// model throttled a large map to one model per frame.
 			if mesh_new do total_bytes += u64(len(mesh_bytes))
 
-			mesh_view, mesh_parsed := formats.bmesh_view_parse(mesh_bytes, loader.allocator)
+			mesh_view, mesh_parsed := loader_get_bmesh_view(loader, source, mesh_bytes)
 			if !mesh_parsed {
-				loader_fail(loader, record_id, record_source, "invalid .bmesh payload in model")
-				return .Failed, total_bytes
+				decoded.status = .Failed
+				decoded.error = strings.clone("invalid .bmesh payload in model", loader.allocator)
+				decoded.total_bytes = total_bytes
+				return
 			}
 
 			slot := Model_Slot {
@@ -1751,72 +2187,66 @@ loader_load_model :: proc(
 				view           = mesh_view,
 			}
 			model_slot_bind_submesh(&slot)
-			// Several .bmodel files can share one .bmesh (one submesh each).
-			// gpu_mesh_register is keyed by asset id, so the mesh identity must be
-			// unique per slot; the shared file path alone would collide.
-			mesh_key := fmt.tprintf("%s#%d", record_source, slot.slot)
-			slot.mesh_asset = Core.asset_intern(loader.db, .Mesh, mesh_key)
+			// The name borrows the cached .bmesh view and the material source
+			// borrows the cache-owned .bmodel view; clone both so the decoded
+			// model owns them across the decode -> commit hand-off.
+			slot.material_name = strings.clone(slot.material_name, loader.allocator)
+			slot.mesh_key = strings.clone(fmt.tprintf("%s#%d", record_source, slot.slot), loader.allocator)
 			if material_source := formats.bmodel_material_source(&view, entry);
 			   len(material_source) > 0 {
-				slot.material_asset = Core.asset_intern(loader.db, .Material, material_source)
-				_ = Core.asset_request(loader.db, slot.material_asset)
+				slot.material_source = strings.clone(material_source, loader.allocator)
 			}
 			append(&slots, slot)
 		}
+	} else if shared {
+		// BMODEL magic but unparseable: do not fall through to the legacy path,
+		// which would transfer cache-owned bytes into the model.
+		decoded.status = .Failed
+		decoded.error = strings.clone("invalid .bmodel payload", loader.allocator)
+		decoded.total_bytes = total_bytes
+		return
 	} else {
 		// Legacy single-mesh model: a .bmesh source referenced directly, so an
-		// un-recooked map still renders something.
+		// un-recooked map still renders something. The parsed view borrows the
+		// bytes, so ownership of the bytes transfers to the decoded model.
 		mesh_view, mesh_parsed := formats.bmesh_view_parse(model_bytes, loader.allocator)
 		if !mesh_parsed {
-			loader_fail(loader, record_id, record_source, "invalid model payload (expected .bmodel or .bmesh)")
-			return .Failed, total_bytes
+			decoded.status = .Failed
+			decoded.error = strings.clone("invalid model payload (expected .bmodel or .bmesh)", loader.allocator)
+			decoded.total_bytes = total_bytes
+			return
 		}
+		keep_bytes = true
+		decoded.legacy_bytes = model_bytes
 		slot := Model_Slot {
-			bytes      = nil, // owned by model_bytes; freed by this proc
+			bytes      = nil, // owned by decoded.legacy_bytes
 			view       = mesh_view,
+			owns_view  = true,
 			slot       = 0,
 			lod_count  = u32(max(len(mesh_view.lods), 1)),
-			mesh_asset = Core.asset_intern(loader.db, .Mesh, record_source),
 		}
 		model_slot_bind_submesh(&slot)
+		slot.material_name = strings.clone(slot.material_name, loader.allocator)
+		slot.mesh_key = strings.clone(record_source, loader.allocator)
 		slot.bounds_min = mth.Vec3{slot.submesh_collider.aabb_min.x, slot.submesh_collider.aabb_min.y, slot.submesh_collider.aabb_min.z}
 		slot.bounds_max = mth.Vec3{slot.submesh_collider.aabb_max.x, slot.submesh_collider.aabb_max.y, slot.submesh_collider.aabb_max.z}
-		model_min = slot.bounds_min
-		model_max = slot.bounds_max
+		decoded.model_min = slot.bounds_min
+		decoded.model_max = slot.bounds_max
 		fmt.printfln("[BF_GPU] model %q has no .bmodel; using legacy single-mesh layout", record_source)
 		append(&slots, slot)
 	}
 
 	if len(slots) == 0 {
-		loader_fail(loader, record_id, record_source, "model has no mesh slots")
-		return .Failed, total_bytes
-	}
-
-	// A model cannot resolve its material lookups until the shared .bmat
-	// container registered; defer instead of baking an INVALID index.
-	for &slot in slots {
-		if slot.material_asset == Core.ASSET_INVALID do continue
-		if gpu_material_find_name(store, slot.material_asset, slot.material_name) != GPU_MATERIAL_INVALID do continue
-		if gpu_material_find_slot(store, slot.material_asset, 0) != GPU_MATERIAL_INVALID do continue
-		if rec := Core.asset_get(loader.db, slot.material_asset); rec != nil &&
-		   (rec.state == .Ready || rec.state == .Failed) {
-			continue
-		}
-		return .Pending, total_bytes
+		decoded.status = .Failed
+		decoded.error = strings.clone("model has no mesh slots", loader.allocator)
+		decoded.total_bytes = total_bytes
+		return
 	}
 
 	// Mesh shader models need cooked meshlet clusters. When the .bmesh has none
-	// the mesh registers on the traditional pipeline (register_pipeline_lookup
-	// does the fallback per mesh).
-	meshlets_enabled := gpu.settings.mesh_shaders
+	// the mesh registers on the traditional pipeline.
 	for &slot in slots {
 		slot.use_meshlets = meshlets_enabled && len(slot.meshlet_descriptors) > 0
-	}
-
-	// -- single node transform slab (identity) shared by all static models --
-	if !loader_ensure_node_buffer(loader, backend, gpu) {
-		loader_fail(loader, record_id, record_source, "node transform buffer creation failed")
-		return .Failed, total_bytes
 	}
 
 	// -- compute the packed layout --
@@ -1842,12 +2272,14 @@ loader_load_model :: proc(
 	}
 	for &slot in slots {
 		if !slot_is_ready(&slot) {
+			decoded.status = .Failed
 			if !slot.view.has_dequant {
-				loader_fail(loader, record_id, record_source, "referenced .bmesh uses the legacy vertex layout; re-cook it with the current converter")
+				decoded.error = strings.clone("referenced .bmesh uses the legacy vertex layout; re-cook it with the current converter", loader.allocator)
 			} else {
-				loader_fail(loader, record_id, record_source, "referenced .bmesh is missing GPU sections")
+				decoded.error = strings.clone("referenced .bmesh is missing GPU sections", loader.allocator)
 			}
-			return .Failed, total_bytes
+			decoded.total_bytes = total_bytes
+			return
 		}
 	}
 
@@ -1874,16 +2306,6 @@ loader_load_model :: proc(
 		total_meshlet_triangles  += u32(len(slot.meshlet_triangles))
 	}
 
-	// Skinned model: ingest the rig and matching clip before the geometry
-	// payloads are queued, so the skin table entry is appended exactly once.
-	skin_model_index := Gpu_SKIN_MODEL_ROOT
-	if len(skel_source) > 0 {
-		skin_model_index, _ = loader_load_skin(
-			loader, backend, gpu, record_source,
-			skel_source, slots[:], total_vertices,
-		)
-	}
-
 	pos_bytes := int(total_vertices) * size_of(Gpu_Vertex_Position)
 	attr_bytes := int(total_vertices) * size_of(Gpu_Vertex_Attributes)
 	index_bytes := int(total_indices) * 4
@@ -1908,18 +2330,13 @@ loader_load_model :: proc(
 	meshlet_draw_bytes := 0
 	if total_meshlets > 0 do meshlet_draw_bytes = len(slots) * ASSET_LOD_SLOTS * size_of(formats.Gpu_Meshlet_Draw_Descriptor)
 
-	meshlet_descriptors_upload := make([]formats.Gpu_Meshlet_Descriptor, int(total_meshlets), loader.allocator)
-	defer delete(meshlet_descriptors_upload, loader.allocator)
-	meshlet_colliders_upload := make([]formats.Gpu_Meshlet_Collider, int(total_meshlets), loader.allocator)
-	defer delete(meshlet_colliders_upload, loader.allocator)
-	meshlet_vertices_upload := make([]u32, int(total_meshlet_vertices), loader.allocator)
-	defer delete(meshlet_vertices_upload, loader.allocator)
-	meshlet_triangles_upload := make([]u8, int(total_meshlet_triangles), loader.allocator)
-	defer delete(meshlet_triangles_upload, loader.allocator)
+	decoded.meshlet_descriptors = make([]formats.Gpu_Meshlet_Descriptor, int(total_meshlets), loader.allocator)
+	decoded.meshlet_colliders = make([]formats.Gpu_Meshlet_Collider, int(total_meshlets), loader.allocator)
+	decoded.meshlet_vertices = make([]u32, int(total_meshlet_vertices), loader.allocator)
+	decoded.meshlet_triangles = make([]u8, int(total_meshlet_triangles), loader.allocator)
 	meshlet_draw_count := 0
 	if total_meshlets > 0 do meshlet_draw_count = len(slots) * ASSET_LOD_SLOTS
-	meshlet_draws_upload := make([]formats.Gpu_Meshlet_Draw_Descriptor, meshlet_draw_count, loader.allocator)
-	defer delete(meshlet_draws_upload, loader.allocator)
+	decoded.meshlet_draws = make([]formats.Gpu_Meshlet_Draw_Descriptor, meshlet_draw_count, loader.allocator)
 
 	for &slot, slot_i in slots {
 		if len(slot.meshlet_descriptors) == 0 do continue
@@ -1928,47 +2345,45 @@ loader_load_model :: proc(
 			dd := d
 			dd.vertex_indices_offset += slot.meshlet_vertex_base
 			dd.triangle_indices_offset += slot.meshlet_triangle_base
-			meshlet_descriptors_upload[int(slot.meshlet_base) + i] = dd
+			decoded.meshlet_descriptors[int(slot.meshlet_base) + i] = dd
 		}
 		for c, i in slot.meshlet_colliders {
-			meshlet_colliders_upload[int(slot.meshlet_base) + i] = c
+			decoded.meshlet_colliders[int(slot.meshlet_base) + i] = c
 		}
 		for v, i in slot.meshlet_vertices {
-			meshlet_vertices_upload[int(slot.meshlet_vertex_base) + i] = v + slot.vertex_base
+			decoded.meshlet_vertices[int(slot.meshlet_vertex_base) + i] = v + slot.vertex_base
 		}
 		// Meshlet triangles are u8 local indices; matching the traditional
 		// path's winding flip keeps both pipelines facing the same way.
 		flip_winding := submesh_winding_flip(&slot.view, slot.submesh_dequant, slot.lods)
 		base := int(slot.meshlet_triangle_base)
 		for t in 0 ..< len(slot.meshlet_triangles) {
-			meshlet_triangles_upload[base + t] = slot.meshlet_triangles[t]
+			decoded.meshlet_triangles[base + t] = slot.meshlet_triangles[t]
 		}
 		if flip_winding {
 			for t := base; t + 2 < base + len(slot.meshlet_triangles); t += 3 {
-				meshlet_triangles_upload[t + 1], meshlet_triangles_upload[t + 2] =
-					meshlet_triangles_upload[t + 2], meshlet_triangles_upload[t + 1]
+				decoded.meshlet_triangles[t + 1], decoded.meshlet_triangles[t + 2] =
+					decoded.meshlet_triangles[t + 2], decoded.meshlet_triangles[t + 1]
 			}
 		}
 		for lod in 0 ..< ASSET_LOD_SLOTS {
 			if lod >= len(slot.meshlet_draws) do break
 			draw := slot.meshlet_draws[lod]
 			draw.meshlet_offset += slot.meshlet_base
-			meshlet_draws_upload[slot_i * ASSET_LOD_SLOTS + lod] = draw
+			decoded.meshlet_draws[slot_i * ASSET_LOD_SLOTS + lod] = draw
 		}
 	}
 
 	// Vertex / index payloads come from the persistent geometry arenas and the
 	// metadata block from the descriptor arena, so the VkBuffer count stays
 	// constant as models stream in. Shaders read each section by device address.
-	pos_blob := make([]u8, pos_bytes, loader.allocator)
-	defer delete(pos_blob, loader.allocator)
-	attr_blob := make([]u8, attr_bytes, loader.allocator)
-	defer delete(attr_blob, loader.allocator)
-	index_blob := make([]u8, index_bytes, loader.allocator)
-	defer delete(index_blob, loader.allocator)
-	meta_blob := make([]u8, meta_size, loader.allocator)
-	defer delete(meta_blob, loader.allocator)
+	decoded.pos_blob = make([]u8, pos_bytes, loader.allocator)
+	decoded.attr_blob = make([]u8, attr_bytes, loader.allocator)
+	decoded.index_blob = make([]u8, index_bytes, loader.allocator)
+	decoded.meta_blob = make([]u8, meta_size, loader.allocator)
 
+	model_min := decoded.model_min
+	model_max := decoded.model_max
 	global_min := mth.Vec3{1e30, 1e30, 1e30}
 	global_max := mth.Vec3{-1e30, -1e30, -1e30}
 
@@ -1984,13 +2399,13 @@ loader_load_model :: proc(
 		if src_count > 0 {
 			src_pos_off := int(sub.vertex_offset) * size_of(Gpu_Vertex_Position)
 			runtime.mem_copy(
-				raw_data(pos_blob[vertex_dst_pos:]),
+				raw_data(decoded.pos_blob[vertex_dst_pos:]),
 				raw_data(view.gpu_positions[src_pos_off:]),
 				src_count * size_of(Gpu_Vertex_Position),
 			)
 			src_attr_off := int(sub.vertex_offset) * size_of(Gpu_Vertex_Attributes)
 			runtime.mem_copy(
-				raw_data(attr_blob[vertex_dst_attr:]),
+				raw_data(decoded.attr_blob[vertex_dst_attr:]),
 				raw_data(view.gpu_attributes[src_attr_off:]),
 				src_count * size_of(Gpu_Vertex_Attributes),
 			)
@@ -1999,10 +2414,7 @@ loader_load_model :: proc(
 		// Rewrite the packed mesh slot to the model-local slot the shader
 		// expects. The compact layout stores it in the low 16 bits of the second
 		// packed word.
-		positions := cast([^]Gpu_Vertex_Position)raw_data(pos_blob[vertex_dst_pos:])
-		for v in 0 ..< src_count {
-			positions[v].packed[1] = (positions[v].packed[1] & 0xFFFF0000) | (slot.slot & 0xFFFF)
-		}
+		stamp_vertex_slot(cast([^]u32)raw_data(decoded.pos_blob[vertex_dst_pos:]), src_count, slot.slot)
 
 		// Copy the submesh's LOD index ranges, rebased to model-global vertex
 		// indices and expanded to 32 bits (the GPU index buffer is uint[]).
@@ -2027,7 +2439,7 @@ loader_load_model :: proc(
 				continue
 			}
 
-			dst := cast([^]u32)raw_data(index_blob[(int(slot.index_base) + int(written)) * 4:])
+			dst := cast([^]u32)raw_data(decoded.index_blob[(int(slot.index_base) + int(written)) * 4:])
 			if index_stride == 2 {
 				src := cast([^]u16)raw_data(view.indices[src_off:])
 				for i in 0 ..< count {
@@ -2036,10 +2448,10 @@ loader_load_model :: proc(
 				}
 			} else {
 				src := cast([^]u32)raw_data(view.indices[src_off:])
-				for i in 0 ..< count {
-					idx := u32(i64(src[i]) + vertex_delta)
-					dst[i] = idx < total_vertices ? idx : 0
-				}
+				// Large cooked meshes use U32 indices; rebase/widen them 8 lanes at a
+				// time. The u16 path stays scalar (it needs a widening the SIMD API
+				// here does not expose).
+				widen_rebase_u32(src, dst, count, u32(vertex_delta), total_vertices)
 			}
 			if flip_winding && count >= 3 {
 				for t := 0; t + 2 < count; t += 3 {
@@ -2052,7 +2464,7 @@ loader_load_model :: proc(
 		// Collider row (one per submesh / model slot).
 		collider := slot.submesh_collider
 		runtime.mem_copy(
-			raw_data(meta_blob[off_collider + slot_i * size_of(Gpu_Mesh_Collider):]),
+			raw_data(decoded.meta_blob[off_collider + slot_i * size_of(Gpu_Mesh_Collider):]),
 			&collider,
 			size_of(Gpu_Mesh_Collider),
 		)
@@ -2061,7 +2473,7 @@ loader_load_model :: proc(
 		// position / UV fields with it.
 		dequant := slot.submesh_dequant
 		runtime.mem_copy(
-			raw_data(meta_blob[off_dequant + slot_i * size_of(Gpu_Mesh_Dequant):]),
+			raw_data(decoded.meta_blob[off_dequant + slot_i * size_of(Gpu_Mesh_Dequant):]),
 			&dequant,
 			size_of(Gpu_Mesh_Dequant),
 		)
@@ -2078,7 +2490,7 @@ loader_load_model :: proc(
 
 	// LOD descriptors, laid out per mesh in shader-friendly order.
 	{
-		descriptors := cast([^]Gpu_LOD_Descriptor)raw_data(meta_blob[off_lod:])
+		descriptors := cast([^]Gpu_LOD_Descriptor)raw_data(decoded.meta_blob[off_lod:])
 		write := 0
 		for &slot in slots {
 			running: u32 = 0
@@ -2104,6 +2516,105 @@ loader_load_model :: proc(
 		}
 	}
 
+	decoded.total_vertices = total_vertices
+	decoded.total_indices = total_indices
+	decoded.model_min = model_min
+	decoded.model_max = model_max
+	decoded.global_min = global_min
+	decoded.global_max = global_max
+	decoded.payload_bytes = u64(pos_bytes + attr_bytes + index_bytes + meta_size +
+		meshlet_descriptor_bytes + meshlet_collider_bytes + meshlet_vertex_bytes +
+		meshlet_triangle_bytes + meshlet_draw_bytes)
+	decoded.total_bytes = total_bytes
+	decoded.slots = slots
+	keep_slots = true
+	return
+}
+
+// loader_commit_model allocates the arena payloads, queues the copies and
+// registers the GPU tables for a decoded model. It runs on the serial upload
+// stage, so it is the only place a model load mutates the DB or the GPU scene.
+// .Pending leaves the decoded payload in the partition list for a later retry.
+@(private)
+loader_commit_model :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	backend: ^GPU_Backend,
+	gpu: ^GPU_Scene,
+	d: ^Decoded_Model,
+) -> (result: Loader_Result, bytes: u64) {
+	record_id := d.record_id
+	record_source := d.source
+	if d.status == .Failed {
+		return .Failed, d.total_bytes
+	}
+	if len(d.slots) == 0 {
+		// Already resident; nothing to commit.
+		return .Ready, 0
+	}
+
+	slots := d.slots[:]
+
+	// Intern the per-slot mesh and material assets. Interning appends to
+	// db.records, so it must run here on the serial upload stage, never on a
+	// gather worker.
+	for &slot in slots {
+		slot.mesh_asset = Core.asset_intern(loader.db, .Mesh, slot.mesh_key)
+		if len(slot.material_source) > 0 {
+			slot.material_asset = Core.asset_intern(loader.db, .Material, slot.material_source)
+			_ = Core.asset_request(loader.db, slot.material_asset)
+		}
+	}
+
+	// A model cannot resolve its material lookups until the shared .bmat
+	// container registered; defer (keep the decoded payload) instead of baking an
+	// INVALID index.
+	for &slot in slots {
+		if slot.material_asset == Core.ASSET_INVALID do continue
+		if gpu_material_find_name(store, slot.material_asset, slot.material_name) != GPU_MATERIAL_INVALID do continue
+		if gpu_material_find_slot(store, slot.material_asset, 0) != GPU_MATERIAL_INVALID do continue
+		if rec := Core.asset_get(loader.db, slot.material_asset); rec != nil &&
+		   (rec.state == .Ready || rec.state == .Failed) {
+			continue
+		}
+		return .Pending, d.total_bytes
+	}
+
+	// -- single node transform slab (identity) shared by all static models --
+	if !loader_ensure_node_buffer(loader, backend, gpu) {
+		return .Failed, d.total_bytes
+	}
+
+	// Skinned model: ingest the rig and matching clip before the geometry
+	// payloads are queued, so the skin table entry is appended exactly once.
+	skin_model_index := Gpu_SKIN_MODEL_ROOT
+	if len(d.skel_source) > 0 {
+		skin_model_index, _ = loader_load_skin(
+			loader, backend, gpu, record_source,
+			d.skel_source, slots, d.total_vertices,
+		)
+	}
+
+	total_vertices := d.total_vertices
+	total_indices := d.total_indices
+
+	pos_bytes := len(d.pos_blob)
+	attr_bytes := len(d.attr_blob)
+	index_bytes := len(d.index_blob)
+	meta_size := len(d.meta_blob)
+	collider_bytes_size := len(slots) * size_of(Gpu_Mesh_Collider)
+	lod_bytes := len(slots) * ASSET_LOD_SLOTS * size_of(Gpu_LOD_Descriptor)
+	dequant_bytes := len(slots) * size_of(Gpu_Mesh_Dequant)
+	off_collider := 0
+	off_lod := align_up(off_collider + collider_bytes_size, 16)
+	off_dequant := align_up(off_lod + lod_bytes, 16)
+
+	meshlet_descriptor_bytes := len(d.meshlet_descriptors) * size_of(formats.Gpu_Meshlet_Descriptor)
+	meshlet_collider_bytes := len(d.meshlet_colliders) * size_of(formats.Gpu_Meshlet_Collider)
+	meshlet_vertex_bytes := len(d.meshlet_vertices) * size_of(u32)
+	meshlet_triangle_bytes := len(d.meshlet_triangles)
+	meshlet_draw_bytes := len(d.meshlet_draws) * size_of(formats.Gpu_Meshlet_Draw_Descriptor)
+
 	// Allocate the arena-backed payloads: positions / attributes -> Vertex arena,
 	// indices -> Index arena, metadata -> Mesh_Descriptor arena. Each handle's
 	// device address resolves to arena_base + suballocation offset.
@@ -2113,7 +2624,7 @@ loader_load_model :: proc(
 		pos_bytes,
 		"vertex position buffer creation failed",
 	)
-	if !pos_ok do return .Failed, total_bytes
+	if !pos_ok do return .Failed, d.total_bytes
 
 	attr_buffer, attr_ok := loader_alloc_payload(
 		loader, backend, record_id, record_source,
@@ -2123,7 +2634,7 @@ loader_load_model :: proc(
 	)
 	if !attr_ok {
 		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
-		return .Failed, total_bytes
+		return .Failed, d.total_bytes
 	}
 
 	index_buffer, index_ok := loader_alloc_payload(
@@ -2135,7 +2646,7 @@ loader_load_model :: proc(
 	if !index_ok {
 		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
 		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
-		return .Failed, total_bytes
+		return .Failed, d.total_bytes
 	}
 
 	meta_buffer, meta_ok := loader_alloc_payload(
@@ -2148,7 +2659,7 @@ loader_load_model :: proc(
 		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
 		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
 		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
-		return .Failed, total_bytes
+		return .Failed, d.total_bytes
 	}
 
 	meshlet_desc_buffer, md_ok := loader_alloc_payload(
@@ -2191,20 +2702,24 @@ loader_load_model :: proc(
 		if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_vtx_buffer)
 		if meshlet_tri_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_tri_buffer)
 		if meshlet_draw_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_draw_buffer)
-		return .Failed, total_bytes
+		return .Failed, d.total_bytes
 	}
 
 	// -- upload the payloads --
+	// Snapshot the queue length so the copies this model enqueues can be found
+	// again once its model id exists (the id is assigned after the buffers are
+	// created but before the addresses are filled).
+	upload_start := len(gpu.pending_asset_uploads)
 	upload_ok := true
-	if pos_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, pos_buffer, pos_blob)
-	if attr_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, attr_buffer, attr_blob)
-	if index_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, index_buffer, index_blob)
-	if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_desc_buffer, mem.slice_to_bytes(meshlet_descriptors_upload))
-	if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_coll_buffer, mem.slice_to_bytes(meshlet_colliders_upload))
-	if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_vtx_buffer, mem.slice_to_bytes(meshlet_vertices_upload))
-	if meshlet_tri_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_tri_buffer, meshlet_triangles_upload)
-	if meshlet_draw_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_draw_buffer, mem.slice_to_bytes(meshlet_draws_upload))
-	upload_ok &= queue_asset_upload(gpu, meta_buffer, meta_blob)
+	if pos_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, pos_buffer, d.pos_blob)
+	if attr_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, attr_buffer, d.attr_blob)
+	if index_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, index_buffer, d.index_blob)
+	if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_desc_buffer, mem.slice_to_bytes(d.meshlet_descriptors))
+	if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_coll_buffer, mem.slice_to_bytes(d.meshlet_colliders))
+	if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_vtx_buffer, mem.slice_to_bytes(d.meshlet_vertices))
+	if meshlet_tri_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_tri_buffer, d.meshlet_triangles)
+	if meshlet_draw_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_draw_buffer, mem.slice_to_bytes(d.meshlet_draws))
+	upload_ok &= queue_asset_upload(gpu, meta_buffer, d.meta_blob)
 	if !upload_ok {
 		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
 		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
@@ -2216,21 +2731,35 @@ loader_load_model :: proc(
 		if meshlet_draw_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_draw_buffer)
 		backend.destroy_buffer(meta_buffer)
 		loader_fail(loader, record_id, record_source, "model block queue failed")
-		return .Failed, total_bytes
+		return .Failed, d.total_bytes
 	}
 
 	pos_address := pos_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(pos_buffer) : u64(0)
 	attr_address := attr_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(attr_buffer) : u64(0)
 	index_address := index_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(index_buffer) : u64(0)
+	// Real-index draws bind the shared index arena once and use absolute
+	// firstIndex values, so this model's index base inside the arena (in u32
+	// units) is folded into every command. A per-asset (non-arena) index buffer
+	// would break that; grow keeps index data in the arena so it should not occur.
+	index_arena_base_u32: u32 = 0
+	if index_buffer != Gpu_Buffer_Handle(0) && backend.get_arena_offset != nil {
+		off := backend.get_arena_offset(index_buffer)
+		if off == ~u64(0) {
+			log.warnf(
+				"[BF_GPU] model %q index buffer is not arena-routed; its real-index draw will be incorrect",
+				record_source,
+			)
+		} else {
+			index_arena_base_u32 = u32(off / 4)
+		}
+	}
 	meta_address := backend.get_device_address(meta_buffer)
 	meshlet_desc_address := meshlet_desc_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(meshlet_desc_buffer) : u64(0)
 	meshlet_coll_address := meshlet_coll_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(meshlet_coll_buffer) : u64(0)
 	meshlet_vtx_address := meshlet_vtx_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(meshlet_vtx_buffer) : u64(0)
 	meshlet_tri_address := meshlet_tri_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(meshlet_tri_buffer) : u64(0)
 	meshlet_draw_address := meshlet_draw_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(meshlet_draw_buffer) : u64(0)
-	payload_bytes := u64(pos_bytes + attr_bytes + index_bytes + meta_size +
-		meshlet_descriptor_bytes + meshlet_collider_bytes + meshlet_vertex_bytes +
-		meshlet_triangle_bytes + meshlet_draw_bytes)
+	payload_bytes := d.payload_bytes
 
 	// GPU_Mesh entries (one per model slot).
 	first_mesh := GPU_MESH_INVALID
@@ -2273,6 +2802,7 @@ loader_load_model :: proc(
 			}
 		}
 		slot_materials[i] = material_id
+		loader_request_material_textures(loader, store, material_id)
 
 		// Audit line: what the slot resolved to and which textures it points at.
 		if material_id != GPU_MATERIAL_INVALID && int(u32(material_id)) < len(store.materials) {
@@ -2315,21 +2845,23 @@ loader_load_model :: proc(
 		id := gpu_mesh_register(store, slot.mesh_asset, gpu_mesh)
 		if id == GPU_MESH_INVALID {
 			loader_fail(loader, record_id, record_source, "mesh registration failed")
-			return .Failed, total_bytes
+			return .Failed, d.total_bytes
 		}
 		if first_mesh == GPU_MESH_INVALID do first_mesh = id
 		if u32(id) != u32(first_mesh) + u32(i) {
 			loader_fail(loader, record_id, record_source, "mesh registration was not contiguous")
-			return .Failed, total_bytes
+			return .Failed, d.total_bytes
 		}
 	}
 	if first_mesh == GPU_MESH_INVALID do first_mesh = 0
 
+	global_min := d.global_min
+	global_max := d.global_max
 	model := GPU_Model {
 		meshes_offset = u32(first_mesh),
 		meshes_count  = u32(len(slots)),
 		bounds        = mth.AABB{min = global_min, max = global_max},
-		flags         = model_flags,
+		flags         = d.model_flags,
 	}
 	// Own the arena payloads so eviction can free them. A zero handle is a
 	// zero-size payload and destroy_buffer treats it as a no-op.
@@ -2342,14 +2874,26 @@ loader_load_model :: proc(
 	model_id := gpu_model_register(store, record_id, model)
 	if model_id == GPU_MODEL_INVALID {
 		loader_fail(loader, record_id, record_source, "model registration failed")
-		return .Failed, total_bytes
+		return .Failed, d.total_bytes
+	}
+
+	// Gate the address table's is_ready on every queued payload copy actually
+	// being recorded. Tag the copies this model enqueued with its id and count
+	// them; model_upload_release flips is_ready once the last one lands. Until
+	// then culling skips the model, so it cannot read un-uploaded arena memory.
+	queued := len(gpu.pending_asset_uploads) - upload_start
+	if queued > 0 {
+		gpu.pending_model_uploads[model_id] = u32(queued)
+		for i in upload_start ..< len(gpu.pending_asset_uploads) {
+			gpu.pending_asset_uploads[i].ready_model = model_id
+		}
 	}
 
 	// GPU_Model_Addresses
 	addresses := register_gpu_model_addresses(gpu, model_id)
 	if addresses == nil {
 		loader_fail(loader, record_id, record_source, "model address pool unavailable")
-		return .Failed, total_bytes
+		return .Failed, d.total_bytes
 	}
 	center := mth.Vec3 {
 		(global_min[0] + global_max[0]) * 0.5,
@@ -2375,7 +2919,7 @@ loader_load_model :: proc(
 		meshlet_colliders        = meshlet_coll_address,
 		node_transforms        = loader.node_address,
 		skin_model_index       = skin_model_index,
-		is_ready               = 1,
+		is_ready               = queued == 0 ? 1 : 0,
 		vertex_count           = total_vertices,
 		index_count            = total_indices,
 		average_lod_idx_count  = total_indices / max(u32(len(slots)), 1),
@@ -2390,11 +2934,61 @@ loader_load_model :: proc(
 	}
 
 	// Model / mesh allocation tables + indirect commands.
-	loader_build_allocations(loader, store, gpu, record_id, model_id, first_mesh, slots[:], slot_materials[:])
+	loader_build_allocations(store, gpu, record_id, model_id, first_mesh, slots, slot_materials, index_arena_base_u32)
 	fmt.printfln("[BF_GPU] model %q registered modelId=%d meshes=%d commands=%d", record_source, model_id, len(slots), len(gpu.indirect_commands))
 
 	Core.asset_set_refs(loader.db, record_id, nil)
-	return .Ready, total_bytes + payload_bytes
+	return .Ready, d.total_bytes + payload_bytes
+}
+
+// loader_commit_models drains the decoded-model lists the gather stage filled
+// and commits as many as the step budget allows. A decoded model whose material
+// is still loading stays in its partition list for a later retry.
+@(private)
+loader_commit_models :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	backend: ^GPU_Backend,
+	gpu: ^GPU_Scene,
+	budget: ^Loader_Budget,
+) -> int {
+	loaded := 0
+	for p in 0 ..< GATHER_PARTITIONS {
+		list := &loader.decoded_parts[p]
+		for i := len(list) - 1; i >= 0; i -= 1 {
+			d := list[i]
+			rec := Core.asset_get(loader.db, d.record_id)
+			// Drop entries whose record left the queue (ready / failed / unloaded).
+			if rec == nil || (rec.state != .Queued && rec.state != .Loading) {
+				ordered_remove(list, i)
+				decoded_model_destroy(loader, &d)
+				continue
+			}
+			if uint(loaded) >= uint(LOADER_MODEL_STEP_CAP) do continue
+			if budget_exhausted(budget, loader.budget_bytes, loader.budget_ms) do continue
+
+			result, size := loader_commit_model(loader, store, backend, gpu, &d)
+			switch result {
+			case .Ready:
+				budget.bytes += size
+				Core.asset_mark_ready(loader.db, d.record_id)
+				ordered_remove(list, i)
+				decoded_model_destroy(loader, &d)
+				loaded += 1
+			case .Pending:
+				// Keep the decoded payload; the dependency may land next step.
+			case .Failed:
+				// Decode-side failures carry a message and were not reported yet;
+				// commit-side failures already called loader_fail.
+				if len(d.error) > 0 {
+					loader_fail(loader, d.record_id, d.source, d.error)
+				}
+				ordered_remove(list, i)
+				decoded_model_destroy(loader, &d)
+			}
+		}
+	}
+	return loaded
 }
 
 // slot_is_ready checks the compact vertex layout marker and the submesh's
@@ -2538,7 +3132,6 @@ INSTANCE_INDEX_INITIAL_CAPACITY :: 1_048_576
 // `first_mesh` is the model's first GPU_Mesh_ID; meshes are contiguous.
 @(private)
 loader_build_allocations :: proc(
-	loader: ^Asset_Loader,
 	store: ^GPU_Resource_Store,
 	gpu: ^GPU_Scene,
 	asset: Core.Asset_ID,
@@ -2546,6 +3139,7 @@ loader_build_allocations :: proc(
 	first_mesh: GPU_Mesh_ID,
 	slots: []Model_Slot,
 	materials: []GPU_Material_ID,
+	index_arena_base_u32: u32,
 ) {
 	// Highest LOD count across the model's meshes: the GPU selector must not pick
 	// a level past this, or the inactive slot silently drops the draw.
@@ -2662,10 +3256,14 @@ loader_build_allocations :: proc(
 						}
 					} else {
 						indirect_index := u32(len(gpu.indirect_commands))
+						// Real-index draw: the traditional pass binds the shared index
+						// arena and the command's firstIndex is the model's absolute base
+						// in the arena plus this LOD's offset, so the hardware fetches the
+						// real vertex index (and its post-transform cache reuses vertices).
 						append(&gpu.indirect_commands, GPU_Indirect_Command {
 							index_count    = entry.index_count,
 							instance_count = 0, // the culling reset / atomicAdd owns this
-							first_index    = entry.index_offset,
+							first_index    = index_arena_base_u32 + entry.index_offset,
 							vertex_offset  = 0,
 							first_instance = 0,
 						})
@@ -2682,6 +3280,7 @@ loader_build_allocations :: proc(
 							lod_index        = u32(lod),
 							indirect_index   = indirect_index,
 							is_meshlet_pipe  = 0,
+							index_base       = entry.index_offset,
 						})
 					}
 				}
@@ -2692,12 +3291,12 @@ loader_build_allocations :: proc(
 		}
 	}
 
-	// Assign the instance ranges through the shared helper so the loader and the
-	// growth path never disagree about which slots a command owns.
-	capacities := &loader.scratch_capacities
-	clear(capacities)
-	for &alloc in gpu.model_allocations.data do append(capacities, alloc.max_instances)
-	loader.instance_cursor = gpu_scene_assign_instance_ranges(gpu, capacities[:])
+	// Assign only the newly appended model's instance ranges. Re-walking every
+	// prior model here made streaming N models O(N^2): Bistro's 3.4k models spent
+	// seconds reassigning identical ranges. The new commands append at the scene's
+	// running cursor, keeping the ranges contiguous and non-overlapping.
+	model_index := len(gpu.model_allocations.data) - 1
+	_ = gpu_scene_assign_instance_ranges(gpu, nil, model_index, gpu.instance_cursor)
 }
 
 // asset_loader_has_pending reports whether any asset is still queued / loading.

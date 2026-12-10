@@ -28,7 +28,7 @@ layout(push_constant) uniform PushConstants {
 };
 
 void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
 
     uint globalId = gl_GlobalInvocationID.x;
     uint chunkId = gl_WorkGroupID.x;
@@ -38,10 +38,10 @@ void main() {
         // clusterCount is the dynamic prefix when the static/dynamic split is
         // active, and the full transform count in the chunkless case.
         uint chunkCount = (pc.clusterCount + CHUNK_SIZE - 1) / CHUNK_SIZE;
-        GET_VK_DRAW_CMD(ctx.mortonChunkIndirectDrawBufferAddr, 0).instanceCount = chunkCount;
+        GET_VK_DRAW_CMD(ctx.data.mortonChunkIndirectDrawBufferAddr, 0).instanceCount = chunkCount;
 
         uint dispatchGroupCount = (chunkCount + 31) / 32;
-        GET_VK_DISPATCH_CMD(ctx.mortonChunkIndirectDispatchBufferAddr).groupCountX = dispatchGroupCount;
+        GET_VK_DISPATCH_CMD(ctx.data.mortonChunkIndirectDispatchBufferAddr).groupCountX = dispatchGroupCount;
     }
 
     vec3 localMin = BOUNDS_INIT_MIN;
@@ -50,14 +50,14 @@ void main() {
     // Chunks are built from the sorted live prefix; padding entries sort last
     // and are never read here.
     if (globalId < pc.clusterCount) {
-        uvec2 packed = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, globalId);
+        uvec2 packed = GET_MORTON_PACKED(ctx.data.mortonKeysBufferAddr, globalId);
         uint transformDenseIndex = MORTON_PACKED_VALUE(packed);
 
-        if (transformDenseIndex < ctx.allTransformCount) {
-            GET_CHUNK_TRANSFORM_IDX(ctx.mortonChunkTransformsIndexBufferAddr, globalId) = transformDenseIndex;
+        if (transformDenseIndex < ctx.data.allTransformCount) {
+            GET_CHUNK_TRANSFORM_IDX(ctx.data.mortonChunkTransformsIndexBufferAddr, globalId) = transformDenseIndex;
 
-            TransformModelLink link = GET_TRANSFORM_MODEL_LINK(ctx.transformModelLinkBufferAddr, transformDenseIndex);
-            TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformDenseIndex);
+            TransformModelLink link = GET_TRANSFORM_MODEL_LINK(ctx.data.transformModelLinkBufferAddr, transformDenseIndex);
+            TransformComponent transform = GET_TRANSFORM(ctx.data.transformBufferAddr, transformDenseIndex);
 
             vec3 translation = vec3(transform.transform[3]);
             vec3 scale = vec3(length(transform.transform[0]), length(transform.transform[1]), length(transform.transform[2]));
@@ -66,18 +66,18 @@ void main() {
             localMax = translation + scale;
 
             if (link.modelDenseIndex != INVALID_INDEX) {
-                ModelComponent modelComp = GET_MODEL_COMP(ctx.modelBufferAddr, link.modelDenseIndex);
+                ModelComponent modelComp = GET_MODEL_COMP(ctx.data.modelBufferAddr, link.modelDenseIndex);
 
                 if (modelComp.modelIndex != INVALID_INDEX) {
-                    GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
+                    GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.data.modelAddressBufferAddr, modelComp.modelIndex);
                     GpuMeshCollider collider = addrs.globalCollider;
 
-                    if (BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
-                        uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, link.entityIndex);
+                    if (BF_BUFFER_PRESENT(ctx.data.animationSparseMapBufferAddr)) {
+                        uint animSparseIndex = GET_SPARSE_INDEX(ctx.data.animationSparseMapBufferAddr, link.entityIndex);
                         if (animSparseIndex != INVALID_INDEX) {
-                            AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
+                            AnimationComponent animComp = GET_ANIM_COMP(ctx.data.animationBufferAddr, animSparseIndex);
                             if (animComp.animationIndex != INVALID_INDEX) {
-                                GpuAnimationAddresses animAddrs = GET_ANIM_ADDRESSES(ctx.animationAddressBufferAddr, animComp.animationIndex);
+                                GpuAnimationAddresses animAddrs = GET_ANIM_ADDRESSES(ctx.data.animationAddressBufferAddr, animComp.animationIndex);
                                 
                                 if (animAddrs.isReady == 1) 
                                     collider = animAddrs.globalCollider;
@@ -92,7 +92,7 @@ void main() {
             }   
         }
         else {
-            GET_CHUNK_TRANSFORM_IDX(ctx.mortonChunkTransformsIndexBufferAddr, globalId) = 0xFFFFFFFF;
+            GET_CHUNK_TRANSFORM_IDX(ctx.data.mortonChunkTransformsIndexBufferAddr, globalId) = 0xFFFFFFFF;
         }
     }
 
@@ -114,6 +114,6 @@ void main() {
         chunk.maxBounds = macroMax;
         chunk.entityCount = entitiesInThisChunk;
 
-        GET_STATIC_CHUNK(ctx.mortonChunkDataBufferAddr, chunkId) = chunk;
+        GET_STATIC_CHUNK(ctx.data.mortonChunkDataBufferAddr, chunkId) = chunk;
     }
 }

@@ -280,6 +280,13 @@ terrain_streaming_walks_ten_kilometres :: proc(t: ^testing.T) {
 		terrain_mesh_update_residency(eye, eye, 0, true)
 		count := testterrain_resident_count()
 		testing.expect(t, count <= TERRAIN_RESIDENT_PAGE_CAP, "resident pool bounded")
+		// The resident pages' tile descriptors must also fit the GPU chunk budget;
+		// this is what keeps the 10 km draw bounded without a far tier.
+		testing.expect(
+			t,
+			count * TERRAIN_PAGE_TILES * TERRAIN_PAGE_TILES <= TERRAIN_CHUNK_CAP,
+			"chunk budget bounded across the walk",
+		)
 		testing.expect(t, testterrain_window_fully_resident(), "window resident across the walk")
 	}
 }
@@ -315,4 +322,90 @@ terrain_page_hash_tracks_changed_page :: proc(t: ^testing.T) {
 	h[seam] -= 3
 	testing.expect(t, terrain_page_hash(h, width, cells, 0, 0) != after0, "left page dirtied by seam")
 	testing.expect(t, terrain_page_hash(h, width, cells, 1, 0) != after1, "right page dirtied by seam")
+}
+
+// The page-inspector snapshot reports the live residency the editor readout uses:
+// resident pages, follow-window extent, published tile count and the bounded page
+// memory, all derived from state the streamer already maintains.
+@(test)
+terrain_stats_reports_residency :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+	// Twenty pages per axis so the 16-page window is fully inside the world.
+	cells := u32(TERRAIN_PAGE_CELLS) * 20
+	desc, heights, indices, chunks := testterrain_paging_desc(cells, 1)
+	defer delete(heights)
+	defer delete(indices)
+	defer delete(chunks)
+	testterrain_paging_reset()
+
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+	terrain_mesh_update_residency(64, 64, 0, true)
+
+	stats: Core.Terrain_Stats
+	terrain_mesh_stats(&stats)
+	testing.expect_value(t, stats.resident_pages, u32(TERRAIN_RESIDENT_PAGE_WINDOW))
+	testing.expect_value(t, stats.page_cap, u32(TERRAIN_RESIDENT_PAGE_CAP))
+	testing.expect_value(t, stats.window_pages_x, u32(TERRAIN_RESIDENT_PAGE_AXIS))
+	testing.expect_value(t, stats.window_pages_z, u32(TERRAIN_RESIDENT_PAGE_AXIS))
+	testing.expect_value(t, stats.world_chunks, u32(len(chunks)))
+	testing.expect_value(t, stats.lod_count, u32(Core.TERRAIN_MESH_LOD_COUNT))
+	testing.expect_value(t, stats.page_bytes, u64(TERRAIN_PAGE_SAMPLES * size_of(f32)))
+	testing.expect_value(
+		t, stats.resident_bytes, stats.page_bytes * u64(TERRAIN_RESIDENT_PAGE_WINDOW),
+	)
+}
+
+// A far page's coarse block samples the authored heights every TERRAIN_FAR_STEP
+// cells with a one-sample apron, and the shader's stride-aware lookup (page base
+// absolute, morph.z the sample stride) lands on those samples.
+@(test)
+terrain_far_page_extract_and_stride :: proc(t: ^testing.T) {
+	cells := TERRAIN_FAR_PAGE_CELLS * 2
+	width := cells + 1
+	h := make([]f32, width * width)
+	defer delete(h)
+	for z in 0 ..< width {
+		for x in 0 ..< width {
+			h[z * width + x] = f32(x) + f32(z) * 1000.0
+		}
+	}
+
+	block := make([]f32, TERRAIN_FAR_SAMPLES)
+	defer delete(block)
+	terrain_far_page_extract(h, width, cells, 1, 1, block)
+
+	block_x0 := TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP
+	block_z0 := TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP
+	for lz in 0 ..< TERRAIN_FAR_WIDTH {
+		for lx in 0 ..< TERRAIN_FAR_WIDTH {
+			gx := clamp(block_x0 + lx * TERRAIN_FAR_STEP, 0, cells)
+			gz := clamp(block_z0 + lz * TERRAIN_FAR_STEP, 0, cells)
+			testing.expectf(
+				t,
+				block[lz * TERRAIN_FAR_WIDTH + lx] == h[gz * width + gx],
+				"far sample (%d,%d)", lx, lz,
+			)
+		}
+	}
+
+	// A far node whose grid origin is the page origin (cell 1024,1024) and whose
+	// stride is 16 lands its (i=0,j=0) vertex at world cell (1024,1024), i.e. block
+	// index (1,1). Node.page[0] is the absolute pool base (0 = block start).
+	node := Terrain_Node {
+		gp    = {f32(TERRAIN_FAR_PAGE_CELLS), f32(TERRAIN_FAR_PAGE_CELLS), f32(TERRAIN_FAR_PAGE_CELLS), f32(TERRAIN_FAR_PAGE_CELLS)},
+		grid  = {f32(TERRAIN_FAR_STEP), f32(TERRAIN_FAR_SEGMENTS + 1), f32(TERRAIN_FAR_SEGMENTS + 1), 0},
+		morph = {0, 1e30, f32(TERRAIN_FAR_STEP), 0},
+		page  = {0, f32(block_x0), f32(block_z0), f32(TERRAIN_FAR_WIDTH)},
+	}
+	p00 := testterrain_vertex(node, block, TERRAIN_FAR_WIDTH, 1.0, {0, 0}, {0, 1e9, 0}, 0)
+	expect_y := f32(TERRAIN_FAR_PAGE_CELLS) + f32(TERRAIN_FAR_PAGE_CELLS) * 1000.0
+	testing.expectf(t, math.abs(p00[1] - expect_y) < 1e-3, "far corner height %v != %v", p00[1], expect_y)
+	testing.expectf(
+		t,
+		math.abs(p00[0] - f32(TERRAIN_FAR_PAGE_CELLS)) < 1e-3 &&
+		math.abs(p00[2] - f32(TERRAIN_FAR_PAGE_CELLS)) < 1e-3,
+		"far corner xz %v", p00,
+	)
 }

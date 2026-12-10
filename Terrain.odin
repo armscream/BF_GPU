@@ -49,9 +49,31 @@ TERRAIN_RESIDENT_PAGE_WINDOW :: TERRAIN_RESIDENT_PAGE_AXIS * TERRAIN_RESIDENT_PA
 TERRAIN_RESIDENT_PAGE_CAP    :: 288
 TERRAIN_PAGE_GRACE_FRAMES    :: u64(30)
 
+// Far tier (strictly coarse): a far page is TERRAIN_FAR_PAGE_CELLS wide and is
+// sampled every TERRAIN_FAR_STEP cells, so one far block is (cells/step)^2 floats
+// instead of (cells)^2. A far chunk reuses the shared 64-segment LOD index
+// templates at a base step of TERRAIN_FAR_STEP, giving page-sized chunks that
+// extend the drawn radius cheaply. The far pool lives after the near pool in the
+// same height buffer, so Terrain.vert keeps a single buffer reference.
+TERRAIN_FAR_PAGE_CELLS :: 1024
+TERRAIN_FAR_STEP       :: 16
+TERRAIN_FAR_SEGMENTS   :: TERRAIN_FAR_PAGE_CELLS / TERRAIN_FAR_STEP
+TERRAIN_FAR_WIDTH      :: TERRAIN_FAR_SEGMENTS + 2 * TERRAIN_PAGE_APRON + 1
+TERRAIN_FAR_SAMPLES    :: TERRAIN_FAR_WIDTH * TERRAIN_FAR_WIDTH
+// Far window around the camera: 20x20 pages of 1024 cells = ~20k cells per axis,
+// so at 1 m cells the far tier reaches ~10 km radius. A few grace slots absorb
+// camera jitter.
+TERRAIN_FAR_PAGE_AXIS  :: 20
+TERRAIN_FAR_PAGE_CAP   :: TERRAIN_FAR_PAGE_AXIS * TERRAIN_FAR_PAGE_AXIS + 64
+// Float offset of the far pool inside the combined height buffer.
+TERRAIN_FAR_POOL_BASE  :: TERRAIN_PAGE_SAMPLES * TERRAIN_RESIDENT_PAGE_CAP
+// Positive normalized-depth bias that tucks the coarse far tier behind the
+// detailed near tier where they overlap, so the near surface always wins depth.
+TERRAIN_FAR_DEPTH_BIAS :: f32(0.0005)
+
 // One chunk per resident tile. With 64-cell tiles a 16-page window is 32x32
 // tiles (1024 chunks); the template holds every LOD of one tile, including the
-// coarsest step-64 quad.
+// coarsest step-64 quad. Far pages add one page-sized chunk each.
 TERRAIN_CHUNK_CAP     :: 4_096
 TERRAIN_TILE_AXIS_MAX :: 64
 TERRAIN_INDEX_CAP     :: 32_768
@@ -59,10 +81,12 @@ TERRAIN_INDEX_CAP     :: 32_768
 #assert(TERRAIN_RESIDENT_PAGE_WINDOW * TERRAIN_PAGE_TILES * TERRAIN_PAGE_TILES <= TERRAIN_CHUNK_CAP)
 #assert(TERRAIN_RESIDENT_PAGE_CAP >= TERRAIN_RESIDENT_PAGE_WINDOW)
 #assert(TERRAIN_RESIDENT_PAGE_AXIS * TERRAIN_PAGE_TILES <= TERRAIN_TILE_AXIS_MAX)
+#assert(TERRAIN_FAR_PAGE_CELLS == TERRAIN_FAR_STEP * TERRAIN_TILE_CELLS)
+#assert(TERRAIN_RESIDENT_PAGE_WINDOW * TERRAIN_PAGE_TILES * TERRAIN_PAGE_TILES + TERRAIN_FAR_PAGE_CAP <= TERRAIN_CHUNK_CAP)
 
 TERRAIN_INDEX_BYTES  :: vk.DeviceSize(size_of(u32) * TERRAIN_INDEX_CAP)
 TERRAIN_ARGS_BYTES   :: vk.DeviceSize(size_of(GPU_Indirect_Command) * TERRAIN_CHUNK_CAP)
-TERRAIN_HEIGHT_BYTES :: vk.DeviceSize(size_of(f32) * TERRAIN_PAGE_SAMPLES * TERRAIN_RESIDENT_PAGE_CAP)
+TERRAIN_HEIGHT_BYTES :: vk.DeviceSize(size_of(f32) * (TERRAIN_FAR_POOL_BASE + TERRAIN_FAR_SAMPLES * TERRAIN_FAR_PAGE_CAP))
 TERRAIN_NODE_BYTES   :: vk.DeviceSize(size_of(Terrain_Node) * TERRAIN_CHUNK_CAP)
 TERRAIN_ROOT_BYTES   :: vk.DeviceSize(size_of(Terrain_Root))
 
@@ -85,7 +109,7 @@ Terrain_Cull_Chunk :: struct {
 	max_y:       f32,
 	first_index: [Core.TERRAIN_MESH_LOD_COUNT]u32,
 	index_count: [Core.TERRAIN_MESH_LOD_COUNT]u32,
-	page:        [4]i32, // resident slot, block grid x0, block grid z0, block width
+	page:        [4]i32, // absolute pool base (float index), block grid x0, block grid z0, block width
 }
 
 #assert(size_of(Terrain_Cull_Chunk) == 96)
@@ -101,15 +125,12 @@ PC_Terrain_Cull :: struct {
 	bounds_addr:                      u64,
 	candidate_count_addr:             u64,
 	lod_state_addr:                   u64,
-	chunk_count:                      u32,
+	chunk_count:                      u32, // near chunk count
 	lod_count:                        u32,
-	use_runtime:                      u32,
-	auto_lod:                         u32,
-	use_frustum:                      u32,
-	reset_state:                      u32,
-	// Non-zero on the frame's final culling pass: only then is the hysteresis
-	// state written back, so a prepass + shade re-run does not step LOD twice.
-	commit_state:                     u32,
+	// Packed flags: bit0 use_runtime, bit1 auto_lod, bit2 use_frustum,
+	// bit3 reset_state, bit4 commit_state (final pass only; the prepass + shade
+	// re-run must not step LOD twice).
+	flags:                            u32,
 	origin_x:                         f32,
 	origin_z:                         f32,
 	cell_size:                        f32,
@@ -121,6 +142,14 @@ PC_Terrain_Cull :: struct {
 	lod0_distance:                    f32,
 	band_unit:                        f32,
 	view_distance:                    f32,
+	// Far tier: far chunks are chunk_count-adjacent in the same buffer, in
+	// [far_offset, far_offset + far_count). They are page-sized and skip the
+	// near-tile adjacency grid. near_radius is the near window's inscribed radius
+	// in metres; far chunks closer than min(view_distance, near_radius) are skipped
+	// so the coarse tier only fills beyond the detailed tier.
+	far_offset:                       u32,
+	far_count:                        u32,
+	near_radius:                      f32,
 }
 
 #assert(size_of(PC_Terrain_Cull) <= 128)
@@ -128,12 +157,14 @@ PC_Terrain_Cull :: struct {
 // Terrain_Node is one visible chunk's GPU constants. The vertex shader reads it
 // by gl_InstanceIndex (the indirect command's firstInstance), derives the grid
 // coordinate from gl_VertexIndex, samples the height field and morphs toward the
-// next coarser grid. Laid out as three std430 vec4s.
+// next coarser grid. Laid out as three std430 vec4s. `grid.morph.z` carries the
+// height-pool sample stride (1 near, 16 far) and `morph.w` a positive far depth
+// bias.
 Terrain_Node :: struct {
 	gp:    [4]f32, // grid x0, grid z0, cells x, cells z
 	grid:  [4]f32, // step (cells), cols, rows, lod
 	morph: [4]f32, // morph band low/high (metres), reserved, reserved
-	page:  [4]f32, // resident slot, block grid x0, block grid z0, block width
+	page:  [4]f32, // absolute pool base (float index), block grid x0, block grid z0, block width
 }
 
 #assert(size_of(Terrain_Node) == 64)
@@ -230,6 +261,29 @@ TERRAIN_WINDOW_MIN_Z: i32
 TERRAIN_WINDOW_MAX_X: i32
 @(private)
 TERRAIN_WINDOW_MAX_Z: i32
+
+// Far tier residency: a fixed pool of coarse page blocks in the same height
+// buffer as the near pool (base offset TERRAIN_FAR_POOL_BASE). The window follows
+// the camera in far-page coords; there is no per-page grace (the far tier is
+// cheap and fully re-extracted only when its hash moves).
+@(private)
+TERRAIN_FAR_SLOTS: [TERRAIN_FAR_PAGE_CAP]Terrain_Page_Slot
+@(private)
+TERRAIN_FAR_FRAME: u64
+@(private)
+TERRAIN_FAR_GENERATION: u64
+@(private)
+TERRAIN_FAR_WINDOW_MIN_X: i32
+@(private)
+TERRAIN_FAR_WINDOW_MIN_Z: i32
+@(private)
+TERRAIN_FAR_WINDOW_MAX_X: i32
+@(private)
+TERRAIN_FAR_WINDOW_MAX_Z: i32
+@(private)
+TERRAIN_FAR_PAGE_HASH: []u64
+@(private)
+TERRAIN_FAR_PAGE_HASH_AXIS: int
 
 // Set per frame by the upload step. True only when the previous-frame Hi-Z
 // pyramid may cull terrain chunks: occlusion on, camera unchanged this frame,
@@ -350,6 +404,17 @@ terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
 		}
 	}
 
+	// Hash each far page's coarse block for the same dirty-skip.
+	far_page_axis: int
+	if cells > 0 do far_page_axis = int((cells + u32(TERRAIN_FAR_PAGE_CELLS) - 1) / u32(TERRAIN_FAR_PAGE_CELLS))
+	far_hashes := make([]u64, far_page_axis * far_page_axis, allocator)
+	for fpz in 0 ..< far_page_axis {
+		for fpx in 0 ..< far_page_axis {
+			far_hashes[fpz * far_page_axis + fpx] =
+				terrain_far_page_hash(heights, int(desc.height_width), int(cells), fpx, fpz)
+		}
+	}
+
 	signature := u64(14695981039346656037)
 	for v in indices do terrain_hash_mix(&signature, u64(v))
 
@@ -359,8 +424,11 @@ terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	delete(TERRAIN_MESH.indices, allocator)
 	delete(TERRAIN_MESH.chunks, allocator)
 	delete(TERRAIN_PAGE_HASH, allocator)
+	delete(TERRAIN_FAR_PAGE_HASH, allocator)
 	TERRAIN_PAGE_HASH = page_hashes
 	TERRAIN_PAGE_HASH_AXIS = page_axis
+	TERRAIN_FAR_PAGE_HASH = far_hashes
+	TERRAIN_FAR_PAGE_HASH_AXIS = far_page_axis
 	TERRAIN_MESH.heights = heights
 	TERRAIN_MESH.indices = indices
 	TERRAIN_MESH.chunks = chunks
@@ -402,8 +470,11 @@ terrain_mesh_clear :: proc() {
 	delete(TERRAIN_MESH.indices, TERRAIN_MESH.allocator)
 	delete(TERRAIN_MESH.chunks, TERRAIN_MESH.allocator)
 	delete(TERRAIN_PAGE_HASH, TERRAIN_MESH.allocator)
+	delete(TERRAIN_FAR_PAGE_HASH, TERRAIN_MESH.allocator)
 	TERRAIN_PAGE_HASH = nil
 	TERRAIN_PAGE_HASH_AXIS = 0
+	TERRAIN_FAR_PAGE_HASH = nil
+	TERRAIN_FAR_PAGE_HASH_AXIS = 0
 	TERRAIN_MESH.heights = nil
 	TERRAIN_MESH.indices = nil
 	TERRAIN_MESH.chunks = nil
@@ -446,12 +517,23 @@ terrain_page_in_window :: proc(px, pz: i32) -> bool {
 }
 
 @(private)
+terrain_far_page_in_window :: proc(fpx, fpz: i32) -> bool {
+	return fpx >= TERRAIN_FAR_WINDOW_MIN_X && fpx < TERRAIN_FAR_WINDOW_MAX_X &&
+		fpz >= TERRAIN_FAR_WINDOW_MIN_Z && fpz < TERRAIN_FAR_WINDOW_MAX_Z
+}
+
+@(private)
 terrain_residency_reset :: proc() {
 	for &s in TERRAIN_PAGE_SLOTS do s = {}
 	TERRAIN_WINDOW_MIN_X = 0
 	TERRAIN_WINDOW_MIN_Z = 0
 	TERRAIN_WINDOW_MAX_X = 0
 	TERRAIN_WINDOW_MAX_Z = 0
+	for &s in TERRAIN_FAR_SLOTS do s = {}
+	TERRAIN_FAR_WINDOW_MIN_X = 0
+	TERRAIN_FAR_WINDOW_MIN_Z = 0
+	TERRAIN_FAR_WINDOW_MAX_X = 0
+	TERRAIN_FAR_WINDOW_MAX_Z = 0
 	TERRAIN_RESIDENCY_GENERATION += 1
 }
 
@@ -578,7 +660,108 @@ terrain_mesh_update_residency :: proc(eye_x, eye_z, view_distance: f32, has_eye:
 			TERRAIN_RESIDENCY_GENERATION += 1
 		}
 	}
+
+	// Far tier residency: a coarse page window that follows the camera. Far pages
+	// are cheap, so there is no grace ring; a page outside the window is freed so
+	// the coarse pool stays exactly window-sized and its generation only changes
+	// when the far chunk list must be rebuilt (never on camera jitter inside a
+	// far page).
+	{
+		far_axis_world := i32((cells + u32(TERRAIN_FAR_PAGE_CELLS) - 1) / u32(TERRAIN_FAR_PAGE_CELLS))
+		if far_axis_world < 1 do far_axis_world = 1
+		far_world := cell * f32(TERRAIN_FAR_PAGE_CELLS)
+		cam_fpx := clamp(
+			i32(math.floor((eye_x - origin.x) / far_world)), 0, far_axis_world - 1,
+		)
+		cam_fpz := clamp(
+			i32(math.floor((eye_z - origin.z) / far_world)), 0, far_axis_world - 1,
+		)
+		faxis := min(i32(TERRAIN_FAR_PAGE_AXIS), far_axis_world)
+		fhalf := faxis / 2
+		fmin_x := clamp(cam_fpx - fhalf, 0, max(0, far_axis_world - faxis))
+		fmin_z := clamp(cam_fpz - fhalf, 0, max(0, far_axis_world - faxis))
+		fmax_x := min(fmin_x + faxis, far_axis_world)
+		fmax_z := min(fmin_z + faxis, far_axis_world)
+		if fmin_x != TERRAIN_FAR_WINDOW_MIN_X || fmin_z != TERRAIN_FAR_WINDOW_MIN_Z ||
+		   fmax_x != TERRAIN_FAR_WINDOW_MAX_X || fmax_z != TERRAIN_FAR_WINDOW_MAX_Z {
+			TERRAIN_FAR_WINDOW_MIN_X = fmin_x
+			TERRAIN_FAR_WINDOW_MIN_Z = fmin_z
+			TERRAIN_FAR_WINDOW_MAX_X = fmax_x
+			TERRAIN_FAR_WINDOW_MAX_Z = fmax_z
+			TERRAIN_FAR_GENERATION += 1
+		}
+		TERRAIN_FAR_FRAME += 1
+		far_frame := TERRAIN_FAR_FRAME
+		for &s in TERRAIN_FAR_SLOTS {
+			if s.valid && terrain_far_page_in_window(s.px, s.pz) {
+				s.last_used = far_frame
+				continue
+			}
+			if s.valid {
+				s = {}
+				TERRAIN_FAR_GENERATION += 1
+			}
+		}
+		for fpz in fmin_z ..< fmax_z {
+			for fpx in fmin_x ..< fmax_x {
+				found := false
+				for &s in TERRAIN_FAR_SLOTS {
+					if s.valid && s.px == fpx && s.pz == fpz {
+						found = true
+						break
+					}
+				}
+				if found do continue
+				slot := -1
+				for &s, i in TERRAIN_FAR_SLOTS {
+					if !s.valid {
+						slot = i
+						break
+					}
+				}
+				if slot < 0 do break
+				TERRAIN_FAR_SLOTS[slot] = {valid = true, px = fpx, pz = fpz, last_used = far_frame}
+				TERRAIN_FAR_GENERATION += 1
+			}
+		}
+	}
 	sync.mutex_unlock(&TERRAIN_MESH.lock)
+}
+
+// terrain_mesh_stats snapshots the streaming residency for the editor's page
+// inspector: resident height pages, the follow window's page extent, resident
+// chunk descriptors and the bounded GPU height memory. It only reads state the
+// upload and residency steps maintain, so it is safe to call between frames.
+terrain_mesh_stats :: proc(out: ^Core.Terrain_Stats) {
+	if out == nil do return
+	out^ = {}
+
+	sync.mutex_lock(&TERRAIN_MESH.lock)
+	world_chunks := u32(max(TERRAIN_MESH.chunk_count, 0))
+	sync.mutex_unlock(&TERRAIN_MESH.lock)
+
+	resident := u32(0)
+	for s in TERRAIN_PAGE_SLOTS {
+		if s.valid do resident += 1
+	}
+
+	resident_chunks := u32(0)
+	if slot := int(VULKAN_STATE.frame_index); slot >= 0 && slot < MAX_FRAMES_IN_FLIGHT {
+		resident_chunks = DEBUG_STATE.terrain_slot_chunk_count[slot]
+	}
+
+	page_bytes := u64(TERRAIN_PAGE_SAMPLES) * u64(size_of(f32))
+	out^ = Core.Terrain_Stats {
+		resident_pages  = resident,
+		page_cap        = u32(TERRAIN_RESIDENT_PAGE_CAP),
+		window_pages_x  = u32(max(TERRAIN_WINDOW_MAX_X - TERRAIN_WINDOW_MIN_X, 0)),
+		window_pages_z  = u32(max(TERRAIN_WINDOW_MAX_Z - TERRAIN_WINDOW_MIN_Z, 0)),
+		resident_chunks = resident_chunks,
+		world_chunks    = world_chunks,
+		lod_count       = u32(Core.TERRAIN_MESH_LOD_COUNT),
+		page_bytes      = page_bytes,
+		resident_bytes  = page_bytes * u64(resident),
+	}
 }
 
 // terrain_page_hash hashes a page's block exactly as terrain_page_extract reads
@@ -616,6 +799,62 @@ terrain_page_extract :: proc(src: []f32, src_width, cells, px, pz: int, dst: []f
 			dst[drow + lx] = src[row + gx]
 		}
 	}
+}
+
+// terrain_far_page_hash hashes a far page's coarse block exactly as
+// terrain_far_page_extract reads it (every TERRAIN_FAR_STEP cells plus a
+// one-sample apron), so an edit re-uploads only the far pages whose samples move.
+terrain_far_page_hash :: proc(src: []f32, src_width, cells, fpx, fpz: int) -> u64 {
+	h := u64(14695981039346656037)
+	block_x0 := fpx * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
+	block_z0 := fpz * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
+	for lz in 0 ..< TERRAIN_FAR_WIDTH {
+		gz := clamp(block_z0 + lz * TERRAIN_FAR_STEP, 0, cells)
+		row := gz * src_width
+		for lx in 0 ..< TERRAIN_FAR_WIDTH {
+			gx := clamp(block_x0 + lx * TERRAIN_FAR_STEP, 0, cells)
+			terrain_hash_mix(&h, u64(transmute(u32) src[row + gx]))
+		}
+	}
+	return h
+}
+
+// terrain_far_page_extract fills dst with one far page's coarse block: samples
+// every TERRAIN_FAR_STEP cells with a one-sample (TERRAIN_FAR_STEP cell) apron, so
+// Terrain.vert can sample neighbours for normals and the CDLOD morph.
+terrain_far_page_extract :: proc(src: []f32, src_width, cells, fpx, fpz: int, dst: []f32) {
+	block_x0 := fpx * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
+	block_z0 := fpz * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
+	for lz in 0 ..< TERRAIN_FAR_WIDTH {
+		gz := clamp(block_z0 + lz * TERRAIN_FAR_STEP, 0, cells)
+		row := gz * src_width
+		drow := lz * TERRAIN_FAR_WIDTH
+		for lx in 0 ..< TERRAIN_FAR_WIDTH {
+			gx := clamp(block_x0 + lx * TERRAIN_FAR_STEP, 0, cells)
+			dst[drow + lx] = src[row + gx]
+		}
+	}
+}
+
+// terrain_far_page_minmax returns the coarse block's height range for the far
+// chunk AABB (culling / Hi-Z bounds). It includes the apron, which only widens
+// the box conservatively.
+terrain_far_page_minmax :: proc(src: []f32, src_width, cells, fpx, fpz: int) -> (min_y, max_y: f32) {
+	min_y = 1e30
+	max_y = -1e30
+	block_x0 := fpx * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
+	block_z0 := fpz * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
+	for lz in 0 ..< TERRAIN_FAR_WIDTH {
+		gz := clamp(block_z0 + lz * TERRAIN_FAR_STEP, 0, cells)
+		row := gz * src_width
+		for lx in 0 ..< TERRAIN_FAR_WIDTH {
+			gx := clamp(block_x0 + lx * TERRAIN_FAR_STEP, 0, cells)
+			v := src[row + gx]
+			if v < min_y do min_y = v
+			if v > max_y do max_y = v
+		}
+	}
+	return
 }
 
 // terrain_mesh_upload_slot streams the resident pages this frame slot lacks into
@@ -690,6 +929,37 @@ terrain_mesh_upload_slot :: proc(slot: int) -> (chunk_count: u32, ok: bool) {
 		)
 	}
 
+	// Far pages: coarse blocks appended after the near pool in the same buffer.
+	far_hash_axis := TERRAIN_FAR_PAGE_HASH_AXIS
+	far_hashes := TERRAIN_FAR_PAGE_HASH
+	for &s, si in TERRAIN_FAR_SLOTS {
+		if !s.valid || !terrain_far_page_in_window(s.px, s.pz) do continue
+		hash := u64(0)
+		if far_hash_axis > 0 {
+			pi := int(s.pz) * far_hash_axis + int(s.px)
+			if pi >= 0 && pi < len(far_hashes) do hash = far_hashes[pi]
+		}
+		if st.terrain_slot_far_hash[slot][si] == hash &&
+		   st.terrain_slot_far_coord[slot][si].x == s.px &&
+		   st.terrain_slot_far_coord[slot][si].y == s.pz {
+			continue
+		}
+		base := TERRAIN_FAR_POOL_BASE + si * TERRAIN_FAR_SAMPLES
+		terrain_far_page_extract(
+			TERRAIN_MESH.heights, src_width, cells,
+			int(s.px), int(s.pz),
+			dst_heights[base:base + TERRAIN_FAR_SAMPLES],
+		)
+		st.terrain_slot_far_hash[slot][si] = hash
+		st.terrain_slot_far_coord[slot][si] = {s.px, s.pz}
+		_ = vma.FlushAllocation(
+			VULKAN_STATE.allocator,
+			st.terrain_height_buffers[slot].allocation,
+			vk.DeviceSize(u64(base) * u64(size_of(f32))),
+			vk.DeviceSize(u64(TERRAIN_FAR_SAMPLES) * u64(size_of(f32))),
+		)
+	}
+
 	chunks_dirty := st.terrain_slot_chunk_generation[slot] != TERRAIN_RESIDENCY_GENERATION ||
 		st.terrain_slot_chunk_revision[slot] != revision
 	n := 0
@@ -716,7 +986,7 @@ terrain_mesh_upload_slot :: proc(slot: int) -> (chunk_count: u32, ok: bool) {
 						max_y       = src.max_y,
 						first_index = src.first_index,
 						index_count = src.index_count,
-						page        = {i32(si), block_x0, block_z0, i32(TERRAIN_PAGE_WIDTH)},
+						page        = {i32(si) * i32(TERRAIN_PAGE_SAMPLES), block_x0, block_z0, i32(TERRAIN_PAGE_WIDTH)},
 					}
 					n += 1
 				}
@@ -730,6 +1000,41 @@ terrain_mesh_upload_slot :: proc(slot: int) -> (chunk_count: u32, ok: bool) {
 		n = int(st.terrain_slot_chunk_count[slot])
 	}
 
+	// Far chunks are page-sized and appended after the near list. They rebuild
+	// whenever the near list does (so the offset stays valid), the far window
+	// moves, or the authored heights change.
+	far_dirty := chunks_dirty ||
+		st.terrain_slot_far_generation[slot] != TERRAIN_FAR_GENERATION ||
+		st.terrain_slot_far_revision[slot] != revision
+	far_n := 0
+	if far_dirty {
+		dst_chunks := cast([^]Terrain_Cull_Chunk)st.terrain_chunk_mapped[slot]
+		template := &TERRAIN_MESH.chunks[0]
+		for &s, si in TERRAIN_FAR_SLOTS {
+			if !s.valid || !terrain_far_page_in_window(s.px, s.pz) do continue
+			if n + far_n >= TERRAIN_CHUNK_CAP do break
+			min_y, max_y := terrain_far_page_minmax(
+				TERRAIN_MESH.heights, src_width, cells, int(s.px), int(s.pz),
+			)
+			block_x0 := i32(s.px) * i32(TERRAIN_FAR_PAGE_CELLS) - i32(TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON)
+			block_z0 := i32(s.pz) * i32(TERRAIN_FAR_PAGE_CELLS) - i32(TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON)
+			dst_chunks[n + far_n] = Terrain_Cull_Chunk {
+				coord       = {s.px, s.pz},
+				size        = {u32(TERRAIN_FAR_PAGE_CELLS), u32(TERRAIN_FAR_PAGE_CELLS)},
+				min_y       = min_y,
+				max_y       = max_y,
+				first_index = template.first_index,
+				index_count = template.index_count,
+				page        = {i32(TERRAIN_FAR_POOL_BASE + si * TERRAIN_FAR_SAMPLES), block_x0, block_z0, i32(TERRAIN_FAR_WIDTH)},
+			}
+			far_n += 1
+		}
+		st.terrain_slot_far_count[slot] = u32(far_n)
+	} else {
+		far_n = int(st.terrain_slot_far_count[slot])
+	}
+
+	total := n + far_n
 	root := cast(^Terrain_Root)st.terrain_root_mapped[slot]
 	root.heights = u64(st.terrain_height_buffers[slot].device_address)
 	root.nodes = u64(st.terrain_node_buffers[slot].device_address)
@@ -753,11 +1058,23 @@ terrain_mesh_upload_slot :: proc(slot: int) -> (chunk_count: u32, ok: bool) {
 			vk.DeviceSize(u64(n) * u64(size_of(Terrain_Cull_Chunk))),
 		)
 	}
+	if far_dirty && far_n > 0 {
+		_ = vma.FlushAllocation(
+			VULKAN_STATE.allocator,
+			st.terrain_chunk_buffers[slot].allocation,
+			vk.DeviceSize(u64(n) * u64(size_of(Terrain_Cull_Chunk))),
+			vk.DeviceSize(u64(far_n) * u64(size_of(Terrain_Cull_Chunk))),
+		)
+	}
 	if chunks_dirty {
 		st.terrain_slot_chunk_generation[slot] = TERRAIN_RESIDENCY_GENERATION
 		st.terrain_slot_chunk_revision[slot] = revision
 	}
-	return u32(n), true
+	if far_dirty {
+		st.terrain_slot_far_generation[slot] = TERRAIN_FAR_GENERATION
+		st.terrain_slot_far_revision[slot] = revision
+	}
+	return u32(total), true
 }
 
 // terrain_distance_to_aabb is the distance from `eye` to the nearest point of the
@@ -937,8 +1254,9 @@ terrain_mesh_record_gpu_cull :: proc(
 	slot := int(VULKAN_STATE.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 	if !st.terrain_slot_upload_ok[slot] do return false
-	count := st.terrain_slot_draw_count[slot]
-	if count == 0 {
+	near_count := st.terrain_slot_chunk_count[slot]
+	far_count := st.terrain_slot_far_count[slot]
+	if near_count == 0 && far_count == 0 {
 		st.terrain_slot_cull_built[slot] = true
 		return true
 	}
@@ -982,6 +1300,22 @@ terrain_mesh_record_gpu_cull :: proc(
 	grid_min_z := u32(max(TERRAIN_WINDOW_MIN_Z, 0)) * u32(TERRAIN_PAGE_TILES)
 	grid_min := (grid_min_x & 0xFFFF) | ((grid_min_z & 0xFFFF) << 16)
 
+	// Inscribed radius of the near window; far chunks closer than this (or than
+	// the runtime view distance, whichever is smaller) are skipped so the coarse
+	// tier only fills beyond the detailed one.
+	near_axis := min(
+		TERRAIN_WINDOW_MAX_X - TERRAIN_WINDOW_MIN_X,
+		TERRAIN_WINDOW_MAX_Z - TERRAIN_WINDOW_MIN_Z,
+	)
+	near_radius := f32(max(near_axis, 0)) * f32(TERRAIN_PAGE_CELLS) * cell * 0.5
+
+	flags: u32
+	if cfg.use_runtime do flags |= 1
+	if auto_lod do flags |= 2
+	if gpu.settings.frustum_culling do flags |= 4
+	if st.terrain_slot_reset_lod[slot] do flags |= 8
+	if commit_state do flags |= 16
+
 	pc := PC_Terrain_Cull {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		chunks_addr                      = u64(st.terrain_chunk_buffers[slot].device_address),
@@ -990,13 +1324,9 @@ terrain_mesh_record_gpu_cull :: proc(
 		bounds_addr                      = u64(st.terrain_bounds_buffers[slot].device_address),
 		candidate_count_addr             = u64(st.terrain_candidate_count_buffers[slot].device_address),
 		lod_state_addr                   = u64(st.terrain_lod_buffers[slot].device_address),
-		chunk_count                      = count,
+		chunk_count                      = near_count,
 		lod_count                        = lod_count,
-		use_runtime                      = cfg.use_runtime ? 1 : 0,
-		auto_lod                         = auto_lod ? 1 : 0,
-		use_frustum                      = gpu.settings.frustum_culling ? 1 : 0,
-		reset_state                      = st.terrain_slot_reset_lod[slot] ? 1 : 0,
-		commit_state                     = commit_state ? 1 : 0,
+		flags                            = flags,
 		origin_x                         = origin.x,
 		origin_z                         = origin.z,
 		cell_size                        = cell,
@@ -1006,6 +1336,9 @@ terrain_mesh_record_gpu_cull :: proc(
 		lod0_distance                    = lod0_distance,
 		band_unit                        = band_unit,
 		view_distance                    = cfg.view_distance,
+		far_offset                       = near_count,
+		far_count                        = far_count,
+		near_radius                      = near_radius,
 	}
 	// One workgroup owns the whole terrain so the CDLOD adjacency relax can run in
 	// shared memory.

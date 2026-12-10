@@ -360,11 +360,29 @@ struct FrameGlobalContext {
 	// synthetic camera while the CullingBounds snapshot is pinned. Mirrors
 	// Gpu_Frame_Global_Context.cull_camera_entity.
 	uint cullCameraEntity;
+
+	// Forward+ cluster depth bounds. Decoupled from the camera planes: the host
+	// caps clusterFar to the farthest point/spot light reach. Zero makes the
+	// culling and shading paths fall back to the camera near/far.
+	float clusterNear;
+	float clusterFar;
+
+	// Resolved per-visible-instance indices (GpuInstanceMeta), indexed by the
+	// same slot as globalInstanceIndexBufferAddr. Written by the geometry
+	// culling; read by the traditional vertex shader. instanceMetaValid is 0 on
+	// the CPU-visibility path, which does not author it.
+	InstanceMetaBuffer globalInstanceMetaBufferAddr;
+	uint instanceMetaValid;
+	uint instanceMetaPad;
 };
 
 #ifndef __cplusplus
 
-layout(buffer_reference, std430) readonly restrict buffer FrameContextBuffer { 
+// Deliberately not declared `readonly restrict`: glslang rejects passing a
+// memory-qualified buffer-reference block as a function parameter, and the
+// per-pixel/vertex hot shaders pass this reference into helpers instead of
+// copying the 1.5 KB struct. Consumers only ever read it.
+layout(buffer_reference, std430) buffer FrameContextBuffer { 
     FrameGlobalContext data; 
 };
 

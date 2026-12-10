@@ -32,17 +32,17 @@ float particle_rand(uint seed, uint slot, uint cycle, uint stream) {
 
 void main() {
     uint emitter_index = gl_WorkGroupID.x;
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-    if (emitter_index >= ctx.particleEmitterCount) return;
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    if (emitter_index >= ctx.data.particleEmitterCount) return;
 
-    GpuParticleEmitter em = ctx.particleEmitterBufferAddr.data[emitter_index];
+    GpuParticleEmitter em = ctx.data.particleEmitterBufferAddr.data[emitter_index];
     uint active_count = em.misc.z;
     if (active_count == 0u) return;
 
     uint blend = em.misc.w & PARTICLE_BLEND_MASK;
     if (blend >= PARTICLE_BUCKET_COUNT) return;
 
-    uint bucket_budget = max(ctx.particleBudget / 2u, 1u);
+    uint bucket_budget = max(ctx.data.particleBudget / 2u, 1u);
     uint first_instance = blend * bucket_budget;
 
     uint seed = em.misc.x ^ (em.misc.y * 0x9E3779B9u);
@@ -53,7 +53,7 @@ void main() {
     vec3 gravity = em.gravityDrag.xyz;
     float drag = max(em.gravityDrag.w, 0.0);
 
-    float time = ctx.particleTime;
+    float time = ctx.data.particleTime;
     float cos_spread = cos(spread);
 
     for (uint slot = gl_LocalInvocationID.x; slot < active_count; slot += 64u) {
@@ -95,10 +95,10 @@ void main() {
         float alpha = em.colour.a * fade_in * fade_out;
         float size = base_size * (0.75 + 0.5 * age01);
 
-        uint index = atomicAdd(ctx.particleIndirectBufferAddr.data[blend].instanceCount, 1u);
+        uint index = atomicAdd(ctx.data.particleIndirectBufferAddr.data[blend].instanceCount, 1u);
         if (index >= bucket_budget) {
             // Clamp the oversubscribed bucket back to its region.
-            atomicMin(ctx.particleIndirectBufferAddr.data[blend].instanceCount, bucket_budget);
+            atomicMin(ctx.data.particleIndirectBufferAddr.data[blend].instanceCount, bucket_budget);
             return;
         }
 
@@ -106,6 +106,6 @@ void main() {
         instance.positionSize = vec4(position, size);
         instance.colour = vec4(em.colour.rgb, alpha);
         instance.uv = vec4(0.0, 0.0, 1.0, 1.0);
-        ctx.particleInstanceBufferAddr.data[first_instance + index] = instance;
+        ctx.data.particleInstanceBufferAddr.data[first_instance + index] = instance;
     }
 }

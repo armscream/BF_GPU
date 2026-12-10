@@ -96,7 +96,12 @@ render_record_light_culling :: proc(rec: ^Frame_Recorder) -> bool {
 @(private)
 render_record_compaction :: proc(rec: ^Frame_Recorder) -> bool {
 	if rec.ctx == nil || rec.gpu == nil do return true
-	return vulkan_record_compaction(frame_recorder_command_buffer(rec), rec.ctx, rec.gpu)
+	return vulkan_record_compaction(
+		frame_recorder_command_buffer(rec),
+		rec.ctx,
+		rec.gpu,
+		rec.recording_compute,
+	)
 }
 
 @(private)

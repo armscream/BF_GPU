@@ -229,7 +229,7 @@ capture_finish :: proc(completion_value: u64) {
 		rgba[i * 4 + 3] = a
 	}
 
-	written := stbi.write_png(CAPTURE_PATH, c.int(w), c.int(h), 4, raw_data(rgba), c.ptrdiff_t(w * 4))
+	written := stbi.write_png(CAPTURE_PATH, c.int(w), c.int(h), 4, raw_data(rgba), c.int(w * 4))
 	vma.UnmapMemory(VULKAN_STATE.allocator, CAPTURE_ALLOC)
 	delete(rgba)
 	if written == 0 {

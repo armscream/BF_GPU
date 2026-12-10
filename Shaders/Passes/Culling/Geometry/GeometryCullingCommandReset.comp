@@ -17,32 +17,32 @@ layout(push_constant) uniform PushConstants {
 };
 
 void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint id = gl_GlobalInvocationID.x;
 
     // Multi-cell membership: zero this run's claim table before the chunk/model
     // passes read it. The barrier after this dispatch orders the clear.
-    if (BF_BUFFER_PRESENT(ctx.staticChunkClaimBufferAddr) && id < ctx.staticChunkClaimCount) {
-        GET_CHUNK_CLAIM(ctx.staticChunkClaimBufferAddr, id) = 0u;
+    if (BF_BUFFER_PRESENT(ctx.data.staticChunkClaimBufferAddr) && id < ctx.data.staticChunkClaimCount) {
+        GET_CHUNK_CLAIM(ctx.data.staticChunkClaimBufferAddr, id) = 0u;
     }
 
     // id 0 owns the scalar resets: draw count, dispatch counts, and stats.
     if (id == 0) {
-        if (BF_BUFFER_PRESENT(ctx.globalDrawCountBufferAddr)) {
-            GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr) = 0u;
+        if (BF_BUFFER_PRESENT(ctx.data.globalDrawCountBufferAddr)) {
+            GET_DISPATCH_DRAW_COUNT(ctx.data.globalDrawCountBufferAddr) = 0u;
         }
-        if (BF_BUFFER_PRESENT(ctx.staticChunkCountBufferAddr)) {
-            GET_DISPATCH_CMD(ctx.staticChunkCountBufferAddr).groupCountX = 0u;
+        if (BF_BUFFER_PRESENT(ctx.data.staticChunkCountBufferAddr)) {
+            GET_DISPATCH_CMD(ctx.data.staticChunkCountBufferAddr).groupCountX = 0u;
         }
-        if (BF_BUFFER_PRESENT(ctx.modelCountBufferAddr)) {
-            GET_DISPATCH_CMD(ctx.modelCountBufferAddr).groupCountX = 0u;
+        if (BF_BUFFER_PRESENT(ctx.data.modelCountBufferAddr)) {
+            GET_DISPATCH_CMD(ctx.data.modelCountBufferAddr).groupCountX = 0u;
         }
-        if (BF_BUFFER_PRESENT(ctx.mortonChunkVisibleIndirectDispatchBufferAddr)) {
-            GET_DISPATCH_CMD(ctx.mortonChunkVisibleIndirectDispatchBufferAddr).groupCountX = 0u;
+        if (BF_BUFFER_PRESENT(ctx.data.mortonChunkVisibleIndirectDispatchBufferAddr)) {
+            GET_DISPATCH_CMD(ctx.data.mortonChunkVisibleIndirectDispatchBufferAddr).groupCountX = 0u;
         }
-        if (BF_BUFFER_PRESENT(ctx.cullingStatsBufferAddr)) {
+        if (BF_BUFFER_PRESENT(ctx.data.cullingStatsBufferAddr)) {
             for (uint s = 0u; s < CULLING_STAT_COUNT; ++s) {
-                (ctx.cullingStatsBufferAddr).data[s] = 0u;
+                (ctx.data.cullingStatsBufferAddr).data[s] = 0u;
             }
         }
     }
@@ -55,13 +55,13 @@ void main() {
     uint pipe = pc.activeCommandBufferAddr.data[base + 5u];
 
     if (pipe == 0u) {
-        if (cmd < ctx.globalTraditionalCommandsCount) {
-            GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(ctx.globalIndirectCommandBufferAddr, cmd) = 0u;
+        if (cmd < ctx.data.globalTraditionalCommandsCount) {
+            GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(ctx.data.globalIndirectCommandBufferAddr, cmd) = 0u;
         }
     } else {
-        if (cmd < ctx.globalMeshletCommandsCount) {
+        if (cmd < ctx.data.globalMeshletCommandsCount) {
             GET_GLOBAL_MESHLET_GROUP_COUNT_X(
-                ctx.globalMeshletCommandBufferAddr,
+                ctx.data.globalMeshletCommandBufferAddr,
                 cmd) = 0u;
         }
     }

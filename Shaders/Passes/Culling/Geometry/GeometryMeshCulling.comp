@@ -40,7 +40,7 @@ layout(set = 2, binding = 0) uniform sampler2D depthPyramid;
     layout(location = 0) in MeshCullingPayload payloadIn;
 #endif
 
-void bf_cull_body(FrameGlobalContext ctx) {
+void bf_cull_body(FrameContextBuffer ctx) {
     // Thread mapping: 1 WorkGroup = 1 Deferred Model, Local Threads = Meshes
     uint localThreadId = gl_LocalInvocationID.x;
 
@@ -49,8 +49,8 @@ void bf_cull_body(FrameGlobalContext ctx) {
         uint modelIndex = payloadIn.modelIndex;
     #else
         uint jobIndex = gl_WorkGroupID.x;
-        if (jobIndex >= GET_DISPATCH_CMD(ctx.modelCountBufferAddr).groupCountX) return;
-        VisibleModelData modelData = GET_VISIBLE_MODEL(ctx.modelVisibleIndexBufferAddr, jobIndex);
+        if (jobIndex >= GET_DISPATCH_CMD(ctx.data.modelCountBufferAddr).groupCountX) return;
+        VisibleModelData modelData = GET_VISIBLE_MODEL(ctx.data.modelVisibleIndexBufferAddr, jobIndex);
         uint rawEntityId = modelData.entityId;
         uint modelIndex = modelData.modelIndex;
     #endif
@@ -64,36 +64,36 @@ void bf_cull_body(FrameGlobalContext ctx) {
     if (modelIndex == 0u || modelIndex == INVALID_INDEX) return;
 
     // 3. Resolve Transform and Main Camera
-    uint transformIdx = GET_SPARSE_INDEX(ctx.transformSparseMapBufferAddr, pureEntityId);
-    TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformIdx);
+    uint transformIdx = GET_SPARSE_INDEX(ctx.data.transformSparseMapBufferAddr, pureEntityId);
+    TransformComponent transform = GET_TRANSFORM(ctx.data.transformBufferAddr, transformIdx);
 
     // Cull against the cull camera: the active camera normally, or the frozen
     // synthetic camera while the CullingBounds snapshot is pinned.
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.cullCameraEntity);
-    CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
+    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
 
     // 4. Resolve Model allocation and addresses
-    ModelAllocationInfo mAlloc = GET_MODEL_ALLOC_BY_ID(ctx.globalModelAllocationBufferAddr, modelIndex);
-    GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelIndex);
+    ModelAllocationInfo mAlloc = GET_MODEL_ALLOC_BY_ID(ctx.data.globalModelAllocationBufferAddr, modelIndex);
+    GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.data.modelAddressBufferAddr, modelIndex);
     // A streamed model becomes visible to the ECS before its GPU payload is
     // uploaded. Culling a not-ready address table would read zero/garbage
     // geometry addresses and fault the device, so skip it for this frame.
     if (addrs.isReady == 0) return;
     
-    uint sparseIdx = GET_SPARSE_INDEX(ctx.modelSparseMapBufferAddr, pureEntityId);
-    ModelComponent modelComp = GET_MODEL_COMP(ctx.modelBufferAddr, sparseIdx);
+    uint sparseIdx = GET_SPARSE_INDEX(ctx.data.modelSparseMapBufferAddr, pureEntityId);
+    ModelComponent modelComp = GET_MODEL_COMP(ctx.data.modelBufferAddr, sparseIdx);
 
     // 5. Evaluate Animation state upfront for the whole model
     uint animFrameIndex = 0;
     bool hasAnimation = false;
     GpuAnimationAddresses animAddrs;
 
-    if (BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
-        uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, pureEntityId);
+    if (BF_BUFFER_PRESENT(ctx.data.animationSparseMapBufferAddr)) {
+        uint animSparseIndex = GET_SPARSE_INDEX(ctx.data.animationSparseMapBufferAddr, pureEntityId);
         if (animSparseIndex != INVALID_INDEX) {
-            AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
+            AnimationComponent animComp = GET_ANIM_COMP(ctx.data.animationBufferAddr, animSparseIndex);
             if (animComp.animationIndex != INVALID_INDEX) {
-                animAddrs = GET_ANIM_ADDRESSES(ctx.animationAddressBufferAddr, animComp.animationIndex);
+                animAddrs = GET_ANIM_ADDRESSES(ctx.data.animationAddressBufferAddr, animComp.animationIndex);
 
                 if (animAddrs.isReady == 1) {
                     animFrameIndex = animComp.frameIndex;
@@ -103,8 +103,7 @@ void bf_cull_body(FrameGlobalContext ctx) {
         }
     }
 
-    vec2 screenRes = vec2(ctx.screenWidth, ctx.screenHeight);
-    bool enableDepthOcclusion = (ctx.enableMeshOcclusionCulling == 1) && (pc.disableOcclusion == 0);
+    vec2 screenRes = vec2(ctx.data.screenWidth, ctx.data.screenHeight);
 
     // 6. Collaborative Loop: Process all meshes of the current model
     for (uint m = localThreadId; m < addrs.meshCount; m += gl_WorkGroupSize.x) {
@@ -121,28 +120,27 @@ void bf_cull_body(FrameGlobalContext ctx) {
         GpuMeshCollider worldCollider = TransformCollider(localMeshCollider, transform.transform);
 
         // 7. Precise Frustum Test (Optimization: Skip if parent model is already fully inside)
-        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_CANDIDATES);
+        CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_MESH_CANDIDATES);
         uint visibility = parentFullyInside ? INTERSECTION_INSIDE : INTERSECTION_INTERSECT;
-        if (!parentFullyInside && ctx.enableMeshFrustumCulling == 1) {
+        if (!parentFullyInside && ctx.data.enableMeshFrustumCulling == 1) {
             visibility = TestFrustum(worldCollider, camera);
             if (visibility == INTERSECTION_OUTSIDE) {
-                CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_FRUSTUM_CULLED);
+                CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_MESH_FRUSTUM_CULLED);
                 continue;
             }
         }
 
-        // 8. Occlusion Culling. Never occlude a skinned mesh. Use the
-        // conservative box test (no sub-pixel cull, border kept, depth margin)
-        // so a mesh straddling the screen edge is not dropped.
+        // 8. Occlusion Culling. Never occlude a skinned mesh. The mode-aware box
+        // test keeps a mesh straddling the screen edge.
         float screenSizePixels = CalculateSphereScreenSizePerspective(
             worldCollider.center, worldCollider.radius,
             camera.view, camera.projVulkan, camera.params.x, screenRes);
         bool skinned = addrs.skinModelIndex != 0xFFFFFFFFu;
-        if (!skinned && enableDepthOcclusion && IsAABBOccludedPerspectiveConservative(
+        if (!skinned && ctx.data.enableMeshOcclusionCulling == 1 && IsAABBOccludedByMode(
             worldCollider.aabbMin, worldCollider.aabbMax,
             camera.view, camera.projVulkan, camera.params.x, camera.params.y,
-            depthPyramid, screenRes, BF_HZB_CONSERVATIVE_DEPTH_MARGIN)) {
-            CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_OCCLUSION_CULLED);
+            depthPyramid, screenRes, pc.occlusionMode)) {
+            CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_MESH_OCCLUSION_CULLED);
             continue;
         }
 
@@ -160,7 +158,7 @@ void bf_cull_body(FrameGlobalContext ctx) {
             continue;
         }
 
-        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_MESH_VISIBLE);
+        CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_MESH_VISIBLE);
 
         // 9. Determine LOD from the per-asset profile (pin / distance table /
         //    cooked error). BfSelectLod also walks down to a baked level.
@@ -168,17 +166,17 @@ void bf_cull_body(FrameGlobalContext ctx) {
             mAlloc, addrs.lodDescriptors, m, screenSizePixels,
             localMeshCollider.radius, cameraDistance, pc.lodBias, pc.lodCount
         );
-        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_LOD_0 + lod);
+        CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_LOD_0 + lod);
         
         // Resolve Material
-        uint matIdx = GET_MATERIAL_INDEX(ctx.materialLookupBufferAddr, modelComp.materialOffset + m);
-        Material mat = GET_MATERIAL(ctx.materialBufferAddr, matIdx);
+        uint matIdx = GET_MATERIAL_INDEX(ctx.data.materialLookupBufferAddr, modelComp.materialOffset + m);
+        Material mat = GET_MATERIAL(ctx.data.materialBufferAddr, matIdx);
 
         // 10. Resolve material render type bitmask
         uint matType = GetMaterialRenderType(mat); 
 
-        MeshAllocationInfo meshAlloc = GET_MESH_ALLOC(ctx.globalMeshAllocationBufferAddr, mAlloc.meshAllocationOffset + (m * 4) + lod);
-        uint pipeIdx = GET_PIPELINE_INDEX(ctx.pipelineLookupBufferAddr, modelComp.pipelineOffset + m);
+        MeshAllocationInfo meshAlloc = GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, mAlloc.meshAllocationOffset + (m * 4) + lod);
+        uint pipeIdx = GET_PIPELINE_INDEX(ctx.data.pipelineLookupBufferAddr, modelComp.pipelineOffset + m);
 
         if (meshAlloc.activeTypes[pipeIdx][matType] == 1) {
             uint slotIndex = 0;
@@ -192,10 +190,10 @@ void bf_cull_body(FrameGlobalContext ctx) {
             //     (traditionalCount * 20).
             if (pipeIdx == PIPELINE_MESHLET) {
                 slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
-                    ctx.globalMeshletCommandBufferAddr, indirectIdx), 1);
+                    ctx.data.globalMeshletCommandBufferAddr, indirectIdx), 1);
             } else {
                 slotIndex = atomicAdd(GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(
-                    ctx.globalIndirectCommandBufferAddr, indirectIdx), 1);
+                    ctx.data.globalIndirectCommandBufferAddr, indirectIdx), 1);
             }
 
             // 11a. Update the GPU-side indirect draw count (prompt 05).
@@ -206,8 +204,8 @@ void bf_cull_body(FrameGlobalContext ctx) {
             //      to land in the bucket); that thread does the
             //      atomicAdd. Later threads (slotIndex > 0) skip the
             //      counter increment.
-            if (slotIndex == 0u && BF_BUFFER_PRESENT(ctx.globalDrawCountBufferAddr)) {
-                atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.globalDrawCountBufferAddr), 1u);
+            if (slotIndex == 0u && BF_BUFFER_PRESENT(ctx.data.globalDrawCountBufferAddr)) {
+                atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.data.globalDrawCountBufferAddr), 1u);
             }
 
             // Repack payload with precise mesh-level visibility flag and write instance data.
@@ -215,14 +213,16 @@ void bf_cull_body(FrameGlobalContext ctx) {
             // host mirror (Gpu_Draw_Group.instanceOffset) points at the same
             // slot, and the compaction pass emits the command from it.
             uint payload = SET_BIT_TO(pureEntityId, 31, visibility == INTERSECTION_INSIDE);
-            GET_INSTANCE(ctx.globalInstanceIndexBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) = payload;
+            GET_INSTANCE(ctx.data.globalInstanceIndexBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) = payload;
+            GET_INSTANCE_META(ctx.data.globalInstanceMetaBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) =
+                GpuInstanceMeta(sparseIdx, transformIdx, modelComp.materialOffset, 0u);
         }
     }
 }
 
 void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     bf_cull_stats_reset();
     bf_cull_body(ctx);
-    bf_cull_stats_flush(ctx.cullingStatsBufferAddr);
+    bf_cull_stats_flush(ctx.data.cullingStatsBufferAddr);
 }

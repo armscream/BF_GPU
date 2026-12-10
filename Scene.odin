@@ -144,6 +144,7 @@ Scene_Domain_Stats :: struct {
 gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 	#partial switch kind {
 	case .Global_Instance_Index,
+	     .Global_Instance_Meta,
 	     .Camera_Visible_Index, .Model_Visible_Index,
 	     .Static_Chunk_Visible_Index, .Static_Chunk_Count, .Model_Count,
 	     .Static_Chunk_Instance_Index, .Static_Chunk_Claim:
@@ -219,6 +220,7 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	     .Material_Pool, .Material_Lookup, .Pipeline_Lookup:
 		return .Asset_Revision
 	case .Global_Instance_Index,
+	     .Global_Instance_Meta,
 	     .Camera_Visible_Index, .Model_Visible_Index,
 	     .Static_Chunk_Visible_Index,
 	     .Global_Compact_Indirect_Command,
@@ -292,7 +294,15 @@ gpu_scene_record_domain_upload :: proc(
 
 Pending_Asset_Upload :: struct {
 	buffer: Gpu_Buffer_Handle,
-	data:   []u8, // owned; freed by the upload pass after recording the copy
+	data:   []u8, // owned; freed by the upload pass after the whole copy is recorded
+	// offset is how many bytes of `data` the upload pass has already copied. A
+	// payload larger than one ring slot streams over several frames.
+	offset: u64,
+	// ready_model is the model whose address table must stay is_ready=0 until
+	// every payload copy for it has been recorded. Culling a model whose copies
+	// have not landed would read un-uploaded arena memory (garbage indices).
+	// GPU_MODEL_INVALID (0) means the copy is not gated.
+	ready_model: GPU_Model_ID,
 }
 
 // DRAW_GROUP_ASSET_KINDS are the asset revisions the draw partition and its GPU
@@ -473,6 +483,9 @@ GPU_Scene :: struct {
 	skin_frame:                  u64,
 	skin_max_joints:             u32,
 	skin_instance_count:         u32,
+	// Set by gpu_skin_update each frame when at least one live instance resolved
+	// a skinned model. Gates the static-vertex pipeline (no skinning / animation).
+	frame_has_skinned:           bool,
 	// Running joint offset into the shared per-instance palette buffer.
 	skin_palette_joints:         u32,
 	// Per-transform dense slot -> model dense slot link the culling shaders
@@ -489,6 +502,10 @@ GPU_Scene :: struct {
 	// after the current frame's upload pass is recorded, so copies land at the
 	// top of the next frame, before any culling or shading reads them.
 	pending_asset_uploads:       [dynamic]Pending_Asset_Upload,
+	// pending_model_uploads counts the payload copies still queued for each model.
+	// A model's address table publishes is_ready only once this reaches zero (see
+	// model_upload_release), so a model never renders before its geometry lands.
+	pending_model_uploads:       map[GPU_Model_ID]u32,
 
 	// Chunk-scoped instance ranges, mirroring Render_Scene.chunks. The GPU
 	// side consumes them as the static-chunk buffer; the CPU side keeps the
@@ -581,6 +598,10 @@ GPU_Scene :: struct {
 	// Frame number (debugging only).
 	frame_idx:                   u64,
 
+	// Next free instance-index slot for indirect draws. The loader appends one
+	// model at a time, so it needs the running cursor to assign new ranges without
+	// rescanning every prior model (which made streaming N models O(N^2)).
+	instance_cursor:             u32,
 	// Persistent scratch for gpu_scene_sync_instance_capacity, so the upload
 	// path does not allocate two per-model arrays every dirty frame.
 	capacity_counts:             [dynamic]u32,
@@ -615,6 +636,7 @@ gpu_scene_init :: proc(
 	gpu.allocator = allocator
 	gpu.settings = settings
 	gpu.frame_idx = 0
+	gpu.instance_cursor = 0
 	gpu.capacity_counts = make([dynamic]u32, 0, 64, allocator)
 	gpu.capacity_required = make([dynamic]u32, 0, 64, allocator)
 	gpu.cpu_visibility_counts = make([dynamic]u32, 0, 64, allocator)
@@ -670,6 +692,7 @@ gpu_scene_init :: proc(
 	gpu.instance_indices = make([dynamic]u32, 0, INSTANCE_INDEX_INITIAL_CAPACITY, allocator)
 	gpu.instance_groups = make([dynamic]u32, 0, INSTANCE_INDEX_INITIAL_CAPACITY, allocator)
 	gpu.pending_asset_uploads = make([dynamic]Pending_Asset_Upload, 0, 8192, allocator)
+	gpu.pending_model_uploads = make(map[GPU_Model_ID]u32, allocator)
 	gpu.static_chunks = make([dynamic]Gpu_Static_Chunk, 0, 64, allocator)
 	gpu.chunk_instances = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.chunk_mirror_scratch = make([dynamic]Gpu_Static_Chunk, 0, 64, allocator)
@@ -740,6 +763,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.instance_groups)
 	for &pending in gpu.pending_asset_uploads { if pending.data != nil do delete(pending.data, gpu.allocator) }
 	delete(gpu.pending_asset_uploads)
+	delete(gpu.pending_model_uploads)
 	delete(gpu.static_chunks)
 	delete(gpu.chunk_instances)
 	delete(gpu.chunk_mirror_scratch)
@@ -971,14 +995,21 @@ alloc_has_command :: proc(alloc: Gpu_Mesh_Allocation) -> bool {
 	       alloc.active_types[PIPELINE_MESHLET][0] != 0
 }
 
-// Re-assigns every command's instance range from `capacities` (one per model
-// allocation). Ranges are contiguous and non-overlapping, which the GPU culling
-// path relies on. Grows the instance index buffer to the high-water mark and
-// returns the new cursor.
-gpu_scene_assign_instance_ranges :: proc(gpu: ^GPU_Scene, capacities: []u32) -> u32 {
-	if !gpu_scene_is_valid(gpu) do return 0
-	cursor: u32 = 0
-	for i in 0..<len(gpu.model_allocations.data) {
+// Re-assigns command instance ranges from `capacities` (one per model
+// allocation), starting at `start_model`. Ranges are contiguous and
+// non-overlapping, which the GPU culling path relies on. A caller appending one
+// model passes its index and the current cursor so it does not rescan every
+// prior model; a full resize passes the defaults. Grows the instance index
+// buffer to the high-water mark and returns the new cursor.
+gpu_scene_assign_instance_ranges :: proc(
+	gpu: ^GPU_Scene,
+	capacities: []u32,
+	start_model: int = 0,
+	start_cursor: u32 = 0,
+) -> u32 {
+	if !gpu_scene_is_valid(gpu) do return start_cursor
+	cursor: u32 = start_cursor
+	for i in start_model..<len(gpu.model_allocations.data) {
 		capacity: u32 = ASSET_INSTANCE_CAPACITY
 		if i < len(capacities) do capacity = capacities[i]
 		if capacity == 0 {
@@ -1034,6 +1065,7 @@ gpu_scene_assign_instance_ranges :: proc(gpu: ^GPU_Scene, capacities: []u32) -> 
 	gpu_scene_mark_asset_dirty(gpu, .Global_Model_Allocation)
 	gpu_scene_mark_asset_dirty(gpu, .Global_Indirect_Command_Descriptor)
 	gpu_scene_mark_asset_dirty(gpu, .Global_Mesh_Allocation)
+	gpu.instance_cursor = cursor
 	return cursor
 }
 
@@ -2063,6 +2095,47 @@ gpu_scene_update_lights :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.frame_spot_light_count = u32(len(gpu.spot_lights))
 }
 
+// forward_plus_cluster_range returns the view-space depth bounds for the
+// Forward+ cluster grid. The near bound keeps the requested 0.1 unless the
+// camera clips closer, and the far bound is capped to the farthest distance any
+// point/spot light can illuminate from the active camera:
+//
+//     max over lights of (|light position - eye| + range)
+//
+// A surface beyond that distance cannot be within any light's range, so ending
+// the log partition there keeps its slices concentrated where lights exist
+// instead of stretching every slice toward the camera far plane. With no lights
+// (or no active camera) the camera far plane is returned unchanged.
+forward_plus_cluster_range :: proc(gpu: ^GPU_Scene) -> (near_z, far_z: f32) {
+	near_z = FORWARD_PLUS_CLUSTER_NEAR
+	far_z = 0
+	if gpu == nil do return
+	cam_index := int(gpu.frame_active_camera)
+	if gpu.frame_active_camera == INVALID_INDEX || cam_index >= len(gpu.cameras.data) do return
+
+	cam := &gpu.cameras.data[cam_index]
+	camera_near := cam.params[0]
+	camera_far := cam.params[1]
+	near_z = clamp(min(camera_near, FORWARD_PLUS_CLUSTER_NEAR), f32(1e-4), FORWARD_PLUS_CLUSTER_NEAR)
+	far_z = camera_far
+	if far_z <= near_z do return
+
+	eye := mth.Vec3{cam.eye[0], cam.eye[1], cam.eye[2]}
+	reach: f32 = 0
+	for &light in gpu.point_lights {
+		pos := mth.Vec3{light.position_radius[0], light.position_radius[1], light.position_radius[2]}
+		reach = max(reach, mth.vec3_len(mth.vec3_sub(pos, eye)) + light.position_radius[3])
+	}
+	for &light in gpu.spot_lights {
+		pos := mth.Vec3{light.position_radius[0], light.position_radius[1], light.position_radius[2]}
+		reach = max(reach, mth.vec3_len(mth.vec3_sub(pos, eye)) + light.position_radius[3])
+	}
+	if reach > near_z {
+		far_z = min(camera_far, reach)
+	}
+	return
+}
+
 // Rebuilds the particle emitter pool from Render_Scene.particles. Quality scales
 // the authored per-emitter cap; the budget clamp happens in the shader's atomic
 // append, so emitters never need a host-side share of the budget.
@@ -2233,6 +2306,28 @@ register_gpu_model_addresses :: proc(gpu: ^GPU_Scene, model: GPU_Model_ID) -> ^G
 	gpu.model_addresses.dense_used = u32(len(gpu.model_addresses.data))
 	gpu_scene_mark_asset_dirty(gpu, .Model_Address)
 	return &gpu.model_addresses.data[u32(model)]
+}
+
+// model_upload_release records that one queued payload copy for `model` was
+// resolved by the upload pass. The model's address table only advertises
+// is_ready once every copy has been recorded (and therefore ordered before any
+// culling dispatch that reads it), so a streamed model is never drawn against
+// arena memory that has not been written yet. `recorded=false` means the copy
+// was dropped because its buffer no longer exists; the model is left not-ready.
+model_upload_release :: proc(gpu: ^GPU_Scene, model: GPU_Model_ID, recorded: bool) {
+	if gpu == nil || model == GPU_MODEL_INVALID do return
+	remaining, ok := gpu.pending_model_uploads[model]
+	if !ok do return
+	if remaining > 1 {
+		gpu.pending_model_uploads[model] = remaining - 1
+		return
+	}
+	delete_key(&gpu.pending_model_uploads, model)
+	if !recorded do return
+	if int(model) < len(gpu.model_addresses.data) {
+		gpu.model_addresses.data[u32(model)].is_ready = 1
+		gpu_scene_mark_asset_dirty(gpu, .Model_Address)
+	}
 }
 
 gpu_texture_bindless_index :: proc(store: ^GPU_Resource_Store, id: GPU_Texture_ID) -> u32 {

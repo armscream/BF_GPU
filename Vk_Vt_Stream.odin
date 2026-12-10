@@ -3,9 +3,9 @@
 // Device-side driver for the virtual-texture streaming loop. It owns the CPU
 // streamer (Vt_Streamer), the per-frame device-local page table the material
 // shaders read (Vt_Page_State[]), the page-residency bits, and the register /
-// feedback-ingest / tile upload pump. Everything runs only when BF_GPU_VT_STREAM
-// is set and the device exposes the sparse path; the default path stays on
-// bind-all.
+// feedback-ingest / tile upload pump. Streaming is on by default and only runs
+// when the device exposes the sparse path; set BF_GPU_VT_STREAM=0 to keep the
+// bind-all path.
 //
 // The page table and residency bits are read per fragment, so they live in
 // device-local memory. Each frame slot has its own copy. The pump batches every
@@ -167,13 +167,15 @@ VT_STREAM_FLAG_INIT: bool
 @(private)
 VT_STREAM_FLAG: bool
 
-// vulkan_vt_stream_enabled reports whether the streaming path was requested.
-// Read once so the loader, renderer and shader-facing table agree.
+// vulkan_vt_stream_enabled reports whether the streaming path is requested.
+// Read once so the loader, renderer and shader-facing table agree. Streaming is
+// on by default; set BF_GPU_VT_STREAM=0 (or off/false) to fall back to bind-all.
 vulkan_vt_stream_enabled :: proc() -> bool {
 	if !VT_STREAM_FLAG_INIT {
 		VT_STREAM_FLAG_INIT = true
 		value, ok := os.lookup_env_alloc("BF_GPU_VT_STREAM", context.temp_allocator)
-		VT_STREAM_FLAG = ok && len(value) > 0
+		disabled := ok && (value == "0" || value == "off" || value == "false")
+		VT_STREAM_FLAG = !disabled
 	}
 	return VT_STREAM_FLAG
 }

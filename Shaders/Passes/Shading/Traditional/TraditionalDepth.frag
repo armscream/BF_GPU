@@ -28,8 +28,8 @@ void main() {
     // Missing material: Traditional.frag draws it opaque, so keep the depth.
     if (material_id == INVALID_INDEX) return;
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-    Material mat = GET_MATERIAL(ctx.materialBufferAddr, material_id);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    Material mat = GET_MATERIAL(ctx.data.materialBufferAddr, material_id);
 
     // Transparent geometry is drawn by the sorted blended pass after this one.
     if (IS_TRANSPARENT(mat)) return;

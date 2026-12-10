@@ -22,16 +22,16 @@ layout(push_constant) uniform PushConstants {
 };
 
 void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint transformDenseIndex = gl_GlobalInvocationID.x;
     
     vec3 localMin = BOUNDS_INIT_MIN;
     vec3 localMax = BOUNDS_INIT_MAX;
 
     //Todo: Ne csak static?
-    if (transformDenseIndex < ctx.staticTransformCount) {
-        TransformModelLink link = GET_TRANSFORM_MODEL_LINK(ctx.transformModelLinkBufferAddr, transformDenseIndex);
-        TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformDenseIndex);
+    if (transformDenseIndex < ctx.data.staticTransformCount) {
+        TransformModelLink link = GET_TRANSFORM_MODEL_LINK(ctx.data.transformModelLinkBufferAddr, transformDenseIndex);
+        TransformComponent transform = GET_TRANSFORM(ctx.data.transformBufferAddr, transformDenseIndex);
         
         vec3 translation = vec3(transform.transform[3]);
         vec3 scale = vec3(length(transform.transform[0]), length(transform.transform[1]), length(transform.transform[2]));
@@ -40,18 +40,18 @@ void main() {
         localMax = translation + scale;
 
         if (link.modelDenseIndex != INVALID_INDEX) {
-            ModelComponent modelComp = GET_MODEL_COMP(ctx.modelBufferAddr, link.modelDenseIndex);
+            ModelComponent modelComp = GET_MODEL_COMP(ctx.data.modelBufferAddr, link.modelDenseIndex);
             
             if (modelComp.modelIndex != INVALID_INDEX) {
-                    GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
+                    GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.data.modelAddressBufferAddr, modelComp.modelIndex);
                     GpuMeshCollider collider = addrs.globalCollider;
 
-                    if (BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
-                        uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, link.entityIndex);
+                    if (BF_BUFFER_PRESENT(ctx.data.animationSparseMapBufferAddr)) {
+                        uint animSparseIndex = GET_SPARSE_INDEX(ctx.data.animationSparseMapBufferAddr, link.entityIndex);
                         if (animSparseIndex != INVALID_INDEX) {
-                            AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
+                            AnimationComponent animComp = GET_ANIM_COMP(ctx.data.animationBufferAddr, animSparseIndex);
                             if (animComp.animationIndex != INVALID_INDEX) {
-                                GpuAnimationAddresses animAddrs = GET_ANIM_ADDRESSES(ctx.animationAddressBufferAddr, animComp.animationIndex);
+                                GpuAnimationAddresses animAddrs = GET_ANIM_ADDRESSES(ctx.data.animationAddressBufferAddr, animComp.animationIndex);
 
                                 if (animAddrs.isReady == 1) {
                                     collider = animAddrs.globalCollider;
@@ -71,12 +71,12 @@ void main() {
     vec3 sgMax = subgroupMax(localMax);
 
     if (subgroupElect()) {
-        atomicMin(GET_SCENE_AABB(ctx.sceneAabbBufferAddr).minX, floatToSortableUint(sgMin.x));
-        atomicMin(GET_SCENE_AABB(ctx.sceneAabbBufferAddr).minY, floatToSortableUint(sgMin.y));
-        atomicMin(GET_SCENE_AABB(ctx.sceneAabbBufferAddr).minZ, floatToSortableUint(sgMin.z));
+        atomicMin(GET_SCENE_AABB(ctx.data.sceneAabbBufferAddr).minX, floatToSortableUint(sgMin.x));
+        atomicMin(GET_SCENE_AABB(ctx.data.sceneAabbBufferAddr).minY, floatToSortableUint(sgMin.y));
+        atomicMin(GET_SCENE_AABB(ctx.data.sceneAabbBufferAddr).minZ, floatToSortableUint(sgMin.z));
         
-        atomicMax(GET_SCENE_AABB(ctx.sceneAabbBufferAddr).maxX, floatToSortableUint(sgMax.x));
-        atomicMax(GET_SCENE_AABB(ctx.sceneAabbBufferAddr).maxY, floatToSortableUint(sgMax.y));
-        atomicMax(GET_SCENE_AABB(ctx.sceneAabbBufferAddr).maxZ, floatToSortableUint(sgMax.z));
+        atomicMax(GET_SCENE_AABB(ctx.data.sceneAabbBufferAddr).maxX, floatToSortableUint(sgMax.x));
+        atomicMax(GET_SCENE_AABB(ctx.data.sceneAabbBufferAddr).maxY, floatToSortableUint(sgMax.y));
+        atomicMax(GET_SCENE_AABB(ctx.data.sceneAabbBufferAddr).maxZ, floatToSortableUint(sgMax.z));
     }
 }

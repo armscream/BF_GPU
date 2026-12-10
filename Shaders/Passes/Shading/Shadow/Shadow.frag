@@ -24,8 +24,8 @@ void main() {
     uint material_id = inId.y;
     if (material_id == INVALID_INDEX) return;
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-    Material mat = GET_MATERIAL(ctx.materialBufferAddr, material_id);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    Material mat = GET_MATERIAL(ctx.data.materialBufferAddr, material_id);
     if (!IS_ALPHA_TESTED(mat) && !IS_TRANSPARENT(mat)) return;
 
     vec2 uv = inUV * mat.uvScale;

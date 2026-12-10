@@ -63,15 +63,15 @@ float gtao_horizon(vec3 p, vec3 n, vec3 dir, float radius, uint steps, mat4 proj
 void main() {
     outColor = vec4(1.0);
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-    if (ctx.activeCameraEntity == INVALID_INDEX) {
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    if (ctx.data.activeCameraEntity == INVALID_INDEX) {
         return;
     }
-    uint dense = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (dense == INVALID_INDEX) {
         return;
     }
-    CameraComponent cam = GET_CAMERA(ctx.cameraBufferAddr, dense);
+    CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 
     float depth = textureLod(sceneDepth, outUV, 0.0).r;
     if (depth >= 1.0) {

@@ -32,6 +32,10 @@ Vulkan_Traditional_State :: struct {
 	// (VULKAN_PIPELINE_MAP).
 	vertex_shader:   rawptr,
 	fragment_shader: rawptr,
+	// Static-geometry vertex stage (no skinning / animation). Used when the
+	// frame contains no skinned or animated instances, which keeps the per-vertex
+	// register footprint and dependent-load chain small.
+	vertex_shader_static: rawptr,
 
 	// Opaque: depth write on, blending off (opaque + alpha-tested). Transparent:
 	// depth write off, premultiplied blending, drawn after opaque.
@@ -51,6 +55,14 @@ Vulkan_Traditional_State :: struct {
 	// to the no-cull pipeline.
 	pipeline_opaque_cull_back:          rawptr,
 	pipeline_opaque_no_depth_cull_back: rawptr,
+
+	// Static-vertex siblings of the base pipelines (see vertex_shader_static).
+	pipeline_opaque_static:               rawptr,
+	pipeline_opaque_cull_back_static:     rawptr,
+	pipeline_transparent_static:          rawptr,
+	pipeline_opaque_no_depth_static:      rawptr,
+	pipeline_opaque_no_depth_cull_back_static: rawptr,
+	pipeline_depth_prepass_static:        rawptr,
 
 	// Debug pipelines (DEBUG builds only): wireframe (fillModeNonSolid) and
 	// overdraw (additive minimal fragment shader into the post chain target).
@@ -122,6 +134,28 @@ Vulkan_Traditional_State :: struct {
 @(private)
 VULKAN_TRADITIONAL_STATE: Vulkan_Traditional_State
 
+// traditional_static_vertices_active reports whether this frame can use the
+// static-vertex pipeline set: the scene must contain no skinned or animated
+// instances, and the static pipelines must have built successfully.
+@(private)
+traditional_static_vertices_active :: proc() -> bool {
+	if VULKAN_TRADITIONAL_STATE.pipeline_opaque_static == nil do return false
+	gpu := &MODULE_STATE_VALUE.gpu
+	// frame_has_skinned is set only when a live instance actually resolved a
+	// skinned model (Gpu_Skin.odin); skin_instance_count is the draw-slot count
+	// and is non-zero for every scene.
+	return !gpu.frame_has_skinned
+}
+
+// traditional_pick returns the static-vertex sibling when this frame is fully
+// static and the sibling built, else the full-vertex pipeline. Both are rawptr
+// handles; callers resolve via vulkan_pipeline_vk.
+@(private)
+traditional_pick :: proc(full, static: rawptr) -> rawptr {
+	if static != nil && traditional_static_vertices_active() do return static
+	return full
+}
+
 // TR_BUCKET_TRADITIONAL_FIRST / _LAST mark the inclusive range of traditional
 // bucket indices (PIPELINE_TRADITIONAL == 0).
 TR_BUCKET_TRADITIONAL_FIRST :: 0
@@ -179,7 +213,9 @@ TR_OUTLINE_MAX_ENTITIES :: 64
 // The vertex shader reads indices through a buffer_reference, so the
 // fixed-function index buffer is only the draw-id pump. It must be an identity
 // sequence: gl_VertexIndex then equals the element index the shader fetches.
-TR_IDENTITY_INDEX_COUNT :: 1 << 20
+// Draws keep firstIndex at 0 and name their model index base in the draw
+// descriptor, so this only has to cover the largest single-LOD index count.
+TR_IDENTITY_INDEX_COUNT :: 1 << 21
 
 // TR_TRANSPARENT_MAX caps the CPU-sorted transparent pass, which is small by
 // construction (glass, decals, foliage).
@@ -359,6 +395,12 @@ vulkan_traditional_destroy_pipelines :: proc() {
 		state.pipeline_opaque_no_depth,
 		state.pipeline_opaque_no_depth_cull_back,
 		state.pipeline_depth_prepass,
+		state.pipeline_opaque_static,
+		state.pipeline_opaque_cull_back_static,
+		state.pipeline_transparent_static,
+		state.pipeline_opaque_no_depth_static,
+		state.pipeline_opaque_no_depth_cull_back_static,
+		state.pipeline_depth_prepass_static,
 		state.pipeline_wireframe_opaque,
 		state.pipeline_wireframe_transparent,
 		state.pipeline_overdraw,
@@ -369,6 +411,7 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	}
 	for s in ([]rawptr{
 		state.vertex_shader,
+		state.vertex_shader_static,
 		state.fragment_shader,
 		state.depth_prepass_shader,
 		state.overdraw_shader,
@@ -384,12 +427,19 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	state.pipeline_opaque_no_depth       = nil
 	state.pipeline_opaque_no_depth_cull_back = nil
 	state.pipeline_depth_prepass         = nil
+	state.pipeline_opaque_static         = nil
+	state.pipeline_opaque_cull_back_static = nil
+	state.pipeline_transparent_static      = nil
+	state.pipeline_opaque_no_depth_static  = nil
+	state.pipeline_opaque_no_depth_cull_back_static = nil
+	state.pipeline_depth_prepass_static    = nil
 	state.pipeline_wireframe_opaque      = nil
 	state.pipeline_wireframe_transparent = nil
 	state.pipeline_overdraw              = nil
 	state.pipeline_outline_mark          = nil
 	state.pipeline_outline_composite     = nil
 	state.vertex_shader                  = nil
+	state.vertex_shader_static           = nil
 	state.fragment_shader                = nil
 	state.depth_prepass_shader           = nil
 	state.overdraw_shader                = nil
@@ -546,21 +596,61 @@ vulkan_traditional_geometry_ready :: proc() -> bool {
 @(private)
 vulkan_traditional_create_identity_indices :: proc() -> bool {
 	size := vk.DeviceSize(TR_IDENTITY_INDEX_COUNT * size_of(u32))
+
+	// The fixed-function index buffer is read by the GPU for every indexed draw,
+	// so it must live in device-local memory. A CPU_ONLY (host-visible) buffer
+	// here makes every index fetch traverse PCIe and dominates geometry cost.
 	vbuf, ok := vulkan_create_buffer(
 		size,
 		{.INDEX_BUFFER, .TRANSFER_DST, .SHADER_DEVICE_ADDRESS},
-		.CPU_ONLY,
+		.GPU_ONLY,
 	)
 	if !ok do return false
 
-	mapped: rawptr
-	if vma.MapMemory(VULKAN_STATE.allocator, vbuf.allocation, &mapped) != .SUCCESS || mapped == nil {
+	indices := make([]u32, TR_IDENTITY_INDEX_COUNT, context.temp_allocator)
+	for i in 0 ..< TR_IDENTITY_INDEX_COUNT do indices[i] = u32(i)
+	staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(raw_data(indices), u64(size))
+	delete(indices, context.temp_allocator)
+	if !staging_ok {
 		vulkan_destroy_buffer_now(&vbuf)
 		return false
 	}
-	indices := cast([^]u32)mapped
-	for i in 0 ..< TR_IDENTITY_INDEX_COUNT do indices[i] = u32(i)
-	vma.UnmapMemory(VULKAN_STATE.allocator, vbuf.allocation)
+
+	pool := vulkan_asset_upload_pool()
+	if pool == {} {
+		vulkan_destroy_staging_buffer(staging, staging_alloc)
+		vulkan_destroy_buffer_now(&vbuf)
+		return false
+	}
+
+	cmd: vk.CommandBuffer
+	alloc_info := vk.CommandBufferAllocateInfo {
+		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+		commandPool        = pool,
+		level              = .PRIMARY,
+		commandBufferCount = 1,
+	}
+	if vk.AllocateCommandBuffers(VULKAN_STATE.device, &alloc_info, &cmd) != .SUCCESS {
+		vulkan_destroy_staging_buffer(staging, staging_alloc)
+		vulkan_destroy_buffer_now(&vbuf)
+		return false
+	}
+
+	submitted := false
+	if vulkan_begin_command_buffer(cmd) {
+		copy := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = size}
+		vk.CmdCopyBuffer(cmd, staging, vbuf.buffer, 1, &copy)
+		record_buffer_upload_barrier(cmd, vbuf.buffer, 0, size)
+		if vulkan_end_command_buffer(cmd) {
+			submitted = vulkan_submit_graphics_and_wait(cmd)
+		}
+	}
+	vk.FreeCommandBuffers(VULKAN_STATE.device, pool, 1, &cmd)
+	vulkan_destroy_staging_buffer(staging, staging_alloc)
+	if !submitted {
+		vulkan_destroy_buffer_now(&vbuf)
+		return false
+	}
 
 	VULKAN_TRADITIONAL_STATE.identity_index_buffer = vbuf.buffer
 	VULKAN_TRADITIONAL_STATE.identity_index_allocation = vbuf.allocation
@@ -1414,7 +1504,14 @@ vulkan_traditional_build_overdraw_pipeline :: proc() -> bool {
 @(private) TR_BUILD_NO_DEPTH             :: 3
 @(private) TR_BUILD_NO_DEPTH_CULL_BACK   :: 4
 @(private) TR_BUILD_DEPTH_PREPASS        :: 5
-@(private) TR_BUILD_JOB_COUNT            :: 6
+// Static-vertex siblings (same fragment stages, TraditionalStatic.vert).
+@(private) TR_BUILD_OPAQUE_STATIC              :: 6
+@(private) TR_BUILD_CULL_BACK_STATIC           :: 7
+@(private) TR_BUILD_TRANSPARENT_STATIC         :: 8
+@(private) TR_BUILD_NO_DEPTH_STATIC            :: 9
+@(private) TR_BUILD_NO_DEPTH_CULL_BACK_STATIC  :: 10
+@(private) TR_BUILD_DEPTH_PREPASS_STATIC       :: 11
+@(private) TR_BUILD_JOB_COUNT                  :: 12
 
 // vulkan_traditional_build_pipeline compiles the vert + frag shaders and builds
 // the base graphics pipelines in parallel. The outline / wireframe / overdraw
@@ -1435,11 +1532,23 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		log.error("[BF_GPU/Vulkan] traditional: failed to compile Traditional.vert")
 		return false
 	}
-	frag := vulkan_backend_compile_shader_impl(fragment_path, "fragment")
+	frag_defines: cstring = nil
+	when ODIN_DEBUG {
+		frag_defines = "BF_SHADING_DEBUG_VIEWS"
+	}
+	frag := vulkan_backend_compile_shader_impl_defines(fragment_path, "fragment", frag_defines)
 	if frag == nil {
 		log.error("[BF_GPU/Vulkan] traditional: failed to compile Traditional.frag")
 		vulkan_backend_destroy_shader_impl(vert)
 		return false
+	}
+
+	vert_static := vulkan_backend_compile_shader_impl(
+		strings.clone_to_cstring("Passes/Shading/Common/TraditionalStatic.vert"),
+		"vertex",
+	)
+	if vert_static == nil {
+		log.warn("[BF_GPU/Vulkan] traditional: TraditionalStatic.vert unavailable; static-vertex path disabled")
 	}
 
 	depth_frag: rawptr
@@ -1464,8 +1573,7 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 
 	descs:   [TR_BUILD_JOB_COUNT]Graphics_Pipeline_Description
 	results: [TR_BUILD_JOB_COUNT]rawptr
-	job_count := 5
-	if depth_fresh do job_count = TR_BUILD_JOB_COUNT
+	job_count := TR_BUILD_JOB_COUNT
 
 	base := Graphics_Pipeline_Description {
 		name                   = "BF_GPU.Traditional.Opaque",
@@ -1513,6 +1621,12 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	no_depth_desc := base
 	no_depth_desc.name        = "BF_GPU.Traditional.Opaque.NoDepth"
 	no_depth_desc.depth_write = false
+	// The opaque depth prepass wrote these fragments' depth, so the shading
+	// pass only needs to shade where depth is exactly equal. EQUAL rejects
+	// everything the prepass culled (including alpha-tested discard holes, which
+	// never wrote depth) at early-Z, so hidden pixels never run the heavy
+	// PCSS/IBL fragment shader.
+	no_depth_desc.depth_compare = .EQUAL
 	descs[TR_BUILD_NO_DEPTH] = no_depth_desc
 
 	// Cull-back sibling for the single-sided opaque region when the depth prepass
@@ -1522,8 +1636,9 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	no_depth_back_desc.cull_mode = {.FRONT}
 	descs[TR_BUILD_NO_DEPTH_CULL_BACK] = no_depth_back_desc
 
+	depth_desc := base
 	if depth_fresh {
-		descs[TR_BUILD_DEPTH_PREPASS] = Graphics_Pipeline_Description {
+		depth_desc = Graphics_Pipeline_Description {
 			name                   = "BF_GPU.Traditional.DepthPrepass",
 			vertex_shader          = vert,
 			fragment_shader        = depth_frag,
@@ -1539,6 +1654,37 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 			blend_enable           = false,
 		}
 	}
+	descs[TR_BUILD_DEPTH_PREPASS] = depth_desc
+
+	// Static-vertex siblings. When TraditionalStatic.vert failed to compile we
+	// still populate the batch with valid descriptors and leave the stored
+	// handles nil so the recorder falls back to the full vertex stage.
+	static_opaque := base
+	static_cull_back := cull_back_desc
+	static_transparent := transparent_desc
+	static_no_depth := no_depth_desc
+	static_no_depth_back := no_depth_back_desc
+	static_depth := depth_desc
+	if vert_static != nil {
+		static_opaque.vertex_shader = vert_static
+		static_cull_back.vertex_shader = vert_static
+		static_transparent.vertex_shader = vert_static
+		static_no_depth.vertex_shader = vert_static
+		static_no_depth_back.vertex_shader = vert_static
+		static_depth.vertex_shader = vert_static
+		static_opaque.name = "BF_GPU.Traditional.Opaque.Static"
+		static_cull_back.name = "BF_GPU.Traditional.Opaque.CullBack.Static"
+		static_transparent.name = "BF_GPU.Traditional.Transparent.Static"
+		static_no_depth.name = "BF_GPU.Traditional.Opaque.NoDepth.Static"
+		static_no_depth_back.name = "BF_GPU.Traditional.Opaque.NoDepth.CullBack.Static"
+		static_depth.name = "BF_GPU.Traditional.DepthPrepass.Static"
+	}
+	descs[TR_BUILD_OPAQUE_STATIC]             = static_opaque
+	descs[TR_BUILD_CULL_BACK_STATIC]          = static_cull_back
+	descs[TR_BUILD_TRANSPARENT_STATIC]        = static_transparent
+	descs[TR_BUILD_NO_DEPTH_STATIC]           = static_no_depth
+	descs[TR_BUILD_NO_DEPTH_CULL_BACK_STATIC] = static_no_depth_back
+	descs[TR_BUILD_DEPTH_PREPASS_STATIC]      = static_depth
 
 	cache_data, _ := vulkan_load_pipeline_cache_file()
 	defer if cache_data != nil do delete(cache_data)
@@ -1551,6 +1697,10 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	parallel_build_run(&shared)
 
 	state.vertex_shader                        = vert
+	state.vertex_shader_static                 = nil
+	if vert_static != nil && results[TR_BUILD_OPAQUE_STATIC] != nil {
+		state.vertex_shader_static = vert_static
+	}
 	state.fragment_shader                      = frag
 	state.pipeline_opaque                      = results[TR_BUILD_OPAQUE]
 	state.pipeline_opaque_cull_back            = results[TR_BUILD_CULL_BACK]
@@ -1559,12 +1709,25 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	state.pipeline_opaque_no_depth_cull_back   = results[TR_BUILD_NO_DEPTH_CULL_BACK]
 	if depth_fresh {
 		state.pipeline_depth_prepass = results[TR_BUILD_DEPTH_PREPASS]
+		state.pipeline_depth_prepass_static = results[TR_BUILD_DEPTH_PREPASS_STATIC]
 		if state.pipeline_depth_prepass != nil {
 			state.depth_prepass_shader = depth_frag
 		} else {
 			log.warn("[BF_GPU/Vulkan] traditional: depth prepass pipeline failed; prepass disabled")
 			vulkan_backend_destroy_shader_impl(depth_frag)
 		}
+	}
+
+	if results[TR_BUILD_OPAQUE_STATIC] != nil {
+		state.pipeline_opaque_static                 = results[TR_BUILD_OPAQUE_STATIC]
+		state.pipeline_opaque_cull_back_static       = results[TR_BUILD_CULL_BACK_STATIC]
+		state.pipeline_transparent_static            = results[TR_BUILD_TRANSPARENT_STATIC]
+		state.pipeline_opaque_no_depth_static        = results[TR_BUILD_NO_DEPTH_STATIC]
+		state.pipeline_opaque_no_depth_cull_back_static = results[TR_BUILD_NO_DEPTH_CULL_BACK_STATIC]
+	} else if vert_static != nil {
+		// The batch would have failed the whole build; keep the full-vertex path.
+		vulkan_backend_destroy_shader_impl(vert_static)
+		state.vertex_shader_static = nil
 	}
 
 	if results[TR_BUILD_OPAQUE] == nil {
@@ -1630,14 +1793,17 @@ HZB_PREPASS_ENV_READ: bool
 @(private)
 HZB_PREPASS_ENV: bool
 
-// hzb_prepass_env_enabled lets BF_GPU_HZB_PREPASS=0 fall back to the
-// end-of-frame pyramid while debugging the prepass path.
+// hzb_prepass_env_enabled gates the current-frame Hi-Z depth prepass. It is
+// OFF by default: that pass renders the full frustum opaque set an extra time
+// purely to seed the pyramid, and measured ~3x slower on Bistro than the
+// temporal N-1 path (cull against the previous frame's pyramid, rebuilt at end
+// of frame). BF_GPU_HZB_PREPASS=1 opts back in for A/B.
 @(private)
 hzb_prepass_env_enabled :: proc() -> bool {
 	if !HZB_PREPASS_ENV_READ {
 		HZB_PREPASS_ENV_READ = true
 		env := os.get_env_alloc("BF_GPU_HZB_PREPASS", context.temp_allocator)
-		HZB_PREPASS_ENV = !(env == "0" || env == "off" || env == "false")
+		HZB_PREPASS_ENV = env == "1" || env == "on" || env == "true"
 	}
 	return HZB_PREPASS_ENV
 }
@@ -1663,6 +1829,19 @@ vulkan_traditional_hzb_prepass_available :: proc() -> bool {
 	return true
 }
 
+// traditional_index_buffer returns the buffer the compact indirect draws index
+// from. Real-index draws bind the shared index arena, whose absolute offsets the
+// commands carry as firstIndex; the identity buffer is only a last resort when
+// the arena does not exist yet (no geometry loaded).
+@(private)
+traditional_index_buffer :: proc() -> vk.Buffer {
+	arena := gpu_arena_for_class(.Index)
+	if arena != nil && arena.initialized && arena.buffer != {} {
+		return arena.buffer
+	}
+	return VULKAN_TRADITIONAL_STATE.identity_index_buffer
+}
+
 // vulkan_traditional_record_hzb_prepass renders the opaque bucket into the
 // scene depth attachment before the Hi-Z pass, using the prepass cull's
 // frustum-only compact list. It is a superset of the shade list, so the depth
@@ -1682,7 +1861,10 @@ vulkan_traditional_record_hzb_prepass :: proc(
 	depth_view := VULKAN_TRADITIONAL_STATE.depth_image_view
 	if depth_image == {} || depth_view == {} do return true
 
-	pipeline, layout := vulkan_pipeline_vk(VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass)
+	pipeline, layout := vulkan_pipeline_vk(traditional_pick(
+		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass,
+		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_static,
+	))
 	if pipeline == {} || layout == {} do return true
 
 	fid := int(VULKAN_STATE.frame_index)
@@ -1706,10 +1888,10 @@ vulkan_traditional_record_hzb_prepass :: proc(
 	render_scissor := vk.Rect2D{offset = vk.Offset2D{x = 0, y = 0}, extent = st.render_extent}
 	vk.CmdSetViewport(cmd_buffer, 0, 1, &render_viewport)
 	vk.CmdSetScissor(cmd_buffer, 0, 1, &render_scissor)
-	if VULKAN_TRADITIONAL_STATE.identity_index_buffer != {} {
+	if ib := traditional_index_buffer(); ib != {} {
 		vk.CmdBindIndexBuffer(
 			cmd_buffer,
-			VULKAN_TRADITIONAL_STATE.identity_index_buffer,
+			ib,
 			0,
 			.UINT32,
 		)
@@ -1824,8 +2006,14 @@ vulkan_record_traditional_passes :: proc(
 		use_wireframe = MODULE_STATE_VALUE.debug.view == .Wireframe &&
 			debug_wireframe_pipeline_available()
 	}
-	opaque_raw := VULKAN_TRADITIONAL_STATE.pipeline_opaque
-	transparent_raw := VULKAN_TRADITIONAL_STATE.pipeline_transparent
+	opaque_raw := traditional_pick(
+		VULKAN_TRADITIONAL_STATE.pipeline_opaque,
+		VULKAN_TRADITIONAL_STATE.pipeline_opaque_static,
+	)
+	transparent_raw := traditional_pick(
+		VULKAN_TRADITIONAL_STATE.pipeline_transparent,
+		VULKAN_TRADITIONAL_STATE.pipeline_transparent_static,
+	)
 	if use_wireframe {
 		opaque_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_opaque
 		transparent_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_transparent
@@ -1835,9 +2023,10 @@ vulkan_record_traditional_passes :: proc(
 	// can test LESS_OR_EQUAL and reject hidden fragments before shading. Under
 	// MSAA it also discards opted-in A2C materials (see TraditionalDepth.frag),
 	// whose per-sample depth the shading pass writes instead.
-	prepass_pipeline, prepass_layout := vulkan_pipeline_vk(
+	prepass_pipeline, prepass_layout := vulkan_pipeline_vk(traditional_pick(
 		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass,
-	)
+		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_static,
+	))
 	prepass_active := MODULE_STATE_VALUE.settings.depth_prepass &&
 		!use_wireframe &&
 		!render_probe_skip_geometry() &&
@@ -1846,7 +2035,10 @@ vulkan_record_traditional_passes :: proc(
 	// Under MSAA the shading pass keeps writing depth (the A2C materials rely on
 	// it); single-sample can skip the write since the prepass already filled it.
 	if prepass_active && !msaa && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth != nil {
-		opaque_raw = VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth
+		opaque_raw = traditional_pick(
+			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth,
+			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_static,
+		)
 	}
 
 	opaque_pipeline, layout := vulkan_pipeline_vk(opaque_raw)
@@ -1859,13 +2051,19 @@ vulkan_record_traditional_passes :: proc(
 	// Single-sided opaque pipeline: hardware backface culling. Wireframe keeps
 	// the no-cull variant; a missing pipeline falls back to no-cull so the scene
 	// still renders correctly (just without the fragment saving).
-	opaque_back_raw := VULKAN_TRADITIONAL_STATE.pipeline_opaque_cull_back
+	opaque_back_raw := traditional_pick(
+		VULKAN_TRADITIONAL_STATE.pipeline_opaque_cull_back,
+		VULKAN_TRADITIONAL_STATE.pipeline_opaque_cull_back_static,
+	)
 	if !traditional_backface_cull_enabled() {
 		opaque_back_raw = nil
 	} else if use_wireframe {
 		opaque_back_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_opaque
 	} else if prepass_active && !msaa && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back != nil {
-		opaque_back_raw = VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back
+		opaque_back_raw = traditional_pick(
+			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back,
+			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back_static,
+		)
 	}
 	opaque_back_pipeline, _ := vulkan_pipeline_vk(opaque_back_raw)
 	if opaque_back_pipeline == {} do opaque_back_pipeline = opaque_pipeline
@@ -1887,8 +2085,8 @@ vulkan_record_traditional_passes :: proc(
 	vk.CmdSetViewport(cmd_buffer, 0, 1, &render_viewport)
 	vk.CmdSetScissor(cmd_buffer, 0, 1, &render_scissor)
 
-	if VULKAN_TRADITIONAL_STATE.identity_index_buffer != {} {
-		vk.CmdBindIndexBuffer(cmd_buffer, VULKAN_TRADITIONAL_STATE.identity_index_buffer, 0, .UINT32)
+	if ib := traditional_index_buffer(); ib != {} {
+		vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
 	}
 
 	base_pc := vulkan_traditional_base_pc(frame_ctx)
@@ -2221,8 +2419,8 @@ vulkan_traditional_record_overdraw :: proc(
 		vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
 		vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
 
-		if VULKAN_TRADITIONAL_STATE.identity_index_buffer != {} {
-			vk.CmdBindIndexBuffer(cmd_buffer, VULKAN_TRADITIONAL_STATE.identity_index_buffer, 0, .UINT32)
+		if ib := traditional_index_buffer(); ib != {} {
+			vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
 		}
 
 		fid := int(VULKAN_STATE.frame_index)

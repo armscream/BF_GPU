@@ -53,12 +53,12 @@ void mortonSortBody() {
     uint n = pc.count;
     if (n > MORTON_SORT_CAPACITY) return;
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint tid = gl_LocalInvocationID.x;
     uint stride = gl_WorkGroupSize.x;
 
     for (uint i = tid; i < n; i += stride) {
-        sPacked[i] = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, i);
+        sPacked[i] = GET_MORTON_PACKED(ctx.data.mortonKeysBufferAddr, i);
     }
     barrier();
 
@@ -98,7 +98,7 @@ void mortonSortBody() {
     }
 
     for (uint i = tid; i < n; i += stride) {
-        GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, i) = sPacked[i];
+        GET_MORTON_PACKED(ctx.data.mortonKeysBufferAddr, i) = sPacked[i];
     }
 }
 

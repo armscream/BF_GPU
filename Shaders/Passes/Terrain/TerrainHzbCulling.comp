@@ -41,13 +41,13 @@ layout(set = 2, binding = 0) uniform sampler2D depthPyramid;
 void main() {
     uint i = gl_GlobalInvocationID.x;
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint candidateCount = pc.candidateCountAddr.count;
     if (i >= candidateCount) return;
 
     // The pyramid is built from the camera the traditional pass renders with.
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.cullCameraEntity);
-    CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
+    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
 
     vec4 boundsMin = pc.boundsAddr.data[i * 2u];
     vec4 boundsMax = pc.boundsAddr.data[i * 2u + 1u];
@@ -64,14 +64,14 @@ void main() {
         camera.params.x,
         camera.params.y,
         depthPyramid,
-        vec2(ctx.screenWidth, ctx.screenHeight),
+        vec2(ctx.data.screenWidth, ctx.data.screenHeight),
         BF_HZB_CONSERVATIVE_DEPTH_MARGIN);
 
     if (occluded) {
         // Candidates / visible / frustum come from TerrainCull.comp; this pass
         // only adds the occlusion rejections on top.
-        if (BF_BUFFER_PRESENT(ctx.cullingStatsBufferAddr)) {
-            atomicAdd((ctx.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_OCCLUSION_CULLED], 1u);
+        if (BF_BUFFER_PRESENT(ctx.data.cullingStatsBufferAddr)) {
+            atomicAdd((ctx.data.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_OCCLUSION_CULLED], 1u);
         }
         return;
     }

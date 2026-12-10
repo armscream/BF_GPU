@@ -518,6 +518,17 @@ vulkan_record_culling_passes :: proc(
 	lod_count := lod_select_threshold_count(gpu.settings.lod_count)
 	if force_lod0_enabled() do lod_count = 1
 
+	// Occlusion mode for the whole chain. Off during the prepass cull; otherwise
+	// aggressive when the depth prepass rebuilt this frame's pyramid (so the box
+	// test can be tight), conservative when the fallback reads an
+	// MAX_FRAMES_IN_FLIGHT-old pyramid.
+	occlusion_mode: u32 = 1
+	if !disable_occlusion {
+		fresh_pyramid := vulkan_traditional_hzb_prepass_available() &&
+			!renderer_get_culling_debug_frozen()
+		occlusion_mode = fresh_pyramid ? 0 : 2
+	}
+
 	pc := PC_ModelMeshCulling {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		lod_count                        = lod_count,
@@ -525,7 +536,7 @@ vulkan_record_culling_passes :: proc(
 		dynamic_split                    = dynamic_split ? 1 : 0,
 		active_command_buffer_addr       = frame.buffers[Gpu_Buffer_Kind.Global_Draw_Group].device_addr,
 		active_command_count             = u32(len(gpu.draw_groups.table)),
-		disable_occlusion                = disable_occlusion ? 1 : 0,
+		occlusion_mode                   = occlusion_mode,
 	}
 	pc_bytes := transmute([^]u8)&pc
 	pc_size := u32(size_of(PC_ModelMeshCulling))

@@ -578,6 +578,15 @@ vulkan_backend_compile_shader_impl :: proc(path, stage: cstring) -> rawptr {
 	return vulkan_compile_shader_common(path, stage, nil)
 }
 
+// vulkan_backend_compile_shader_impl_defines is the variant that forwards a
+// preprocessor define string. Used where a build-time flag (e.g. the debug-view
+// block in Traditional.frag, present only in DEBUG) must select shader code.
+// Pre-compiled SPIR-V is still preferred by path, so a shipped release .spv is
+// unaffected; this only steers the from-source compile path.
+vulkan_backend_compile_shader_impl_defines :: proc(path, stage, defines: cstring) -> rawptr {
+	return vulkan_compile_shader_common(path, stage, defines)
+}
+
 // Defines-aware form used by BF_GPU_Mesh and other extensions for feature-gate
 // preprocessor defines; wired directly into the pipeline-creation path.
 vulkan_backend_compile_shader_with_defines_impl :: proc(

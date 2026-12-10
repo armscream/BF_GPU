@@ -82,11 +82,13 @@ culling_reset_count_covers_every_indirect_command_slot :: proc(t: ^testing.T) {
 frame_scalar_state_tiles_the_screen_and_publishes_lights :: proc(t: ^testing.T) {
 	state: Frame_Context_State
 	settings: GPU_Runtime_Settings
-	update_frame_scalar_state(&state, &settings, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1920, 1080, 1, 2, 3)
+	update_frame_scalar_state(&state, &settings, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1920, 1080, 1, 2, 3, 0.1, 500.0)
 
 	fc := &state.frame_ctx
 	testing.expect_value(t, fc.tile_size, FORWARD_PLUS_TILE_SIZE)
 	testing.expect_value(t, fc.cluster_slice_count, FORWARD_PLUS_CLUSTER_SLICES)
+	testing.expect_value(t, fc.cluster_near, f32(0.1))
+	testing.expect_value(t, fc.cluster_far, f32(500.0))
 	testing.expect_value(t, fc.tile_count_x, u32(120)) // ceil(1920 / 16)
 	testing.expect_value(t, fc.tile_count_y, u32(68))  // ceil(1080 / 16)
 	testing.expect_value(t, fc.direction_light_count, u32(1))
@@ -98,7 +100,7 @@ frame_scalar_state_tiles_the_screen_and_publishes_lights :: proc(t: ^testing.T) 
 	testing.expect_value(t, fc.enable_forward_plus_spot_lights, u32(1))
 
 	// A single-pixel viewport still owns one tile on each axis.
-	update_frame_scalar_state(&state, &settings, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0)
+	update_frame_scalar_state(&state, &settings, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0.1, 500.0)
 	testing.expect_value(t, fc.tile_count_x, u32(1))
 	testing.expect_value(t, fc.tile_count_y, u32(1))
 	testing.expect_value(t, fc.enable_forward_plus_point_lights, u32(0))

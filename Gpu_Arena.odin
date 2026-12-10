@@ -158,7 +158,10 @@ gpu_arena_create_backing :: proc(
 	create := vk.BufferCreateInfo {
 		sType                 = .BUFFER_CREATE_INFO,
 		size                  = vk.DeviceSize(capacity),
-		usage                 = {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST},
+		// INDEX/VERTEX_BUFFER let the arena serve as a bindable index source for
+		// the traditional pass (real-index draws); TRANSFER_SRC lets grow copy
+		// the live prefix into a larger backing.
+		usage                 = {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST, .TRANSFER_SRC, .INDEX_BUFFER, .VERTEX_BUFFER},
 		sharingMode           = sharing_mode,
 		queueFamilyIndexCount = sharing_count,
 		pQueueFamilyIndices   = &sharing_families[0] if sharing_count > 0 else nil,
@@ -371,9 +374,13 @@ gpu_arena_ensure :: proc(class: GPU_Resource_Class) -> ^GPU_Arena {
 	return arena
 }
 
-// Grows the arena by allocating a new buffer and copying live contents into it
-// through the upload ring. Live suballocations keep their offsets; only the
-// buffer + device address change.
+// Grows the arena by allocating a new buffer and copying live contents into it.
+// Live suballocations keep their offsets; only the buffer + device address
+// change, so every handle that pointed at the old backing is rebound. The copy
+// is device-to-device and synchronous: it waits for idle first (frames may be
+// reading the old backing) and waits on the copy submit before destroying it.
+// Growth only runs while an index/vertex arena is exhausted during load, which
+// for the target scenes never happens.
 gpu_arena_grow :: proc(arena: ^GPU_Arena, new_capacity: u64) -> bool {
 	if arena == nil || !arena.initialized do return false
 	if new_capacity <= arena.capacity do return true
@@ -384,16 +391,62 @@ gpu_arena_grow :: proc(arena: ^GPU_Arena, new_capacity: u64) -> bool {
 		return false
 	}
 
-	// [old_capacity, new_capacity) is untouched live data; the tail becomes a
-	// fresh free block.
 	old_capacity := arena.capacity
+	old_buf := arena.buffer
+	old_alloc := arena.allocation
 
-	vma.DestroyBuffer(VULKAN_STATE.allocator, arena.buffer, arena.allocation)
+	if old_buf != {} && old_capacity > 0 {
+		// No in-flight frame may be reading the old backing while we copy and
+		// destroy it; grow is rare enough that a full idle is acceptable.
+		vk.DeviceWaitIdle(VULKAN_STATE.device)
+
+		pool := vulkan_asset_upload_pool()
+		if pool == {} {
+			vma.DestroyBuffer(VULKAN_STATE.allocator, new_buf, new_alloc)
+			return false
+		}
+		cmd: vk.CommandBuffer
+		alloc_info := vk.CommandBufferAllocateInfo {
+			sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+			commandPool        = pool,
+			level              = .PRIMARY,
+			commandBufferCount = 1,
+		}
+		if vk.AllocateCommandBuffers(VULKAN_STATE.device, &alloc_info, &cmd) != .SUCCESS {
+			vma.DestroyBuffer(VULKAN_STATE.allocator, new_buf, new_alloc)
+			return false
+		}
+		copied := false
+		if vulkan_begin_command_buffer(cmd) {
+			copy := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = vk.DeviceSize(old_capacity)}
+			vk.CmdCopyBuffer(cmd, old_buf, new_buf, 1, &copy)
+			record_buffer_upload_barrier(cmd, new_buf, 0, vk.DeviceSize(old_capacity))
+			if vulkan_end_command_buffer(cmd) {
+				copied = vulkan_submit_graphics_and_wait(cmd)
+			}
+		}
+		vk.FreeCommandBuffers(VULKAN_STATE.device, pool, 1, &cmd)
+		if !copied {
+			vma.DestroyBuffer(VULKAN_STATE.allocator, new_buf, new_alloc)
+			return false
+		}
+		vma.DestroyBuffer(VULKAN_STATE.allocator, old_buf, old_alloc)
+	}
+
 	arena.buffer         = new_buf
 	arena.allocation     = new_alloc
 	arena.device_address = new_addr
 	arena.capacity       = new_capacity
 	arena.grow_count     += 1
+
+	// Rebind every live handle that pointed at the old backing buffer so future
+	// uploads and index-buffer binds resolve to the new one.
+	for _, entry in VULKAN_BUFFER_MAP {
+		if entry != nil && entry.arena == arena {
+			entry.buffer     = new_buf
+			entry.allocation = new_alloc
+		}
+	}
 
 	append(&arena.free_list, GPU_Arena_Block {
 		offset = old_capacity,

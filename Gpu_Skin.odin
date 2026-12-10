@@ -379,6 +379,7 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.skin_frame += 1
 	gpu.skin_palette_joints = 0
 	gpu.skin_max_joints = 0
+	gpu.frame_has_skinned = false
 
 	for &model_clips in gpu.skin_model_clips {
 		for &clip in model_clips.clips do clip.needed = false
@@ -434,6 +435,7 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 
 		gpu.skin_instance_sparse[entity_index] = u32(slot)
 		gpu.entity_skin_model[entity_index] = skin_index
+		gpu.frame_has_skinned = true
 
 		inst := &gpu.skin_instances[slot]
 		inst.skin_model_index = skin_index

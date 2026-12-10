@@ -595,6 +595,8 @@ renderer_service_active_camera_view_proj :: proc(
 renderer_service_stats :: proc(out: ^Core.Renderer_Stats) {
 	if out == nil do return
 	s := &MODULE_STATE_VALUE
+	terrain: Core.Terrain_Stats
+	terrain_mesh_stats(&terrain)
 	out^ = Core.Renderer_Stats {
 		models            = u32(max(len(s.store.models) - 1, 0)),
 		meshes            = u32(max(len(s.store.meshes) - 1, 0)),
@@ -609,6 +611,7 @@ renderer_service_stats :: proc(out: ^Core.Renderer_Stats) {
 		main_camera       = handle_from_entity(s.scene.main_camera_entity),
 		viewport_w        = s.viewport_w,
 		viewport_h        = s.viewport_h,
+		terrain           = terrain,
 	}
 }
 

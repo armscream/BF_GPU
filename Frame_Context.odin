@@ -295,6 +295,11 @@ Gpu_Buffer_Kind :: enum {
 	Global_Meshlet_Indirect_Command,
 	Global_Meshlet_Draw_Descriptor,
 
+	// Per-visible-instance resolved indices (Gpu_Instance_Meta), written by the
+	// geometry culling alongside Global_Instance_Index and read by the
+	// traditional vertex shader.
+	Global_Instance_Meta,
+
 	COUNT,
 }
 
@@ -439,6 +444,7 @@ gctx_buffer_addrs := []Gpu_Buffer_Kind {
 	.Static_Chunk_Candidate_Index,
 	.Global_Meshlet_Indirect_Command,
 	.Global_Meshlet_Draw_Descriptor,
+	.Global_Instance_Meta,
 }
 
 // Copies every buffer device address into the matching
@@ -505,6 +511,7 @@ refresh_frame_addresses :: proc(state: ^Frame_Context_State) {
 		case 53: fc.static_chunk_candidate_index_buffer_addr = addr
 		case 54: fc.global_meshlet_command_buffer_addr = addr
 		case 55: fc.global_meshlet_draw_desc_buffer_addr = addr
+		case 56: fc.global_instance_meta_buffer_addr = addr
 		}
 	}
 }
@@ -522,6 +529,7 @@ update_frame_scalar_state :: proc(
 	static_chunk_count, model_count, all_transforms, static_transforms: u32,
 	screen_w, screen_h: f32,
 	directional_lights, point_lights, spot_lights: u32,
+	cluster_near, cluster_far: f32,
 ) {
 	fc := &state.frame_ctx
 
@@ -550,6 +558,11 @@ update_frame_scalar_state :: proc(
 	height := u32(max(screen_h, 1))
 	fc.tile_count_x = (width  + FORWARD_PLUS_TILE_SIZE - 1) / FORWARD_PLUS_TILE_SIZE
 	fc.tile_count_y = (height + FORWARD_PLUS_TILE_SIZE - 1) / FORWARD_PLUS_TILE_SIZE
+	fc.cluster_near = cluster_near
+	fc.cluster_far  = cluster_far
+	// The renderer sets this after the scalar pass when the GPU culling authored
+	// the instance meta table; the CPU bridge leaves it zero.
+	fc.instance_meta_valid = 0
 
 	fc.direction_light_count        = directional_lights
 	fc.active_direction_light_count = directional_lights

@@ -36,13 +36,18 @@ testterrain_vertex :: proc(
 
 	gx := node.gp[0] + min(f32(i) * step, node.gp[2])
 	gz := node.gp[1] + min(f32(j) * step, node.gp[3])
-	base := int(node.page[0]) * width * width
+	// page[0] is now the absolute pool base; morph[2] the sample stride in cells.
+	base := int(node.page[0])
 	bx := int(node.page[1])
 	bz := int(node.page[2])
+	hstep := max(int(node.morph[2]), 1)
+	hcell := cell * f32(hstep)
 
+	lx := (int(gx) - bx) / hstep
+	lz := (int(gz) - bz) / hstep
 	p_fine := [3]f32{
 		origin[0] + gx * cell,
-		testterrain_height(h, base, width, int(gx) - bx, int(gz) - bz),
+		testterrain_height(h, base, width, lx, lz),
 		origin[1] + gz * cell,
 	}
 
@@ -56,9 +61,11 @@ testterrain_vertex :: proc(
 	coarse := step * 2
 	gxc := f32(math.floor(gx / coarse)) * coarse
 	gzc := f32(math.floor(gz / coarse)) * coarse
+	lxc := (int(gxc) - bx) / hstep
+	lzc := (int(gzc) - bz) / hstep
 	p_coarse := [3]f32{
 		origin[0] + gxc * cell,
-		testterrain_height(h, base, width, int(gxc) - bx, int(gzc) - bz),
+		testterrain_height(h, base, width, lxc, lzc),
 		origin[1] + gzc * cell,
 	}
 
@@ -97,12 +104,14 @@ testterrain_morph_normal :: proc(
 	step := max(node.grid[0], 1)
 	gx := node.gp[0] + min(f32(i) * step, node.gp[2])
 	gz := node.gp[1] + min(f32(j) * step, node.gp[3])
-	base := int(node.page[0]) * width * width
+	base := int(node.page[0])
 	bx := int(node.page[1])
 	bz := int(node.page[2])
+	hstep := max(int(node.morph[2]), 1)
+	hcell := cell * f32(hstep)
 
 	px := origin[0] + gx * cell
-	py := testterrain_height(h, base, width, int(gx) - bx, int(gz) - bz)
+	py := testterrain_height(h, base, width, (int(gx) - bx) / hstep, (int(gz) - bz) / hstep)
 	pz := origin[1] + gz * cell
 	dx := px - eye[0]
 	dy := py - eye[1]
@@ -114,8 +123,8 @@ testterrain_morph_normal :: proc(
 	coarse := step * 2
 	gxc := f32(math.floor(gx / coarse)) * coarse
 	gzc := f32(math.floor(gz / coarse)) * coarse
-	nf := testterrain_normal(h, base, width, cell, int(gx) - bx, int(gz) - bz)
-	nc := testterrain_normal(h, base, width, cell, int(gxc) - bx, int(gzc) - bz)
+	nf := testterrain_normal(h, base, width, hcell, (int(gx) - bx) / hstep, (int(gz) - bz) / hstep)
+	nc := testterrain_normal(h, base, width, hcell, (int(gxc) - bx) / hstep, (int(gzc) - bz) / hstep)
 	n := nf * (1 - k) + nc * k
 	l := math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
 	if l > 1e-8 do n = {n[0] / l, n[1] / l, n[2] / l}

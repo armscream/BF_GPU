@@ -25,17 +25,17 @@ void main() {
     uint ij = i ^ pc.stageJ;
     if (ij <= i) return;
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
 
     // Packed key/value: one lexicographic compare orders by key then dense
     // index, preserving the deterministic tie-break.
-    uvec2 a = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, i);
-    uvec2 b = GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, ij);
+    uvec2 a = GET_MORTON_PACKED(ctx.data.mortonKeysBufferAddr, i);
+    uvec2 b = GET_MORTON_PACKED(ctx.data.mortonKeysBufferAddr, ij);
 
     bool ascending = (i & pc.stageK) == 0u;
     bool swap = ascending ? MortonLess(b, a) : MortonLess(a, b);
     if (!swap) return;
 
-    GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, i) = b;
-    GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, ij) = a;
+    GET_MORTON_PACKED(ctx.data.mortonKeysBufferAddr, i) = b;
+    GET_MORTON_PACKED(ctx.data.mortonKeysBufferAddr, ij) = a;
 }

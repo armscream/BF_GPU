@@ -28,16 +28,16 @@ layout(location = 0) in vec2 outUV;
 layout(location = 0) out vec4 outColor;
 
 void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
 
     // Reconstruct the world-space view ray from the active camera. Fall back to
     // straight up when no camera exists yet (early frames) so a sparse-map read
     // of INVALID_INDEX never runs out of bounds.
     vec3 dir = vec3(0.0, 1.0, 0.0);
-    if (ctx.activeCameraEntity != INVALID_INDEX) {
-        uint dense = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    if (ctx.data.activeCameraEntity != INVALID_INDEX) {
+        uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
         if (dense != INVALID_INDEX) {
-            CameraComponent cam = GET_CAMERA(ctx.cameraBufferAddr, dense);
+            CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
             vec2 ndc = outUV * 2.0 - 1.0;
             float px = cam.projVulkan[0][0];
             float py = cam.projVulkan[1][1];

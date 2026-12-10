@@ -713,6 +713,14 @@ Debug_GPU_State :: struct {
 	// chunk_revision gate the chunk descriptor flush.
 	terrain_slot_page_coord:     [MAX_FRAMES_IN_FLIGHT][TERRAIN_RESIDENT_PAGE_CAP][2]i32,
 	terrain_slot_page_hash:      [MAX_FRAMES_IN_FLIGHT][TERRAIN_RESIDENT_PAGE_CAP]u64,
+	// Far tier per-slot cache: which far page each far slot holds and the hash of
+	// the coarse block whose samples it uploaded. Rebuilt when the window moves
+	// (far_generation) or the authored heights change (revision).
+	terrain_slot_far_coord:      [MAX_FRAMES_IN_FLIGHT][TERRAIN_FAR_PAGE_CAP][2]i32,
+	terrain_slot_far_hash:       [MAX_FRAMES_IN_FLIGHT][TERRAIN_FAR_PAGE_CAP]u64,
+	terrain_slot_far_generation: [MAX_FRAMES_IN_FLIGHT]u64,
+	terrain_slot_far_revision:   [MAX_FRAMES_IN_FLIGHT]u64,
+	terrain_slot_far_count:      [MAX_FRAMES_IN_FLIGHT]u32,
 	terrain_slot_index_signature: [MAX_FRAMES_IN_FLIGHT]u64,
 	terrain_slot_chunk_generation: [MAX_FRAMES_IN_FLIGHT]u64,
 	terrain_slot_chunk_revision:   [MAX_FRAMES_IN_FLIGHT]u64,

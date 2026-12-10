@@ -63,6 +63,16 @@ vec3 F_Schlick(vec3 f0, float VoH) {
     return f0 + (vec3(1.0) - f0) * (x2 * x2 * x);
 }
 
+// Luminance above which the accumulated direct term is treated as saturated:
+// once it dwarfs the displayable range, further lights cannot move the
+// tonemapped result, so the per-pixel light loop can stop early. This bounds
+// the cost of dense clusters (Bistro's street lights) without visible error.
+#define DIRECT_SATURATION_LUMINANCE 24.0
+
+float direct_luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
 // One direct-light contribution shared by the directional, point and spot
 // loops. `radiance` already carries colour, intensity and attenuation.
 vec3 eval_direct_light(
@@ -99,15 +109,35 @@ vec2 env_brdf_approx(float NoV, float roughness) {
 // expressed in world units and converted to shadow-map UV by the cascade
 // extent. The paper's finite-light L/z form is the alternative used later for
 // point/spot shadows.
-vec2 pcss_vogel(int i, int n) {
-    float r = sqrt((float(i) + 0.5) / float(max(n, 1)));
-    float theta = float(i) * 2.399963229728653;
-    return vec2(cos(theta), sin(theta)) * r;
-}
+// Precomputed Vogel disk (unit radius), 16-point spiral. The old code recomputed
+// sqrt + cos + sin for the disk point AND cos + sin for the rotation on every
+// tap of every fragment (~18 taps -> ~54 transcendentals/pixel), which dwarfed
+// the 18 shadow fetches. Now: bake the disk, compute the rotation once, and each
+// tap is a single rotate-multiply. Sample i of n is spread over the 16 points so
+// every tap count still covers the disk.
+const vec2 PCSS_VOGEL16[16] = vec2[16](
+    vec2( 0.176777,  0.000000),
+    vec2(-0.225772,  0.206826),
+    vec2( 0.034558, -0.393771),
+    vec2( 0.284571,  0.371173),
+    vec2(-0.522223, -0.092374),
+    vec2( 0.494695, -0.314685),
+    vec2(-0.165466,  0.615525),
+    vec2(-0.315561, -0.607594),
+    vec2( 0.684642,  0.250030),
+    vec2(-0.712256,  0.294009),
+    vec2( 0.343354, -0.733729),
+    vec2( 0.253730,  0.808932),
+    vec2(-0.764746, -0.443186),
+    vec2( 0.897134, -0.197232),
+    vec2(-0.547507,  0.778772),
+    vec2(-0.126487, -0.976090)
+);
 
-vec2 pcss_rotate(vec2 p, float a) {
-    float c = cos(a);
-    float s = sin(a);
+// Disk sample i of n, rotated by (c, s) = (cos, sin)(angle). No trig here.
+vec2 pcss_disk(int i, int n, float c, float s) {
+    int idx = min((i * 16) / max(n, 1), 15);
+    vec2 p = PCSS_VOGEL16[idx];
     return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
 }
 
@@ -178,6 +208,9 @@ float sample_directional_shadow(vec3 worldPos, vec3 n, float NoL, float viewDept
     float maxRadiusUV = max(scb.data.params.w, 1.0 / float(SHADOW_MAP_SIZE));
     float searchUV = maxRadiusUV;
     float angle = noise * 6.28318530718;
+    // Rotation trig computed once per fragment instead of once per tap.
+    float rc = cos(angle);
+    float rs = sin(angle);
     int taps = pcss_taps(pc.shadowPcfTaps);
     // The blocker pass is only an average, so half the taps suffice and roughly
     // halve the per-fragment shadow fetches.
@@ -189,7 +222,7 @@ float sample_directional_shadow(vec3 worldPos, vec3 n, float NoL, float viewDept
     float blockerCount = 0.0;
     for (int i = 0; i < 32; ++i) {
         if (i >= blockerTaps) break;
-        vec2 offset = pcss_rotate(pcss_vogel(i, blockerTaps), angle) * searchUV;
+        vec2 offset = pcss_disk(i, blockerTaps, rc, rs) * searchUV;
         vec2 suv = clamp(uv + offset, 0.0, 1.0);
         float depth = textureLod(bfShadowMap, vec3(suv, float(cascade)), 0.0).r;
         if (depth < receiver) {
@@ -210,7 +243,7 @@ float sample_directional_shadow(vec3 worldPos, vec3 n, float NoL, float viewDept
     float visible = 0.0;
     for (int i = 0; i < 32; ++i) {
         if (i >= taps) break;
-        vec2 offset = pcss_rotate(pcss_vogel(i, taps), angle) * radiusUV;
+        vec2 offset = pcss_disk(i, taps, rc, rs) * radiusUV;
         vec2 suv = clamp(uv + offset, 0.0, 1.0);
         float depth = textureLod(bfShadowMap, vec3(suv, float(cascade)), 0.0).r;
         visible += (receiver <= depth) ? 1.0 : 0.0;
@@ -355,12 +388,15 @@ void main() {
         return;
     }
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-    gVtActive = bf_buffer_present(uvec2(ctx.vtPageTableBufferAddr));
-    gVtPageTable = ctx.vtPageTableBufferAddr;
-    gVtResidency = ctx.vtResidencyBufferAddr;
-    gVtFeedback = ctx.vtFeedbackBufferAddr;
-    Material mat = GET_MATERIAL(ctx.materialBufferAddr, material_id);
+    // Read the frame context through the push-constant buffer reference instead
+    // of copying the whole (1.5 KB) FrameGlobalContext into registers per
+    // fragment. Only the accessed fields are loaded.
+    FrameContextBuffer ctxRef = pc.frameGlobalContextBufferAddr;
+    gVtActive = bf_buffer_present(uvec2(ctxRef.data.vtPageTableBufferAddr));
+    gVtPageTable = ctxRef.data.vtPageTableBufferAddr;
+    gVtResidency = ctxRef.data.vtResidencyBufferAddr;
+    gVtFeedback = ctxRef.data.vtFeedbackBufferAddr;
+    Material mat = GET_MATERIAL(ctxRef.data.materialBufferAddr, material_id);
     vec2 uv = inUV * mat.uvScale;
 
     // Opaque/alpha-tested geometry renders in the depth-writing pass;
@@ -389,20 +425,21 @@ void main() {
         }
     }
 
-    // Geometry frame.
-    vec3 n = normalize(inNormal);
-    vec3 t, bt;
-    build_tbn(n, inTangent, t, bt);
-    // Cooked winding makes the camera-facing side the rasteriser's
-    // !gl_FrontFacing side, and its stored vertex normals already point
-    // toward the viewer. Only the away-facing side of a double-sided surface
-    // (gl_FrontFacing, rendered with culling disabled) needs its normal
+    // Geometry frame. Cooked winding makes the camera-facing side the
+    // rasteriser's !gl_FrontFacing side, and its stored vertex normals already
+    // point toward the viewer. Only the away-facing side of a double-sided
+    // surface (gl_FrontFacing, rendered with culling disabled) needs its normal
     // mirrored so the two-sided face lights toward the camera.
-    if (gl_FrontFacing) {
-        n = -n;
-        bt = -bt;
-    }
+    vec3 n = normalize(inNormal);
+    if (gl_FrontFacing) n = -n;
     if (HAS_NORMAL_TEX(mat)) {
+        // The tangent frame is only needed to resolve a normal map; skip the
+        // per-fragment normalize/cross entirely for materials without one.
+        // build_tbn against the already-mirrored n produces the same tangent
+        // and the correctly mirrored bitangent as building it first and
+        // negating bt for the back face.
+        vec3 t, bt;
+        build_tbn(n, inTangent, t, bt);
         // Cooked normal maps are BC5 (two channels); reconstruct z so the
         // tangent-space normal stays on the unit hemisphere instead of
         // collapsing to (x, y, -1).
@@ -416,14 +453,27 @@ void main() {
     // cluster lookup needs. Fetched once so the light loop and the cluster
     // resolve share the same camera.
     vec3 V = vec3(0.0, 0.0, 1.0);
-    uint camDense = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    uint camDense = GET_SPARSE_INDEX(ctxRef.data.cameraSparseMapBufferAddr, ctxRef.data.activeCameraEntity);
     bool hasCamera = camDense != INVALID_INDEX;
-    CameraComponent cam;
     float viewDepth = 0.0;
+    // Cluster depth bounds are decoupled from the camera planes; the host caps
+    // clusterFar to the point/spot light reach. Fall back to the camera planes
+    // only when the host did not publish them.
+    float clusterNear = ctxRef.data.clusterNear;
+    float clusterFar  = ctxRef.data.clusterFar;
     if (hasCamera) {
-        cam = GET_CAMERA(ctx.cameraBufferAddr, camDense);
-        V = normalize(cam.eye.xyz - inWorldPos);
-        viewDepth = -(cam.view * vec4(inWorldPos, 1.0)).z;
+        // Read only the fields the pass uses; materialising the whole 432-byte
+        // CameraComponent per fragment (six matrices + frustum planes) for
+        // eye/view is pure waste.
+        vec4 eye = (ctxRef.data.cameraBufferAddr).data[camDense].eye;
+        mat4 view = (ctxRef.data.cameraBufferAddr).data[camDense].view;
+        V = normalize(eye.xyz - inWorldPos);
+        viewDepth = -(view * vec4(inWorldPos, 1.0)).z;
+        if (clusterNear <= 0.0 || clusterFar <= clusterNear) {
+            vec4 cparams = (ctxRef.data.cameraBufferAddr).data[camDense].params;
+            clusterNear = cparams.x;
+            clusterFar  = cparams.y;
+        }
     }
     float NoV = max(dot(n, V), 1e-4);
 
@@ -448,8 +498,10 @@ void main() {
     // Specular anti-aliasing: widen roughness by the screen-space normal
     // variance so high-frequency normal maps cannot produce sub-pixel
     // specular sparkle. The variance is clamped so flat surfaces keep their
-    // authored roughness and mirror-like reflections stay sharp.
-    if ((pc.shadingFlags & BF_SHADING_SPECULAR_AA) != 0u) {
+    // authored roughness and mirror-like reflections stay sharp. Only a normal
+    // map injects enough high-frequency detail to sparkle; a plain interpolated
+    // vertex normal has negligible variance, so skip the derivatives there.
+    if ((pc.shadingFlags & BF_SHADING_SPECULAR_AA) != 0u && HAS_NORMAL_TEX(mat)) {
         vec3 dndx = dFdx(n);
         vec3 dndy = dFdy(n);
         float normalVariance = 0.25 * (dot(dndx, dndx) + dot(dndy, dndy));
@@ -458,7 +510,9 @@ void main() {
     }
     float alphaR = roughness * roughness;
 
-    // Debug visualization (DEBUG builds only; the host pushes 0 in RELEASE).
+#ifdef BF_SHADING_DEBUG_VIEWS
+    // Debug visualization (DEBUG builds only; the host pushes 0 in RELEASE, so
+    // the release shader is compiled without this block to drop its registers).
     // Geometry views replace the shaded radiance with the raw channel so the
     // composite can pass it through without exposure or tonemapping.
     if (pc.debugView != 0u) {
@@ -485,6 +539,7 @@ void main() {
         outColor = vec4(dbg, 1.0);
         return;
     }
+#endif
 
     vec3 F0 = mix(vec3(0.04), albedo.rgb, metallic);
     vec3 diffuse_color = albedo.rgb * (1.0 - metallic);
@@ -492,15 +547,15 @@ void main() {
     // Key light. Authored directional lights drive the direct term; the
     // environment sun is the fallback when the scene has none. Both use the
     // same surface-to-light convention.
-    vec3 envSun = vec3(ctx.sunDirX, ctx.sunDirY, ctx.sunDirZ);
+    vec3 envSun = vec3(ctxRef.data.sunDirX, ctxRef.data.sunDirY, ctxRef.data.sunDirZ);
     bool hasDirectionalLights =
-        ctx.directionLightCount > 0u && BF_BUFFER_PRESENT(ctx.directionLightDataBufferAddr);
+        ctxRef.data.directionLightCount > 0u && BF_BUFFER_PRESENT(ctxRef.data.directionLightDataBufferAddr);
 
     vec3 keyL = dot(envSun, envSun) > 0.25 ? normalize(envSun) : normalize(vec3(0.60, 0.55, -0.45));
-    vec3 keyRadiance = vec3(ctx.sunRadianceX, ctx.sunRadianceY, ctx.sunRadianceZ);
+    vec3 keyRadiance = vec3(ctxRef.data.sunRadianceX, ctxRef.data.sunRadianceY, ctxRef.data.sunRadianceZ);
     if (dot(keyRadiance, keyRadiance) < 1e-4) keyRadiance = vec3(1.15, 1.12, 1.06);
     if (hasDirectionalLights) {
-        GpuDirectionalLight first = GET_DIRECTIONAL_LIGHT(ctx.directionLightDataBufferAddr, 0u);
+        GpuDirectionalLight first = GET_DIRECTIONAL_LIGHT(ctxRef.data.directionLightDataBufferAddr, 0u);
         keyL = normalize(first.directionIntensity.xyz);
         keyRadiance = first.colour.rgb * first.directionIntensity.w;
     }
@@ -508,8 +563,8 @@ void main() {
 
     vec3 direct = vec3(0.0);
     if (hasDirectionalLights) {
-        for (uint i = 0u; i < ctx.directionLightCount; ++i) {
-            GpuDirectionalLight light = GET_DIRECTIONAL_LIGHT(ctx.directionLightDataBufferAddr, i);
+        for (uint i = 0u; i < ctxRef.data.directionLightCount; ++i) {
+            GpuDirectionalLight light = GET_DIRECTIONAL_LIGHT(ctxRef.data.directionLightDataBufferAddr, i);
             vec3 L = normalize(light.directionIntensity.xyz);
             float NoL = max(dot(n, L), 0.0);
             float shadow = (light.flags.y != 0u)
@@ -518,6 +573,7 @@ void main() {
             direct += eval_direct_light(
                 n, V, NoV, L, light.colour.rgb * light.directionIntensity.w,
                 diffuse_color, F0, metallic, alphaR, shadow);
+            if (direct_luminance(direct) > DIRECT_SATURATION_LUMINANCE) break;
         }
     } else {
         float shadow_sun = sample_directional_shadow(inWorldPos, n, keyNoL, viewDepth);
@@ -529,19 +585,19 @@ void main() {
     // Clustered Forward+ point / spot lights. The cluster culling pass wrote
     // one range per (16x16 tile, exponential depth slice); the lookup matches
     // the tile grid origin and slice partition the compute pass used.
-    if ((ctx.enableForwardPlusPointLights != 0u || ctx.enableForwardPlusSpotLights != 0u) &&
-        hasCamera && BF_BUFFER_PRESENT(ctx.forwardPlusClusterRangeBufferAddr)) {
+    if ((ctxRef.data.enableForwardPlusPointLights != 0u || ctxRef.data.enableForwardPlusSpotLights != 0u) &&
+        hasCamera && BF_BUFFER_PRESENT(ctxRef.data.forwardPlusClusterRangeBufferAddr)) {
         uint clusterIndex = ForwardPlusClusterIndex(
-            ctx.tileSize, ctx.tileCountX, ctx.tileCountY, ctx.clusterSliceCount,
-            gl_FragCoord.xy, viewDepth, GET_CAMERA_NEAR(cam), GET_CAMERA_FAR(cam));
+            ctxRef.data.tileSize, ctxRef.data.tileCountX, ctxRef.data.tileCountY, ctxRef.data.clusterSliceCount,
+            gl_FragCoord.xy, viewDepth, clusterNear, clusterFar);
         ForwardPlusClusterRange cluster =
-            GET_CLUSTER_RANGE(ctx.forwardPlusClusterRangeBufferAddr, clusterIndex);
+            GET_CLUSTER_RANGE(ctxRef.data.forwardPlusClusterRangeBufferAddr, clusterIndex);
 
-        if (ctx.enableForwardPlusPointLights != 0u) {
+        if (ctxRef.data.enableForwardPlusPointLights != 0u) {
             for (uint i = 0u; i < cluster.pointCount; ++i) {
                 uint lightIndex = GET_CLUSTER_POINT_INDEX(
-                    ctx.forwardPlusClusterPointIndexListBufferAddr, cluster.pointOffset + i);
-                GpuPointLight light = GET_POINT_LIGHT(ctx.pointLightDataBufferAddr, lightIndex);
+                    ctxRef.data.forwardPlusClusterPointIndexListBufferAddr, cluster.pointOffset + i);
+                GpuPointLight light = GET_POINT_LIGHT(ctxRef.data.pointLightDataBufferAddr, lightIndex);
 
                 vec3 toLight = light.positionRadius.xyz - inWorldPos;
                 float dist = length(toLight);
@@ -556,14 +612,15 @@ void main() {
                 direct += eval_direct_light(
                     n, V, NoV, toLight / dist, radiance,
                     diffuse_color, F0, metallic, alphaR, 1.0);
+                if (direct_luminance(direct) > DIRECT_SATURATION_LUMINANCE) break;
             }
         }
 
-        if (ctx.enableForwardPlusSpotLights != 0u) {
+        if (ctxRef.data.enableForwardPlusSpotLights != 0u) {
             for (uint i = 0u; i < cluster.spotCount; ++i) {
                 uint lightIndex = GET_CLUSTER_SPOT_INDEX(
-                    ctx.forwardPlusClusterSpotIndexListBufferAddr, cluster.spotOffset + i);
-                GpuSpotLight light = GET_SPOT_LIGHT(ctx.spotLightDataBufferAddr, lightIndex);
+                    ctxRef.data.forwardPlusClusterSpotIndexListBufferAddr, cluster.spotOffset + i);
+                GpuSpotLight light = GET_SPOT_LIGHT(ctxRef.data.spotLightDataBufferAddr, lightIndex);
 
                 vec3 toLight = light.positionRadius.xyz - inWorldPos;
                 float dist = length(toLight);
@@ -586,6 +643,7 @@ void main() {
                 direct += eval_direct_light(
                     n, V, NoV, L, radiance,
                     diffuse_color, F0, metallic, alphaR, 1.0);
+                if (direct_luminance(direct) > DIRECT_SATURATION_LUMINANCE) break;
             }
         }
     }
@@ -598,7 +656,7 @@ void main() {
     // that offset lands behind other parts, drove sky_visibility to ~0.1 and
     // crushed all IBL (the helmet looked black). It is removed; the directional
     // PCF shadow still occludes the direct sun at full quality.
-    uint envIdx = ctx.activeEnvironmentIndex;
+    uint envIdx = ctxRef.data.activeEnvironmentIndex;
     float envMaxLod = 8.0; // ENV_CUBE_MIP_COUNT - 1 (256² cube, 9 levels)
     // A pure metal has no diffuse lobe, so skip the irradiance cube sample
     // entirely. `diffuse_color` is albedo * (1 - metallic).

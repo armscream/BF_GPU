@@ -96,9 +96,9 @@ void main()
     if (drawGroup.pipeline != 0u) return;
     if (drawGroup.descriptorIndex == INVALID_INDEX) return;
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     VkDrawIndexedIndirectCommand src =
-        global_read_traditional_cmd(ctx.globalIndirectCommandBufferAddr, drawGroup.commandIndex);
+        global_read_traditional_cmd(ctx.data.globalIndirectCommandBufferAddr, drawGroup.commandIndex);
     uint count = src.instanceCount;
     if (count == 0u) return;
 
@@ -127,28 +127,28 @@ void main()
     }
 
     for (uint j = gl_LocalInvocationIndex; j < count; j += gl_WorkGroupSize.x) {
-        uint payload = GET_INSTANCE(ctx.globalInstanceIndexBufferAddr, srcInstanceBase + j);
+        uint payload = GET_INSTANCE(ctx.data.globalInstanceIndexBufferAddr, srcInstanceBase + j);
         uint entity = payload & ~(1u << 31);
 
-        uint transformDense = GET_SPARSE_INDEX(ctx.transformSparseMapBufferAddr, entity);
-        uint modelDense = GET_SPARSE_INDEX(ctx.modelSparseMapBufferAddr, entity);
+        uint transformDense = GET_SPARSE_INDEX(ctx.data.transformSparseMapBufferAddr, entity);
+        uint modelDense = GET_SPARSE_INDEX(ctx.data.modelSparseMapBufferAddr, entity);
         if (transformDense == INVALID_INDEX || modelDense == INVALID_INDEX) continue;
 
-        ModelComponent modelComp = GET_MODEL_COMP(ctx.modelBufferAddr, modelDense);
+        ModelComponent modelComp = GET_MODEL_COMP(ctx.data.modelBufferAddr, modelDense);
         if (modelComp.modelIndex == INVALID_INDEX) continue;
 
-        TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformDense);
-        GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
+        TransformComponent transform = GET_TRANSFORM(ctx.data.transformBufferAddr, transformDense);
+        GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.data.modelAddressBufferAddr, modelComp.modelIndex);
         GpuMeshCollider collider = addrs.globalCollider;
 
         // Match the keygen's animated collider so a skinned caster is tested by
         // its posed bounds, not its bind pose.
-        if (BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
-            uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, entity);
+        if (BF_BUFFER_PRESENT(ctx.data.animationSparseMapBufferAddr)) {
+            uint animSparseIndex = GET_SPARSE_INDEX(ctx.data.animationSparseMapBufferAddr, entity);
             if (animSparseIndex != INVALID_INDEX) {
-                AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
+                AnimationComponent animComp = GET_ANIM_COMP(ctx.data.animationBufferAddr, animSparseIndex);
                 if (animComp.animationIndex != INVALID_INDEX) {
-                    GpuAnimationAddresses animAddrs = GET_ANIM_ADDRESSES(ctx.animationAddressBufferAddr, animComp.animationIndex);
+                    GpuAnimationAddresses animAddrs = GET_ANIM_ADDRESSES(ctx.data.animationAddressBufferAddr, animComp.animationIndex);
                     if (animAddrs.isReady == 1) {
                         collider = animAddrs.globalCollider;
                     }

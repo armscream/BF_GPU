@@ -1062,8 +1062,8 @@ vulkan_shadow_record :: proc(
 	}
 	vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
 	vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
-	if VULKAN_TRADITIONAL_STATE.identity_index_buffer != {} {
-		vk.CmdBindIndexBuffer(cmd_buffer, VULKAN_TRADITIONAL_STATE.identity_index_buffer, 0, .UINT32)
+	if ib := traditional_index_buffer(); ib != {} {
+		vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
 	}
 
 	cascade_buffer_addr := st.cascade_buffers[fid].device_address

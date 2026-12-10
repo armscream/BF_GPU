@@ -27,15 +27,15 @@ void main() {
     outUV = vec2(0.0);
     outColour = vec4(0.0);
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-    uint dense = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (dense == INVALID_INDEX) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;
     }
-    CameraComponent cam = GET_CAMERA(ctx.cameraBufferAddr, dense);
+    CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 
-    GpuParticleInstance instance = ctx.particleInstanceBufferAddr.data[gl_InstanceIndex];
+    GpuParticleInstance instance = ctx.data.particleInstanceBufferAddr.data[gl_InstanceIndex];
     if (instance.positionSize.w <= 0.0) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;

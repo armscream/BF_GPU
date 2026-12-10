@@ -372,7 +372,11 @@ Gpu_Mesh_Draw_Descriptor :: struct {
 	max_instances:    u32,
 	indirect_index:   u32,
 	is_meshlet_pipe:  u32,
-	padding:          u32,
+	// Byte-less index-chain base into the model's index buffer. The indirect
+	// command keeps firstIndex == 0 so the fixed-function identity index buffer
+	// never needs to span the whole (multi-million index) merged model; the
+	// vertex shader adds this base before fetching the real index.
+	index_base:       u32,
 }
 
 // Mirrors Mesh.glsl::GpuMeshletDrawDescriptor.
@@ -698,6 +702,13 @@ gpu_light_ref_index :: #force_inline proc(ref: Gpu_Light_Ref) -> u32 {
 // single cluster has a fixed light cap. Mirrors Light.glsl.
 FORWARD_PLUS_TILE_SIZE :: u32(16)
 FORWARD_PLUS_CLUSTER_SLICES :: u32(16)
+// The cluster depth partition is decoupled from the camera planes. The host
+// distributes FORWARD_PLUS_CLUSTER_SLICES logarithmically between cluster_near
+// and cluster_far, and caps cluster_far to the farthest point/spot light reach
+// so the slices stay concentrated where lights can actually contribute. 0.1
+// matches the common camera near; the shaders fall back to the camera planes
+// when the host leaves either bound zero.
+FORWARD_PLUS_CLUSTER_NEAR :: f32(0.1)
 // Global list entries reserved per cluster. Pools are sized
 // cluster_count * factor, so the total admitted light count bounds the
 // allocation, not any one cluster.
@@ -739,6 +750,18 @@ Gpu_Cluster_Light_Range :: struct {
 forward_plus_cluster_count :: #force_inline proc(tile_x, tile_y, slices: u32) -> u32 {
 	return tile_x * tile_y * max(slices, 1)
 }
+
+// Per-visible-instance resolved indices for the traditional vertex path. The
+// geometry culling writes one entry per visible instance slot (the same slot as
+// Global_Instance_Index); the vertex reads it to skip the entity -> sparse-map
+// -> component chain. 16 bytes keeps the std430 stride simple.
+Gpu_Instance_Meta :: struct {
+	model_dense:     u32,
+	transform_dense: u32,
+	material_offset: u32,
+	_pad:            u32,
+}
+#assert(size_of(Gpu_Instance_Meta) == 16)
 
 // FrameGlobalContext. Mirrors FrameGlobalContext.glsl: the single SSBO the
 // culling / HiZ / Morton / shading shaders read every frame. std430 layout, so
@@ -1078,9 +1101,25 @@ Gpu_Frame_Global_Context :: struct {
 	// at a synthetic camera holding the captured matrices, so geometry is culled
 	// against the frozen frustum while shading keeps using the live active camera.
 	cull_camera_entity:                       u32,
+
+	// Forward+ cluster depth bounds. Produced per frame by the renderer from
+	// the active camera and the point/spot light reach; 0 disables the override
+	// and the culling/shading shaders use the camera near/far instead.
+	cluster_near: f32,
+	cluster_far:  f32,
+
+	// Resolved per-visible-instance indices (Gpu_Instance_Meta), indexed by the
+	// same slot as global_instance_index_buffer_addr. Written by the geometry
+	// culling; read by the traditional vertex shader.
+	global_instance_meta_buffer_addr: u64,
+	// 1 when the GPU culling authored the meta buffer this frame. The CPU
+	// visibility bridge writes the instance list on the host without meta, so
+	// the vertex must fall back to the sparse-map lookup there.
+	instance_meta_valid: u32,
+	_instance_meta_pad:  u32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1520)
+#assert(size_of(Gpu_Frame_Global_Context) == 1544)
 // Offsets of the virtual-texture addresses the material shader reads through
 // FrameGlobalContext; must match FrameGlobalContext.glsl (std430).
 #assert(offset_of(Gpu_Frame_Global_Context, culling_stats_buffer_addr) == 1352)
@@ -1088,6 +1127,10 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, vt_page_table_buffer_addr) == 1368)
 #assert(offset_of(Gpu_Frame_Global_Context, vt_residency_buffer_addr) == 1376)
 #assert(offset_of(Gpu_Frame_Global_Context, light_sparse_map_buffer_addr) == 1384)
+#assert(offset_of(Gpu_Frame_Global_Context, cluster_near) == 1520)
+#assert(offset_of(Gpu_Frame_Global_Context, cluster_far) == 1524)
+#assert(offset_of(Gpu_Frame_Global_Context, global_instance_meta_buffer_addr) == 1528)
+#assert(offset_of(Gpu_Frame_Global_Context, instance_meta_valid) == 1536)
 // Task payload. Mirrors Payload/TaskPayload.glsl; carried through task/mesh
 // shader stages when MeshShaders == true.
 Gpu_Task_Payload :: struct {
@@ -1132,9 +1175,11 @@ PC_ModelMeshCulling :: struct {
 	// reset shader reads command_index (u32 offset 0) and pipeline (offset 5).
 	active_command_buffer_addr:       u64,
 	active_command_count:             u32,
-	// 1 disables every occlusion test in the culling chain (used by the
-	// depth-prepass cull that builds the full frustum-visible list).
-	disable_occlusion:                u32,
+	// Occlusion mode for the whole culling chain: 0 = fresh-pyramid aggressive
+	// AABB test (this frame's depth prepass), 1 = disabled (the depth-prepass
+	// cull builds the full frustum-visible list), 2 = conservative stale-pyramid
+	// AABB test (MAX_FRAMES_IN_FLIGHT-old pyramid).
+	occlusion_mode:                   u32,
 }
 
 #assert(size_of(PC_ModelMeshCulling) == 40)
@@ -1275,6 +1320,20 @@ PC_Draw_Compaction :: struct {
 }
 
 #assert(size_of(PC_Draw_Compaction) == 48)
+
+// Push-constant block for SortCompactDraws.comp; reorders each opaque
+// material-class region of the compact draw list front-to-back by the nearest
+// visible instance's view depth. The count buffer is unchanged.
+PC_Sort_Compact :: struct {
+	frame_global_context_buffer_addr: u64,
+	compact_command_buffer_addr:      u64,
+	compact_descriptor_buffer_addr:   u64,
+	compact_count_buffer_addr:        u64,
+	compact_class_capacity:           u32,
+	_padding:                         u32,
+}
+
+#assert(size_of(PC_Sort_Compact) == 40)
 
 // Gpu_Exposure_State mirrors Shaders/Includes/Common/PostChain.glsl. The
 // histogram auto-exposure compute pass writes it; the composite reads it when

@@ -258,18 +258,45 @@ indirect_count_record_meshlet :: proc(
 // order, copying each non-empty candidate into the dense compact command buffer,
 // writing the matching descriptor index and publishing the dense count.
 COMPACTION_SHADER_PATH :: "Passes/Compaction/DrawCompaction.comp"
+// Reorders the opaque compact regions front-to-back after compaction.
+SORT_COMPACT_SHADER_PATH :: "Passes/Compaction/SortCompactDraws.comp"
 // Fallback workgroup size; the actual value comes from the GPU profile.
 COMPACTION_WORKGROUP_SIZE :: u32(64)
 
 @(private)
 Vulkan_Compaction_State :: struct {
-	pipeline:    rawptr,
-	shader:      rawptr,
-	initialized: bool,
+	pipeline:      rawptr,
+	shader:        rawptr,
+	sort_pipeline: rawptr,
+	sort_shader:   rawptr,
+	initialized:   bool,
 }
 
 @(private)
 VULKAN_COMPACTION_STATE: Vulkan_Compaction_State
+
+// Front-to-back opaque draw ordering. On by default; BF_GPU_FRONT_TO_BACK=0
+// disables it for A/B runs. Opaque order is output-independent, so the only
+// observable change is fill / overdraw cost (a small win on dense scenes,
+// ~neutral on Bistro where early-Z already rejects the non-discarding
+// overdraw).
+@(private)
+FRONT_TO_BACK_READ: bool
+@(private)
+FRONT_TO_BACK_ENABLED: bool
+
+@(private)
+front_to_back_enabled :: proc() -> bool {
+	if !FRONT_TO_BACK_READ {
+		FRONT_TO_BACK_READ = true
+		FRONT_TO_BACK_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_FRONT_TO_BACK", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			FRONT_TO_BACK_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return FRONT_TO_BACK_ENABLED
+}
 
 // Host-visible compact draw-count readback: one slot per frame in flight holding
 // one u32 per material class. The host samples the sum of the slot it is about
@@ -393,6 +420,29 @@ vulkan_compaction_init :: proc() -> bool {
 
 	state.pipeline = pipeline
 	state.shader = shader
+
+	// Optional front-to-back sort pass. A failed build leaves the flag unset, so
+	// the compact list keeps the compaction order.
+	if sort_shader := vulkan_backend_compile_shader_impl(
+		strings.clone_to_cstring(SORT_COMPACT_SHADER_PATH, context.temp_allocator), "compute",
+	); sort_shader != nil {
+		sdesc := Compute_Pipeline_Description {
+			name                   = SORT_COMPACT_SHADER_PATH,
+			compute_shader         = sort_shader,
+			push_constant_size     = u32(size_of(PC_Sort_Compact)),
+			descriptor_set_layouts = layouts,
+		}
+		if sp := vulkan_create_compute_pipeline(&sdesc); sp != nil {
+			state.sort_pipeline = sp
+			state.sort_shader = sort_shader
+		} else {
+			log.error("[BF_GPU/Vulkan] front-to-back sort pipeline build failed")
+			vulkan_backend_destroy_shader_impl(sort_shader)
+		}
+	} else {
+		log.warnf("[BF_GPU/Vulkan] compaction: failed to compile %s; front-to-back disabled", SORT_COMPACT_SHADER_PATH)
+	}
+
 	state.initialized = true
 	if !vulkan_compact_count_init() {
 		log.warn("[BF_GPU/Vulkan] compaction count readback unavailable; diagnostics report no compact draws")
@@ -403,6 +453,12 @@ vulkan_compaction_init :: proc() -> bool {
 
 vulkan_compaction_shutdown :: proc() {
 	state := &VULKAN_COMPACTION_STATE
+	if state.sort_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(state.sort_pipeline)
+	}
+	if state.sort_shader != nil {
+		vulkan_backend_destroy_shader_impl(state.sort_shader)
+	}
 	if state.pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(state.pipeline)
 	}
@@ -464,11 +520,14 @@ indirect_count_barrier :: proc(
 }
 
 // vulkan_record_compaction records the compaction dispatch. Runs after the
-// culling chain and before the shadow / traditional passes.
+// culling chain and before the shadow / traditional passes. `on_compute`
+// selects a barrier source-stage set the recording queue family accepts
+// (graphics stages such as DRAW_INDIRECT are illegal on a compute-only queue).
 vulkan_record_compaction :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
 	gpu: ^GPU_Scene,
+	on_compute: bool,
 ) -> bool {
 	if cmd_buffer == {} || frame == nil || gpu == nil do return false
 	if gpu.cpu_visibility do return true
@@ -507,10 +566,23 @@ vulkan_record_compaction :: proc(
 		return true
 	}
 
+	// The draw-count buffer is reset by a transfer clear. It was last touched
+	// by an earlier pass (this frame's depth prepass DrawIndexedIndirectCount on
+	// the graphics queue, or this pass's own transfer copy / fill on either
+	// queue), so make those accesses visible to the CLEAR write first. The fill
+	// executes at the CLEAR stage, so that stage must appear in the masks.
+	reset_src_stage: vk.PipelineStageFlags2 = {.COMPUTE_SHADER, .ALL_TRANSFER, .CLEAR}
+	reset_src_access: vk.AccessFlags2 = {.SHADER_READ, .SHADER_WRITE, .TRANSFER_READ, .TRANSFER_WRITE}
+	if !on_compute {
+		reset_src_stage += {.DRAW_INDIRECT}
+		reset_src_access += {.INDIRECT_COMMAND_READ}
+	}
+	indirect_count_barrier(cmd_buffer, reset_src_stage, reset_src_access, {.CLEAR, .ALL_TRANSFER}, {.TRANSFER_WRITE})
+
 	// Reset the per-class dense counts as a transfer op so no thread can race
 	// the reset inside the dispatch.
 	vk.CmdFillBuffer(cmd_buffer, count_entry.buffer, 0, vk.DeviceSize(4 * COMPACT_DRAW_CLASS_COUNT), 0)
-	indirect_count_barrier(cmd_buffer, {.TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
+	indirect_count_barrier(cmd_buffer, {.CLEAR, .ALL_TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
 
 	// Make the culling chain's indirect-command writes visible to this pass.
 	vulkan_culling_barrier_compute_to_compute(cmd_buffer)
@@ -547,6 +619,32 @@ vulkan_record_compaction :: proc(
 	workgroup := vulkan_compute_workgroup(COMPACTION_WORKGROUP_SIZE)
 	groups := (group_count + workgroup - 1) / workgroup
 	vk.CmdDispatch(cmd_buffer, groups, 1, 1)
+
+	// Front-to-back reorder of the opaque compact regions. Runs after compaction
+	// so it sees the dense commands and their resolved instance meta; the
+	// per-class counts are unchanged (a permutation).
+	if VULKAN_COMPACTION_STATE.sort_pipeline != nil && front_to_back_enabled() {
+		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+		sort_pipeline, sort_layout := vulkan_pipeline_vk(VULKAN_COMPACTION_STATE.sort_pipeline)
+		if sort_pipeline != {} && sort_layout != {} {
+			vk.CmdBindPipeline(cmd_buffer, .COMPUTE, sort_pipeline)
+			if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
+				vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, sort_layout, 0, 3, fid)
+			}
+			spc := PC_Sort_Compact {
+				frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+				compact_command_buffer_addr      = u64(compact_entry.device_address),
+				compact_descriptor_buffer_addr   = u64(descriptor_entry.device_address),
+				compact_count_buffer_addr        = u64(count_entry.device_address),
+				compact_class_capacity           = u32(compact_class_capacity),
+			}
+			vk.CmdPushConstants(
+				cmd_buffer, sort_layout, {.COMPUTE}, 0, u32(size_of(PC_Sort_Compact)), cast([^]u8)&spc,
+			)
+			vk.CmdDispatch(cmd_buffer, COMPACT_DRAW_CLASS_COUNT, 1, 1)
+			vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+		}
+	}
 
 	// Publish the dense count to the host-visible diagnostic slot; the compute
 	// -> transfer barrier must precede the copy.

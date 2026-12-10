@@ -224,6 +224,87 @@ bool IsAABBOccludedPerspectiveConservative(vec3 worldMin, vec3 worldMax, mat4 vi
     return nearest > maxDepth + depthMargin;
 }
 
+// Depth margin for the fresh-pyramid AABB test. The pyramid is rebuilt from this
+// frame's own depth (depth prepass), so no stale-viewpoint gap needs absorbing
+// and the margin stays tight.
+#define BF_HZB_FRESH_DEPTH_MARGIN 0.0001
+
+// AABB vs the *current-frame* Hi-Z pyramid. Same corner projection and border
+// handling as the conservative test, but the tight fresh margin and a sub-pixel
+// reject (an occludee smaller than a pixel cannot visibly pop) let it reject
+// geometry that the conservative stale-pyramid test has to keep.
+bool IsAABBOccludedPerspectiveFresh(vec3 worldMin, vec3 worldMax, mat4 view, mat4 proj, float zNear, float zFar, sampler2D depthPyramid, vec2 screenRes) {
+    vec3 corners[8] = vec3[8](
+        vec3(worldMin.x, worldMin.y, worldMin.z),
+        vec3(worldMax.x, worldMin.y, worldMin.z),
+        vec3(worldMin.x, worldMax.y, worldMin.z),
+        vec3(worldMax.x, worldMax.y, worldMin.z),
+        vec3(worldMin.x, worldMin.y, worldMax.z),
+        vec3(worldMax.x, worldMin.y, worldMax.z),
+        vec3(worldMin.x, worldMax.y, worldMax.z),
+        vec3(worldMax.x, worldMax.y, worldMax.z));
+
+    vec2 uvMin = vec2(1e30);
+    vec2 uvMax = vec2(-1e30);
+    float nearest = 1e30;
+    for (int i = 0; i < 8; ++i) {
+        vec3 v = (view * vec4(corners[i], 1.0)).xyz;
+        if (-v.z <= zNear) return false;
+        vec4 clip = proj * vec4(v, 1.0);
+        vec2 ndc = clip.xy / clip.w;
+        // proj is the Vulkan projection (flipped Y); SampleDepthPyramidTopDown
+        // expects y-up UVs, so un-flip here.
+        vec2 uv = vec2(ndc.x, -ndc.y) * 0.5 + 0.5;
+        uvMin = min(uvMin, uv);
+        uvMax = max(uvMax, uv);
+        nearest = min(nearest, (-v.z - zNear) / (zFar - zNear));
+    }
+
+    // Border-crossing boxes are kept: clamping under-samples the screen edge and
+    // was dropping visible edge geometry.
+    if (uvMin.x < 0.0 || uvMin.y < 0.0 || uvMax.x > 1.0 || uvMax.y > 1.0) return false;
+
+    vec2 uvMinC = clamp(uvMin, vec2(0.0), vec2(1.0));
+    vec2 uvMaxC = clamp(uvMax, vec2(0.0), vec2(1.0));
+    vec2 sizePx = (uvMaxC - uvMinC) * screenRes;
+    float footprint = max(sizePx.x, sizePx.y);
+    // Sub-pixel occludee: nothing to pop, so treat it as culled.
+    if (footprint < 1.0) return true;
+
+    float lod = max(0.0, ceil(log2(footprint * 0.5)));
+    float d0 = SampleDepthPyramidTopDown(depthPyramid, uvMinC, lod);
+    float d1 = SampleDepthPyramidTopDown(depthPyramid, vec2(uvMaxC.x, uvMinC.y), lod);
+    float d2 = SampleDepthPyramidTopDown(depthPyramid, vec2(uvMinC.x, uvMaxC.y), lod);
+    float d3 = SampleDepthPyramidTopDown(depthPyramid, uvMaxC, lod);
+    float maxDepth = max(max(d0, d1), max(d2, d3));
+
+    return nearest > maxDepth + BF_HZB_FRESH_DEPTH_MARGIN;
+}
+
+// IsAABBOccludedByMode picks the AABB occlusion test for the frame's Hi-Z state:
+//   0 = fresh pyramid (this frame's depth prepass) -> tight test
+//   1 = occlusion disabled
+//   2 = stale pyramid (MAX_FRAMES_IN_FLIGHT-old) -> conservative test
+bool IsAABBOccludedByMode(vec3 worldMin, vec3 worldMax, mat4 view, mat4 proj, float zNear, float zFar, sampler2D depthPyramid, vec2 screenRes, uint mode) {
+    if (mode == 1u) return false;
+    // Robustness: a degenerate or non-finite AABB (a collider that was never
+    // filled, an empty/zero-size cell, a bad streamed bound) projects to NaN/
+    // inverted bounds and can thrash the HZB test. A box we cannot trust must
+    // never be culled, so keep it. This applies to both the full-cell (model)
+    // collider and the individual submesh (bmesh) collider, which share this
+    // entry point.
+    if (any(isnan(worldMin)) || any(isnan(worldMax)) ||
+        any(isinf(worldMin)) || any(isinf(worldMax)) ||
+        any(lessThan(worldMax, worldMin))) {
+        return false;
+    }
+    if (mode == 0u) return IsAABBOccludedPerspectiveFresh(
+        worldMin, worldMax, view, proj, zNear, zFar, depthPyramid, screenRes);
+    return IsAABBOccludedPerspectiveConservative(
+        worldMin, worldMax, view, proj, zNear, zFar, depthPyramid, screenRes,
+        BF_HZB_CONSERVATIVE_DEPTH_MARGIN);
+}
+
 bool IsSphereOccludedOrtho(vec3 worldCenter, float radius, mat4 viewProj, sampler2D depthPyramid, vec2 screenRes, bool enableDepthOcclusion, out float outScreenSizePixels) {
     vec4 uv;
     float closestZ;

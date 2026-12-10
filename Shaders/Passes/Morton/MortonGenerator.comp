@@ -31,11 +31,11 @@ layout(push_constant) uniform PushConstants {
 // value there, so the live entries form a dense prefix and the untouched
 // sentinels sort to the end.
 void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint transformDenseIndex = gl_GlobalInvocationID.x;
-    if (transformDenseIndex >= ctx.allTransformCount) return;
+    if (transformDenseIndex >= ctx.data.allTransformCount) return;
 
-    TransformModelLink link = GET_TRANSFORM_MODEL_LINK(ctx.transformModelLinkBufferAddr, transformDenseIndex);
+    TransformModelLink link = GET_TRANSFORM_MODEL_LINK(ctx.data.transformModelLinkBufferAddr, transformDenseIndex);
 
     // Static instances keep using BF_ECS chunk membership; only the dynamic
     // set is clustered when the split is active. Resolve the static flag before
@@ -44,12 +44,12 @@ void main() {
     bool hasModel = link.modelDenseIndex != INVALID_INDEX;
     ModelComponent modelComp;
     if (hasModel) {
-        modelComp = GET_MODEL_COMP(ctx.modelBufferAddr, link.modelDenseIndex);
+        modelComp = GET_MODEL_COMP(ctx.data.modelBufferAddr, link.modelDenseIndex);
     }
     bool staticInstance = hasModel && (modelComp.flags & GPU_INSTANCE_FLAG_STATIC) != 0;
     if (pc.dynamicOnly != 0 && staticInstance) return;
 
-    TransformComponent transform = GET_TRANSFORM(ctx.transformBufferAddr, transformDenseIndex);
+    TransformComponent transform = GET_TRANSFORM(ctx.data.transformBufferAddr, transformDenseIndex);
     vec3 translation = vec3(transform.transform[3]);
     vec3 scale = vec3(length(transform.transform[0]), length(transform.transform[1]), length(transform.transform[2]));
 
@@ -57,15 +57,15 @@ void main() {
     float radius = length(scale);
 
     if (hasModel && modelComp.modelIndex != INVALID_INDEX) {
-        GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.modelAddressBufferAddr, modelComp.modelIndex);
+        GpuModelAddresses addrs = GET_MODEL_ADDRESSES(ctx.data.modelAddressBufferAddr, modelComp.modelIndex);
         GpuMeshCollider collider = addrs.globalCollider;
 
-        if (BF_BUFFER_PRESENT(ctx.animationSparseMapBufferAddr)) {
-            uint animSparseIndex = GET_SPARSE_INDEX(ctx.animationSparseMapBufferAddr, link.entityIndex);
+        if (BF_BUFFER_PRESENT(ctx.data.animationSparseMapBufferAddr)) {
+            uint animSparseIndex = GET_SPARSE_INDEX(ctx.data.animationSparseMapBufferAddr, link.entityIndex);
             if (animSparseIndex != INVALID_INDEX) {
-                AnimationComponent animComp = GET_ANIM_COMP(ctx.animationBufferAddr, animSparseIndex);
+                AnimationComponent animComp = GET_ANIM_COMP(ctx.data.animationBufferAddr, animSparseIndex);
                 if (animComp.animationIndex != INVALID_INDEX) {
-                    GpuAnimationAddresses animAddrs = GET_ANIM_ADDRESSES(ctx.animationAddressBufferAddr, animComp.animationIndex);
+                    GpuAnimationAddresses animAddrs = GET_ANIM_ADDRESSES(ctx.data.animationAddressBufferAddr, animComp.animationIndex);
 
                     if (animAddrs.isReady == 1) {
                         collider = animAddrs.globalCollider;
@@ -79,7 +79,7 @@ void main() {
         radius = worldCollider.radius;
     }
 
-    SceneAABB scene = GET_SCENE_AABB(ctx.sceneAabbBufferAddr);
+    SceneAABB scene = GET_SCENE_AABB(ctx.data.sceneAabbBufferAddr);
     vec3 sceneMin = vec3(sortableUintToFloat(scene.minX), sortableUintToFloat(scene.minY), sortableUintToFloat(scene.minZ));
     vec3 sceneMax = vec3(sortableUintToFloat(scene.maxX), sortableUintToFloat(scene.maxY), sortableUintToFloat(scene.maxZ));
     
@@ -95,8 +95,8 @@ void main() {
     // rather than writing outside the sorted range.
     // The counter lives in the values buffer (u32) so compaction needs no
     // 64-bit atomics; the sorted payload is one uvec2 (key, index) per slot.
-    uint slot = atomicAdd(GET_MORTON_VALUE(ctx.mortonValuesBufferAddr, MORTON_COUNTER_INDEX), 1u);
+    uint slot = atomicAdd(GET_MORTON_VALUE(ctx.data.mortonValuesBufferAddr, MORTON_COUNTER_INDEX), 1u);
     if (slot < pc.clusterCount) {
-        GET_MORTON_PACKED(ctx.mortonKeysBufferAddr, slot) = MORTON_PACK(key, transformDenseIndex);
+        GET_MORTON_PACKED(ctx.data.mortonKeysBufferAddr, slot) = MORTON_PACK(key, transformDenseIndex);
     }
 }

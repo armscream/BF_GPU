@@ -66,6 +66,7 @@ vulkan_buffer_layout_init :: proc() {
 		// STREAM_* constants. Growing these mid-stream reallocates the GPU
 		// buffer and invalidates the other frame slot's device address.
 		.Global_Instance_Index                  = {capacity = 1_048_576, stride = 4},
+		.Global_Instance_Meta                   = {capacity = 1_048_576, stride = size_of(Gpu_Instance_Meta)},
 		.Global_Indirect_Command                = {capacity = 65_536, stride = size_of(GPU_Indirect_Command)},
 		.Global_Indirect_Command_Descriptor     = {capacity = 65_536, stride = size_of(Gpu_Mesh_Draw_Descriptor)},
 		.Global_Meshlet_Indirect_Command        = {capacity = 4_096, stride = size_of(GPU_Meshlet_Indirect_Command)},
@@ -779,18 +780,24 @@ vulkan_record_pool_upload :: proc(
 		if ring_ok {
 			src_base := rawptr(uintptr(data) + uintptr(r.first) * uintptr(stride))
 			mem.copy(src_ptr, src_base, int(bc))
-		} else {
-			// Cold path: one-shot staging buffer for this range only.
-			src_base := rawptr(uintptr(data) + uintptr(r.first) * uintptr(stride))
-			staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(
-				src_base,
-				bc,
-			)
-			if !staging_ok do return false
-			defer vulkan_destroy_staging_buffer(staging, staging_alloc)
-			src_buffer = staging
-			src_offset = 0
-		}
+			} else {
+				// Cold path: one-shot staging buffer for this range only. The copy is
+				// recorded into the frame command buffer, which is submitted after this
+				// function returns, so the staging buffer must outlive that submission.
+				// Destroying it here (as before) freed it before the GPU read it.
+				src_base := rawptr(uintptr(data) + uintptr(r.first) * uintptr(stride))
+				staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(
+					src_base,
+					bc,
+				)
+				if !staging_ok do return false
+				vulkan_asset_staging_defer(
+					staging, staging_alloc, bc,
+					VULKAN_STATE.graphics_timeline_value + 1, true,
+				)
+				src_buffer = staging
+				src_offset = 0
+			}
 
 		copy := vk.BufferCopy {
 			srcOffset = src_offset,
@@ -865,6 +872,31 @@ vulkan_pool_reserve :: proc(
 	if count == 0 do return true
 	marker: u32
 	return vulkan_record_pool_upload(cmd_buffer, frame, gpu, kind, &marker, count, stride)
+}
+
+// vulkan_device_local_budget returns the device-local heap's current usage and
+// budget in bytes (VK_EXT_memory_budget when enabled, otherwise VMA's own
+// allocation estimate against the heap size). The asset loader uses the
+// difference to admit reduced-mip textures when VRAM headroom is low instead of
+// exhausting the device. ok=false when no device-local heap is known.
+vulkan_device_local_budget :: proc() -> (used: u64, budget: u64, ok: bool) {
+	if VULKAN_STATE.allocator == nil || VULKAN_STATE.physical_device == nil do return 0, 0, false
+
+	mem: vk.PhysicalDeviceMemoryProperties
+	vk.GetPhysicalDeviceMemoryProperties(VULKAN_STATE.physical_device, &mem)
+
+	budgets: [vk.MAX_MEMORY_HEAPS]vma.Budget
+	vma.GetHeapBudgets(VULKAN_STATE.allocator, &budgets[0])
+
+	for i in 0 ..< int(mem.memoryHeapCount) {
+		if .DEVICE_LOCAL not_in mem.memoryHeaps[i].flags do continue
+		b := &budgets[i]
+		used = max(u64(b.usage), u64(b.statistics.blockBytes))
+		budget = u64(b.budget)
+		if budget == 0 do budget = u64(mem.memoryHeaps[i].size)
+		return used, budget, true
+	}
+	return 0, 0, false
 }
 
 // vulkan_upload_scene flushes every populated pool into the persistent GPU
@@ -1473,67 +1505,101 @@ vulkan_upload_scene :: proc(
 	asset_copies: u64 = 0
 	if len(gpu.pending_asset_uploads) > 0 {
 		ring_slot := u32(VULKAN_STATE.frame_index)
+		ring_ready := VULKAN_UPLOAD_RING.slot_size > 0 && VULKAN_UPLOAD_RING.buffer != {} &&
+		              int(ring_slot) < len(VULKAN_UPLOAD_RING.cursors)
+		slot_bytes := u64(VULKAN_UPLOAD_RING.slot_size)
 		for &pending in gpu.pending_asset_uploads {
 			if pending.data == nil do continue
 			entry, found := VULKAN_BUFFER_MAP[pending.buffer]
 			if !found || entry == nil {
+				// The destination is gone (model evicted); drop the copy and leave the
+				// model's address table not-ready.
+				model_upload_release(gpu, pending.ready_model, false)
 				delete(pending.data, gpu.allocator)
 				pending.data = nil
 				continue
 			}
-			size := vk.DeviceSize(len(pending.data))
-			dst_offset := entry.arena != nil ? entry.arena_offset : vk.DeviceSize(0)
+			total := u64(len(pending.data))
+			remaining := total - pending.offset
+			if remaining == 0 {
+				model_upload_release(gpu, pending.ready_model, true)
+				delete(pending.data, gpu.allocator)
+				pending.data = nil
+				continue
+			}
+			dst_base := entry.arena != nil ? entry.arena_offset : vk.DeviceSize(0)
 
-				src_buffer, src_offset, src_ptr, ring_ok := vulkan_upload_ring_alloc(
-					ring_slot,
-					u64(size),
-					4,
+			if !ring_ready {
+				// No persistent ring: stage the remaining bytes and hold the buffer
+				// until the frame that records this copy has been submitted. Using the
+				// current timeline value (one submit early) freed it before the GPU read
+				// it, which faulted the device.
+				chunk := remaining
+				staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(
+					rawptr(uintptr(raw_data(pending.data)) + uintptr(pending.offset)),
+					chunk,
 				)
-				if ring_ok {
-					mem.copy(src_ptr, raw_data(pending.data), int(size))
-				} else {
-					// Cold path: the payload exceeds the ring slot (a single payload
-					// larger than the slot can never fit on a later frame) or the
-					// slot is full. Stage it once and release the staging buffer
-					// after this frame's graphics timeline passes; retrying forever
-					// would leave the destination buffer uninitialised while the
-					// model is already published as ready.
-					staging, staging_alloc, staging_ok := vulkan_create_staging_buffer(
-						raw_data(pending.data),
-						u64(size),
-					)
-					if !staging_ok {
-						// Out of staging memory; keep the payload queued for the next
-						// upload pass.
-						continue
-					}
-					vulkan_asset_staging_defer(
-						staging,
-						staging_alloc,
-						u64(size),
-						VULKAN_STATE.graphics_timeline_value,
-						true,
-					)
-					src_buffer = staging
-					src_offset = 0
+				if !staging_ok do continue
+				vulkan_asset_staging_defer(
+					staging, staging_alloc, chunk,
+					VULKAN_STATE.graphics_timeline_value + 1, true,
+				)
+				copy := vk.BufferCopy {
+					srcOffset = 0,
+					dstOffset = dst_base + vk.DeviceSize(pending.offset),
+					size      = vk.DeviceSize(chunk),
 				}
+				vk.CmdCopyBuffer(cmd_buffer, staging, entry.buffer, 1, &copy)
+				record_buffer_upload_barrier(cmd_buffer, entry.buffer, copy.dstOffset, vk.DeviceSize(chunk))
+				asset_bytes += chunk
+				asset_copies += 1
+				pending.offset += chunk
+				if pending.offset >= total {
+					model_upload_release(gpu, pending.ready_model, true)
+					delete(pending.data, gpu.allocator)
+					pending.data = nil
+				}
+				continue
+			}
+
+			// Copy only what still fits in this frame's ring slot. A payload larger
+			// than the slot streams over several frames; the ring slot (and its
+			// contents) survive until the next frame's timeline wait, so no staging
+			// buffer and no fragile lifetime guess are needed.
+			cursor := u64(VULKAN_UPLOAD_RING.cursors[ring_slot])
+			aligned := align_up_u64(cursor, 4)
+			if aligned >= slot_bytes do continue
+			avail := slot_bytes - aligned
+			chunk := remaining
+			if chunk > avail do chunk = avail
+
+			src_buffer, src_offset, src_ptr, ring_ok := vulkan_upload_ring_alloc(
+				ring_slot, chunk, 4,
+			)
+			if !ring_ok do continue
+			mem.copy(src_ptr, rawptr(uintptr(raw_data(pending.data)) + uintptr(pending.offset)), int(chunk))
 
 			copy := vk.BufferCopy {
 				srcOffset = src_offset,
-				dstOffset = dst_offset,
-				size      = size,
+				dstOffset = dst_base + vk.DeviceSize(pending.offset),
+				size      = vk.DeviceSize(chunk),
 			}
 			vk.CmdCopyBuffer(cmd_buffer, src_buffer, entry.buffer, 1, &copy)
-			asset_bytes += u64(size)
+			asset_bytes += chunk
 			asset_copies += 1
+			record_buffer_upload_barrier(cmd_buffer, entry.buffer, copy.dstOffset, vk.DeviceSize(chunk))
 
-			record_buffer_upload_barrier(cmd_buffer, entry.buffer, dst_offset, size)
-
-			delete(pending.data, gpu.allocator)
-			pending.data = nil
+			pending.offset += chunk
+			if pending.offset >= total {
+				// The whole payload is recorded and ordered before any culling that
+				// reads it, so it no longer blocks its model's address table being ready.
+				model_upload_release(gpu, pending.ready_model, true)
+				delete(pending.data, gpu.allocator)
+				pending.data = nil
+			}
 		}
 
-		// Compact: entries that did not fit in the ring stay queued.
+		// Compact: entries whose copy is not finished stay queued for next frame.
 		write: int = 0
 		for pending in gpu.pending_asset_uploads {
 			if pending.data == nil do continue

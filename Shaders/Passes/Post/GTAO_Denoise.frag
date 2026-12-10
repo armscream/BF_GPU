@@ -35,15 +35,15 @@ vec3 gtao_decode_normal(vec3 enc) {
 void main() {
     outColor = vec4(1.0);
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-    if (ctx.activeCameraEntity == INVALID_INDEX) {
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    if (ctx.data.activeCameraEntity == INVALID_INDEX) {
         return;
     }
-    uint dense = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (dense == INVALID_INDEX) {
         return;
     }
-    CameraComponent cam = GET_CAMERA(ctx.cameraBufferAddr, dense);
+    CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 
     float centerDepth = textureLod(sceneDepth, outUV, 0.0).r;
     if (centerDepth >= 1.0) {

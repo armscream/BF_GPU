@@ -23,11 +23,11 @@ void main() {
     ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
     if (pos.x >= int(pc.outImageSize.x) || pos.y >= int(pc.outImageSize.y)) return;
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
 
     // Linearize with the camera that rendered the depth (active), matching the
     // camera the culling passes project with.
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (cameraIdx == INVALID_INDEX) {
         // No resolvable active camera (early / invalid frame). Store far depth so
         // the occlusion test below stays conservative instead of reading a
@@ -35,7 +35,7 @@ void main() {
         imageStore(outImage, pos, vec4(1.0, 1.0, 0.0, 0.0));
         return;
     }
-    CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
+    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
 
     float opaqueDepth = texelFetch(inOpaqueDepth, pos, 0).x;
     float opaqueTransparentDepth = texelFetch(inOpaqueTransparentDepth, pos, 0).x;

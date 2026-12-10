@@ -537,7 +537,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 
 	if !vulkan_end_command_buffer(frame.command_buffer) do return vulkan_frame_fail("end-graphics-cmd")
 	if prof do p6 = time.tick_now()
-	if !vulkan_submit_graphics(frame, image_index, compute_wait) do return vulkan_frame_fail("submit-graphics")
+		if !vulkan_submit_graphics(frame, image_index, compute_wait) do return vulkan_frame_fail("submit-graphics")
 	if prof do p7 = time.tick_now()
 
 	// Write the parity readback before the capture path can exit the process.
@@ -762,7 +762,10 @@ vulkan_submit_graphics :: proc(frame: ^Vulkan_Frame, image_index: u32, compute_w
 	}
 	if compute_wait_value > 0 && VULKAN_STATE.compute_timeline != cast(vk.Semaphore)0 {
 		wait_semaphores[wait_count] = VULKAN_STATE.compute_timeline
-		wait_stages[wait_count] = {.DRAW_INDIRECT, .VERTEX_SHADER, .FRAGMENT_SHADER, .COMPUTE_SHADER}
+		// The compute segment ends with the compaction transport clear + host copy;
+		// include TRANSFER (which spans the copy / clear stages) so this frame's
+		// second compaction, recorded on the graphics queue, is ordered after them.
+		wait_stages[wait_count] = {.DRAW_INDIRECT, .VERTEX_SHADER, .FRAGMENT_SHADER, .COMPUTE_SHADER, .TRANSFER}
 		wait_values[wait_count] = compute_wait_value
 		wait_count += 1
 	} else {

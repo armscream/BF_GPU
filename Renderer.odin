@@ -110,6 +110,12 @@ GPU_Backend :: struct {
 	create_pipeline:     proc(shader: rawptr, descriptor: rawptr) -> rawptr,
 	create_buffer:       proc(kind: Gpu_Buffer_Kind, size: u64, stride: u32) -> Gpu_Buffer_Handle,
 	get_device_address:  proc(handle: Gpu_Buffer_Handle) -> u64,
+	// get_arena_offset returns the handle's byte offset inside its arena backing
+	// buffer, so the renderer can turn a model-relative index offset into the
+	// absolute firstIndex a bind of the arena needs. Returns max(u64) when the
+	// handle is not arena-routed (a per-asset allocation), which the caller treats
+	// as "not bindable as arena index data".
+	get_arena_offset:    proc(handle: Gpu_Buffer_Handle) -> u64,
 	upload_buffer:       proc(handle: Gpu_Buffer_Handle, data: rawptr, size: u64) -> bool,
 	// upload_buffer_immediate performs a staging copy + one-shot submit (no host
 	// wait unless both upload rings are saturated). Used before frame recording.
@@ -309,8 +315,16 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 
 	// Async compute culling must be decided before the device comes up: the
 	// flag selects per-slot compute pools and buffer sharing families.
+	//
+	// Opt-in only. It is a net loss on small scenes (the queue hand-off costs
+	// ~8-10% with no culling work to overlap), and the texture-streaming upload
+	// path, when recorded on the compute queue, leaves image layout transitions
+	// not ordered for the graphics-queue fragment stage, faulting the device
+	// (VK_ERROR_DEVICE_LOST on large_scene_tex). Require an explicit project
+	// opt-in (async_compute_cull = true) or BF_GPU_ASYNC_COMPUTE=1; the GPU
+	// profile no longer auto-enables it.
 	async_compute_requested := s.settings.async_compute_cull
-	async_compute_auto := !s.settings.async_compute_cull
+	async_compute_auto := false
 	if env := os.get_env_alloc("BF_GPU_ASYNC_COMPUTE", context.temp_allocator); len(env) > 0 {
 		async_compute_requested = !(env == "0" || env == "off" || env == "false")
 		async_compute_auto = false
@@ -1127,6 +1141,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		render_w = s.viewport_w
 		render_h = s.viewport_h
 	}
+	cluster_near, cluster_far := forward_plus_cluster_range(&s.gpu)
 	update_frame_scalar_state(
 		&s.frame_ctx,
 		&s.settings,
@@ -1145,7 +1160,16 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		s.gpu.frame_direction_light_count,
 		s.gpu.frame_point_light_count,
 		s.gpu.frame_spot_light_count,
+		cluster_near,
+		cluster_far,
 	)
+
+	// The geometry culling authored the per-visible-instance meta table this
+	// frame, so the traditional vertex shader can skip the sparse-map lookups.
+	// The CPU visibility bridge writes the instance list on the host without it.
+	if !s.gpu.cpu_visibility {
+		s.frame_ctx.frame_ctx.instance_meta_valid = 1
+	}
 
 	// Particle simulation inputs. Time is frame-indexed at 60 Hz so a capture at
 	// a fixed frame number is deterministic regardless of wall-clock timing.
@@ -1166,10 +1190,11 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		vulkan_hiz_note_camera_cut()
 	}
 
-	// Terrain is now a deliberate occluder: it is drawn with a conservative
-	// positive depth bias before the pyramid is rebuilt. A terrain edit still
-	// invalidates the previous pyramid for one frame (see terrain_mesh_edited).
-	if terrain_mesh_edited() {
+	// A terrain edit invalidates the *previous* pyramid's occluder depths. On the
+	// prepass path the pyramid is rebuilt from this frame's depth before culling,
+	// so the edit is already reflected and no whole-frame occlusion disable is
+	// needed. Only the stale-pyramid fallback must drop it.
+	if terrain_mesh_edited() && !vulkan_traditional_hzb_prepass_available() {
 		hiz_camera_valid = false
 		vulkan_hiz_note_camera_cut()
 	}
@@ -1258,7 +1283,7 @@ asset_load_step :: proc(raw_ctx: rawptr) {
 	if s.backend == nil do return
 
 	asset_begin := time.tick_now()
-	_ = asset_loader_step(&s.asset_loader, &s.store, s.backend, &s.gpu, &s.settings, &s.scene)
+	_ = asset_loader_step(&s.asset_loader, &s.store, s.backend, &s.gpu, &s.scene)
 	s.asset_step_ms = time.duration_milliseconds(time.tick_since(asset_begin))
 }
 
@@ -1590,6 +1615,11 @@ UPLOAD_ACCESS_SCENE :: u32(50)
 @(private = "file")
 UPLOAD_ACCESS_FRAME :: u32(51)
 
+// Four gather partitions run in Render_Extract with disjoint write masks so the
+// DAG schedules them concurrently. Each partition owns one prefetch buffer.
+@(private = "file")
+GATHER_ACCESS_BASE :: u32(60)
+
 renderer_register_systems :: proc(ctx: ^Core.Lib_Context) -> bool {
 	// Systems register through the component registration API so the engine's
 	// scheduler merges them from module.registration.systems.
@@ -1626,7 +1656,7 @@ renderer_register_systems :: proc(ctx: ^Core.Lib_Context) -> bool {
 	registrations := make(
 		[dynamic]Core.System_Registration,
 		0,
-		2 + 3,
+		2 + 4,
 		context.temp_allocator,
 	)
 	append(&registrations, Core.System_Registration {
@@ -1656,6 +1686,33 @@ renderer_register_systems :: proc(ctx: ^Core.Lib_Context) -> bool {
 			flags      = {.GPU},
 		},
 	})
+	gather_names := [GATHER_PARTITIONS]string {
+		"BF_GPU.Asset_Gather.0",
+		"BF_GPU.Asset_Gather.1",
+		"BF_GPU.Asset_Gather.2",
+		"BF_GPU.Asset_Gather.3",
+	}
+	gather_steps := [GATHER_PARTITIONS]proc(rawptr) {
+		asset_gather_step_0,
+		asset_gather_step_1,
+		asset_gather_step_2,
+		asset_gather_step_3,
+	}
+	// Earlier-stage file-read gather: one system per partition, disjoint by source
+	// hash, fills the prefetch buffers the Asset_Load step drains. Distinct write
+	// masks let the DAG schedule the copies concurrently; the stage barrier orders
+	// them before Render_Upload.
+	for i in 0 ..< GATHER_PARTITIONS {
+		append(&registrations, Core.System_Registration {
+			name    = gather_names[i],
+			execute = gather_steps[i],
+			info    = Core.System_Info {
+				stage      = .Render_Extract,
+				write_mask = Core.access_mask_from_bit(GATHER_ACCESS_BASE + u32(i)),
+				flags      = {.GPU},
+			},
+		})
+	}
 	append(&registrations, Core.System_Registration {
 		name    = "BF_GPU.Render_Upload.Scene",
 		execute = render_upload_scene_step,

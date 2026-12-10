@@ -1,0 +1,126 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Camera.glsl"
+#include "../../Includes/Common/Transform.glsl"
+#include "../../Includes/Common/Model.glsl"
+#include "../../Includes/Common/Mesh.glsl"
+#include "../../Includes/Common/IndirectCommand.glsl"
+
+// Front-to-back reorder of the opaque compact draw list (Stage 4b).
+//
+// Opaque draw order is output-independent, so sorting each material-class
+// region by the nearest visible instance's view depth only changes how much
+// overdraw reaches the fragment stage: near draws first lets early-Z reject the
+// distant layers before they shade. The transparent class (2) is left alone.
+//
+// The global instance meta table (GpuInstanceMeta) gives each visible instance
+// its transform index, so the depth key costs one transform read per instance.
+// One workgroup sorts one class region in shared memory; regions above SORT_CAP
+// keep the compaction order (still correct, just unsorted).
+
+#define COMPACT_DRAW_CLASS_COUNT 3u
+#define SORT_CAP 512u
+#define SORT_WG 256u
+
+layout(local_size_x = SORT_WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    FrameContextBuffer frameGlobalContextBufferAddr;
+    VkDrawIndexedIndirectBuffer compactCommandBufferAddr;
+    CompactDescriptorIndexBuffer compactDescriptorBufferAddr;
+    VkDrawCountArrayBuffer compactCountBufferAddr;
+    uint compactClassCapacity;
+    uint pad;
+} pc;
+
+shared float sDepth[SORT_CAP];
+shared uint  sCmd[SORT_CAP * 5u];
+shared uint  sDesc[SORT_CAP];
+
+void swap_entries(uint a, uint b) {
+    float d = sDepth[a]; sDepth[a] = sDepth[b]; sDepth[b] = d;
+    for (uint k = 0u; k < 5u; ++k) {
+        uint t = sCmd[a * 5u + k];
+        sCmd[a * 5u + k] = sCmd[b * 5u + k];
+        sCmd[b * 5u + k] = t;
+    }
+    uint e = sDesc[a]; sDesc[a] = sDesc[b]; sDesc[b] = e;
+}
+
+void main() {
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+
+    uint cls = gl_WorkGroupID.x;
+    // Only the two opaque classes; per-class transparent ordering is owned by
+    // the sorted blended pass.
+    if (cls >= 2u) return;
+
+    uint count = GET_DISPATCH_DRAW_COUNT_AT(pc.compactCountBufferAddr, cls);
+    // 0/1 entries are already ordered; above the shared-memory cap the sort is
+    // skipped and the compact list keeps its compaction order.
+    if (count < 2u || count > SORT_CAP) return;
+
+    uint camDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    if (camDense == INVALID_INDEX) return;
+    mat4 view = ctx.data.cameraBufferAddr.data[camDense].view;
+
+    uint base = cls * pc.compactClassCapacity;
+    for (uint i = gl_LocalInvocationID.x; i < count; i += SORT_WG) {
+        VkDrawIndexedIndirectCommand c = GET_VK_DRAW_INDEXED_CMD(pc.compactCommandBufferAddr, base + i);
+        uint descIdx = GET_COMPACT_DESCRIPTOR_INDEX(pc.compactDescriptorBufferAddr, base + i);
+        MeshDrawDescriptor d = GET_DRAW_DESCRIPTOR(ctx.data.globalIndirectCommandDescriptorBufferAddr, descIdx);
+
+        // Depth key from the submesh's model-local collider centre transformed
+        // by the instance world matrix, so submeshes of one model (which share
+        // a transform) still order relative to each other.
+        uint modelIdx = d.modelIndex;
+        MeshColliderBuffer meshColliders = ctx.data.modelAddressBufferAddr.data[modelIdx].meshColliders;
+        bool haveCollider = d.meshIndex < ctx.data.modelAddressBufferAddr.data[modelIdx].meshCount;
+        vec3 localCenter = haveCollider ? GET_MESH_COLLIDER(meshColliders, d.meshIndex).center : vec3(0.0);
+
+        float nearest = 1e30;
+        for (uint j = 0u; j < c.instanceCount; ++j) {
+            GpuInstanceMeta meta =
+                GET_INSTANCE_META(ctx.data.globalInstanceMetaBufferAddr, d.instanceOffset + j);
+            TransformComponent t = GET_TRANSFORM(ctx.data.transformBufferAddr, meta.transformDense);
+            vec3 wp = (t.transform * vec4(localCenter, 1.0)).xyz;
+            float z = -(view * vec4(wp, 1.0)).z;
+            nearest = min(nearest, z);
+        }
+
+        sDepth[i]       = nearest;
+        sCmd[i*5u+0u]   = c.indexCount;
+        sCmd[i*5u+1u]   = c.instanceCount;
+        sCmd[i*5u+2u]   = c.firstIndex;
+        sCmd[i*5u+3u]   = uint(c.vertexOffset);
+        sCmd[i*5u+4u]   = c.firstInstance;
+        sDesc[i]        = descIdx;
+    }
+    barrier();
+
+    // Odd-even transposition sort, ascending view depth (near first).
+    for (uint phase = 0u; phase < count; ++phase) {
+        for (uint i = gl_LocalInvocationID.x; i + 1u < count; i += SORT_WG) {
+            if (((i & 1u) == (phase & 1u)) && sDepth[i] > sDepth[i + 1u]) {
+                swap_entries(i, i + 1u);
+            }
+        }
+        barrier();
+    }
+
+    // Write the reordered commands and descriptor indices back in place. The
+    // per-class counts are unchanged by a permutation.
+    for (uint i = gl_LocalInvocationID.x; i < count; i += SORT_WG) {
+        VkDrawIndexedIndirectCommand c;
+        c.indexCount    = sCmd[i*5u+0u];
+        c.instanceCount = sCmd[i*5u+1u];
+        c.firstIndex    = sCmd[i*5u+2u];
+        c.vertexOffset  = int(sCmd[i*5u+3u]);
+        c.firstInstance = sCmd[i*5u+4u];
+        GET_VK_DRAW_INDEXED_CMD(pc.compactCommandBufferAddr, base + i) = c;
+        GET_COMPACT_DESCRIPTOR_INDEX(pc.compactDescriptorBufferAddr, base + i) = sDesc[i];
+    }
+}

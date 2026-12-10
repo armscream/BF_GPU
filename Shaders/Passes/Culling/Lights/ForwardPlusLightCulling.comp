@@ -57,6 +57,21 @@ float view_depth_to_ndc_z(mat4 proj, float d) {
     return clip.z / clip.w;
 }
 
+// Resolve the cluster depth partition bounds. The host decouples these from the
+// camera planes and caps clusterFar to the farthest point/spot light reach; a
+// zero or degenerate pair falls back to the camera near/far so a frame that
+// skipped the host override still culls correctly.
+void cluster_depth_bounds(
+    FrameContextBuffer ctx, CameraComponent camera, out float nearZ, out float farZ
+) {
+    nearZ = ctx.data.clusterNear;
+    farZ  = ctx.data.clusterFar;
+    if (nearZ <= 0.0 || farZ <= nearZ) {
+        nearZ = GET_CAMERA_NEAR(camera);
+        farZ  = GET_CAMERA_FAR(camera);
+    }
+}
+
 // Conservative sphere-vs-AABB test. The closest point on the box to the
 // sphere centre is enough: any overlap implies no fragment in the cluster can
 // be outside the light's influence sphere.
@@ -138,15 +153,16 @@ void tile_bounds(
 // whole column. The spot cone test stays in the cluster pass: the column
 // bounding sphere is not guaranteed to contain every slice sphere, so a
 // column-level cone reject would be unsound.
-void record_tile(uint tileIndex, FrameGlobalContext ctx, CameraComponent camera) {
-    uint tilesPerSlice = ctx.tileCountX * ctx.tileCountY;
+void record_tile(uint tileIndex, FrameContextBuffer ctx, CameraComponent camera) {
+    uint tilesPerSlice = ctx.data.tileCountX * ctx.data.tileCountY;
     if (tileIndex >= tilesPerSlice) return;
 
-    uint tileY = tileIndex / ctx.tileCountX;
-    uint tileX = tileIndex - tileY * ctx.tileCountX;
+    uint tileY = tileIndex / ctx.data.tileCountX;
+    uint tileX = tileIndex - tileY * ctx.data.tileCountX;
 
-    float nearZ = GET_CAMERA_NEAR(camera);
-    float farZ = GET_CAMERA_FAR(camera);
+    float nearZ, farZ;
+    cluster_depth_bounds(ctx, camera, nearZ, farZ);
+    if (!(farZ > nearZ)) return;
     float ndc0 = view_depth_to_ndc_z(camera.projVulkan, nearZ);
     float ndc1 = view_depth_to_ndc_z(camera.projVulkan, farZ);
     if (ndc1 < ndc0) {
@@ -159,7 +175,7 @@ void record_tile(uint tileIndex, FrameGlobalContext ctx, CameraComponent camera)
     float sphereRadius;
     tile_bounds(
         camera.viewProjVulkanInv,
-        tileX, tileY, ctx.tileCountX, ctx.tileCountY,
+        tileX, tileY, ctx.data.tileCountX, ctx.data.tileCountY,
         ndc0, ndc1, lo, hi, sphereCenter, sphereRadius
     );
     if (any(isnan(lo)) || any(isnan(hi))) return;
@@ -168,8 +184,8 @@ void record_tile(uint tileIndex, FrameGlobalContext ctx, CameraComponent camera)
     uint base = tileIndex * cap;
 
     uint pointCount = 0u;
-    for (uint i = 0u; i < ctx.pointLightCount; ++i) {
-        GpuPointLight light = GET_POINT_LIGHT(ctx.pointLightDataBufferAddr, i);
+    for (uint i = 0u; i < ctx.data.pointLightCount; ++i) {
+        GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i);
         if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
         if (pointCount < cap) {
             GET_TILE_POINT_INDEX(pc.tilePointIndices, base + pointCount) = i;
@@ -180,8 +196,8 @@ void record_tile(uint tileIndex, FrameGlobalContext ctx, CameraComponent camera)
         (pointCount > cap) ? TILE_LIGHT_OVERFLOW : pointCount;
 
     uint spotCount = 0u;
-    for (uint i = 0u; i < ctx.spotLightCount; ++i) {
-        GpuSpotLight light = GET_SPOT_LIGHT(ctx.spotLightDataBufferAddr, i);
+    for (uint i = 0u; i < ctx.data.spotLightCount; ++i) {
+        GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i);
         if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
         if (spotCount < cap) {
             GET_TILE_SPOT_INDEX(pc.tileSpotIndices, base + spotCount) = i;
@@ -192,25 +208,27 @@ void record_tile(uint tileIndex, FrameGlobalContext ctx, CameraComponent camera)
         (spotCount > cap) ? TILE_LIGHT_OVERFLOW : spotCount;
 
     if (pointCount > cap || spotCount > cap) {
-        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_FORWARD_PLUS_TILE_OVERFLOW);
+        CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_FORWARD_PLUS_TILE_OVERFLOW);
     }
 }
 
-void record_cluster(uint clusterIndex, FrameGlobalContext ctx, CameraComponent camera) {
-    uint sliceCount = max(ctx.clusterSliceCount, 1u);
-    uint tilesPerSlice = ctx.tileCountX * ctx.tileCountY;
+void record_cluster(uint clusterIndex, FrameContextBuffer ctx, CameraComponent camera) {
+    uint sliceCount = max(ctx.data.clusterSliceCount, 1u);
+    uint tilesPerSlice = ctx.data.tileCountX * ctx.data.tileCountY;
     uint clusterCount = tilesPerSlice * sliceCount;
     if (clusterIndex >= clusterCount) return;
 
     uint slice = clusterIndex / tilesPerSlice;
     uint tileIndex = clusterIndex - slice * tilesPerSlice;
-    uint tileY = tileIndex / ctx.tileCountX;
-    uint tileX = tileIndex - tileY * ctx.tileCountX;
+    uint tileY = tileIndex / ctx.data.tileCountX;
+    uint tileX = tileIndex - tileY * ctx.data.tileCountX;
 
-    // Exponential depth slice bounds in view space.
-    float nearZ = GET_CAMERA_NEAR(camera);
-    float farZ = GET_CAMERA_FAR(camera);
-    float ratio = (nearZ > 0.0 && farZ > nearZ) ? farZ / nearZ : 1.0;
+    // Exponential depth slice bounds in view space, decoupled from the camera
+    // planes (see cluster_depth_bounds).
+    float nearZ, farZ;
+    cluster_depth_bounds(ctx, camera, nearZ, farZ);
+    if (!(farZ > nearZ)) return;
+    float ratio = farZ / nearZ;
     float d0 = nearZ * pow(ratio, float(slice) / float(sliceCount));
     float d1 = nearZ * pow(ratio, float(slice + 1u) / float(sliceCount));
     float ndc0 = view_depth_to_ndc_z(camera.projVulkan, d0);
@@ -225,7 +243,7 @@ void record_cluster(uint clusterIndex, FrameGlobalContext ctx, CameraComponent c
     float radius;
     tile_bounds(
         camera.viewProjVulkanInv,
-        tileX, tileY, ctx.tileCountX, ctx.tileCountY,
+        tileX, tileY, ctx.data.tileCountX, ctx.data.tileCountY,
         ndc0, ndc1, lo, hi, center, radius
     );
     if (any(isnan(lo)) || any(isnan(hi))) return;
@@ -237,18 +255,18 @@ void record_cluster(uint clusterIndex, FrameGlobalContext ctx, CameraComponent c
     // demand inside the buffer and removes the atomic-order dependence when a
     // dense scene would otherwise overrun the global list.
     uint pointBudget = min(
-        max(ctx.pointLightCount, FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR),
+        max(ctx.data.pointLightCount, FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR),
         FORWARD_PLUS_CLUSTER_POINT_LIST_MAX);
     uint spotBudget = min(
-        max(ctx.spotLightCount, FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR),
+        max(ctx.data.spotLightCount, FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR),
         FORWARD_PLUS_CLUSTER_SPOT_LIST_MAX);
 
     // ---- Point lights ------------------------------------------------------
     uint tilePointCount = GET_TILE_POINT_COUNT(pc.tileCounts, tileIndex);
     uint pointCount = 0u;
     if (tilePointCount == TILE_LIGHT_OVERFLOW) {
-        for (uint i = 0u; i < ctx.pointLightCount; ++i) {
-            GpuPointLight light = GET_POINT_LIGHT(ctx.pointLightDataBufferAddr, i);
+        for (uint i = 0u; i < ctx.data.pointLightCount; ++i) {
+            GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i);
             if (sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) {
                 pointCount += 1u;
             }
@@ -256,7 +274,7 @@ void record_cluster(uint clusterIndex, FrameGlobalContext ctx, CameraComponent c
     } else {
         for (uint k = 0u; k < tilePointCount; ++k) {
             uint i = GET_TILE_POINT_INDEX(pc.tilePointIndices, tileBase + k);
-            GpuPointLight light = GET_POINT_LIGHT(ctx.pointLightDataBufferAddr, i);
+            GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i);
             if (sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) {
                 pointCount += 1u;
             }
@@ -267,25 +285,25 @@ void record_cluster(uint clusterIndex, FrameGlobalContext ctx, CameraComponent c
     pointCount = min(pointCount, pointBudget);
 
     uint pointCapacity = clusterCount * pointBudget;
-    uint pointBase = reserve_range(ctx.forwardPlusClusterTotalCountBufferAddr, 0u, pointCount);
+    uint pointBase = reserve_range(ctx.data.forwardPlusClusterTotalCountBufferAddr, 0u, pointCount);
     uint pointStored = (pointBase < pointCapacity) ? min(pointCount, pointCapacity - pointBase) : 0u;
 
     if (pointStored > 0u) {
         uint written = 0u;
         if (tilePointCount == TILE_LIGHT_OVERFLOW) {
-            for (uint i = 0u; i < ctx.pointLightCount; ++i) {
-                GpuPointLight light = GET_POINT_LIGHT(ctx.pointLightDataBufferAddr, i);
+            for (uint i = 0u; i < ctx.data.pointLightCount; ++i) {
+                GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i);
                 if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
-                GET_CLUSTER_POINT_INDEX(ctx.forwardPlusClusterPointIndexListBufferAddr, pointBase + written) = i;
+                GET_CLUSTER_POINT_INDEX(ctx.data.forwardPlusClusterPointIndexListBufferAddr, pointBase + written) = i;
                 written += 1u;
                 if (written >= pointStored) break;
             }
         } else {
             for (uint k = 0u; k < tilePointCount; ++k) {
                 uint i = GET_TILE_POINT_INDEX(pc.tilePointIndices, tileBase + k);
-                GpuPointLight light = GET_POINT_LIGHT(ctx.pointLightDataBufferAddr, i);
+                GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i);
                 if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
-                GET_CLUSTER_POINT_INDEX(ctx.forwardPlusClusterPointIndexListBufferAddr, pointBase + written) = i;
+                GET_CLUSTER_POINT_INDEX(ctx.data.forwardPlusClusterPointIndexListBufferAddr, pointBase + written) = i;
                 written += 1u;
                 if (written >= pointStored) break;
             }
@@ -296,8 +314,8 @@ void record_cluster(uint clusterIndex, FrameGlobalContext ctx, CameraComponent c
     uint tileSpotCount = GET_TILE_SPOT_COUNT(pc.tileCounts, tileIndex);
     uint spotCount = 0u;
     if (tileSpotCount == TILE_LIGHT_OVERFLOW) {
-        for (uint i = 0u; i < ctx.spotLightCount; ++i) {
-            GpuSpotLight light = GET_SPOT_LIGHT(ctx.spotLightDataBufferAddr, i);
+        for (uint i = 0u; i < ctx.data.spotLightCount; ++i) {
+            GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i);
             if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
             vec3 axis = normalize(light.directionCosOuter.xyz);
             if (cone_intersects_sphere(
@@ -310,7 +328,7 @@ void record_cluster(uint clusterIndex, FrameGlobalContext ctx, CameraComponent c
     } else {
         for (uint k = 0u; k < tileSpotCount; ++k) {
             uint i = GET_TILE_SPOT_INDEX(pc.tileSpotIndices, tileBase + k);
-            GpuSpotLight light = GET_SPOT_LIGHT(ctx.spotLightDataBufferAddr, i);
+            GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i);
             if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
             vec3 axis = normalize(light.directionCosOuter.xyz);
             if (cone_intersects_sphere(
@@ -326,38 +344,38 @@ void record_cluster(uint clusterIndex, FrameGlobalContext ctx, CameraComponent c
     spotCount = min(spotCount, spotBudget);
 
     uint spotCapacity = clusterCount * spotBudget;
-    uint spotBase = reserve_range(ctx.forwardPlusClusterTotalCountBufferAddr, 1u, spotCount);
+    uint spotBase = reserve_range(ctx.data.forwardPlusClusterTotalCountBufferAddr, 1u, spotCount);
     uint spotStored = (spotBase < spotCapacity) ? min(spotCount, spotCapacity - spotBase) : 0u;
 
-    GET_CLUSTER_RANGE(ctx.forwardPlusClusterRangeBufferAddr, clusterIndex) =
+    GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex) =
         ForwardPlusClusterRange(pointBase, pointStored, spotBase, spotStored);
 
     if (spotStored > 0u) {
         uint written = 0u;
         if (tileSpotCount == TILE_LIGHT_OVERFLOW) {
-            for (uint i = 0u; i < ctx.spotLightCount; ++i) {
-                GpuSpotLight light = GET_SPOT_LIGHT(ctx.spotLightDataBufferAddr, i);
+            for (uint i = 0u; i < ctx.data.spotLightCount; ++i) {
+                GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i);
                 if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
                 vec3 axis = normalize(light.directionCosOuter.xyz);
                 if (!cone_intersects_sphere(
                     light.positionRadius.xyz, axis, light.directionCosOuter.w,
                     light.positionRadius.w, center, radius
                 )) continue;
-                GET_CLUSTER_SPOT_INDEX(ctx.forwardPlusClusterSpotIndexListBufferAddr, spotBase + written) = i;
+                GET_CLUSTER_SPOT_INDEX(ctx.data.forwardPlusClusterSpotIndexListBufferAddr, spotBase + written) = i;
                 written += 1u;
                 if (written >= spotStored) break;
             }
         } else {
             for (uint k = 0u; k < tileSpotCount; ++k) {
                 uint i = GET_TILE_SPOT_INDEX(pc.tileSpotIndices, tileBase + k);
-                GpuSpotLight light = GET_SPOT_LIGHT(ctx.spotLightDataBufferAddr, i);
+                GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i);
                 if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
                 vec3 axis = normalize(light.directionCosOuter.xyz);
                 if (!cone_intersects_sphere(
                     light.positionRadius.xyz, axis, light.directionCosOuter.w,
                     light.positionRadius.w, center, radius
                 )) continue;
-                GET_CLUSTER_SPOT_INDEX(ctx.forwardPlusClusterSpotIndexListBufferAddr, spotBase + written) = i;
+                GET_CLUSTER_SPOT_INDEX(ctx.data.forwardPlusClusterSpotIndexListBufferAddr, spotBase + written) = i;
                 written += 1u;
                 if (written >= spotStored) break;
             }
@@ -366,38 +384,38 @@ void record_cluster(uint clusterIndex, FrameGlobalContext ctx, CameraComponent c
 
     uint overflowed = pointClamped + spotClamped +
         (pointCount - pointStored) + (spotCount - spotStored);
-    if (overflowed > 0u && BF_BUFFER_PRESENT(ctx.forwardPlusOverflowCountBufferAddr)) {
-        atomicAdd(GET_FORWARD_PLUS_OVERFLOW(ctx.forwardPlusOverflowCountBufferAddr), overflowed);
+    if (overflowed > 0u && BF_BUFFER_PRESENT(ctx.data.forwardPlusOverflowCountBufferAddr)) {
+        atomicAdd(GET_FORWARD_PLUS_OVERFLOW(ctx.data.forwardPlusOverflowCountBufferAddr), overflowed);
     }
 
-    CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_TILE_COUNT);
-    CULLING_STAT_ADD_N(ctx.cullingStatsBufferAddr, CULLING_STAT_POINT_LIGHT_ADMITTED, pointStored);
+    CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_TILE_COUNT);
+    CULLING_STAT_ADD_N(ctx.data.cullingStatsBufferAddr, CULLING_STAT_POINT_LIGHT_ADMITTED, pointStored);
     CULLING_STAT_ADD_N(
-        ctx.cullingStatsBufferAddr, CULLING_STAT_POINT_LIGHT_OVERFLOW,
+        ctx.data.cullingStatsBufferAddr, CULLING_STAT_POINT_LIGHT_OVERFLOW,
         pointClamped + (pointCount - pointStored));
-    CULLING_STAT_MAX(ctx.cullingStatsBufferAddr, CULLING_STAT_POINT_LIGHT_MAX_PER_TILE, pointStored);
-    CULLING_STAT_ADD_N(ctx.cullingStatsBufferAddr, CULLING_STAT_SPOT_LIGHT_ADMITTED, spotStored);
+    CULLING_STAT_MAX(ctx.data.cullingStatsBufferAddr, CULLING_STAT_POINT_LIGHT_MAX_PER_TILE, pointStored);
+    CULLING_STAT_ADD_N(ctx.data.cullingStatsBufferAddr, CULLING_STAT_SPOT_LIGHT_ADMITTED, spotStored);
     CULLING_STAT_ADD_N(
-        ctx.cullingStatsBufferAddr, CULLING_STAT_SPOT_LIGHT_OVERFLOW,
+        ctx.data.cullingStatsBufferAddr, CULLING_STAT_SPOT_LIGHT_OVERFLOW,
         spotClamped + (spotCount - spotStored));
-    CULLING_STAT_MAX(ctx.cullingStatsBufferAddr, CULLING_STAT_SPOT_LIGHT_MAX_PER_TILE, spotStored);
+    CULLING_STAT_MAX(ctx.data.cullingStatsBufferAddr, CULLING_STAT_SPOT_LIGHT_MAX_PER_TILE, spotStored);
 }
 
 void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
 
-    uint tilesPerSlice = ctx.tileCountX * ctx.tileCountY;
+    uint tilesPerSlice = ctx.data.tileCountX * ctx.data.tileCountY;
     if (tilesPerSlice == 0u) return;
-    if (ctx.pointLightCount == 0u && ctx.spotLightCount == 0u) return;
+    if (ctx.data.pointLightCount == 0u && ctx.data.spotLightCount == 0u) return;
 
     // Resolve the camera the traditional pass shades from. Falling back to the
     // main camera keeps the grid valid while the active camera is re-authored.
-    uint cameraDense = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    uint cameraDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (cameraDense == INVALID_INDEX) {
-        cameraDense = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.mainCameraEntity);
+        cameraDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.mainCameraEntity);
     }
     if (cameraDense == INVALID_INDEX) return;
-    CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraDense);
+    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraDense);
 
     if (pc.mode == LIGHT_CULL_MODE_TILE) {
         record_tile(gl_GlobalInvocationID.x, ctx, camera);

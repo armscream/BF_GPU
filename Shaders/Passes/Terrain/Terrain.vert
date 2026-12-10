@@ -77,16 +77,21 @@ vec3 terrain_normal(TerrainHeightBuffer h, int base, int width, float cell, int 
 
 void main() {
     TerrainHeightBuffer heights = pc.terrain.heights;
-    int width = int(pc.terrain.mesh.w);
     float cell = pc.terrain.mesh.z;
     float ox = pc.terrain.mesh.x;
     float oz = pc.terrain.mesh.y;
 
     TerrainNode node = pc.terrain.nodes.data[gl_InstanceIndex];
 
-    int pageBase = int(node.page.x) * width * width;
+    // Per-node height-pool view: pageBase is the absolute float index into the
+    // combined near+far pool, page.w the block width, morph.z the sample stride in
+    // cells (1 near, 16 far). This lets one shader serve both tiers.
+    int width = int(node.page.w);
+    int pageBase = int(node.page.x);
     int blockX0 = int(node.page.y);
     int blockZ0 = int(node.page.z);
+    int heightStep = max(int(node.morph.z), 1);
+    float hcell = cell * float(heightStep);
 
     uint cols = uint(max(node.grid.y, 1.0));
     uint rows = uint(max(node.grid.z, 1.0));
@@ -100,12 +105,15 @@ void main() {
     float gx = node.gp.x + min(float(i) * step, nx);
     float gz = node.gp.y + min(float(j) * step, nz);
 
+    int lx = (int(gx) - blockX0) / heightStep;
+    int lz = (int(gz) - blockZ0) / heightStep;
+
     vec3 pos_fine = vec3(
         ox + gx * cell,
-        terrain_height(heights, pageBase, width, int(gx) - blockX0, int(gz) - blockZ0),
+        terrain_height(heights, pageBase, width, lx, lz),
         oz + gz * cell
     );
-    vec3 nrm_fine = terrain_normal(heights, pageBase, width, cell, int(gx) - blockX0, int(gz) - blockZ0);
+    vec3 nrm_fine = terrain_normal(heights, pageBase, width, hcell, lx, lz);
 
     // Distance morph toward the next coarser grid: at k = 1 every odd grid
     // vertex snaps onto a coarse vertex, so the shared edge matches the
@@ -117,17 +125,27 @@ void main() {
     float coarse = step * 2.0;
     float gxc = floor(gx / coarse) * coarse;
     float gzc = floor(gz / coarse) * coarse;
+    int lxc = (int(gxc) - blockX0) / heightStep;
+    int lzc = (int(gzc) - blockZ0) / heightStep;
 
     vec3 pos_coarse = vec3(
         ox + gxc * cell,
-        terrain_height(heights, pageBase, width, int(gxc) - blockX0, int(gzc) - blockZ0),
+        terrain_height(heights, pageBase, width, lxc, lzc),
         oz + gzc * cell
     );
-    vec3 nrm_coarse = terrain_normal(heights, pageBase, width, cell, int(gxc) - blockX0, int(gzc) - blockZ0);
+    vec3 nrm_coarse = terrain_normal(heights, pageBase, width, hcell, lxc, lzc);
 
     v_world = mix(pos_fine, pos_coarse, k);
     v_uv = v_world.xz;
     vec3 n = mix(nrm_fine, nrm_coarse, k);
     v_normal = dot(n, n) > 1e-8 ? normalize(n) : vec3(0.0, 1.0, 0.0);
     gl_Position = pc.viewProj * vec4(v_world, 1.0);
+    // Far chunks carry a positive normalized-depth bias (morph.w) so the coarse
+    // tier sits behind the detailed near tier where they overlap. Clamp in NDC so
+    // the bias can never push a vertex past the far plane.
+    if (node.morph.w != 0.0 && gl_Position.w > 0.0) {
+        float ndcZ = gl_Position.z / gl_Position.w;
+        ndcZ = min(ndcZ + node.morph.w, 0.999999);
+        gl_Position.z = ndcZ * gl_Position.w;
+    }
 }

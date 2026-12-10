@@ -71,7 +71,8 @@ struct MeshDrawDescriptor {
     uint maxInstances;
     uint indirectIndex;
     uint isMeshletPipeline;
-    uint padding;
+    // Base into the model's index chain; the draw's firstIndex stays 0.
+    uint indexBase;
 };
 
 struct GpuMeshletDrawDescriptor {

@@ -411,8 +411,8 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 		log.warn("[BF_GPU/Vulkan] VT feedback buffers unavailable; streaming feedback disabled")
 	}
 
-	// Virtual-texture streaming loop (page tables + tile uploader). Off unless
-	// BF_GPU_VT_STREAM is set; the loader keeps bind-all otherwise.
+	// Virtual-texture streaming loop (page tables + tile uploader). On by
+	// default; BF_GPU_VT_STREAM=0 disables it and the loader keeps bind-all.
 	if vulkan_vt_stream_enabled() && !vulkan_vt_stream_init() {
 		log.warn("[BF_GPU/Vulkan] VT streamer unavailable; streaming disabled")
 	}
@@ -2068,6 +2068,7 @@ VULKAN_BACKEND: GPU_Backend = {
 	create_pipeline    = vulkan_backend_create_pipeline,
 	create_buffer      = vulkan_backend_create_buffer,
 	get_device_address = vulkan_backend_get_device_address,
+	get_arena_offset   = vulkan_backend_get_arena_offset,
 	upload_buffer      = vulkan_backend_upload_buffer,
 	upload_buffer_immediate = vulkan_backend_upload_buffer_immediate,
 	upload_image          = vulkan_backend_upload_image,
@@ -2189,6 +2190,16 @@ vulkan_backend_get_device_address :: proc(handle: Gpu_Buffer_Handle) -> u64 {
 	return u64(entry.device_address)
 }
 
+// vulkan_backend_get_arena_offset returns the byte offset of an arena-routed
+// handle inside its backing buffer, or max(u64) when the handle is a per-asset
+// allocation (no shared arena to bind as an index source).
+vulkan_backend_get_arena_offset :: proc(handle: Gpu_Buffer_Handle) -> u64 {
+	entry, ok := VULKAN_BUFFER_MAP[handle]
+	if !ok || entry == nil do return ~u64(0)
+	if entry.arena == nil do return ~u64(0)
+	return u64(entry.arena_offset)
+}
+
 // gpu_buffer_usage_to_vk translates the host-side Gpu_Buffer_Usage bit-set;
 // the single place the asset pipeline's usages meet vk.BufferUsageFlags.
 @(private)
@@ -2234,6 +2245,17 @@ vulkan_backend_create_asset_buffer :: proc(
 		align: u64 = 16
 		if .Uniform_Buffer in usage do align = 256
 		offset, alloc_size, ok := gpu_arena_allocate(arena, size, align)
+		// Index payloads must all live in the one bindable arena buffer: the
+		// traditional pass binds it once and draws with absolute firstIndex, so a
+		// per-asset fallback would read the wrong buffer. Grow instead.
+		if !ok && class == .Index {
+			for _ in 0 ..< 4 {
+				new_cap := max(arena.capacity * 2, arena.used + size)
+				if !gpu_arena_grow(arena, new_cap) do break
+				offset, alloc_size, ok = gpu_arena_allocate(arena, size, align)
+				if ok do break
+			}
+		}
 		if !ok {
 			log.warnf(
 				"[BF_GPU/Vulkan] arena %v exhausted for %d bytes; falling back to per-asset allocation",

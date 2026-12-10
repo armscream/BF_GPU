@@ -38,52 +38,50 @@ layout(coalescing_node_amdx) out node_type GeometryWorkGraphStaticModelCullingNo
 layout(location = 0) out ChunkCullingPayload payloadOut;
 #endif
 
-void bf_cull_body(FrameGlobalContext ctx) {
+void bf_cull_body(FrameContextBuffer ctx) {
 
     // When the host octree published a candidate list, this invocation maps to a
     // candidate chunk id; otherwise it indexes the resident chunks directly.
     uint chunkId;
-    if (ctx.staticChunkHierarchyEnabled == 1) {
-        if (gl_GlobalInvocationID.x >= ctx.staticChunkCandidateCount) return;
-        chunkId = GET_VISIBLE_CHUNK(ctx.staticChunkCandidateIndexBufferAddr, gl_GlobalInvocationID.x);
+    if (ctx.data.staticChunkHierarchyEnabled == 1) {
+        if (gl_GlobalInvocationID.x >= ctx.data.staticChunkCandidateCount) return;
+        chunkId = GET_VISIBLE_CHUNK(ctx.data.staticChunkCandidateIndexBufferAddr, gl_GlobalInvocationID.x);
     } else {
         chunkId = gl_GlobalInvocationID.x;
-        if (chunkId >= ctx.staticChunkCount) return;
+        if (chunkId >= ctx.data.staticChunkCount) return;
     }
 
-    CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_CANDIDATES);
+    CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_CHUNK_CANDIDATES);
 
     // 1. Fetch Chunk Data and Bounding Sphere
-    StaticChunk chunk = GET_STATIC_CHUNK(ctx.staticChunkDataBufferAddr, chunkId);
+    StaticChunk chunk = GET_STATIC_CHUNK(ctx.data.staticChunkDataBufferAddr, chunkId);
 
     // 2. Resolve Main Camera data
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.cullCameraEntity);
-    CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
+    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
 
     // 3. Frustum Culling Test
     uint visibility = INTERSECTION_INTERSECT;
-    if(ctx.enableChunkFrustumCulling == 1)
+    if(ctx.data.enableChunkFrustumCulling == 1)
     {
          visibility = TestAABBFrustum(chunk.minBounds, chunk.maxBounds, camera);
         if (visibility == INTERSECTION_OUTSIDE) {
-            CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_FRUSTUM_CULLED);
+            CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_CHUNK_FRUSTUM_CULLED);
             return;
         }
     }
 
     // 4. Occlusion Culling Test
-    // Chunks are the landscape backdrop, so use the conservative AABB test: no
-    // sub-pixel rejection, border-crossing cells kept and a real depth margin.
-    // The aggressive sphere/AABB path culled distant sub-pixel cells against
-    // the MAX_FRAMES_IN_FLIGHT-old pyramid, toggling them as the camera moved.
-    vec2 screenRes = vec2(ctx.screenWidth, ctx.screenHeight);
-    bool enableDepthOcclusion = (ctx.enableChunkOcclusionCulling == 1) && (pc.disableOcclusion == 0);
+    // Chunks are the landscape backdrop, so the box test keeps border crossings
+    // and rejects only clear occlusions. The mode selects the fresh-pyramid
+    // (tight) or stale-pyramid (conservative) variant.
+    vec2 screenRes = vec2(ctx.data.screenWidth, ctx.data.screenHeight);
 
-    if (enableDepthOcclusion && IsAABBOccludedPerspectiveConservative(
+    if (ctx.data.enableChunkOcclusionCulling == 1 && IsAABBOccludedByMode(
         chunk.minBounds, chunk.maxBounds,
         camera.view, camera.projVulkan, camera.params.x, camera.params.y,
-        depthPyramid, screenRes, BF_HZB_CONSERVATIVE_DEPTH_MARGIN)) {
-        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_OCCLUSION_CULLED);
+        depthPyramid, screenRes, pc.occlusionMode)) {
+        CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_CHUNK_OCCLUSION_CULLED);
         return;
     }
 
@@ -92,9 +90,9 @@ void bf_cull_body(FrameGlobalContext ctx) {
         allocateNodeRecordAMDX(GeometryWorkGraphStaticModelCullingNode, 1);
         payloadOut.rawChunkPayload = SET_BIT_TO(chunkId, 31, visibility == INTERSECTION_INSIDE);
         submitNodeRecordAMDX(GeometryWorkGraphStaticModelCullingNode);
-        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_VISIBLE);
+        CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_CHUNK_VISIBLE);
     #else
-        CULLING_STAT_ADD(ctx.cullingStatsBufferAddr, CULLING_STAT_CHUNK_VISIBLE);
+        CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_CHUNK_VISIBLE);
         // 5. Subgroup-optimized writes to the visible chunk list
         uint needsWrite = 1;
         uint subgroupWriteCount = subgroupAdd(needsWrite);
@@ -102,7 +100,7 @@ void bf_cull_body(FrameGlobalContext ctx) {
         uint baseOffset = 0;
 
         if (subgroupElect() && subgroupWriteCount > 0) {
-            baseOffset = atomicAdd(GET_DISPATCH_CMD(ctx.staticChunkCountBufferAddr).groupCountX, subgroupWriteCount);
+            baseOffset = atomicAdd(GET_DISPATCH_CMD(ctx.data.staticChunkCountBufferAddr).groupCountX, subgroupWriteCount);
         }
 
         baseOffset = subgroupBroadcastFirst(baseOffset);
@@ -113,15 +111,15 @@ void bf_cull_body(FrameGlobalContext ctx) {
 
             // Encode chunk ID with visibility flag
             uint payload = SET_BIT_TO(chunkId, 31, visibility == INTERSECTION_INSIDE);
-            GET_VISIBLE_CHUNK(ctx.staticChunkVisibleIndexBufferAddr, finalIndex) = payload;
+            GET_VISIBLE_CHUNK(ctx.data.staticChunkVisibleIndexBufferAddr, finalIndex) = payload;
         }
     #endif
 
 }
 
 void main() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     bf_cull_stats_reset();
     bf_cull_body(ctx);
-    bf_cull_stats_flush(ctx.cullingStatsBufferAddr);
+    bf_cull_stats_flush(ctx.data.cullingStatsBufferAddr);
 }

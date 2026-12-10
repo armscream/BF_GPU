@@ -14,7 +14,7 @@
 // constants and per-candidate AABBs; the emitted count drives the candidate
 // indirect-count draw and bounds the Hi-Z compaction that follows.
 //
-// Culling is driven by ctx.cullCameraEntity, so the CullingBounds freeze pins
+// Culling is driven by ctx.data.cullCameraEntity, so the CullingBounds freeze pins
 // terrain exactly like the geometry passes: the frustum, view-distance and LOD
 // all resolve against the frozen camera while the shading camera keeps moving.
 
@@ -22,6 +22,11 @@
 #define TERRAIN_TILE_AXIS_MAX 64
 #define TERRAIN_LOD_COUNT 7
 #define TERRAIN_LOD_HYSTERESIS 0.1
+// Far tier: page-sized chunks sampled every TERRAIN_FAR_STEP cells, drawn coarse
+// behind the near tier (positive depth bias) where they overlap.
+#define TERRAIN_FAR_PAGE_CELLS 1024
+#define TERRAIN_FAR_STEP 16
+#define TERRAIN_FAR_DEPTH_BIAS 0.0005
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -54,15 +59,12 @@ struct TerrainCullPC {
     TerrainBoundsBuffer boundsAddr;
     VkDrawCountBuffer candidateCountAddr;
     TerrainLodStateBuffer lodStateAddr;
-    uint chunkCount;
+    uint chunkCount;   // near chunk count
     uint lodCount;
-    uint useRuntime;
-    uint autoLod;
-    uint useFrustum;
-    uint resetState;
-    // Non-zero on the frame's final culling pass: only then is the hysteresis
-    // state written back, so a prepass + shade re-run does not step LOD twice.
-    uint commitState;
+    // bit0 useRuntime, bit1 autoLod, bit2 useFrustum, bit3 resetState,
+    // bit4 commitState (final pass only; a prepass + shade re-run must not step
+    // LOD twice).
+    uint flags;
     float originX;
     float originZ;
     float cellSize;
@@ -74,6 +76,11 @@ struct TerrainCullPC {
     float lod0Distance;
     float bandUnit;
     float viewDistance;
+    // Far tier: page-sized chunks in [farOffset, farOffset + farCount), drawn only
+    // beyond min(viewDistance, nearRadius) so they fill past the detailed tier.
+    uint farOffset;
+    uint farCount;
+    float nearRadius;
 };
 
 layout(push_constant) uniform PushConstants {
@@ -123,25 +130,32 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint wg = gl_WorkGroupSize.x;
     uint n = min(pc.chunkCount, uint(TERRAIN_CHUNK_CAP));
+    uint farStart = min(pc.farOffset, uint(TERRAIN_CHUNK_CAP));
+    uint farN = min(pc.farCount, uint(TERRAIN_CHUNK_CAP) - farStart);
+    bool useRuntime = (pc.flags & 1u) != 0u;
+    bool autoLod = (pc.flags & 2u) != 0u;
+    bool useFrustum = (pc.flags & 4u) != 0u;
+    bool resetState = (pc.flags & 8u) != 0u;
+    bool commitState = (pc.flags & 16u) != 0u;
 
     if (tid == 0u) { sCount = 0u; sChanged = 0u; sRejected = 0u; }
     for (uint i = tid; i < uint(TERRAIN_CHUNK_CAP); i += wg) sLod[i] = -1;
     for (uint i = tid; i < uint(TERRAIN_TILE_AXIS_MAX * TERRAIN_TILE_AXIS_MAX); i += wg) sGrid[i] = -1;
-    if (pc.resetState != 0u) {
+    if (resetState) {
         for (uint i = tid; i < uint(TERRAIN_CHUNK_CAP); i += wg) pc.lodStateAddr.data[i] = 0;
     }
     barrier();
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint cameraIdx = INVALID_INDEX;
-    if (ctx.cullCameraEntity != INVALID_INDEX) {
-        cameraIdx = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.cullCameraEntity);
+    if (ctx.data.cullCameraEntity != INVALID_INDEX) {
+        cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
     }
     if (cameraIdx == INVALID_INDEX) {
         if (tid == 0u) pc.candidateCountAddr.count = 0u;
         return;
     }
-    CameraComponent camera = GET_CAMERA(ctx.cameraBufferAddr, cameraIdx);
+    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
 
     int lodCount = clamp(int(pc.lodCount), 1, TERRAIN_LOD_COUNT);
     vec3 eye = camera.eye.xyz;
@@ -162,7 +176,7 @@ void main() {
         vec3 halfExt = (bmax - bmin) * 0.5;
         float radius = length(halfExt);
 
-        if (pc.useFrustum != 0u && TestSphereFrustum(centre, radius, camera) == INTERSECTION_OUTSIDE) {
+        if (useFrustum && TestSphereFrustum(centre, radius, camera) == INTERSECTION_OUTSIDE) {
             atomicAdd(sRejected, 1u);
             sLod[ci] = -1;
             continue;
@@ -175,9 +189,9 @@ void main() {
         }
 
         int lod;
-        if (pc.useRuntime != 0u && pc.lod0Distance > 0.0) {
+        if (useRuntime && pc.lod0Distance > 0.0) {
             lod = TerrainLodWithHysteresis(nearest, pc.lod0Distance, pc.lodStateAddr.data[ci], lodCount, TERRAIN_LOD_HYSTERESIS);
-        } else if (pc.autoLod != 0u && pc.authoredLod > 0.0) {
+        } else if (autoLod && pc.authoredLod > 0.0) {
             // Authored fallback: distance to the chunk centre, doubling bands.
             float dist = length(centre - eye);
             float threshold = pc.authoredLod;
@@ -195,6 +209,47 @@ void main() {
         if (cx >= 0 && cx < TERRAIN_TILE_AXIS_MAX && cz >= 0 && cz < TERRAIN_TILE_AXIS_MAX) {
             sGrid[cz * TERRAIN_TILE_AXIS_MAX + cx] = lod;
         }
+    }
+
+    // Phase 1b: far chunks. Page-sized, no adjacency (they are distant and
+    // coarse); only frustum + a near-ring distance reject, then a LOD pick.
+    float farStartDist = min(pc.viewDistance > 0.0 ? pc.viewDistance : 1e30, pc.nearRadius);
+    for (uint f = tid; f < farN; f += wg) {
+        uint ci = farStart + f;
+        TerrainChunk chunk = pc.chunksAddr.data[ci];
+        int gx0 = int(chunk.coord.x) * TERRAIN_FAR_PAGE_CELLS;
+        int gz0 = int(chunk.coord.y) * TERRAIN_FAR_PAGE_CELLS;
+        int nx = int(chunk.size.x);
+        int nz = int(chunk.size.y);
+        vec3 bmin = vec3(pc.originX + float(gx0) * pc.cellSize, chunk.minY, pc.originZ + float(gz0) * pc.cellSize);
+        vec3 bmax = vec3(pc.originX + float(gx0 + nx) * pc.cellSize, chunk.maxY, pc.originZ + float(gz0 + nz) * pc.cellSize);
+        vec3 centre = (bmin + bmax) * 0.5;
+        vec3 halfExt = (bmax - bmin) * 0.5;
+        float radius = length(halfExt);
+        if (useFrustum && TestSphereFrustum(centre, radius, camera) == INTERSECTION_OUTSIDE) {
+            atomicAdd(sRejected, 1u);
+            sLod[ci] = -1;
+            continue;
+        }
+        float nearest = TerrainDistanceToAABB(eye, bmin, bmax);
+        if (nearest < farStartDist) {
+            // The detailed near tier covers this area; the coarse page is redundant.
+            sLod[ci] = -1;
+            continue;
+        }
+        int lod;
+        if (useRuntime && pc.lod0Distance > 0.0) {
+            lod = TerrainLodWithHysteresis(nearest, pc.lod0Distance, pc.lodStateAddr.data[ci], lodCount, TERRAIN_LOD_HYSTERESIS);
+        } else if (autoLod && pc.authoredLod > 0.0) {
+            float dist = length(centre - eye);
+            float threshold = pc.authoredLod;
+            lod = 0;
+            while (lod + 1 < lodCount && dist > threshold) { threshold *= 2.0; lod += 1; }
+            while (lod > 0 && chunk.indexCount[lod] == 0u) lod -= 1;
+        } else {
+            lod = 0;
+        }
+        sLod[ci] = clamp(lod, 0, lodCount - 1);
     }
     barrier();
 
@@ -251,7 +306,7 @@ void main() {
         while (lod > 0 && chunk.indexCount[lod] == 0u) lod -= 1;
         uint indexCount = chunk.indexCount[lod];
         if (indexCount == 0u) continue;
-        if (pc.commitState != 0u) pc.lodStateAddr.data[ci] = lod;
+        if (commitState) pc.lodStateAddr.data[ci] = lod;
 
         int gx0 = int(chunk.coord.x) * tileCells;
         int gz0 = int(chunk.coord.y) * tileCells;
@@ -284,7 +339,60 @@ void main() {
         uint nodeBase = slot * 4u;
         pc.nodesAddr.data[nodeBase + 0u] = vec4(float(gx0), float(gz0), float(nx), float(nz));
         pc.nodesAddr.data[nodeBase + 1u] = vec4(step, cols, cols, float(lod));
-        pc.nodesAddr.data[nodeBase + 2u] = vec4(bandLo, bandHi, 0.0, 0.0);
+        pc.nodesAddr.data[nodeBase + 2u] = vec4(bandLo, bandHi, 1.0, 0.0);
+        pc.nodesAddr.data[nodeBase + 3u] = vec4(chunk.page);
+
+        pc.argsAddr.data[slot] = VkDrawIndexedIndirectCommand(indexCount, 1u, chunk.firstIndex[lod], 0, slot);
+
+        vec3 bmin = vec3(pc.originX + float(gx0) * pc.cellSize, chunk.minY, pc.originZ + float(gz0) * pc.cellSize);
+        vec3 bmax = vec3(pc.originX + float(gx0 + nx) * pc.cellSize, chunk.maxY, pc.originZ + float(gz0 + nz) * pc.cellSize);
+        pc.boundsAddr.data[slot * 2u] = vec4(bmin, 0.0);
+        pc.boundsAddr.data[slot * 2u + 1u] = vec4(bmax, 0.0);
+    }
+
+    // Phase 3b: emit far candidates. Same slot counter and buffers; the node
+    // carries the 16-cell height stride and the positive depth bias so the coarse
+    // tier sits behind the detailed one where they overlap.
+    for (uint f = tid; f < farN; f += wg) {
+        uint ci = farStart + f;
+        int lod = sLod[ci];
+        if (lod < 0) continue;
+        TerrainChunk chunk = pc.chunksAddr.data[ci];
+        lod = clamp(lod, 0, lodCount - 1);
+        while (lod > 0 && chunk.indexCount[lod] == 0u) lod -= 1;
+        uint indexCount = chunk.indexCount[lod];
+        if (indexCount == 0u) continue;
+        if (commitState) pc.lodStateAddr.data[ci] = lod;
+
+        int gx0 = int(chunk.coord.x) * TERRAIN_FAR_PAGE_CELLS;
+        int gz0 = int(chunk.coord.y) * TERRAIN_FAR_PAGE_CELLS;
+        int nx = int(chunk.size.x);
+        int nz = int(chunk.size.y);
+
+        float step = float(TERRAIN_FAR_STEP << uint(lod));
+        int seg = max(1, TERRAIN_FAR_PAGE_CELLS / int(step));
+        float cols = float(seg + 1);
+
+        float bandLo = 0.0;
+        float bandHi = 1e30;
+        if (pc.bandUnit > 0.0) {
+            if (lod == 0) {
+                bandLo = 0.0;
+                bandHi = pc.bandUnit;
+            } else {
+                bandLo = pc.bandUnit * float(1u << uint(lod - 1));
+                bandHi = pc.bandUnit * float(1u << uint(lod));
+            }
+            if (lod >= lodCount - 1) { bandLo = 1e30; bandHi = 1e30; }
+        }
+
+        uint slot = atomicAdd(sCount, 1u);
+        if (slot >= uint(TERRAIN_CHUNK_CAP)) continue;
+
+        uint nodeBase = slot * 4u;
+        pc.nodesAddr.data[nodeBase + 0u] = vec4(float(gx0), float(gz0), float(nx), float(nz));
+        pc.nodesAddr.data[nodeBase + 1u] = vec4(step, cols, cols, float(lod));
+        pc.nodesAddr.data[nodeBase + 2u] = vec4(bandLo, bandHi, float(TERRAIN_FAR_STEP), TERRAIN_FAR_DEPTH_BIAS);
         pc.nodesAddr.data[nodeBase + 3u] = vec4(chunk.page);
 
         pc.argsAddr.data[slot] = VkDrawIndexedIndirectCommand(indexCount, 1u, chunk.firstIndex[lod], 0, slot);
@@ -300,11 +408,11 @@ void main() {
         // Per-frame terrain culling counters. This pass runs every culling pass,
         // so the values are rewritten after each pass's stats reset; the Hi-Z
         // compaction then adds the occlusion rejections on top.
-        if (BF_BUFFER_PRESENT(ctx.cullingStatsBufferAddr)) {
-            atomicAdd((ctx.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_CANDIDATES], n);
-            atomicAdd((ctx.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_VISIBLE], sCount);
+        if (BF_BUFFER_PRESENT(ctx.data.cullingStatsBufferAddr)) {
+            atomicAdd((ctx.data.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_CANDIDATES], n + farN);
+            atomicAdd((ctx.data.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_VISIBLE], sCount);
             if (sRejected > 0u) {
-                atomicAdd((ctx.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_FRUSTUM_CULLED], sRejected);
+                atomicAdd((ctx.data.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_FRUSTUM_CULLED], sRejected);
             }
         }
     }

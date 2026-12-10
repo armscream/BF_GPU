@@ -162,69 +162,70 @@ float bf_fog_phase(float cosTheta, float g) {
 // Scene-referred fog: attenuate the shaded colour and add the ambient + sun
 // in-scattering. Depth >= 1 is sky; the path is clamped to the configured
 // max distance so the sky gains aerial perspective without a finite hit.
-vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameGlobalContext ctx) {
-    if (ctx.fogDensity <= 0.0) return scene;
-    uint dense = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx) {
+    if (ctx.data.fogDensity <= 0.0) return scene;
+    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (dense == INVALID_INDEX) return scene;
-    CameraComponent cam = GET_CAMERA(ctx.cameraBufferAddr, dense);
+    CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 
     vec3 worldPos = ReconstructWorldPosition(uv, depth, cam.viewProjVulkanInv);
     vec3 toPoint = worldPos - cam.eye.xyz;
     float distance = length(toPoint);
     vec3 dir = distance > 1e-5 ? toPoint / distance : vec3(0.0, 0.0, -1.0);
-    if (depth >= 1.0) distance = ctx.fogMaxDistance;
+    if (depth >= 1.0) distance = ctx.data.fogMaxDistance;
 
     float od = bf_fog_optical_depth(
         cam.eye.y, dir.y, distance,
-        ctx.fogDensity, ctx.fogFalloff, ctx.fogBaseHeight,
-        ctx.fogStart, ctx.fogMaxDistance);
+        ctx.data.fogDensity, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
+        ctx.data.fogStart, ctx.data.fogMaxDistance);
     float transmittance = exp(-max(od, 0.0));
 
     // Key light mirrors Traditional.frag so the scattering glow matches the
     // direct term.
-    vec3 envSun = vec3(ctx.sunDirX, ctx.sunDirY, ctx.sunDirZ);
+    vec3 envSun = vec3(ctx.data.sunDirX, ctx.data.sunDirY, ctx.data.sunDirZ);
     vec3 keyL = dot(envSun, envSun) > 0.25 ? normalize(envSun) : normalize(vec3(0.60, 0.55, -0.45));
-    vec3 keyRadiance = vec3(ctx.sunRadianceX, ctx.sunRadianceY, ctx.sunRadianceZ);
+    vec3 keyRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
     if (dot(keyRadiance, keyRadiance) < 1e-4) keyRadiance = vec3(1.15, 1.12, 1.06);
-    if (ctx.directionLightCount > 0u && BF_BUFFER_PRESENT(ctx.directionLightDataBufferAddr)) {
-        GpuDirectionalLight first = GET_DIRECTIONAL_LIGHT(ctx.directionLightDataBufferAddr, 0u);
+    if (ctx.data.directionLightCount > 0u && BF_BUFFER_PRESENT(ctx.data.directionLightDataBufferAddr)) {
+        GpuDirectionalLight first = GET_DIRECTIONAL_LIGHT(ctx.data.directionLightDataBufferAddr, 0u);
         keyL = normalize(first.directionIntensity.xyz);
         keyRadiance = first.colour.rgb * first.directionIntensity.w;
     }
 
-    float phase = bf_fog_phase(dot(dir, keyL), ctx.fogAnisotropy);
-    vec3 fogColour = vec3(ctx.fogColorR, ctx.fogColorG, ctx.fogColorB);
-    vec3 inscatter = fogColour + keyRadiance * ctx.fogSunScatter * phase;
+    float phase = bf_fog_phase(dot(dir, keyL), ctx.data.fogAnisotropy);
+    vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB);
+    vec3 inscatter = fogColour + keyRadiance * ctx.data.fogSunScatter * phase;
     return scene * transmittance + inscatter * (1.0 - transmittance);
 }
 
 vec3 bf_light_complexity() {
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-    if (!BF_BUFFER_PRESENT(ctx.forwardPlusClusterRangeBufferAddr) || ctx.tileSize == 0u ||
-        ctx.clusterSliceCount == 0u) {
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    if (!BF_BUFFER_PRESENT(ctx.data.forwardPlusClusterRangeBufferAddr) || ctx.data.tileSize == 0u ||
+        ctx.data.clusterSliceCount == 0u) {
         return vec3(0.0);
     }
 
     // Resolve the cluster the pixel would shade from: same tile divide as the
     // shading pass, plus the exponential slice reconstructed from scene depth.
-    uint camDense = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    uint camDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (camDense == INVALID_INDEX) return vec3(0.0);
-    CameraComponent cam = GET_CAMERA(ctx.cameraBufferAddr, camDense);
+    CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, camDense);
 
     vec2 ndc = vec2(
-        gl_FragCoord.x / max(ctx.screenWidth, 1.0),
-        gl_FragCoord.y / max(ctx.screenHeight, 1.0)) * 2.0 - 1.0;
+        gl_FragCoord.x / max(ctx.data.screenWidth, 1.0),
+        gl_FragCoord.y / max(ctx.data.screenHeight, 1.0)) * 2.0 - 1.0;
     float depth = texture(compositeDepth, outUV).r;
     vec4 viewPos = cam.projVulkanInv * vec4(ndc, depth, 1.0);
     float viewDepth = -viewPos.z / max(abs(viewPos.w), 1e-6);
 
     uint clusterIndex = ForwardPlusClusterIndex(
-        ctx.tileSize, ctx.tileCountX, ctx.tileCountY, ctx.clusterSliceCount,
-        gl_FragCoord.xy, max(viewDepth, GET_CAMERA_NEAR(cam)),
-        GET_CAMERA_NEAR(cam), GET_CAMERA_FAR(cam));
+        ctx.data.tileSize, ctx.data.tileCountX, ctx.data.tileCountY, ctx.data.clusterSliceCount,
+        gl_FragCoord.xy, max(viewDepth, ctx.data.clusterNear > 0.0 ? ctx.data.clusterNear : GET_CAMERA_NEAR(cam)),
+        (ctx.data.clusterNear > 0.0 && ctx.data.clusterFar > ctx.data.clusterNear) ? ctx.data.clusterNear : GET_CAMERA_NEAR(cam),
+        (ctx.data.clusterNear > 0.0 && ctx.data.clusterFar > ctx.data.clusterNear) ? ctx.data.clusterFar  : GET_CAMERA_FAR(cam));
     ForwardPlusClusterRange cluster =
-        GET_CLUSTER_RANGE(ctx.forwardPlusClusterRangeBufferAddr, clusterIndex);
-    float n = float(cluster.pointCount + cluster.spotCount + ctx.directionLightCount);
+        GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex);
+    float n = float(cluster.pointCount + cluster.spotCount + ctx.data.directionLightCount);
     return n <= 0.0 ? vec3(0.0) : bf_complexity_colour(n / BF_LIGHT_COMPLEXITY_SCALE);
 }
 
@@ -328,8 +329,8 @@ void main() {
     }
 
     vec3 scene = hdr * ao;
-    FrameGlobalContext fogCtx = GET_FRAME_CONTEXT(pc.frameGlobalContextBufferAddr);
-    if (fogCtx.fogDensity > 0.0) {
+    FrameContextBuffer fogCtx = pc.frameGlobalContextBufferAddr;
+    if (fogCtx.data.fogDensity > 0.0) {
         scene = bf_height_fog(scene, outUV, texture(compositeDepth, outUV).r, fogCtx);
     }
     vec3 color = (scene + bloom * pc.param) * exposure;

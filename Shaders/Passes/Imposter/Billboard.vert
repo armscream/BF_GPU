@@ -48,10 +48,10 @@ void main() {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     if (gl_InstanceIndex >= pc.count) return;
 
-    FrameGlobalContext ctx = GET_FRAME_CONTEXT(pc.frameCtx);
-    uint dense = GET_SPARSE_INDEX(ctx.cameraSparseMapBufferAddr, ctx.activeCameraEntity);
+    FrameContextBuffer ctx = pc.frameCtx;
+    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (dense == INVALID_INDEX) return;
-    CameraComponent cam = GET_CAMERA(ctx.cameraBufferAddr, dense);
+    CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 
     BillboardInstance inst = pc.instances.data[gl_InstanceIndex];
     if (inst.centerSize.w <= 0.0) return;
