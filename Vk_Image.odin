@@ -696,7 +696,12 @@ vulkan_image_barrier :: proc(
 @(private)
 Vulkan_Deferred_Destruction :: struct {
 	kind:    Vulkan_Deferred_Kind,
-	tag:     u64, // GPU completion value at deferral
+	tag:     u64, // graphics completion value required before release
+	// until_compute is the compute timeline value that must also complete before
+	// release. Streamed geometry is read by the async culling dispatch on the
+	// compute queue, so a resource guarded only by the graphics timeline can be
+	// freed while that dispatch still reads it. 0 when compute is unavailable.
+	until_compute: u64,
 	// At most one field is set, selected by `kind`.
 	image:   ^Vulkan_Image,
 	view:    vk.ImageView,
@@ -763,13 +768,18 @@ vulkan_destroy_deferred_entry :: proc(entry: Vulkan_Deferred_Destruction) {
 // vulkan_defer_push is the shared append path. It refuses new entries while the
 // GC walk holds the queue so the iterator sees a stable snapshot.
 @(private)
-vulkan_defer_push :: proc(entry: Vulkan_Deferred_Destruction, what: string) {
+vulkan_defer_push :: proc(source_entry: Vulkan_Deferred_Destruction, what: string) {
 	sync.mutex_lock(&VULKAN_DEFER_QUEUE_MUTEX)
 	defer sync.mutex_unlock(&VULKAN_DEFER_QUEUE_MUTEX)
 	if VULKAN_DEFER_QUEUE_LOCKED {
 		log.warnf("[BF_GPU/Vulkan] defer_%s_destruction called while queue is locked; leaking", what)
 		return
 	}
+	entry := source_entry
+	// Snapshot the compute timeline at deferral so the release also waits on the
+	// async culling queue, which can still reference the resource after the
+	// graphics timeline has advanced past `entry.tag`.
+	entry.until_compute = VULKAN_STATE.compute_timeline_value
 	append(&VULKAN_DEFER_QUEUE, entry)
 }
 
@@ -791,8 +801,11 @@ vulkan_defer_buffer_destruction :: proc(buffer: ^Vulkan_Buffer, tag: u64) {
 	vulkan_defer_push({kind = .Buffer, tag = tag, buffer = buffer}, "buffer")
 }
 
-// vulkan_collect_garbage reaps every queued entry whose tag is <= up_to (the
-// graphics timeline value the GPU has reached). Returns the number destroyed.
+// vulkan_collect_garbage reaps every queued entry whose graphics tag is <= up_to
+// AND whose compute tag has completed. Streamed geometry is referenced by both
+// the graphics and the async compute (culling) queue, so gating on the graphics
+// timeline alone frees resources the compute queue still reads (UAF). Returns
+// the number destroyed.
 vulkan_collect_garbage :: proc(up_to: u64) -> int {
 	sync.mutex_lock(&VULKAN_DEFER_QUEUE_MUTEX)
 	defer sync.mutex_unlock(&VULKAN_DEFER_QUEUE_MUTEX)
@@ -800,12 +813,17 @@ vulkan_collect_garbage :: proc(up_to: u64) -> int {
 	VULKAN_DEFER_QUEUE_LOCKED = true
 	defer VULKAN_DEFER_QUEUE_LOCKED = false
 
+	// The compute timeline is a separate sequence; a graphics tag does not imply
+	// its paired compute submission completed when the compute queue runs ahead.
+	// 0 when async compute is off, which makes the gate a no-op.
+	compute_up_to := vulkan_compute_timeline_counter()
+
 	destroyed := 0
 	keep: [dynamic]Vulkan_Deferred_Destruction
 	defer delete(keep)
 
 	for entry in VULKAN_DEFER_QUEUE {
-		if entry.tag <= up_to {
+		if entry.tag <= up_to && entry.until_compute <= compute_up_to {
 			vulkan_destroy_deferred_entry(entry)
 			destroyed += 1
 		} else {

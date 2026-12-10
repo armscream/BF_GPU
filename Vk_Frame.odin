@@ -640,10 +640,22 @@ vulkan_submit_compute :: proc(frame: ^Vulkan_Frame) -> bool {
 	VULKAN_STATE.compute_timeline_value += 1
 	signal_value := VULKAN_STATE.compute_timeline_value
 
-	wait_semaphores: [3]vk.Semaphore
-	wait_stages: [3]vk.PipelineStageFlags
-	wait_values: [3]u64
+	wait_semaphores: [4]vk.Semaphore
+	wait_stages: [4]vk.PipelineStageFlags
+	wait_values: [4]u64
 	wait_count: u32 = 0
+	// Serialise this compute submission behind the previous graphics submission.
+	// Per-slot buffers are single-buffered (the double-buffer swap path is
+	// disabled: it corrupts streamed per-slot data and device-loses), so the
+	// compute upload/culling of frame N must not overwrite buffers the graphics
+	// submission of frame N-1 is still reading. Graphics N waits compute N, so
+	// this makes the two queues strictly ordered without a host stall.
+	if VULKAN_STATE.graphics_timeline != cast(vk.Semaphore)0 && VULKAN_STATE.graphics_timeline_value > 0 {
+		wait_semaphores[wait_count] = VULKAN_STATE.graphics_timeline
+		wait_stages[wait_count] = {.COMPUTE_SHADER, .TRANSFER}
+		wait_values[wait_count] = VULKAN_STATE.graphics_timeline_value
+		wait_count += 1
+	}
 	if VULKAN_STATE.dedicated_transfer_queue_available &&
 	   VULKAN_STATE.transfer_timeline != cast(vk.Semaphore)0 &&
 	   !render_probe_no_transfer_wait() {

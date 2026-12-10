@@ -142,8 +142,10 @@ Skin_Playback :: struct {
 
 @(private)
 Retiring_Skin_Buffer :: struct {
-	handle: Gpu_Buffer_Handle,
-	frame:  u64,
+	handle:      Gpu_Buffer_Handle,
+	gfx_tag:     u64,
+	compute_tag: u64,
+	ready_frame: u64,
 }
 
 // gpu_skin_now is the shared playback clock. Clip start times are expressed in
@@ -561,7 +563,7 @@ gpu_skin_residency_step :: proc(backend: ^GPU_Backend, gpu: ^GPU_Scene) {
 				clip.last_used = gpu.skin_frame
 				if !clip.resident do gpu_skin_clip_upload(backend, gpu, &clip)
 			} else if clip.resident && gpu.skin_frame > clip.last_used + SKIN_CLIP_RESIDENCY_GRACE {
-				gpu_skin_clip_evict(gpu, &clip)
+				gpu_skin_clip_evict(gpu, &clip, backend)
 			}
 			if clip.table_index < u32(len(gpu.skin_clip_table)) {
 				// Non-resident clips publish frame_count = 0 so the palette pass
@@ -579,10 +581,22 @@ gpu_skin_residency_step :: proc(backend: ^GPU_Backend, gpu: ^GPU_Scene) {
 	}
 
 	// Retired buffers stay alive until every submission that could read them
-	// has completed.
+	// has completed on *both* queues: the clip palette is filled and sampled by
+	// the async compute passes, so the graphics timeline alone is not enough.
+	has_timeline := backend.timeline_snapshot != nil
+	completed_gfx, completed_compute: u64
+	if has_timeline {
+		_, _, completed_gfx, completed_compute = backend.timeline_snapshot()
+	}
 	write := 0
 	for &retiring in gpu.retiring_skin_clip_buffers {
-		if gpu.skin_frame >= retiring.frame {
+		ready: bool
+		if has_timeline {
+			ready = completed_gfx >= retiring.gfx_tag && completed_compute >= retiring.compute_tag
+		} else {
+			ready = gpu.skin_frame >= retiring.ready_frame
+		}
+		if ready {
 			backend.destroy_buffer(retiring.handle)
 			continue
 		}
@@ -610,14 +624,20 @@ gpu_skin_clip_upload :: proc(backend: ^GPU_Backend, gpu: ^GPU_Scene, clip: ^Skin
 }
 
 @(private)
-gpu_skin_clip_evict :: proc(gpu: ^GPU_Scene, clip: ^Skin_Clip) {
+gpu_skin_clip_evict :: proc(gpu: ^GPU_Scene, clip: ^Skin_Clip, backend: ^GPU_Backend) {
 	if clip == nil do return
 	clip.resident = false
 	clip.frames = 0
 	if clip.handle != Gpu_Buffer_Handle(0) {
+		gfx_tag, compute_tag: u64
+		if backend != nil && backend.timeline_snapshot != nil {
+			gfx_tag, compute_tag, _, _ = backend.timeline_snapshot()
+		}
 		append(&gpu.retiring_skin_clip_buffers, Retiring_Skin_Buffer {
-			handle = clip.handle,
-			frame  = gpu.skin_frame + SKIN_CLIP_DESTROY_DELAY,
+			handle      = clip.handle,
+			gfx_tag     = gfx_tag,
+			compute_tag = compute_tag,
+			ready_frame = gpu.skin_frame + SKIN_CLIP_DESTROY_DELAY,
 		})
 		clip.handle = Gpu_Buffer_Handle(0)
 	}

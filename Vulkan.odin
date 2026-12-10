@@ -304,7 +304,13 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 	// Per-slot buffers only need the second copy when a compute submission can
 	// overlap the next frame's uploads; otherwise the extra backing memory is
 	// pure waste.
-	PERSISTENT_BUFFERS_DOUBLE_BUFFERED = vulkan_async_compute_active()
+	// Per-slot persistent buffers are single-buffered. The double-buffered swap
+	// path (buffers<->buffers_other, cursors) corrupts streamed per-slot data on
+	// streaming maps and device-loses the async compute submission; async
+	// compute instead serialises behind the previous graphics submission (see
+	// vulkan_submit_compute) so single buffers are correct. Re-enable the swap
+	// only after that latent bug is root-caused.
+	PERSISTENT_BUFFERS_DOUBLE_BUFFERED = false
 
 	// Persistent renderer buffers, created once per session. Their device
 	// addresses feed the FrameGlobalContext mirror; creating them before the
@@ -1616,6 +1622,23 @@ vulkan_create_device :: proc() -> bool {
 		append(&enabled_extensions, extension)
 	}
 
+	// VK_EXT_robustness2: bounds-check out-of-range descriptor/buffer reads so a
+	// stray streamed-geometry access returns zero instead of taking down the
+	// device. Enabled only when the driver reports the feature; requesting an
+	// unsupported feature is a hard vkCreateDevice error.
+	robustness2_support := vk.PhysicalDeviceRobustness2FeaturesEXT {
+		sType = .PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+	}
+	robustness2_query := vk.PhysicalDeviceFeatures2 {
+		sType = .PHYSICAL_DEVICE_FEATURES_2,
+		pNext = &robustness2_support,
+	}
+	vk.GetPhysicalDeviceFeatures2(VULKAN_STATE.physical_device, &robustness2_query)
+	robustness2_enabled := device_extension_present(extensions, "VK_EXT_robustness2") && robustness2_support.robustBufferAccess2 == true
+	if robustness2_enabled {
+		append(&enabled_extensions, "VK_EXT_robustness2")
+	}
+
 	features13 := vk.PhysicalDeviceVulkan13Features {
 		sType                        = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
 		dynamicRendering             = true,
@@ -1758,6 +1781,18 @@ vulkan_create_device :: proc() -> bool {
 		descriptor_buffer_features.pNext = var_chain
 		var_chain = &descriptor_buffer_features
 	}
+	// VK_EXT_robustness2 feature chain, prepended when enabled.
+	robustness2_features: vk.PhysicalDeviceRobustness2FeaturesEXT
+	if robustness2_enabled {
+		robustness2_features = vk.PhysicalDeviceRobustness2FeaturesEXT {
+			sType               = .PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+			robustBufferAccess2 = true,
+			robustImageAccess2  = true,
+			nullDescriptor      = true,
+		}
+		robustness2_features.pNext = var_chain
+		var_chain = &robustness2_features
+	}
 	features13.pNext = var_chain
 
 	create_info := vk.DeviceCreateInfo {
@@ -1779,6 +1814,9 @@ vulkan_create_device :: proc() -> bool {
 	if result != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] vkCreateDevice failed: %v", result)
 		return false
+	}
+	if robustness2_enabled {
+		log.info("[BF_GPU/Vulkan] VK_EXT_robustness2 enabled (robustBufferAccess2, robustImageAccess2, nullDescriptor)")
 	}
 
 	vk.load_proc_addresses_device(VULKAN_STATE.device)
@@ -2088,6 +2126,7 @@ VULKAN_BACKEND: GPU_Backend = {
 	create_asset_buffer  = vulkan_backend_create_asset_buffer,
 	flush_deferred_destructions = vulkan_backend_flush_deferred_destructions,
 	completed_timeline         = vulkan_backend_completed_timeline,
+	timeline_snapshot          = vulkan_backend_timeline_snapshot,
 	last_error               = vulkan_backend_last_error,
 }
 
@@ -3433,7 +3472,24 @@ vulkan_backend_flush_deferred_destructions :: proc(up_to: u64) {
 }
 
 // vulkan_backend_completed_timeline exposes the last graphics timeline value
-// the GPU has signaled.
+// the GPU has signalled.
 vulkan_backend_completed_timeline :: proc() -> u64 {
 	return vulkan_graphics_timeline_counter()
+}
+
+// vulkan_backend_timeline_snapshot exposes the submitted and completed values of
+// both the graphics and compute timelines. Deferred frees use it to tag a
+// resource with the submissions that could still reference it (submitted) and
+// release it once neither queue can (completed).
+vulkan_backend_timeline_snapshot :: proc() -> (
+	submitted_graphics: u64,
+	submitted_compute: u64,
+	completed_graphics: u64,
+	completed_compute: u64,
+) {
+	submitted_graphics = VULKAN_STATE.graphics_timeline_value
+	submitted_compute  = VULKAN_STATE.compute_timeline_value
+	completed_graphics = vulkan_graphics_timeline_counter()
+	completed_compute  = vulkan_compute_timeline_counter()
+	return
 }

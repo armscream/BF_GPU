@@ -152,6 +152,11 @@ GPU_Backend :: struct {
 	// signalled. Callers pass it as `up_to`; a frame index would free entries
 	// that are still in flight.
 	completed_timeline: proc() -> u64,
+	// timeline_snapshot returns the last *submitted* graphics / compute timeline
+	// values and the last *completed* ones. Deferred frees tag a resource with the
+	// submitted values at eviction and release it once both completed values pass
+	// those tags, so a free can never race the async compute (culling) queue.
+	timeline_snapshot: proc() -> (submitted_graphics: u64, submitted_compute: u64, completed_graphics: u64, completed_compute: u64),
 	// last_error describes the most recent backend failure, or "" on success.
 	last_error: proc() -> string,
 }

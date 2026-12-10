@@ -67,10 +67,17 @@ TEXTURE_MIP_MIN_BUDGET :: u64(64 * 1024)
 // Usage scans walk every registered material / mesh; amortise them.
 RESIDENCY_SCAN_INTERVAL :: u64(15)
 
-// Retiring_Model_Payload is an evicted model's arena buffer awaiting destruction.
+// Retiring_Model_Payload is an evicted model's geometry awaiting destruction.
+// A streamed model's device-address buffers can be read by both the graphics
+// draw and the async compute (culling) dispatch, so the release is gated on the
+// graphics *and* compute timeline having passed the submissions that could still
+// reference it. `ready_frame` is the fallback when the backend exposes no
+// timeline snapshot.
 Retiring_Model_Payload :: struct {
-	handle: Gpu_Buffer_Handle,
-	frame:  u64,
+	handle:      Gpu_Buffer_Handle,
+	gfx_tag:     u64,
+	compute_tag: u64,
+	ready_frame: u64,
 }
 
 // Prefetch_Entry is one file the gather stage read ahead of the upload step.
@@ -486,11 +493,23 @@ asset_residency_step :: proc(
 	// (or by the residency pass) and reloads from the re-cooked files.
 	asset_loader_drain_reloads(loader, store, backend, gpu, scene)
 
-	// Destroy payloads whose retirement delay has elapsed. This is what keeps
-	// eviction safe: a frame still in flight may be reading the old addresses.
+	// Destroy payloads whose eviction submissions have completed on both the
+	// graphics and compute timelines. This is what keeps eviction safe: a frame
+	// still in flight on either queue may be reading the old device addresses.
+	has_timeline := backend.timeline_snapshot != nil
+	completed_gfx, completed_compute: u64
+	if has_timeline {
+		_, _, completed_gfx, completed_compute = backend.timeline_snapshot()
+	}
 	write := 0
 	for &retiring in loader.retiring_payloads {
-		if frame >= retiring.frame {
+		ready: bool
+		if has_timeline {
+			ready = completed_gfx >= retiring.gfx_tag && completed_compute >= retiring.compute_tag
+		} else {
+			ready = frame >= retiring.ready_frame
+		}
+		if ready {
 			backend.destroy_buffer(retiring.handle)
 			continue
 		}
@@ -611,12 +630,25 @@ asset_evict_model :: proc(
 		gpu_scene_mark_asset_dirty(gpu, .Global_Indirect_Command)
 	}
 
-	// Retire the arena geometry after the in-flight frames drain.
+	// Retire the geometry once the submissions that could still read it have
+	// completed on both queues. Tag with the *submitted* timeline values at
+	// eviction; new frames cannot reference it because the model is deactivated
+	// above and the address table is re-uploaded before this frame's culling.
 	frame := loader.residency_frame + MODEL_PAYLOAD_DESTROY_DELAY
+	gfx_tag: u64
+	compute_tag: u64
+	if backend.timeline_snapshot != nil {
+		gfx_tag, compute_tag, _, _ = backend.timeline_snapshot()
+	}
 	for i in 0 ..< int(model.payload_count) {
 		handle := model.payload_buffers[i]
 		if handle == Gpu_Buffer_Handle(0) do continue
-		append(&loader.retiring_payloads, Retiring_Model_Payload{handle = handle, frame = frame})
+		append(&loader.retiring_payloads, Retiring_Model_Payload{
+			handle      = handle,
+			gfx_tag     = gfx_tag,
+			compute_tag = compute_tag,
+			ready_frame = frame,
+		})
 	}
 
 	// Unregister the model's meshes. The mesh store is keyed by asset, so match
