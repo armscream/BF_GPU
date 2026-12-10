@@ -321,13 +321,11 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 	// Async compute culling must be decided before the device comes up: the
 	// flag selects per-slot compute pools and buffer sharing families.
 	//
-	// Opt-in only. It is a net loss on small scenes (the queue hand-off costs
-	// ~8-10% with no culling work to overlap), and the texture-streaming upload
-	// path, when recorded on the compute queue, leaves image layout transitions
-	// not ordered for the graphics-queue fragment stage, faulting the device
-	// (VK_ERROR_DEVICE_LOST on large_scene_tex). Require an explicit project
-	// opt-in (async_compute_cull = true) or BF_GPU_ASYNC_COMPUTE=1; the GPU
-	// profile no longer auto-enables it.
+	// Enabled by default. Per-slot data is single-buffered and the compute
+	// submission is serialised behind the previous graphics submission, so the
+	// streaming upload path is safe (the old double-buffered swap that
+	// device-lost on large_scene_tex is gone). A project may opt out via
+	// async_compute_cull = false, or BF_GPU_ASYNC_COMPUTE=0 at runtime.
 	async_compute_requested := s.settings.async_compute_cull
 	async_compute_auto := false
 	if env := os.get_env_alloc("BF_GPU_ASYNC_COMPUTE", context.temp_allocator); len(env) > 0 {

@@ -425,7 +425,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 			shadow_blend_band = 0.10,
 			asset_upload_budget_bytes = 33554432,
 			asset_upload_budget_ms    = 4.0,
-			async_compute_cull = false,
+			async_compute_cull = true,
 			static_shadow_cache = true,
 			depth_prepass = false,
 			specular_antialiasing = true,
@@ -459,9 +459,10 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 		hiz_occlusion      = false,
 		frustum_culling    = true,
 		cone_culling       = true,
-		// Async compute culling comes from the project's renderer settings. It is
-		// off by default because the queue hand-off costs ~8-10% on small scenes
-		// with no culling work to overlap; BF_GPU_ASYNC_COMPUTE overrides for A/B.
+		// Async compute culling comes from the project's renderer settings and is
+		// on by default. It is safe on texture-streaming maps (single-buffered
+		// per-slot data, compute serialised behind the previous graphics submit);
+		// BF_GPU_ASYNC_COMPUTE overrides for A/B.
 		async_compute_cull = settings.async_compute_cull,
 		gpu_sort_extension = .None,
 		morton_clustering  = morton_mode.enabled,
