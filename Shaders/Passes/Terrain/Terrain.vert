@@ -2,10 +2,11 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference2 : require
 
-// Terrain surface pass (Render_Domain.Terrain). The CPU publishes only a height
-// field plus, per visible chunk, a uniform index grid and node constants; this
-// stage derives the world position and normal on the GPU and morphs toward the
-// next coarser grid by distance (CDLOD), so LOD transitions have no seam.
+// Terrain surface pass (Render_Domain.Terrain). The CPU publishes a clipmap: the
+// authored height field plus, per visible level, a uniform grid descriptor and
+// node constants; this stage derives the world position and normal on the GPU
+// and morphs toward the next coarser grid by distance (CDLOD), so LOD transitions
+// have no seam.
 // It forwards the interface the Shader Graph emitter targets:
 //   location 0: vec2 v_uv     (world XZ, world-aligned)
 //   location 1: vec3 v_world
@@ -23,8 +24,8 @@ layout(buffer_reference, std430) readonly buffer TerrainHeightBuffer {
 struct TerrainNode {
     vec4 gp;    // grid x0, grid z0, cells x, cells z
     vec4 grid;  // step (cells), cols, rows, lod
-    vec4 morph; // morph band low/high (metres), reserved, reserved
-    vec4 page;  // height slot, block grid x0, block grid z0, block width
+    vec4 morph; // morph band low/high (metres), height sample stride (cells), reserved
+    vec4 page;  // block base (float index), block grid x0, block grid z0, block width
 };
 
 layout(buffer_reference, std430) readonly buffer TerrainNodeBuffer {
@@ -41,7 +42,7 @@ layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {
 layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainHeightBuffer heights;
     TerrainNodeBuffer nodes;
-    vec4 mesh; // origin.x, origin.z, cell_size, height_width
+    vec4 mesh; // origin.x, origin.z, cell_size, clip block width
     TerrainDecalBuffer decals;
     uvec2 pad; // std430 alignment before the trailing vec4
     vec4 decal; // origin.x, origin.z, resolution, span (metres)
@@ -64,9 +65,9 @@ layout(location = 2) out vec3 v_normal;
 
 const float LOD_MORPH_MIN_SPAN = 1e-3;
 
-// Height samples live in a resident page pool: `base` selects the page's slot and
-// `lx`/`lz` are block-local. The block carries a one-cell apron, so normals and
-// the morph sample the neighbouring page's real heights at a seam.
+// Height samples live in a per-level block: `base` selects the block and
+// `lx`/`lz` are block-local. The block carries a one-sample apron, so normals and
+// the morph sample the neighbouring block's real heights at a seam.
 float terrain_height(TerrainHeightBuffer h, int base, int width, int lx, int lz) {
     int x = clamp(lx, 0, width - 1);
     int z = clamp(lz, 0, width - 1);
@@ -92,9 +93,9 @@ void main() {
 
     TerrainNode node = pc.terrain.nodes.data[gl_InstanceIndex];
 
-    // Per-node height-pool view: pageBase is the absolute float index into the
-    // combined near+far pool, page.w the block width, morph.z the sample stride in
-    // cells (1 near, 16 far). This lets one shader serve both tiers.
+    // Per-level height-block view: pageBase is the block's absolute float index,
+    // page.w the block width, morph.z the sample stride in cells (equal to the
+    // level step). One shader serves every level.
     int width = int(node.page.w);
     int pageBase = int(node.page.x);
     int blockX0 = int(node.page.y);
@@ -149,12 +150,4 @@ void main() {
     vec3 n = mix(nrm_fine, nrm_coarse, k);
     v_normal = dot(n, n) > 1e-8 ? normalize(n) : vec3(0.0, 1.0, 0.0);
     gl_Position = pc.viewProj * vec4(v_world, 1.0);
-    // Far chunks carry a positive normalized-depth bias (morph.w) so the coarse
-    // tier sits behind the detailed near tier where they overlap. Clamp in NDC so
-    // the bias can never push a vertex past the far plane.
-    if (node.morph.w != 0.0 && gl_Position.w > 0.0) {
-        float ndcZ = gl_Position.z / gl_Position.w;
-        ndcZ = min(ndcZ + node.morph.w, 0.999999);
-        gl_Position.z = ndcZ * gl_Position.w;
-    }
 }

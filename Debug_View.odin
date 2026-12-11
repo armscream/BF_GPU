@@ -257,28 +257,24 @@ culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
 		snap.count += 1
 	}
 
-	// Terrain chunk AABBs, so the heightfield's cull shape is visible alongside
-	// the instance boxes. Sampled by stride when the chunk set exceeds the cap.
+	// Terrain clipmap level AABBs, so the heightfield's cull shape is visible
+	// alongside the instance boxes. Sampled by stride when the level set exceeds
+	// the cap.
 	if terrain_mesh_active() && snap.count < CULLING_DEBUG_BOX_CAP {
 		sync.mutex_lock(&TERRAIN_MESH.lock)
-		nchunks := min(TERRAIN_MESH.chunk_count, TERRAIN_CHUNK_CAP)
+		nchunks := min(TERRAIN_MESH.clip.chunk_count, u32(TERRAIN_CHUNK_CAP))
 		cell := TERRAIN_MESH.cell_size
-		edge := TERRAIN_MESH.chunk_edge
 		origin := TERRAIN_MESH.origin
-		if cell > 0 && edge > 0 && nchunks > 0 {
-			tile_cells := int(edge / cell + 0.5)
-			if tile_cells < 1 do tile_cells = 1
+		if cell > 0 && nchunks > 0 {
 			terrain_cap := CULLING_DEBUG_MAX_TERRAIN_BOXES
-			step := max(1, (nchunks + terrain_cap - 1) / terrain_cap)
-			for ci := 0; ci < nchunks; ci += step {
+			step := max(1, (int(nchunks) + terrain_cap - 1) / terrain_cap)
+			for ci := 0; ci < int(nchunks); ci += step {
 				if snap.count >= CULLING_DEBUG_BOX_CAP do break
-				chunk := &TERRAIN_MESH.chunks[ci]
-				gx0 := int(chunk.coord[0]) * tile_cells
-				gz0 := int(chunk.coord[1]) * tile_cells
-				x0 := origin.x + f32(gx0) * cell
-				z0 := origin.z + f32(gz0) * cell
-				x1 := origin.x + f32(gx0 + int(chunk.size[0])) * cell
-				z1 := origin.z + f32(gz0 + int(chunk.size[1])) * cell
+				chunk := &TERRAIN_MESH.clip.chunks[ci]
+				x0 := origin.x + f32(chunk.coord[0]) * cell
+				z0 := origin.z + f32(chunk.coord[1]) * cell
+				x1 := origin.x + f32(chunk.coord[0] + i32(chunk.size[0])) * cell
+				z1 := origin.z + f32(chunk.coord[1] + i32(chunk.size[1])) * cell
 				mn := mth.Vec3{x0, chunk.min_y, z0}
 				mx := mth.Vec3{x1, chunk.max_y, z1}
 				snap.boxes[snap.count] = Culling_Debug_Box {
@@ -709,31 +705,17 @@ Debug_GPU_State :: struct {
 	// fresh compact list (which is still built later in the same frame).
 	terrain_prepass_compact_args_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_prepass_count_buffers:        [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	// GPU terrain cull inputs/outputs: per-chunk descriptors, the persistent LOD
-	// hysteresis state, and the GPU-resident candidate count the prepass and
-	// candidate draw read. The cull itself is TerrainCull.comp.
+	// GPU terrain cull inputs/outputs: per-level clipmap descriptors and the
+	// GPU-resident candidate count the prepass and candidate draw read. The cull
+	// itself is TerrainCull.comp.
 	terrain_chunk_buffers:            [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_chunk_mapped:             [MAX_FRAMES_IN_FLIGHT]rawptr,
-	terrain_lod_buffers:              [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_candidate_count_buffers:  [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	// Per frame-slot streaming cache. The height pool stores one block per
-	// resident page; page_coord/page_hash record what content each residency slot
-	// currently holds so an unchanged page is not re-uploaded (a sculpt stroke only
-	// re-uploads the pages whose samples changed). chunk_generation and
-	// chunk_revision gate the chunk descriptor flush.
-	terrain_slot_page_coord:     [MAX_FRAMES_IN_FLIGHT][TERRAIN_RESIDENT_PAGE_CAP][2]i32,
-	terrain_slot_page_hash:      [MAX_FRAMES_IN_FLIGHT][TERRAIN_RESIDENT_PAGE_CAP]u64,
-	// Far tier per-slot cache: which far page each far slot holds and the hash of
-	// the coarse block whose samples it uploaded. Rebuilt when the window moves
-	// (far_generation) or the authored heights change (revision).
-	terrain_slot_far_coord:      [MAX_FRAMES_IN_FLIGHT][TERRAIN_FAR_PAGE_CAP][2]i32,
-	terrain_slot_far_hash:       [MAX_FRAMES_IN_FLIGHT][TERRAIN_FAR_PAGE_CAP]u64,
-	terrain_slot_far_generation: [MAX_FRAMES_IN_FLIGHT]u64,
-	terrain_slot_far_revision:   [MAX_FRAMES_IN_FLIGHT]u64,
-	terrain_slot_far_count:      [MAX_FRAMES_IN_FLIGHT]u32,
-	terrain_slot_index_signature: [MAX_FRAMES_IN_FLIGHT]u64,
-	terrain_slot_chunk_generation: [MAX_FRAMES_IN_FLIGHT]u64,
-	terrain_slot_chunk_revision:   [MAX_FRAMES_IN_FLIGHT]u64,
+	// Per frame-slot clipmap cache. index_signature gates the one-time topology
+	// upload; clip_generation gates the per-level block and chunk flush so an
+	// unchanged clipmap is not re-uploaded each frame.
+	terrain_slot_index_signature:  [MAX_FRAMES_IN_FLIGHT]u64,
+	terrain_slot_clip_generation:  [MAX_FRAMES_IN_FLIGHT]u64,
 	terrain_slot_chunk_count:      [MAX_FRAMES_IN_FLIGHT]u32,
 	terrain_slot_draw_count: [MAX_FRAMES_IN_FLIGHT]u32,
 	terrain_slot_hzb_compacted: [MAX_FRAMES_IN_FLIGHT]bool,
@@ -742,11 +724,8 @@ Debug_GPU_State :: struct {
 	terrain_slot_prepass_compacted: [MAX_FRAMES_IN_FLIGHT]bool,
 	terrain_slot_upload_ok: [MAX_FRAMES_IN_FLIGHT]bool,
 	// The GPU cull runs once per frame (the first culling pass); later passes only
-	// compact. reset_lod asks the cull to zero the slot's hysteresis state when
-	// the resident chunk set changed.
+	// compact.
 	terrain_slot_cull_built: [MAX_FRAMES_IN_FLIGHT]bool,
-	terrain_slot_reset_lod:  [MAX_FRAMES_IN_FLIGHT]bool,
-	terrain_slot_residency_gen: [MAX_FRAMES_IN_FLIGHT]u64,
 	// Generic preview meshes for overlay mesh layers 1..7.
 	preview_buffers:         [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	preview_mapped:          [MAX_FRAMES_IN_FLIGHT]rawptr,
@@ -1470,8 +1449,8 @@ vulkan_debug_init :: proc() -> bool {
 			}
 
 			// GPU terrain cull data. The chunk descriptor buffer is host-visible (it is
-			// re-uploaded on a terrain edit); the hysteresis state and candidate count
-			// are GPU-resident (written by TerrainCull.comp).
+			// re-uploaded on a terrain edit); the candidate count is GPU-resident
+			// (written by TerrainCull.comp).
 			chunk_buf, chunk_created := vulkan_create_buffer(
 				TERRAIN_CHUNK_DESC_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
@@ -1485,14 +1464,6 @@ vulkan_debug_init :: proc() -> bool {
 				} else {
 					vulkan_destroy_buffer_now(&chunk_buf)
 				}
-			}
-			lod_buf, lod_created := vulkan_create_buffer(
-				vk.DeviceSize(size_of(i32) * TERRAIN_CHUNK_CAP),
-				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
-				.GPU_ONLY,
-			)
-			if lod_created {
-				st.terrain_lod_buffers[slot] = lod_buf
 			}
 			candidate_count_buf, candidate_count_created := vulkan_create_buffer(
 				vk.DeviceSize(size_of(u32)),
@@ -1519,12 +1490,6 @@ vulkan_debug_init :: proc() -> bool {
 					vulkan_destroy_buffer_now(&preview_buf)
 				}
 			}
-		}
-
-		// Force the first page upload for every slot: a real page hash will not match
-		// the sentinel, so the content-hash gate starts from "not uploaded".
-		for s in 0 ..< MAX_FRAMES_IN_FLIGHT {
-			for i in 0 ..< TERRAIN_RESIDENT_PAGE_CAP do st.terrain_slot_page_hash[s][i] = ~u64(0)
 		}
 
 		st.initialized = true
@@ -1612,9 +1577,6 @@ vulkan_debug_shutdown :: proc() {
 				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_chunk_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_chunk_buffers[slot])
-		}
-		if st.terrain_lod_buffers[slot].allocation != nil {
-			vulkan_destroy_buffer_now(&st.terrain_lod_buffers[slot])
 		}
 		if st.terrain_candidate_count_buffers[slot].allocation != nil {
 			vulkan_destroy_buffer_now(&st.terrain_candidate_count_buffers[slot])
