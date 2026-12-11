@@ -1401,8 +1401,6 @@ GPU_Runtime_Settings :: struct {
 	// terrain_quality is a Core.Terrain_Quality value; .Off hides terrain.
 	terrain_quality:       u8,
 	terrain_view_distance: f32,
-	terrain_lod0_chunks:   f32,
-	terrain_lod_count:     u32,
 	post: Post_Settings,
 }
 

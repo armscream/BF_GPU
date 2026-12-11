@@ -423,8 +423,6 @@ graphics_settings_from_runtime :: proc(
 		particle_quality   = rt.particle_quality,
 		terrain_quality    = Core.Terrain_Quality(rt.terrain_quality),
 		terrain_view_distance = rt.terrain_view_distance,
-		terrain_lod0_chunks   = rt.terrain_lod0_chunks,
-		terrain_lod_count     = rt.terrain_lod_count,
 		ao_mode            = rt.post.ao_mode,
 		ao_radius          = rt.post.ao_radius,
 		ao_intensity       = rt.post.ao_intensity,
@@ -485,8 +483,6 @@ graphics_settings_to_runtime :: proc(
 	rt.particle_quality    = gs.particle_quality
 	rt.terrain_quality       = u8(gs.terrain_quality)
 	rt.terrain_view_distance = gs.terrain_view_distance
-	rt.terrain_lod0_chunks   = gs.terrain_lod0_chunks
-	rt.terrain_lod_count     = gs.terrain_lod_count
 	rt.post = Post_Settings {
 		exposure_mode  = Exposure_Mode(gs.exposure_mode),
 		exposure_ev    = gs.exposure_ev,

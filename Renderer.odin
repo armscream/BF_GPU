@@ -217,10 +217,6 @@ sanitize_gpu_settings :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Set
 	out.particle_budget  = particle_budget_sanitize(settings.particle_budget)
 	out.particle_quality = particle_quality_sanitize(settings.particle_quality)
 	if out.terrain_view_distance < 0 do out.terrain_view_distance = 0
-	if out.terrain_lod0_chunks < 0 do out.terrain_lod0_chunks = 0
-	if out.terrain_lod_count > u32(Core.TERRAIN_MESH_LOD_COUNT) {
-		out.terrain_lod_count = u32(Core.TERRAIN_MESH_LOD_COUNT)
-	}
 	if out.frame_rate_limit > 1000 do out.frame_rate_limit = 1000
 	if out.lod_count == 0 do out.lod_count = DEFAULT_GPU_LOD_COUNT
 	return out

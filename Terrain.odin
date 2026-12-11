@@ -681,8 +681,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 
 // Terrain_Runtime_Config is the per-frame terrain draw policy derived from
 // GPU_Runtime_Settings so a menu change applies live. The clipmap uses only the
-// quality off-switch and the view distance; the authored per-tile LOD fields are
-// retained in settings for the editor and future multi-instance work.
+// quality off-switch and the view distance.
 Terrain_Runtime_Config :: struct {
 	hidden:        bool, // terrain_quality == .Off
 	view_distance: f32,  // metres; <= 0 disables the distance cull
