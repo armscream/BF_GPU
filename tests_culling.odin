@@ -62,19 +62,26 @@ light_ref_pack_masks_overflowing_index :: proc(t: ^testing.T) {
 @(test)
 culling_reset_count_covers_every_indirect_command_slot :: proc(t: ^testing.T) {
 	// The reset pass clears instanceCount on each slot. It must be bounded by
-	// the resident command slots, never by the live instance count: a scene
-	// with one instance and many (mesh, lod) commands would otherwise leave
-	// most slots unreset, and their instanceCount would grow every frame.
+	// the resident command-table rows (and the multi-cell claim table), never by
+	// the live instance count: a scene with one instance and many (mesh, lod)
+	// commands would otherwise leave most slots unreset, and their instanceCount
+	// would grow every frame.
 	gpu: GPU_Scene
-	defer delete(gpu.indirect_commands)
-	gpu.indirect_commands = make([dynamic]GPU_Indirect_Command, 0, 4)
-	for _ in 0 ..< 304 do append(&gpu.indirect_commands, GPU_Indirect_Command{})
+	defer delete(gpu.draw_groups.table)
+	for _ in 0 ..< 304 do append(&gpu.draw_groups.table, Gpu_Draw_Group{})
 	gpu.frame_indirect_cmd_count = 1 // one live instance
+	gpu.frame_instance_slots = 0
 
 	testing.expect_value(t, culling_reset_dispatch_count(&gpu), u32(304))
 
+	// The reset also clears the multi-cell claim table, so the larger of the two
+	// bounds wins.
+	gpu.frame_instance_slots = 400
+	testing.expect_value(t, culling_reset_dispatch_count(&gpu), u32(400))
+
 	// An empty command list still needs one thread to publish the zero draw count.
-	clear(&gpu.indirect_commands)
+	clear(&gpu.draw_groups.table)
+	gpu.frame_instance_slots = 0
 	testing.expect_value(t, culling_reset_dispatch_count(&gpu), u32(1))
 }
 
@@ -738,7 +745,9 @@ compact_draw_regions_split_by_material_class :: proc(t: ^testing.T) {
 	// so a mismatch would let a pass read another class's region (or run past the
 	// buffer).
 	testing.expect_value(t, COMPACT_DRAW_CLASS_COUNT, u32(3))
-	testing.expect_value(t, size_of(Gpu_Draw_Group), 20) // command + class + descriptor
+	// 6 x u32: command_index, instance_offset, instance_capacity, descriptor_index,
+	// material_class, pipeline.
+	testing.expect_value(t, size_of(Gpu_Draw_Group), 24)
 	testing.expect_value(t, size_of(PC_Draw_Compaction), 48)
 
 	total := u64(2048)
