@@ -170,15 +170,21 @@ Terrain_Node :: struct {
 #assert(size_of(Terrain_Node) == 64)
 
 // Terrain_Root is the header reached through the push constant's buffer
-// reference: the height page pool, the node array buffer and the mesh transform
-// constants (u64,u64,vec4). mesh.w is the page block width, not the world width.
+// reference: the height page pool, the node array buffer, the mesh transform
+// constants, and the micro-decal normal-depth layer. The explicit `pad0` matches
+// std430's 16-byte alignment for the trailing vec4, so the GLSL and Odin layouts
+// agree. mesh.w is the page block width, not the world width; decal.xy is the
+// layer's world origin, decal.z its resolution and decal.w the world span.
 Terrain_Root :: struct {
 	heights: u64, // TerrainHeightBuffer device address
 	nodes:   u64, // TerrainNodeBuffer device address
 	mesh:    [4]f32, // origin.x, origin.z, cell_size, page_block_width
+	decals:  u64, // TerrainDecalBuffer device address (0 = none)
+	pad0:    u64, // std430 alignment before the trailing vec4
+	decal:   [4]f32, // origin.x, origin.z, resolution, span (metres)
 }
 
-#assert(size_of(Terrain_Root) == 32)
+#assert(size_of(Terrain_Root) == 64)
 
 // TerrainHzbCulling.comp push constant. The candidate count is published by
 // TerrainCull.comp and read from its buffer; the host dispatch is bounded by the
@@ -446,6 +452,14 @@ terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	TERRAIN_MESH.index_signature = signature
 	TERRAIN_MESH.revision += 1
 	sync.mutex_unlock(&TERRAIN_MESH.lock)
+
+	// Size the micro-decal layer to the authored footprint. Configure is a no-op
+	// when the bounds did not move, so a sculpt revision keeps painted decals.
+	if cells > 0 {
+		span := f32(cells) * desc.cell_size
+		res := u32(clamp(int(cells) * 2, int(TERRAIN_DECAL_MIN_RES), int(TERRAIN_DECAL_MAX_RES)))
+		_ = terrain_decals_configure(desc.origin.x, desc.origin.z, span, res)
+	}
 	return true
 }
 
@@ -486,6 +500,7 @@ terrain_mesh_clear :: proc() {
 	TERRAIN_MESH.allocator = {}
 	TERRAIN_MESH.revision += 1
 	sync.mutex_unlock(&TERRAIN_MESH.lock)
+	terrain_decals_clear()
 }
 
 @(private)
@@ -1042,6 +1057,7 @@ terrain_mesh_upload_slot :: proc(slot: int) -> (chunk_count: u32, ok: bool) {
 		TERRAIN_MESH.origin.x, TERRAIN_MESH.origin.z,
 		TERRAIN_MESH.cell_size, f32(TERRAIN_PAGE_WIDTH),
 	}
+	terrain_decals_upload_slot(slot, root)
 	sync.mutex_unlock(&TERRAIN_MESH.lock)
 
 	_ = vma.FlushAllocation(

@@ -693,6 +693,11 @@ Debug_GPU_State :: struct {
 	terrain_node_mapped:     [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_root_buffers:    [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_root_mapped:     [MAX_FRAMES_IN_FLIGHT]rawptr,
+	// Micro-decal normal-depth layer. One RGBA8 storage buffer per slot, sized to
+	// TERRAIN_DECAL_MAX_RES and uploaded only when the layer revision moves.
+	terrain_decal_buffers:      [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_decal_mapped:       [MAX_FRAMES_IN_FLIGHT]rawptr,
+	terrain_slot_decal_revision: [MAX_FRAMES_IN_FLIGHT]u64,
 	// Terrain-as-occludee: per-candidate AABBs (host-visible) and the compacted
 	// args + GPU draw count the indirect-count draw consumes.
 	terrain_bounds_buffers:       [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
@@ -1387,6 +1392,23 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 
+			// Micro-decal normal-depth layer: one storage buffer per slot, read by the
+			// terrain fragment through the root header.
+			decal_buf, decal_created := vulkan_create_buffer(
+				TERRAIN_DECAL_BUFFER_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.CPU_TO_GPU,
+			)
+			if decal_created {
+				decal_mapped: rawptr
+				if vma.MapMemory(VULKAN_STATE.allocator, decal_buf.allocation, &decal_mapped) == .SUCCESS {
+					st.terrain_decal_buffers[slot] = decal_buf
+					st.terrain_decal_mapped[slot] = decal_mapped
+				} else {
+					vulkan_destroy_buffer_now(&decal_buf)
+				}
+			}
+
 			// Terrain-as-occludee buffers. Optional: without them the terrain keeps
 			// the plain indirect draw path.
 			bounds_buf, bounds_created := vulkan_create_buffer(
@@ -1515,6 +1537,12 @@ vulkan_debug_shutdown :: proc() {
 				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_root_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_root_buffers[slot])
+		}
+		if st.terrain_decal_buffers[slot].allocation != nil {
+			if st.terrain_decal_mapped[slot] != nil {
+				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_decal_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.terrain_decal_buffers[slot])
 		}
 		if st.preview_buffers[slot].allocation != nil {
 			if st.preview_mapped[slot] != nil {

@@ -10,6 +10,10 @@
 //
 // The normal comes from screen-space derivatives of the world position, so the
 // mesh carries no normal attribute and every LOD triangle lights right.
+//
+// Micro decals (footprints, tyre tracks) are a normal-depth layer, not geometry:
+// this shader samples the world-space RGBA8 layer and perturbs only the shading
+// normal, so collision and the height field are untouched.
 
 struct TerrainVertex {
     vec4 position;
@@ -20,12 +24,41 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainVertexBuffer {
     TerrainVertex data[];
 };
 
+struct TerrainNode {
+    vec4 gp;
+    vec4 grid;
+    vec4 morph;
+    vec4 page;
+};
+
+layout(buffer_reference, std430) readonly buffer TerrainHeightBuffer {
+    float data[];
+};
+
+layout(buffer_reference, std430) readonly buffer TerrainNodeBuffer {
+    TerrainNode data[];
+};
+
+layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {
+    uint data[];
+};
+
+// Root header: heights, nodes, the mesh transform and the micro-decal layer.
+layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
+    TerrainHeightBuffer heights;
+    TerrainNodeBuffer nodes;
+    vec4 mesh;   // origin.x, origin.z, cell_size, page width
+    TerrainDecalBuffer decals;
+    uvec2 pad;   // std430 alignment before the trailing vec4
+    vec4 decal;  // origin.x, origin.z, resolution, span (metres)
+};
+
 layout(push_constant) uniform PushConstants {
-    TerrainVertexBuffer vertices;
-    uvec2 pad0;
+    TerrainRootBuffer terrain;
+    vec2 eye_xy;
     mat4 viewProj;
     uint vertexCount;
-    uint pad1;
+    float eye_z;
     uvec2 pad2;
     vec4 material0; // xyz base colour, w grid spacing (m)
     vec4 material1; // x grid strength, yzw sun dir
@@ -35,6 +68,32 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec3 v_world;
 layout(location = 2) in vec3 v_normal;
 layout(location = 0) out vec4 out_colour;
+
+uint terrain_decal_texel(int x, int z, int res) {
+    int cx = clamp(x, 0, res - 1);
+    int cz = clamp(z, 0, res - 1);
+    return pc.terrain.decals.data[cz * res + cx];
+}
+
+// Bilinear sample of the packed decal layer. Returns (normal.x, normal.z, depth,
+// coverage); coverage 0 means "no decal here".
+vec4 terrain_decal_sample(vec2 world_xz) {
+    float res_f = pc.terrain.decal.z;
+    if (res_f <= 0.0) return vec4(0.0);
+    float span = max(pc.terrain.decal.w, 1e-6);
+    vec2 uv = (world_xz - pc.terrain.decal.xy) / span;
+    if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) return vec4(0.0);
+
+    int res = int(res_f);
+    vec2 p = uv * res_f - 0.5;
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec4 c00 = unpackUnorm4x8(terrain_decal_texel(i0.x,     i0.y,     res));
+    vec4 c10 = unpackUnorm4x8(terrain_decal_texel(i0.x + 1, i0.y,     res));
+    vec4 c01 = unpackUnorm4x8(terrain_decal_texel(i0.x,     i0.y + 1, res));
+    vec4 c11 = unpackUnorm4x8(terrain_decal_texel(i0.x + 1, i0.y + 1, res));
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
 
 void main() {
     vec3 normal = normalize(v_normal);
@@ -60,6 +119,15 @@ void main() {
         else if (dbg == 5u) colour = vec3(1.0);        // Roughness (terrain is flat)
         out_colour = vec4(colour, 1.0);
         return;
+    }
+
+    // Micro-decal normal-depth layer: perturb shading only. The encoded normal is
+    // a tangent-space XZ offset; coverage scales it so a soft dab fades out.
+    vec4 dec = terrain_decal_sample(v_world.xz);
+    if (dec.a > 0.001) {
+        vec2 dnormal = dec.rg * 2.0 - 1.0;
+        normal = normalize(normal + vec3(dnormal.x, 0.0, dnormal.y) * dec.a);
+        colour *= 1.0 - dec.b * dec.a * 0.25;
     }
 
     float ndl = max(dot(normal, normalize(pc.material1.yzw)), 0.0);

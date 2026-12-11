@@ -31,11 +31,20 @@ layout(buffer_reference, std430) readonly buffer TerrainNodeBuffer {
     TerrainNode data[];
 };
 
-// Root header: the two buffer references plus the mesh transform constants.
+// Micro-decal normal-depth layer: one packed RGBA8 u32 per texel.
+layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {
+    uint data[];
+};
+
+// Root header: the buffer references plus the mesh transform constants. The
+// decal fields describe the world-space normal-depth layer.
 layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainHeightBuffer heights;
     TerrainNodeBuffer nodes;
     vec4 mesh; // origin.x, origin.z, cell_size, height_width
+    TerrainDecalBuffer decals;
+    uvec2 pad; // std430 alignment before the trailing vec4
+    vec4 decal; // origin.x, origin.z, resolution, span (metres)
 };
 
 layout(push_constant) uniform PushConstants {

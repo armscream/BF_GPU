@@ -691,6 +691,23 @@ renderer_service_terrain_mesh_clear :: proc() {
 	terrain_mesh_clear()
 }
 
+renderer_service_terrain_decals_configure :: proc(
+	origin_x, origin_z, span: f32,
+	resolution: u32,
+) -> bool {
+	return terrain_decals_configure(origin_x, origin_z, span, resolution)
+}
+
+renderer_service_terrain_decal_stamp :: proc(
+	world_x, world_z, radius, normal_x, normal_z, depth, strength: f32,
+) -> bool {
+	return terrain_decal_stamp(world_x, world_z, radius, normal_x, normal_z, depth, strength)
+}
+
+renderer_service_terrain_decals_clear :: proc() {
+	terrain_decals_clear()
+}
+
 renderer_service_overlay_layer_mesh_set :: proc(
 	layer: u32,
 	vertices: [^]Core.Overlay_Line_Vertex,
@@ -934,6 +951,9 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.set_preview_mode         = renderer_service_set_preview_mode
 	svc.terrain_mesh_set         = renderer_service_terrain_mesh_set
 	svc.terrain_mesh_clear       = renderer_service_terrain_mesh_clear
+	svc.terrain_decals_configure = renderer_service_terrain_decals_configure
+	svc.terrain_decal_stamp      = renderer_service_terrain_decal_stamp
+	svc.terrain_decals_clear     = renderer_service_terrain_decals_clear
 	svc.set_culling_debug_frozen = renderer_set_culling_debug_frozen
 	svc.get_culling_debug_frozen = renderer_get_culling_debug_frozen
 	svc.set_scene_clip      = renderer_service_set_scene_clip
