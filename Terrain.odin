@@ -68,8 +68,8 @@ Terrain_Cull_Chunk :: struct {
 	size:        [2]u32,
 	min_y:       f32,
 	max_y:       f32,
-	first_index: [Core.TERRAIN_MESH_LOD_COUNT]u32,
-	index_count: [Core.TERRAIN_MESH_LOD_COUNT]u32,
+	first_index: u32, // index-buffer offset of the level's quad list
+	index_count: u32, // index count of the level's quad list
 	page:        [4]i32, // level block base (float index), block grid x0, block grid z0, block width
 	step:        u32,    // cells between level samples (1, 2, 4, ...)
 	segments:    u32,    // quads per axis (TERRAIN_CLIP_GRID)
@@ -91,10 +91,9 @@ TERRAIN_CHUNK_TOTAL_BYTES  :: TERRAIN_CHUNK_DESC_BYTES * TERRAIN_MAX_INSTANCES
 TERRAIN_BOUNDS_TOTAL_BYTES :: TERRAIN_BOUNDS_BYTES * TERRAIN_MAX_INSTANCES
 TERRAIN_COUNT_TOTAL_BYTES  :: vk.DeviceSize(size_of(u32) * TERRAIN_MAX_INSTANCES)
 
-// The GLSL std430 mirror (TerrainCull.comp) rounds the struct up to 16 bytes for
-// its ivec4 page field; keep the Odin size at that boundary so array strides
-// match field-for-field.
-#assert(size_of(Terrain_Cull_Chunk) == 112)
+// The GLSL std430 mirror (TerrainCull.comp) aligns the ivec4 page field to 16
+// bytes; keep the Odin size at that boundary so array strides match.
+#assert(size_of(Terrain_Cull_Chunk) == 64)
 
 // The clipmap cull push constant: frame context plus the pointers the cull writes
 // and the per-frame camera/origin constants. No LOD selection or adjacency state:
@@ -551,8 +550,8 @@ terrain_clip_update_at :: proc(index: int, eye_x, eye_z, view_distance: f32) {
 			morph_low   = band_lo,
 			morph_high  = band_hi,
 		}
-		chunk.first_index[0] = first
-		chunk.index_count[0] = count
+		chunk.first_index = first
+		chunk.index_count = count
 		clip.chunks[clip.chunk_count] = chunk
 		clip.chunk_count += 1
 	}

@@ -15,7 +15,6 @@
 // work: every level already carries its own step.
 
 #define TERRAIN_CHUNK_CAP 64
-#define TERRAIN_LOD_COUNT 7
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,8 +24,8 @@ struct TerrainChunk {
     uvec2 size;                     // cells x, cells z
     float minY;
     float maxY;
-    uint firstIndex[TERRAIN_LOD_COUNT];
-    uint indexCount[TERRAIN_LOD_COUNT];
+    uint firstIndex;                // index-buffer offset of the level's quad list
+    uint indexCount;                // index count of the level's quad list
     ivec4 page;                     // block base, block grid x0, block grid z0, width
     uint step;                      // cells between level samples
     uint segments;                  // quads per axis
@@ -82,9 +81,9 @@ void main() {
 
     uint rejected = 0u;
     for (uint ci = tid; ci < n; ci += wg) {
-        TerrainChunk chunk = pc.chunksAddr.data[ci];
-        uint indexCount = chunk.indexCount[0];
-        if (indexCount == 0u) continue;
+        		TerrainChunk chunk = pc.chunksAddr.data[ci];
+        		uint indexCount = chunk.indexCount;
+        		if (indexCount == 0u) continue;
 
         int gx0 = int(chunk.coord.x);
         int gz0 = int(chunk.coord.y);
@@ -113,7 +112,7 @@ void main() {
         pc.nodesAddr.data[nodeBase + 2u] = vec4(chunk.morphLow, chunk.morphHigh, step, 0.0);
         pc.nodesAddr.data[nodeBase + 3u] = vec4(chunk.page);
 
-        pc.argsAddr.data[slot] = VkDrawIndexedIndirectCommand(indexCount, 1u, chunk.firstIndex[0], 0, slot);
+        		pc.argsAddr.data[slot] = VkDrawIndexedIndirectCommand(indexCount, 1u, chunk.firstIndex, 0, slot);
 
         pc.boundsAddr.data[slot * 2u] = vec4(bmin, 0.0);
         pc.boundsAddr.data[slot * 2u + 1u] = vec4(bmax, 0.0);

@@ -137,11 +137,11 @@ terrain_clip_blocks_match_source :: proc(t: ^testing.T) {
 		testing.expect_value(t, chunk.step, u32(1 << uint(l)))
 		testing.expect_value(t, chunk.segments, u32(TERRAIN_CLIP_GRID))
 		if l == 0 {
-			testing.expect_value(t, chunk.first_index[0], u32(0))
-			testing.expect_value(t, chunk.index_count[0], clip.full_index_count)
+			testing.expect_value(t, chunk.first_index, u32(0))
+			testing.expect_value(t, chunk.index_count, clip.full_index_count)
 		} else {
-			testing.expect_value(t, chunk.first_index[0], clip.full_index_count)
-			testing.expect_value(t, chunk.index_count[0], clip.ring_index_count)
+			testing.expect_value(t, chunk.first_index, clip.full_index_count)
+			testing.expect_value(t, chunk.index_count, clip.ring_index_count)
 		}
 
 		for lz in 0 ..< width {
