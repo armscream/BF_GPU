@@ -1096,6 +1096,10 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	if !s.initialized do return
 	if !s.upload_scene_ok do return
 
+	// Consumed only by the depth-prepass culling pass; default off until the
+	// Hi-Z state below proves a matched previous-frame pyramid is available.
+	renderer_set_temporal_cull_valid(false)
+
 	upload_begin_ns := diag_begin_frame()
 
 	// Prefer GPU culling counters over the CPU frustum mirror when the GPU chain
@@ -1108,21 +1112,36 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// previous depth pyramid an unsound occluder, so occlusion is disabled for
 	// this frame; the pyramid is rebuilt from the new viewpoint.
 	hiz_camera_valid := true
+	// Separate from hiz_camera_valid: on the depth-prepass path the shading cull
+	// always reads a pyramid built this frame, but the *prepass* cull samples the
+	// resident (previous-frame) pyramid and may only do so when the current camera
+	// still matches the viewpoint that built it.
+	temporal_cull_valid := false
 	vulkan_hiz_clear_camera_cut_flag()
 	if s.settings.hiz_occlusion && !s.gpu.cpu_visibility && vulkan_hiz_initialized() {
+		camera: ^Gpu_Camera = nil
+		if int(s.gpu.frame_active_camera) < len(s.gpu.cameras.data) {
+			camera = &s.gpu.cameras.data[s.gpu.frame_active_camera]
+		}
 		if vulkan_traditional_hzb_prepass_available() {
-			// The pyramid is rebuilt from this frame's depth before culling, so a
-			// moving camera is fine; the stale-snapshot checks do not apply.
-			vulkan_hiz_invalidate_camera()
-		} else if int(s.gpu.frame_active_camera) < len(s.gpu.cameras.data) {
+			// The resident pyramid in this slot was built the last time the slot was
+			// used; compare against that viewpoint (stored before this frame updates
+			// it) so the prepass can temporal-cull against a matched, if old, view.
+			// The shade pass rebuilds from this frame's depth, so shading occlusion
+			// stays valid regardless of the match.
+			temporal_cull_valid = camera != nil && vulkan_hiz_camera_matches(camera)
+			if camera != nil do vulkan_hiz_snapshot_camera(camera)
+		} else if camera != nil {
 			// The pyramid is built from the active camera's render, so match it.
-			camera := &s.gpu.cameras.data[s.gpu.frame_active_camera]
 			hiz_camera_valid = vulkan_hiz_camera_matches(camera)
 			vulkan_hiz_snapshot_camera(camera)
 		}
 	} else {
 		vulkan_hiz_invalidate_camera()
 	}
+	renderer_set_temporal_cull_valid(
+		temporal_cull_valid && temporal_cull_env_enabled() && !renderer_get_culling_debug_frozen(),
+	)
 
 	// Snapshot the sorted transparent draw list here, on the loader thread,
 	// because the asset pools it reads are mutated by this stage.

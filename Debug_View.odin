@@ -704,6 +704,11 @@ Debug_GPU_State :: struct {
 	terrain_bounds_mapped:        [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_compact_args_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_count_buffers:        [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	// Second compaction target for the temporal depth-prepass cull, so it can
+	// sample the previous-frame pyramid without overwriting the shade pass's
+	// fresh compact list (which is still built later in the same frame).
+	terrain_prepass_compact_args_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_prepass_count_buffers:        [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	// GPU terrain cull inputs/outputs: per-chunk descriptors, the persistent LOD
 	// hysteresis state, and the GPU-resident candidate count the prepass and
 	// candidate draw read. The cull itself is TerrainCull.comp.
@@ -732,6 +737,9 @@ Debug_GPU_State :: struct {
 	terrain_slot_chunk_count:      [MAX_FRAMES_IN_FLIGHT]u32,
 	terrain_slot_draw_count: [MAX_FRAMES_IN_FLIGHT]u32,
 	terrain_slot_hzb_compacted: [MAX_FRAMES_IN_FLIGHT]bool,
+	// The depth-prepass temporal compaction is a separate product from the shade
+	// compaction; this gates which args list the prepass draws from.
+	terrain_slot_prepass_compacted: [MAX_FRAMES_IN_FLIGHT]bool,
 	terrain_slot_upload_ok: [MAX_FRAMES_IN_FLIGHT]bool,
 	// The GPU cull runs once per frame (the first culling pass); later passes only
 	// compact. reset_lod asks the cull to zero the slot's hysteresis state when
@@ -1441,6 +1449,25 @@ vulkan_debug_init :: proc() -> bool {
 			if count_created {
 				st.terrain_count_buffers[slot] = count_buf
 			}
+			// Temporal (previous-frame pyramid) prepass compaction target: a
+			// second args/count pair so the shade pass's fresh compaction stays
+			// independent.
+			prepass_compact_buf, prepass_compact_created := vulkan_create_buffer(
+				TERRAIN_ARGS_BYTES,
+				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.GPU_ONLY,
+			)
+			if prepass_compact_created {
+				st.terrain_prepass_compact_args_buffers[slot] = prepass_compact_buf
+			}
+			prepass_count_buf, prepass_count_created := vulkan_create_buffer(
+				vk.DeviceSize(size_of(u32)),
+				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST},
+				.GPU_ONLY,
+			)
+			if prepass_count_created {
+				st.terrain_prepass_count_buffers[slot] = prepass_count_buf
+			}
 
 			// GPU terrain cull data. The chunk descriptor buffer is host-visible (it is
 			// re-uploaded on a terrain edit); the hysteresis state and candidate count
@@ -1573,6 +1600,12 @@ vulkan_debug_shutdown :: proc() {
 		}
 		if st.terrain_count_buffers[slot].allocation != nil {
 			vulkan_destroy_buffer_now(&st.terrain_count_buffers[slot])
+		}
+		if st.terrain_prepass_compact_args_buffers[slot].allocation != nil {
+			vulkan_destroy_buffer_now(&st.terrain_prepass_compact_args_buffers[slot])
+		}
+		if st.terrain_prepass_count_buffers[slot].allocation != nil {
+			vulkan_destroy_buffer_now(&st.terrain_prepass_count_buffers[slot])
 		}
 		if st.terrain_chunk_buffers[slot].allocation != nil {
 			if st.terrain_chunk_mapped[slot] != nil {

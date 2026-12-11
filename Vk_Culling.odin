@@ -468,6 +468,69 @@ culling_dynamic_fallback :: proc(morton_active: bool, chunk_count, dynamic_count
 	return !morton_active && chunk_count > 0 && dynamic_count > 0
 }
 
+// Temporal (N-1) culling. The depth-prepass cull normally runs with occlusion off
+// to build the full frustum-visible list the prepass renders. When the resident
+// (previous-frame) Hi-Z pyramid was built from a viewpoint close to the current
+// one, that pass may instead cull *conservatively* against it, producing an
+// overlap subset: geometry that was clearly hidden last frame and has not been
+// revealed by camera motion is skipped, cutting prepass raster work. The shading
+// cull still refines against this frame's freshly built pyramid, so a temporal
+// omission only drops a potential occluder from the pyramid (more overdraw, never
+// a missing visible object).
+//
+// Set once per frame from render_upload_frame_step; read when the prepass cull is
+// recorded.
+@(private)
+TEMPORAL_CULL_VALID: bool
+
+// renderer_temporal_cull_valid reports whether this frame's depth-prepass cull
+// may sample the previous-frame pyramid. False on camera cuts / cut-like changes
+// (teleport, projection change, large turn), when Hi-Z is off, and while the
+// CullingBounds snapshot is frozen.
+renderer_temporal_cull_valid :: proc() -> bool {
+	return TEMPORAL_CULL_VALID
+}
+
+renderer_set_temporal_cull_valid :: proc(valid: bool) {
+	TEMPORAL_CULL_VALID = valid
+}
+
+// BF_GPU_TEMPORAL_CULL=0 disables the temporal prepass overlap cull for A/B
+// measurement (default on). Cached on first read like the other culling knobs.
+@(private)
+TEMPORAL_CULL_READ: bool
+@(private)
+TEMPORAL_CULL_ENABLED: bool
+
+// temporal_cull_parse maps the BF_GPU_TEMPORAL_CULL value to on/off; only an
+// explicit "0" disables it (unset / any other value keeps it on).
+temporal_cull_parse :: proc(value: string) -> bool {
+	return value != "0"
+}
+
+temporal_cull_env_enabled :: proc() -> bool {
+	if !TEMPORAL_CULL_READ {
+		TEMPORAL_CULL_READ = true
+		value := os.get_env_alloc("BF_GPU_TEMPORAL_CULL", context.temp_allocator)
+		TEMPORAL_CULL_ENABLED = temporal_cull_parse(value)
+	}
+	return TEMPORAL_CULL_ENABLED
+}
+
+// culling_occlusion_mode chooses the occlusion test for one culling dispatch.
+//   0 = this frame's fresh pyramid (tight test, shade pass)
+//   1 = occlusion off (prepass before any usable pyramid exists)
+//   2 = conservative stale-pyramid test (fallback shade pass, or the temporal
+//       prepass overlap cull)
+// `disable_occlusion` marks the prepass cull; `temporal` says a matched previous
+// pyramid is available for it; `fresh_pyramid` says the shade pass has one.
+culling_occlusion_mode :: proc(disable_occlusion, temporal, fresh_pyramid: bool) -> u32 {
+	if disable_occlusion {
+		return temporal ? 2 : 1
+	}
+	return fresh_pyramid ? 0 : 2
+}
+
 // vulkan_record_culling_passes issues the reset + culling dispatches into the
 // current frame's command buffer. Frame ordering (Vulkan 1.3 synchronization2):
 //
@@ -484,8 +547,10 @@ vulkan_record_culling_passes :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
 	gpu: ^GPU_Scene,
-	// Depth-prepass mode: run frustum + LOD but no occlusion, producing the full
-	// frustum-visible list the prepass renders. The shade pass re-runs with
+	// Depth-prepass mode: run frustum + LOD, producing the list the prepass
+	// renders. When a matched previous-frame pyramid exists (temporal culling)
+	// this rejects conservative occlusions against it; otherwise occlusion is off
+	// and the list is the full frustum-visible set. The shade pass re-runs with
 	// occlusion enabled against the freshly built pyramid.
 	disable_occlusion: bool = false,
 ) -> bool {
@@ -522,12 +587,10 @@ vulkan_record_culling_passes :: proc(
 	// aggressive when the depth prepass rebuilt this frame's pyramid (so the box
 	// test can be tight), conservative when the fallback reads an
 	// MAX_FRAMES_IN_FLIGHT-old pyramid.
-	occlusion_mode: u32 = 1
-	if !disable_occlusion {
-		fresh_pyramid := vulkan_traditional_hzb_prepass_available() &&
-			!renderer_get_culling_debug_frozen()
-		occlusion_mode = fresh_pyramid ? 0 : 2
-	}
+	frozen := renderer_get_culling_debug_frozen()
+	fresh_pyramid := vulkan_traditional_hzb_prepass_available() && !frozen
+	temporal := disable_occlusion && !frozen && renderer_temporal_cull_valid()
+	occlusion_mode := culling_occlusion_mode(disable_occlusion, temporal, fresh_pyramid)
 
 	pc := PC_ModelMeshCulling {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
@@ -606,10 +669,16 @@ vulkan_record_culling_passes :: proc(
 
 	// 5. Terrain: build the candidate list on the GPU from ctx.cullCameraEntity
 	//    (after the reset so its counters survive this pass's zeroing), then
-	//    compact it against the Hi-Z pyramid on the shade pass. The builder runs
-	//    every pass; only the final pass commits the LOD hysteresis state.
+	//    compact it against a Hi-Z pyramid. The builder runs every pass; only the
+	//    final pass commits the LOD hysteresis state. The depth prepass uses the
+	//    temporal (previous-frame) pyramid when available; the shade pass always
+	//    recompacts against this frame's fresh pyramid.
 	_ = terrain_mesh_record_gpu_cull(cmd_buffer, frame, gpu, !disable_occlusion)
-	if !disable_occlusion {
+	if disable_occlusion {
+		if temporal && TERRAIN_HZB_ALLOWED {
+			_ = terrain_mesh_record_prepass_hzb_cull(cmd_buffer, frame)
+		}
+	} else {
 		_ = terrain_mesh_record_hzb_cull(cmd_buffer, frame)
 	}
 

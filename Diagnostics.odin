@@ -350,6 +350,9 @@ Renderer_Diagnostics :: struct {
 		hiz_mip_count:      u32,
 		hiz_camera_cuts:    u64,
 		hiz_camera_cut_last:bool,
+		// Whether this frame's depth-prepass cull engaged the temporal
+		// (previous-frame pyramid) overlap cull.
+		temporal_cull:      bool,
 		// Active descriptor backend: 0 = sets, 1 = VK_EXT_descriptor_buffer.
 		descriptor_backend: u32,
 		// acquire_skips counts frames skipped for a swapchain with no free
@@ -713,6 +716,7 @@ diag_record_gpu_scene :: proc(frame_index: u64, gpu: ^GPU_Scene) {
 	d.debug.hiz_mip_count = vulkan_hiz_mip_count()
 	d.debug.hiz_camera_cuts = vulkan_hiz_camera_cut_count()
 	d.debug.hiz_camera_cut_last = vulkan_hiz_last_camera_cut()
+	d.debug.temporal_cull = renderer_temporal_cull_valid()
 	d.debug.descriptor_backend = u32(vulkan_descriptor_backend())
 	d.debug.acquire_skips = vulkan_acquire_skip_count()
 	d.debug.swapchain_recreates = vulkan_swapchain_recreate_count()
@@ -1282,9 +1286,9 @@ renderer_diagnostics_json_string :: proc(allocator := context.allocator) -> stri
 	wf :: diag_write_jsonf
 	latest := latest_frame_index(d)
 	wf(&sb, "{\"frame\":%d,", latest)
-	wf(&sb, "\"debug\":{\"validation\":%d,\"label\":%d,\"timestamp_pool\":%d,\"hiz_mips\":%d,\"hiz_camera_cuts\":%d,\"hiz_cut_last\":%d,\"descriptor_backend\":%d,\"acquire_skips\":%d,\"swapchain_recreates\":%d},",
+	wf(&sb, "\"debug\":{\"validation\":%d,\"label\":%d,\"timestamp_pool\":%d,\"hiz_mips\":%d,\"hiz_camera_cuts\":%d,\"hiz_cut_last\":%d,\"temporal_cull\":%d,\"descriptor_backend\":%d,\"acquire_skips\":%d,\"swapchain_recreates\":%d},",
 		int(d.debug.validation_enabled), int(d.debug.label_capability), int(d.debug.timestamp_pool_ready),
-		d.debug.hiz_mip_count, d.debug.hiz_camera_cuts, int(d.debug.hiz_camera_cut_last), d.debug.descriptor_backend,
+		d.debug.hiz_mip_count, d.debug.hiz_camera_cuts, int(d.debug.hiz_camera_cut_last), int(d.debug.temporal_cull), d.debug.descriptor_backend,
 		d.debug.acquire_skips, d.debug.swapchain_recreates)
 	strings.write_string(&sb, "\"cpu\":")
 	wf(&sb, "{\"extract_ns\":%d,\"walk_ns\":%d,\"entities_ns\":%d,\"sweep_ns\":%d,\"gpu_update_ns\":%d,\"draw_groups_ns\":%d,\"upload_ns\":%d,\"submit_ns\":%d,\"present_ns\":%d,\"total_ns\":%d,\"gpu_wait_ns\":%d},",
@@ -1917,8 +1921,8 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 		d.post.aa,
 	)
 	appendf(&sb,
-		"Hi-Z - mips=%d camera_cuts=%d invalidated_last=%d (previous-frame pyramid; cleared on first frame / resize)\n",
-		d.debug.hiz_mip_count, d.debug.hiz_camera_cuts, int(d.debug.hiz_camera_cut_last),
+		"Hi-Z - mips=%d camera_cuts=%d invalidated_last=%d temporal_prepass=%d (previous-frame pyramid; cleared on first frame / resize)\n",
+		d.debug.hiz_mip_count, d.debug.hiz_camera_cuts, int(d.debug.hiz_camera_cut_last), int(d.debug.temporal_cull),
 	)
 	// Visibility ratio: how much of each hierarchy level survived culling.
 	chunk_candidates := val_at(d.culling.chunk_candidates)

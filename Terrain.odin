@@ -1212,6 +1212,7 @@ terrain_mesh_prepare_frame :: proc() {
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
 	st.terrain_slot_draw_count[slot] = 0
 	st.terrain_slot_hzb_compacted[slot] = false
+	st.terrain_slot_prepass_compacted[slot] = false
 	st.terrain_slot_upload_ok[slot] = false
 	st.terrain_slot_cull_built[slot] = false
 	if !terrain_mesh_active() do return
@@ -1366,10 +1367,62 @@ terrain_mesh_record_gpu_cull :: proc(
 	return true
 }
 
+// terrain_mesh_compact_against_hzb compacts the candidate args built by
+// TerrainCull.comp against the bound Hi-Z pyramid into `dest_args`, bumping
+// `dest_count`. The prepass and shade passes use separate destination buffers so
+// the temporal prepass list never clobbers the shade pass's fresh list.
+@(private)
+terrain_mesh_compact_against_hzb :: proc(
+	cmd: vk.CommandBuffer,
+	frame: ^Frame_Context_State,
+	dest_args: Vulkan_Buffer,
+	dest_count: Vulkan_Buffer,
+) -> bool {
+	if cmd == {} || frame == nil do return false
+	st := &DEBUG_STATE
+	slot := int(VULKAN_STATE.frame_index)
+	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
+
+	count := st.terrain_slot_draw_count[slot]
+	if st.terrain_args_buffers[slot].buffer == {} ||
+	   st.terrain_bounds_buffers[slot].buffer == {} ||
+	   dest_args.buffer == {} ||
+	   dest_count.buffer == {} ||
+	   st.terrain_candidate_count_buffers[slot].buffer == {} {
+		return false
+	}
+	if count == 0 do return true
+
+	// The candidates were built earlier this frame; make them visible here.
+	vulkan_culling_barrier_compute_to_compute(cmd)
+
+	// Reset the draw count as a transfer op so no thread races the reset.
+	vk.CmdFillBuffer(cmd, dest_count.buffer, 0, 4, 0)
+	indirect_count_barrier(cmd, {.TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
+
+	pc := PC_Terrain_HZB {
+		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+		source_args_addr                 = u64(st.terrain_args_buffers[slot].device_address),
+		bounds_addr                      = u64(st.terrain_bounds_buffers[slot].device_address),
+		dest_args_addr                   = u64(dest_args.device_address),
+		draw_count_addr                  = u64(dest_count.device_address),
+		candidate_count_addr             = u64(st.terrain_candidate_count_buffers[slot].device_address),
+	}
+	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
+	groups := (count + workgroup - 1) / workgroup
+	if !vulkan_culling_dispatch_terrain_hzb(cmd, &pc, slot, groups) {
+		return false
+	}
+
+	// Publish the compacted args and count to the indirect draw.
+	indirect_count_barrier(cmd, {.COMPUTE_SHADER}, {.SHADER_WRITE}, {.DRAW_INDIRECT}, {.INDIRECT_COMMAND_READ})
+	return true
+}
+
 // terrain_mesh_record_hzb_cull compacts this frame's GPU-built terrain candidates
-// against the previous-frame Hi-Z pyramid. Runs inside the culling compute chain
-// before the traditional pass; on success the draw uses
-// vkCmdDrawIndexedIndirectCount.
+// against the freshly built Hi-Z pyramid for the shading draw. Runs inside the
+// shade culling compute chain before the traditional pass; on success the draw
+// uses vkCmdDrawIndexedIndirectCount.
 @(private)
 terrain_mesh_record_hzb_cull :: proc(cmd: vk.CommandBuffer, frame: ^Frame_Context_State) -> bool {
 	if cmd == {} || frame == nil do return false
@@ -1383,45 +1436,48 @@ terrain_mesh_record_hzb_cull :: proc(cmd: vk.CommandBuffer, frame: ^Frame_Contex
 	slot := int(VULKAN_STATE.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 	if st.terrain_slot_hzb_compacted[slot] do return true
-
-	count := st.terrain_slot_draw_count[slot]
-	if st.terrain_args_buffers[slot].buffer == {} ||
-	   st.terrain_bounds_buffers[slot].buffer == {} ||
-	   st.terrain_compact_args_buffers[slot].buffer == {} ||
-	   st.terrain_count_buffers[slot].buffer == {} ||
-	   st.terrain_candidate_count_buffers[slot].buffer == {} {
+	if !terrain_mesh_compact_against_hzb(
+		cmd,
+		frame,
+		st.terrain_compact_args_buffers[slot],
+		st.terrain_count_buffers[slot],
+	) {
 		return false
 	}
-	if count == 0 {
-		st.terrain_slot_hzb_compacted[slot] = true
-		return true
-	}
-
-	// The candidates were built earlier this frame; make them visible here.
-	vulkan_culling_barrier_compute_to_compute(cmd)
-
-	// Reset the draw count as a transfer op so no thread races the reset.
-	vk.CmdFillBuffer(cmd, st.terrain_count_buffers[slot].buffer, 0, 4, 0)
-	indirect_count_barrier(cmd, {.TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
-
-	pc := PC_Terrain_HZB {
-		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
-		source_args_addr                 = u64(st.terrain_args_buffers[slot].device_address),
-		bounds_addr                      = u64(st.terrain_bounds_buffers[slot].device_address),
-		dest_args_addr                   = u64(st.terrain_compact_args_buffers[slot].device_address),
-		draw_count_addr                  = u64(st.terrain_count_buffers[slot].device_address),
-		candidate_count_addr             = u64(st.terrain_candidate_count_buffers[slot].device_address),
-	}
-	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
-	groups := (count + workgroup - 1) / workgroup
-	if !vulkan_culling_dispatch_terrain_hzb(cmd, &pc, slot, groups) {
-		return false
-	}
-
-	// Publish the compacted args and count to the indirect draw.
-	indirect_count_barrier(cmd, {.COMPUTE_SHADER}, {.SHADER_WRITE}, {.DRAW_INDIRECT}, {.INDIRECT_COMMAND_READ})
 	st.terrain_slot_hzb_compacted[slot] = true
 	return true
+}
+
+// terrain_mesh_record_prepass_hzb_cull is the temporal (N-1) counterpart: it
+// compacts the same candidates against the resident previous-frame pyramid for
+// the depth prepass only. The shade pass later recompacts against this frame's
+// fresh pyramid, so the two lists stay independent.
+@(private)
+terrain_mesh_record_prepass_hzb_cull :: proc(cmd: vk.CommandBuffer, frame: ^Frame_Context_State) -> bool {
+	if cmd == {} || frame == nil do return false
+	if renderer_get_culling_debug_frozen() do return false
+	if !TERRAIN_HZB_ALLOWED do return false
+	if !terrain_mesh_active() do return false
+	st := &DEBUG_STATE
+	slot := int(VULKAN_STATE.frame_index)
+	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
+	if st.terrain_slot_prepass_compacted[slot] do return true
+	if !terrain_mesh_compact_against_hzb(
+		cmd,
+		frame,
+		st.terrain_prepass_compact_args_buffers[slot],
+		st.terrain_prepass_count_buffers[slot],
+	) {
+		return false
+	}
+	st.terrain_slot_prepass_compacted[slot] = true
+	return true
+}
+
+// terrain_prepass_compact_ready reports whether the prepass draw should use the
+// temporally compacted args instead of the raw candidate list.
+terrain_prepass_compact_ready :: proc(compacted: bool, args_ready, count_ready: bool) -> bool {
+	return compacted && args_ready && count_ready
 }
 
 // terrain_mesh_record draws the mega mesh. It uploads the revision, binds the
@@ -1485,9 +1541,10 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
 }
 
 // terrain_mesh_record_depth_prepass draws the frustum-visible terrain depth
-// into the Hi-Z prepass render scope. It uses the candidate args (the Hi-Z
-// compaction has not run yet) and the depth-only terrain pipeline, so the
-// heightfield contributes occluders to this frame's pyramid without shading.
+// into the Hi-Z prepass render scope. It uses the temporally compacted args when
+// the temporal prepass cull ran, otherwise the raw candidate list, and the
+// depth-only terrain pipeline, so the heightfield contributes occluders to this
+// frame's pyramid without shading.
 @(private)
 terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 	st := &DEBUG_STATE
@@ -1501,6 +1558,14 @@ terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 
 	command_count := st.terrain_slot_draw_count[slot]
 	if command_count == 0 do return true
+
+	use_compact := terrain_prepass_compact_ready(
+		st.terrain_slot_prepass_compacted[slot],
+		st.terrain_prepass_compact_args_buffers[slot].buffer != {},
+		st.terrain_prepass_count_buffers[slot].buffer != {},
+	)
+	args_buffer := use_compact ? st.terrain_prepass_compact_args_buffers[slot].buffer : st.terrain_args_buffers[slot].buffer
+	count_buffer := use_compact ? st.terrain_prepass_count_buffers[slot].buffer : st.terrain_candidate_count_buffers[slot].buffer
 
 	gpu := &MODULE_STATE_VALUE.gpu
 	camera_index := int(gpu.frame_active_camera)
@@ -1521,9 +1586,9 @@ terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
 	vk.CmdDrawIndexedIndirectCount(
 		cmd,
-		st.terrain_args_buffers[slot].buffer,
+		args_buffer,
 		0,
-		st.terrain_candidate_count_buffers[slot].buffer,
+		count_buffer,
 		0,
 		command_count,
 		u32(size_of(GPU_Indirect_Command)),

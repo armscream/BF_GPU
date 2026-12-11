@@ -315,6 +315,47 @@ hiz_camera_cut_detection :: proc(t: ^testing.T) {
 	testing.expect(t, !vulkan_hiz_camera_matches(&camera))
 }
 
+// culling_occlusion_mode selects the Hi-Z test a pass uses. The depth-prepass
+// cull stays occlusion-off unless temporal culling has a matched previous
+// pyramid, in which case it runs the conservative stale test; the shade pass
+// uses the tight fresh test when the prepass rebuilt the pyramid.
+@(test)
+culling_occlusion_mode_matches_pyramid_freshness :: proc(t: ^testing.T) {
+	// Prepass: no matched previous pyramid -> occlusion off.
+	testing.expect(t, culling_occlusion_mode(true, false, false) == 1)
+	testing.expect(t, culling_occlusion_mode(true, false, true) == 1)
+	// Prepass with a matched previous pyramid -> conservative temporal test.
+	testing.expect(t, culling_occlusion_mode(true, true, false) == 2)
+	testing.expect(t, culling_occlusion_mode(true, true, true) == 2)
+	// Shade pass: fresh pyramid -> tight test; stale fallback -> conservative.
+	testing.expect(t, culling_occlusion_mode(false, false, true) == 0)
+	testing.expect(t, culling_occlusion_mode(false, false, false) == 2)
+	// A temporal flag never changes the shade pass: the shade cull refines
+	// against this frame's pyramid and must not reuse the prepass cache.
+	testing.expect(t, culling_occlusion_mode(false, true, true) == 0)
+	testing.expect(t, culling_occlusion_mode(false, true, false) == 2)
+}
+
+// temporal_cull_parse follows the other A/B knobs: only an explicit "0" turns
+// the temporal prepass cull off.
+@(test)
+temporal_cull_parse_only_zero_disables :: proc(t: ^testing.T) {
+	testing.expect(t, temporal_cull_parse("0") == false)
+	testing.expect(t, temporal_cull_parse("") == true)
+	testing.expect(t, temporal_cull_parse("1") == true)
+	testing.expect(t, temporal_cull_parse("true") == true)
+}
+
+// terrain_prepass_compact_ready gates the prepass draw onto the temporal compact
+// list only when the compaction actually produced both buffers.
+@(test)
+terrain_prepass_compact_ready_requires_list_and_buffers :: proc(t: ^testing.T) {
+	testing.expect(t, terrain_prepass_compact_ready(true, true, true))
+	testing.expect(t, !terrain_prepass_compact_ready(false, true, true))
+	testing.expect(t, !terrain_prepass_compact_ready(true, false, true))
+	testing.expect(t, !terrain_prepass_compact_ready(true, true, false))
+}
+
 // culling_dynamic_fallback names the case where chunks own the statics but
 // Morton cannot cover the dynamic subset, so the direct model pass must render
 // the dynamics instead of leaving them unowned.
