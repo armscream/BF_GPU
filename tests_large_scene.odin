@@ -149,6 +149,65 @@ draw_groups_instance_by_state_not_by_entity :: proc(t: ^testing.T) {
 }
 
 @(test)
+draw_group_table_prunes_folds_and_batches_by_pipeline_state :: proc(t: ^testing.T) {
+	gpu: GPU_Scene
+	gpu_scene_init(&gpu, {})
+	defer gpu_scene_destroy(&gpu)
+
+	// Four candidate commands: two opaque single-sided, one transparent, and one
+	// owned by a model that has since been evicted.
+	for _ in 0 ..< 4 {
+		append(&gpu.indirect_commands, GPU_Indirect_Command{index_count = 3})
+		append(&gpu.draw_descriptors.data, Gpu_Mesh_Draw_Descriptor{max_instances = 8})
+	}
+
+	// Insert the opaque commands around the transparent one so the table has to
+	// sort into pipeline-state batches; the last allocation belongs to the dead
+	// model and must not reach the table.
+	append(&gpu.mesh_allocations.data, batch_test_mesh_alloc(2, COMPACT_CLASS_TRANSPARENT))
+	append(&gpu.mesh_allocations.data, batch_test_mesh_alloc(1, COMPACT_CLASS_OPAQUE_BACK))
+	append(&gpu.mesh_allocations.data, batch_test_mesh_alloc(0, COMPACT_CLASS_OPAQUE_BACK))
+	append(&gpu.mesh_allocations.data, batch_test_mesh_alloc(3, COMPACT_CLASS_OPAQUE_BACK))
+
+	append(&gpu.model_allocations.data, Gpu_Model_Allocation{max_instances = 8, mesh_alloc_offset = 0, mesh_alloc_count = 1})
+	append(&gpu.model_allocations.data, Gpu_Model_Allocation{max_instances = 8, mesh_alloc_offset = 1, mesh_alloc_count = 1})
+	append(&gpu.model_allocations.data, Gpu_Model_Allocation{max_instances = 8, mesh_alloc_offset = 2, mesh_alloc_count = 1})
+	append(&gpu.model_allocations.data, Gpu_Model_Allocation{max_instances = 0, mesh_alloc_offset = 3, mesh_alloc_count = 1})
+
+	draw_group_set_build_table(&gpu.draw_groups, &gpu)
+
+	// An evicted model owns no instance range, so its command is pruned.
+	testing.expect_value(t, len(gpu.draw_groups.table), 3)
+	testing.expect_value(t, draw_group_set_batch_count(&gpu.draw_groups), u32(2))
+
+	// Rows are grouped by pipeline state (opaque back before transparent) and
+	// ordered by command within the batch.
+	testing.expect_value(t, gpu.draw_groups.table[0].material_class, COMPACT_CLASS_OPAQUE_BACK)
+	testing.expect_value(t, gpu.draw_groups.table[0].command_index, u32(0))
+	testing.expect_value(t, gpu.draw_groups.table[1].command_index, u32(1))
+	testing.expect_value(t, gpu.draw_groups.table[2].material_class, COMPACT_CLASS_TRANSPARENT)
+	testing.expect_value(t, gpu.draw_groups.table[2].command_index, u32(2))
+
+	// A duplicate allocation of the same command/instance range folds to one row,
+	// so a reached-through copy cannot add a second draw or instance region.
+	append(&gpu.mesh_allocations.data, batch_test_mesh_alloc(0, COMPACT_CLASS_OPAQUE_BACK))
+	append(&gpu.model_allocations.data, Gpu_Model_Allocation{max_instances = 8, mesh_alloc_offset = 4, mesh_alloc_count = 1})
+	draw_group_set_build_table(&gpu.draw_groups, &gpu)
+	testing.expect_value(t, len(gpu.draw_groups.table), 3)
+}
+
+@(private)
+batch_test_mesh_alloc :: proc(command: u32, material_class: u32) -> Gpu_Mesh_Allocation {
+	mesh: Gpu_Mesh_Allocation
+	mesh.descriptor_index = command
+	mesh.material_class = material_class
+	mesh.indirect_indices[PIPELINE_TRADITIONAL][0] = command
+	mesh.instance_offsets[PIPELINE_TRADITIONAL][0] = command * 8
+	mesh.active_types[PIPELINE_TRADITIONAL][0] = 1
+	return mesh
+}
+
+@(test)
 many_materials_share_the_same_pipeline_identity :: proc(t: ^testing.T) {
 	// Pipeline identity is (domain, pipeline, material_class, cull_mode); material
 	// parameters travel through the bindless table.

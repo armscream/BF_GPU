@@ -243,6 +243,9 @@ Renderer_Diagnostics :: struct {
 		compact_groups:   Stage_Timing,
 		compact_instances: Stage_Timing,
 		mapped_instances: Stage_Timing,
+		// Pipeline-state batches (distinct pipeline + material class) in the
+		// draw-group table; the compact pass emits one batch per class region.
+		compact_batches:  Stage_Timing,
 		// GPU-side compact draw count and any groups the dense buffer could not
 		// hold (always zero with correctly sized buffers).
 		compact_draws:    Stage_Timing,
@@ -661,6 +664,7 @@ diag_record_gpu_scene :: proc(frame_index: u64, gpu: ^GPU_Scene) {
 	diag_record_scalar(&d.indirect.compact_groups,  frame_index, u64(gpu.frame_draw_group_count))
 	diag_record_scalar(&d.indirect.compact_instances, frame_index, u64(gpu.frame_draw_group_instance_slots))
 	diag_record_scalar(&d.indirect.mapped_instances, frame_index, u64(gpu.frame_instance_group_count))
+	diag_record_scalar(&d.indirect.compact_batches, frame_index, u64(gpu.frame_draw_batch_count))
 	compact_draws, compact_valid := vulkan_compact_count_latest()
 	if !compact_valid do compact_draws = 0
 	diag_record_scalar(&d.indirect.compact_draws, frame_index, u64(compact_draws))
@@ -1347,12 +1351,12 @@ renderer_diagnostics_json_string :: proc(allocator := context.allocator) -> stri
 	strings.write_string(&sb, "\"indirect\":")
 	wf(&sb, "{\"traditional\":%d,\"meshlet\":%d,\"total\":%d,\"draw_calls\":%d," +
 		"\"compact_groups\":%d,\"compact_instances\":%d,\"mapped_instances\":%d," +
-		"\"compact_draws\":%d,\"overflowed_groups\":%d},",
+		"\"compact_batches\":%d,\"compact_draws\":%d,\"overflowed_groups\":%d},",
 		val_at(d.indirect.traditional_cmds), val_at(d.indirect.meshlet_cmds),
 		val_at(d.indirect.total_cmds), val_at(d.indirect.draw_calls),
 		val_at(d.indirect.compact_groups), val_at(d.indirect.compact_instances),
-		val_at(d.indirect.mapped_instances), val_at(d.indirect.compact_draws),
-		val_at(d.indirect.overflowed_groups))
+		val_at(d.indirect.mapped_instances), val_at(d.indirect.compact_batches),
+		val_at(d.indirect.compact_draws), val_at(d.indirect.overflowed_groups))
 	strings.write_string(&sb, "\"lights\":")
 	wf(&sb, "{\"directional\":%d,\"point\":%d,\"spot\":%d,\"tiles\":%d," +
 		"\"point_refs\":%d,\"spot_refs\":%d,\"point_max_per_tile\":%d,\"spot_max_per_tile\":%d," +
@@ -2001,7 +2005,7 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 		}
 	}
 	appendf(&sb,
-		"Indirect - traditional=%d meshlet=%d total=%d draw_calls=%d compact_groups=%d compact_instances=%d mapped_instances=%d compact_draws=%d overflowed_groups=%d\n",
+		"Indirect - traditional=%d meshlet=%d total=%d draw_calls=%d compact_groups=%d compact_instances=%d mapped_instances=%d compact_batches=%d compact_draws=%d overflowed_groups=%d\n",
 		val_at(d.indirect.traditional_cmds),
 		val_at(d.indirect.meshlet_cmds),
 		val_at(d.indirect.total_cmds),
@@ -2009,6 +2013,7 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 		val_at(d.indirect.compact_groups),
 		val_at(d.indirect.compact_instances),
 		val_at(d.indirect.mapped_instances),
+		val_at(d.indirect.compact_batches),
 		val_at(d.indirect.compact_draws),
 		val_at(d.indirect.overflowed_groups),
 	)

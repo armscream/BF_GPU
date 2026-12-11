@@ -570,6 +570,8 @@ GPU_Scene :: struct {
 	// Compaction inputs: draw group table row count and its instance range sum.
 	frame_draw_group_count:          u32,
 	frame_draw_group_instance_slots: u32,
+	// Distinct (pipeline, material_class) batches in the draw group table.
+	frame_draw_batch_count:          u32,
 	frame_instance_group_count:      u32,
 	frame_static_chunk_count:    u32,
 	frame_static_transforms:     u32,
@@ -952,6 +954,7 @@ gpu_scene_update :: proc(
 		// The GPU-facing table and per-slot mapping are built from the same
 		// frame state the instance partition just read.
 		draw_group_set_build_table(&gpu.draw_groups, gpu)
+		gpu.frame_draw_batch_count = draw_group_set_batch_count(&gpu.draw_groups)
 		gpu_scene_build_instance_groups(gpu, scene)
 		gpu.frame_draw_group_build_ns = u64(time.duration_nanoseconds(time.tick_since(build_begin)))
 		gpu.frame_draw_groups_cached = false
@@ -2225,6 +2228,7 @@ gpu_scene_update_counts :: proc(
 	// zero so an aborted frame leaves a known state.
 	gpu.frame_indirect_draw_traditional = 0
 	gpu.frame_indirect_draw_meshlet = 0
+	gpu.frame_draw_batch_count = 0
 	// Host-side estimate: count of buckets containing a live instance.
 	gpu.frame_traditional_draw_count = indirect_count_compacted_count_traditional(
 		gpu.bucket_counts[:],

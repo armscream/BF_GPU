@@ -9,6 +9,7 @@ package BF_GPU
 
 import "base:runtime"
 import "core:log"
+import "core:slice"
 
 // Draw_Group_Key is the compact identifier for one indirect draw command.
 // Equality is structural; the layout packs into two u64 halves.
@@ -89,6 +90,9 @@ Draw_Group_Set :: struct {
 	// Per-command table consumed by the GPU compaction pass. One row per
 	// loader-built candidate command slot.
 	table:          [dynamic]Gpu_Draw_Group,
+	// Distinct (pipeline, material_class) pairs present in `table`; the number
+	// of pipeline-state batches the compacted draw list occupies.
+	batch_count:    u32,
 }
 
 DRAW_GROUP_SET_DEFAULT_CAPACITY :: 64
@@ -126,6 +130,7 @@ draw_group_set_clear :: proc(set: ^Draw_Group_Set) {
 	clear(&set.by_key)
 	clear(&set.instances)
 	clear(&set.table)
+	set.batch_count = 0
 }
 
 // ---------------------------------------------------------------------------
@@ -243,37 +248,116 @@ draw_group_set_build :: proc(
 }
 
 // draw_group_set_build_table snapshots the loader-built candidate command
-// slots into the GPU-facing table. One row per candidate command (not per
-// instance-key group): the GPU chain owns the per-model instance ranges, so
-// models sharing a draw key still write their own command slots.
+// slots into the GPU-facing table.
+//
+// The table is per candidate command, not per instance: a command belongs to a
+// (mesh, LOD) allocation, so every instance of the same mesh+material shares
+// one indirect command (the culling shaders only atomicAdd its instance count).
+// Rows are ordered and deduplicated by pipeline state so the compaction pass
+// walks contiguous batches:
+//   - (pipeline, material_class, command_index, descriptor_index) order;
+//   - identical rows (a reached-through duplicate allocation) collapse to one;
+//   - rows owned by evicted models are dropped (their instance range is dead).
+@(private = "file")
+draw_group_row_batch_less :: proc(a, b: Gpu_Draw_Group) -> bool {
+	if a.pipeline != b.pipeline do return a.pipeline < b.pipeline
+	if a.material_class != b.material_class do return a.material_class < b.material_class
+	if a.command_index != b.command_index do return a.command_index < b.command_index
+	if a.descriptor_index != b.descriptor_index do return a.descriptor_index < b.descriptor_index
+	return a.instance_offset < b.instance_offset
+}
+
+@(private = "file")
+draw_group_row_identical :: proc(a, b: Gpu_Draw_Group) -> bool {
+	return a.command_index == b.command_index &&
+	       a.instance_offset == b.instance_offset &&
+	       a.instance_capacity == b.instance_capacity &&
+	       a.descriptor_index == b.descriptor_index &&
+	       a.material_class == b.material_class &&
+	       a.pipeline == b.pipeline
+}
+
+// draw_group_table_batch sorts the table by pipeline state and folds identical
+// duplicate rows in place.
+@(private = "file")
+draw_group_table_batch :: proc(table: ^[dynamic]Gpu_Draw_Group) {
+	if len(table^) < 2 do return
+	slice.sort_by(table^[:], draw_group_row_batch_less)
+
+	write := 1
+	for read in 1 ..< len(table^) {
+		if draw_group_row_identical(table^[write - 1], table^[read]) do continue
+		table^[write] = table^[read]
+		write += 1
+	}
+	resize(table, write)
+}
+
+// draw_group_table_batch_count is the number of contiguous (pipeline,
+// material_class) runs in an already-sorted table.
+@(private = "file")
+draw_group_table_batch_count :: proc(table: []Gpu_Draw_Group) -> u32 {
+	if len(table) == 0 do return 0
+	count: u32 = 1
+	for i in 1 ..< len(table) {
+		if table[i].pipeline != table[i - 1].pipeline ||
+		   table[i].material_class != table[i - 1].material_class {
+			count += 1
+		}
+	}
+	return count
+}
+
 draw_group_set_build_table :: proc(set: ^Draw_Group_Set, gpu: ^GPU_Scene) {
 	if !draw_group_set_is_valid(set) || gpu == nil do return
 	clear(&set.table)
+	set.batch_count = 0
 
-	for &alloc in gpu.mesh_allocations.data {
-		for pipeline in 0 ..< PIPELINE_COUNT {
-			if alloc.active_types[pipeline][0] == 0 do continue
-			command_index := alloc.indirect_indices[pipeline][0]
-			if pipeline == PIPELINE_TRADITIONAL && int(command_index) >= len(gpu.indirect_commands) do continue
+	// Walk the model allocations so an evicted model (max_instances == 0) can be
+	// skipped before its still-active mesh allocations reach the table. A
+	// streaming session otherwise accumulates dead rows in the reset and
+	// compaction dispatches.
+	for &model_alloc in gpu.model_allocations.data {
+		if model_alloc.max_instances == 0 do continue
 
-			capacity := u32(ASSET_INSTANCE_CAPACITY)
-			if pipeline == PIPELINE_MESHLET {
-				if int(alloc.descriptor_index) < len(gpu.meshlet_draw_descriptors) {
-					capacity = gpu.meshlet_draw_descriptors[alloc.descriptor_index].max_instances
+		mesh_end := int(model_alloc.mesh_alloc_offset) + int(model_alloc.mesh_alloc_count)
+		mesh_end = min(mesh_end, len(gpu.mesh_allocations.data))
+		for mesh_index in int(model_alloc.mesh_alloc_offset) ..< mesh_end {
+			mesh_alloc := &gpu.mesh_allocations.data[mesh_index]
+			for pipeline in 0 ..< PIPELINE_COUNT {
+				if mesh_alloc.active_types[pipeline][0] == 0 do continue
+				command_index := mesh_alloc.indirect_indices[pipeline][0]
+				if pipeline == PIPELINE_TRADITIONAL && int(command_index) >= len(gpu.indirect_commands) do continue
+
+				capacity := u32(ASSET_INSTANCE_CAPACITY)
+				if pipeline == PIPELINE_MESHLET {
+					if int(mesh_alloc.descriptor_index) < len(gpu.meshlet_draw_descriptors) {
+						capacity = gpu.meshlet_draw_descriptors[mesh_alloc.descriptor_index].max_instances
+					}
+				} else if int(mesh_alloc.descriptor_index) < len(gpu.draw_descriptors.data) {
+					capacity = gpu.draw_descriptors.data[mesh_alloc.descriptor_index].max_instances
 				}
-			} else if int(alloc.descriptor_index) < len(gpu.draw_descriptors.data) {
-				capacity = gpu.draw_descriptors.data[alloc.descriptor_index].max_instances
+				append(&set.table, Gpu_Draw_Group {
+					command_index     = command_index,
+					instance_offset   = mesh_alloc.instance_offsets[pipeline][0],
+					instance_capacity = capacity,
+					descriptor_index  = mesh_alloc.descriptor_index,
+					material_class    = mesh_alloc.material_class,
+					pipeline          = u32(pipeline),
+				})
 			}
-			append(&set.table, Gpu_Draw_Group {
-				command_index     = command_index,
-				instance_offset   = alloc.instance_offsets[pipeline][0],
-				instance_capacity = capacity,
-				descriptor_index  = alloc.descriptor_index,
-				material_class    = alloc.material_class,
-				pipeline          = u32(pipeline),
-			})
 		}
 	}
+
+	draw_group_table_batch(&set.table)
+	set.batch_count = draw_group_table_batch_count(set.table[:])
+}
+
+// draw_group_set_batch_count returns the number of pipeline-state batches the
+// current table occupies (see draw_group_set_build_table).
+draw_group_set_batch_count :: #force_inline proc(set: ^Draw_Group_Set) -> u32 {
+	if !draw_group_set_is_valid(set) do return 0
+	return set.batch_count
 }
 
 // Sum of the instance ranges the table reserves (upper bound on visible
