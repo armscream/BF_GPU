@@ -184,7 +184,7 @@ terrain_decals_sample :: proc(world_x, world_z: f32) -> (sample: Terrain_Decal_S
 
 // terrain_decals_upload_slot writes this frame slot's decal buffer and publishes
 // the layer through the terrain root. The render thread calls it while it holds
-// TERRAIN_MESH.lock (so the lock order is mesh -> decals; nothing takes them the
+// instance 0's lock (so the lock order is mesh -> decals; nothing takes them the
 // other way around).
 @(private)
 terrain_decals_upload_slot :: proc(slot: int, root: ^Terrain_Root) {

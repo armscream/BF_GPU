@@ -1,9 +1,8 @@
-// Pins the camera-centred geometry clipmap that replaced the paged terrain: the
-// shared full/ring index templates, the per-level height blocks sampled from the
-// authored source (with edge clamping), the watertight nesting of each level's
-// hole with the finer level's outer square, the camera cell snap, and the
-// view-distance level drop. These are the headless half of the clipmap; the GPU
-// cull/draw is exercised by the renderer smoke tests.
+// Pins the camera-centred geometry clipmap and the multi-instance terrain
+// renderer: the shared full/ring index templates, per-level height blocks sampled
+// from the authored source (with edge clamping), the watertight nesting of each
+// level's hole with the finer level's outer square, the camera cell snap, the
+// view-distance level drop, and independent per-instance state.
 
 package BF_GPU
 
@@ -121,11 +120,11 @@ terrain_clip_blocks_match_source :: proc(t: ^testing.T) {
 
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
 	// eye in cell (128,128): 256 m at 2 m cells.
-	terrain_clip_update(256, 256, 0)
+	terrain_clip_update_at(0, 256, 256, 0)
 
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	defer sync.mutex_unlock(&TERRAIN_MESH.lock)
-	clip := &TERRAIN_MESH.clip
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	clip := &TERRAIN_MESHES[0].clip
 	testing.expect(t, clip.valid, "clipmap valid")
 	testing.expect_value(t, clip.chunk_count, u32(TERRAIN_CLIP_LEVELS))
 	testing.expect_value(t, clip.center_cell, [2]i32{128, 128})
@@ -176,11 +175,11 @@ terrain_clip_hole_matches_finer_square :: proc(t: ^testing.T) {
 	defer delete(heights)
 
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
-	terrain_clip_update(200, 200, 0)
+	terrain_clip_update_at(0, 200, 200, 0)
 
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	defer sync.mutex_unlock(&TERRAIN_MESH.lock)
-	clip := &TERRAIN_MESH.clip
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	clip := &TERRAIN_MESHES[0].clip
 	testing.expect_value(t, clip.chunk_count, u32(TERRAIN_CLIP_LEVELS))
 
 	g := int(TERRAIN_CLIP_GRID)
@@ -221,25 +220,25 @@ terrain_clip_center_snaps_to_cell :: proc(t: ^testing.T) {
 	defer delete(heights)
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
 
-	terrain_clip_update(100.4, 200.6, 0)
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	testing.expect_value(t, TERRAIN_MESH.clip.center_cell, [2]i32{100, 201})
-	generation := TERRAIN_MESH.clip.build_generation
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
+	terrain_clip_update_at(0, 100.4, 200.6, 0)
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	testing.expect_value(t, TERRAIN_MESHES[0].clip.center_cell, [2]i32{100, 201})
+	generation := TERRAIN_MESHES[0].clip.build_generation
+	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 
 	// Still rounding to the same cells: no rebuild.
-	terrain_clip_update(100.49, 200.51, 0)
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	testing.expect_value(t, TERRAIN_MESH.clip.center_cell, [2]i32{100, 201})
-	testing.expect_value(t, TERRAIN_MESH.clip.build_generation, generation)
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
+	terrain_clip_update_at(0, 100.49, 200.51, 0)
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	testing.expect_value(t, TERRAIN_MESHES[0].clip.center_cell, [2]i32{100, 201})
+	testing.expect_value(t, TERRAIN_MESHES[0].clip.build_generation, generation)
+	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 
 	// Cross the +X half-cell: the centre advances one cell and rebuilds.
-	terrain_clip_update(100.6, 200.6, 0)
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	testing.expect_value(t, TERRAIN_MESH.clip.center_cell, [2]i32{101, 201})
-	testing.expect(t, TERRAIN_MESH.clip.build_generation > generation, "rebuild on cell cross")
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
+	terrain_clip_update_at(0, 100.6, 200.6, 0)
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	testing.expect_value(t, TERRAIN_MESHES[0].clip.center_cell, [2]i32{101, 201})
+	testing.expect(t, TERRAIN_MESHES[0].clip.build_generation > generation, "rebuild on cell cross")
+	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 }
 
 // A view distance drops the coarser levels whose annulus begins beyond it, while
@@ -257,23 +256,23 @@ terrain_clip_view_distance_drops_levels :: proc(t: ^testing.T) {
 
 	// Level l >= 1 has annulus inner radius (GRID/4) * 2^l metres. At l=1 that is
 	// 32 m, at l=2 64 m, at l=3 128 m.
-	terrain_clip_update(2048, 2048, 100)
-	sync.mutex_lock(&TERRAIN_MESH.lock)
+	terrain_clip_update_at(0, 2048, 2048, 100)
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
 	// Keep levels 0 (always), 1 (32 < 100), 2 (64 < 100); drop 3 (128 >= 100).
-	testing.expect_value(t, TERRAIN_MESH.clip.chunk_count, u32(3))
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
+	testing.expect_value(t, TERRAIN_MESHES[0].clip.chunk_count, u32(3))
+	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 
 	// A view distance below level 1's inner radius leaves only level 0.
-	terrain_clip_update(2048, 2048, 10)
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	testing.expect_value(t, TERRAIN_MESH.clip.chunk_count, u32(1))
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
+	terrain_clip_update_at(0, 2048, 2048, 10)
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	testing.expect_value(t, TERRAIN_MESHES[0].clip.chunk_count, u32(1))
+	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 
 	// A disabled distance cull keeps every level.
-	terrain_clip_update(2048, 2048, 0)
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	testing.expect_value(t, TERRAIN_MESH.clip.chunk_count, u32(TERRAIN_CLIP_LEVELS))
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
+	terrain_clip_update_at(0, 2048, 2048, 0)
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	testing.expect_value(t, TERRAIN_MESHES[0].clip.chunk_count, u32(TERRAIN_CLIP_LEVELS))
+	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 }
 
 // When the clipmap extends past the authored grid, the outer levels clamp to the
@@ -290,11 +289,11 @@ terrain_clip_clamps_at_world_edge :: proc(t: ^testing.T) {
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
 
 	// Centre on the (0,0) corner so every outer block starts at a negative cell.
-	terrain_clip_update(0, 0, 0)
+	terrain_clip_update_at(0, 0, 0, 0)
 
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	defer sync.mutex_unlock(&TERRAIN_MESH.lock)
-	clip := &TERRAIN_MESH.clip
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	clip := &TERRAIN_MESHES[0].clip
 	testing.expect_value(t, clip.center_cell, [2]i32{0, 0})
 	width := int(TERRAIN_CLIP_WIDTH)
 
@@ -317,8 +316,8 @@ terrain_clip_clamps_at_world_edge :: proc(t: ^testing.T) {
 	)
 }
 
-// The page-inspector snapshot reports the clipmap as the resident set: one block
-// per present level, sized to the constant per-level height block.
+// The page-inspector snapshot aggregates every instance's present levels into the
+// resident set.
 @(test)
 terrain_stats_reports_clipmap :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
@@ -329,12 +328,12 @@ terrain_stats_reports_clipmap :: proc(t: ^testing.T) {
 	desc, heights := testclip_desc(cells, 1, testclip_flat)
 	defer delete(heights)
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
-	terrain_clip_update(256, 256, 0)
+	terrain_clip_update_at(0, 256, 256, 0)
 
 	stats: Core.Terrain_Stats
 	terrain_mesh_stats(&stats)
 	testing.expect_value(t, stats.resident_pages, u32(TERRAIN_CLIP_LEVELS))
-	testing.expect_value(t, stats.page_cap, u32(TERRAIN_CLIP_LEVELS))
+	testing.expect_value(t, stats.page_cap, u32(TERRAIN_MAX_INSTANCES * TERRAIN_CLIP_LEVELS))
 	testing.expect_value(t, stats.resident_chunks, u32(TERRAIN_CLIP_LEVELS))
 	testing.expect_value(t, stats.lod_count, u32(TERRAIN_CLIP_LEVELS))
 	testing.expect_value(t, stats.page_bytes, u64(TERRAIN_CLIP_SAMPLES) * u64(size_of(f32)))
@@ -372,11 +371,11 @@ terrain_clip_bounds_are_ordered :: proc(t: ^testing.T) {
 	desc, heights := testclip_desc(cells, 1, testclip_ramp)
 	defer delete(heights)
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
-	terrain_clip_update(256, 256, 0)
+	terrain_clip_update_at(0, 256, 256, 0)
 
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	defer sync.mutex_unlock(&TERRAIN_MESH.lock)
-	clip := &TERRAIN_MESH.clip
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	clip := &TERRAIN_MESHES[0].clip
 	testing.expect(t, int(clip.chunk_count) <= TERRAIN_CHUNK_CAP, "chunk cap respected")
 	for l in 0 ..< int(clip.chunk_count) {
 		chunk := &clip.chunks[l]
@@ -389,8 +388,78 @@ terrain_clip_bounds_are_ordered :: proc(t: ^testing.T) {
 		for lz in apron ..< apron + int(TERRAIN_CLIP_GRID) + 1 {
 			for lx in apron ..< apron + int(TERRAIN_CLIP_GRID) + 1 {
 				h := clip.blocks[base + lz * width + lx]
-			testing.expect(t, h >= chunk.min_y && h <= chunk.max_y, "height in bounds")
+				testing.expect(t, h >= chunk.min_y && h <= chunk.max_y, "height in bounds")
 			}
 		}
 	}
+}
+
+// Two published instances keep independent height fields, clipmaps, origins and
+// generations, and clearing one leaves the other live.
+@(test)
+terrain_instances_are_independent :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	desc0, heights0 := testclip_desc(512, 1, testclip_flat)
+	defer delete(heights0)
+	desc1, heights1 := testclip_desc(256, 2, testclip_ramp)
+	defer delete(heights1)
+	desc1.origin = {1000, 0, 1000}
+
+	testing.expect(t, terrain_mesh_set_at(0, &desc0), "instance 0 staged")
+	testing.expect(t, terrain_mesh_set_at(1, &desc1), "instance 1 staged")
+	testing.expect(t, terrain_mesh_active_at(0), "instance 0 active")
+	testing.expect(t, terrain_mesh_active_at(1), "instance 1 active")
+	testing.expect(t, terrain_mesh_active(), "any instance active")
+
+	// Centre each clipmap on its own world span (instance 1 span = 256*2 = 512).
+	terrain_clip_update_at(0, 256, 256, 0)
+	terrain_clip_update_at(1, 1256, 1256, 0)
+
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	sync.mutex_lock(&TERRAIN_MESHES[1].lock)
+	chunks0 := TERRAIN_MESHES[0].clip.chunk_count
+	chunks1 := TERRAIN_MESHES[1].clip.chunk_count
+	origin0 := TERRAIN_MESHES[0].origin
+	origin1 := TERRAIN_MESHES[1].origin
+	gen0 := TERRAIN_MESHES[0].clip.build_generation
+	gen1 := TERRAIN_MESHES[1].clip.build_generation
+	sync.mutex_unlock(&TERRAIN_MESHES[1].lock)
+	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+
+	testing.expect_value(t, chunks0, u32(TERRAIN_CLIP_LEVELS))
+	testing.expect_value(t, chunks1, u32(TERRAIN_CLIP_LEVELS))
+	testing.expect(t, origin0 != origin1, "origins differ")
+	testing.expect(t, gen0 > 0 && gen1 > 0, "each instance built")
+
+	// Clearing one instance leaves the other live.
+	terrain_mesh_clear_at(1)
+	testing.expect(t, !terrain_mesh_active_at(1), "instance 1 cleared")
+	testing.expect(t, terrain_mesh_active_at(0), "instance 0 survives")
+	testing.expect(t, terrain_mesh_active(), "still active")
+
+	// Stats now report only the surviving instance.
+	stats: Core.Terrain_Stats
+	terrain_mesh_stats(&stats)
+	testing.expect_value(t, stats.resident_pages, u32(TERRAIN_CLIP_LEVELS))
+}
+
+// The legacy single-instance entry points target instance 0 and clear all.
+@(test)
+terrain_mesh_wrapper_targets_instance_zero :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	desc, heights := testclip_desc(128, 1, testclip_flat)
+	defer delete(heights)
+
+	testing.expect(t, terrain_mesh_set(&desc), "staged via wrapper")
+	testing.expect(t, terrain_mesh_active_at(0), "instance 0 active")
+	testing.expect(t, !terrain_mesh_active_at(1), "instance 1 untouched")
+
+	terrain_mesh_clear()
+	testing.expect(t, !terrain_mesh_active(), "clear drops every instance")
 }

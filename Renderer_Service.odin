@@ -687,6 +687,14 @@ renderer_service_terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool
 	return terrain_mesh_set(desc)
 }
 
+renderer_service_terrain_mesh_set_at :: proc(index: u32, desc: ^Core.Terrain_Mesh_Desc) -> bool {
+	return terrain_mesh_set_at(int(index), desc)
+}
+
+renderer_service_terrain_mesh_clear_at :: proc(index: u32) {
+	terrain_mesh_clear_at(int(index))
+}
+
 renderer_service_terrain_mesh_clear :: proc() {
 	terrain_mesh_clear()
 }
@@ -951,6 +959,8 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.set_preview_mode         = renderer_service_set_preview_mode
 	svc.terrain_mesh_set         = renderer_service_terrain_mesh_set
 	svc.terrain_mesh_clear       = renderer_service_terrain_mesh_clear
+	svc.terrain_mesh_set_at      = renderer_service_terrain_mesh_set_at
+	svc.terrain_mesh_clear_at    = renderer_service_terrain_mesh_clear_at
 	svc.terrain_decals_configure = renderer_service_terrain_decals_configure
 	svc.terrain_decal_stamp      = renderer_service_terrain_decal_stamp
 	svc.terrain_decals_clear     = renderer_service_terrain_decals_clear

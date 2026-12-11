@@ -259,34 +259,38 @@ culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
 
 	// Terrain clipmap level AABBs, so the heightfield's cull shape is visible
 	// alongside the instance boxes. Sampled by stride when the level set exceeds
-	// the cap.
+	// the cap; summed across instances.
 	if terrain_mesh_active() && snap.count < CULLING_DEBUG_BOX_CAP {
-		sync.mutex_lock(&TERRAIN_MESH.lock)
-		nchunks := min(TERRAIN_MESH.clip.chunk_count, u32(TERRAIN_CHUNK_CAP))
-		cell := TERRAIN_MESH.cell_size
-		origin := TERRAIN_MESH.origin
-		if cell > 0 && nchunks > 0 {
-			terrain_cap := CULLING_DEBUG_MAX_TERRAIN_BOXES
-			step := max(1, (int(nchunks) + terrain_cap - 1) / terrain_cap)
-			for ci := 0; ci < int(nchunks); ci += step {
-				if snap.count >= CULLING_DEBUG_BOX_CAP do break
-				chunk := &TERRAIN_MESH.clip.chunks[ci]
-				x0 := origin.x + f32(chunk.coord[0]) * cell
-				z0 := origin.z + f32(chunk.coord[1]) * cell
-				x1 := origin.x + f32(chunk.coord[0] + i32(chunk.size[0])) * cell
-				z1 := origin.z + f32(chunk.coord[1] + i32(chunk.size[1])) * cell
-				mn := mth.Vec3{x0, chunk.min_y, z0}
-				mx := mth.Vec3{x1, chunk.max_y, z1}
-				snap.boxes[snap.count] = Culling_Debug_Box {
-					min   = mn,
-					max   = mx,
-					state = aabb_frustum_state(mn, mx, camera.frustum),
-					kind  = 1,
+		terrain_cap := CULLING_DEBUG_MAX_TERRAIN_BOXES
+		for inst in 0 ..< TERRAIN_MAX_INSTANCES {
+			if snap.count >= CULLING_DEBUG_BOX_CAP do break
+			state := &TERRAIN_MESHES[inst]
+			sync.mutex_lock(&state.lock)
+			nchunks := min(state.clip.chunk_count, u32(TERRAIN_CHUNK_CAP))
+			cell := state.cell_size
+			origin := state.origin
+			if cell > 0 && nchunks > 0 {
+				step := max(1, (int(nchunks) + terrain_cap - 1) / terrain_cap)
+				for ci := 0; ci < int(nchunks); ci += step {
+					if snap.count >= CULLING_DEBUG_BOX_CAP do break
+					chunk := &state.clip.chunks[ci]
+					x0 := origin.x + f32(chunk.coord[0]) * cell
+					z0 := origin.z + f32(chunk.coord[1]) * cell
+					x1 := origin.x + f32(chunk.coord[0] + i32(chunk.size[0])) * cell
+					z1 := origin.z + f32(chunk.coord[1] + i32(chunk.size[1])) * cell
+					mn := mth.Vec3{x0, chunk.min_y, z0}
+					mx := mth.Vec3{x1, chunk.max_y, z1}
+					snap.boxes[snap.count] = Culling_Debug_Box {
+						min   = mn,
+						max   = mx,
+						state = aabb_frustum_state(mn, mx, camera.frustum),
+						kind  = 1,
+					}
+					snap.count += 1
 				}
-				snap.count += 1
 			}
+			sync.mutex_unlock(&state.lock)
 		}
-		sync.mutex_unlock(&TERRAIN_MESH.lock)
 	}
 }
 
@@ -711,21 +715,21 @@ Debug_GPU_State :: struct {
 	terrain_chunk_buffers:            [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_chunk_mapped:             [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_candidate_count_buffers:  [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	// Per frame-slot clipmap cache. index_signature gates the one-time topology
-	// upload; clip_generation gates the per-level block and chunk flush so an
-	// unchanged clipmap is not re-uploaded each frame.
+	// Per frame-slot clipmap cache. index_signature gates the one-time shared
+	// topology upload; clip_generation gates each instance's block and chunk flush
+	// so an unchanged clipmap is not re-uploaded each frame.
 	terrain_slot_index_signature:  [MAX_FRAMES_IN_FLIGHT]u64,
-	terrain_slot_clip_generation:  [MAX_FRAMES_IN_FLIGHT]u64,
-	terrain_slot_chunk_count:      [MAX_FRAMES_IN_FLIGHT]u32,
-	terrain_slot_draw_count: [MAX_FRAMES_IN_FLIGHT]u32,
-	terrain_slot_hzb_compacted: [MAX_FRAMES_IN_FLIGHT]bool,
+	terrain_slot_clip_generation:  [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u64,
+	terrain_slot_chunk_count:      [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u32,
+	terrain_slot_draw_count: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u32,
+	terrain_slot_hzb_compacted: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]bool,
 	// The depth-prepass temporal compaction is a separate product from the shade
 	// compaction; this gates which args list the prepass draws from.
-	terrain_slot_prepass_compacted: [MAX_FRAMES_IN_FLIGHT]bool,
-	terrain_slot_upload_ok: [MAX_FRAMES_IN_FLIGHT]bool,
+	terrain_slot_prepass_compacted: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]bool,
+	terrain_slot_upload_ok: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]bool,
 	// The GPU cull runs once per frame (the first culling pass); later passes only
 	// compact.
-	terrain_slot_cull_built: [MAX_FRAMES_IN_FLIGHT]bool,
+	terrain_slot_cull_built: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]bool,
 	// Generic preview meshes for overlay mesh layers 1..7.
 	preview_buffers:         [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	preview_mapped:          [MAX_FRAMES_IN_FLIGHT]rawptr,
@@ -1319,7 +1323,7 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 			args_buf, args_created := vulkan_create_buffer(
-				TERRAIN_ARGS_BYTES,
+				TERRAIN_ARGS_TOTAL_BYTES,
 				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1337,7 +1341,7 @@ vulkan_debug_init :: proc() -> bool {
 			// constants array and the root header the vertex shader reads through the
 			// push constant's buffer reference.
 			height_buf, height_created := vulkan_create_buffer(
-				TERRAIN_HEIGHT_BYTES,
+				TERRAIN_HEIGHT_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1351,7 +1355,7 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 			node_buf, node_created := vulkan_create_buffer(
-				TERRAIN_NODE_BYTES,
+				TERRAIN_NODE_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1365,7 +1369,7 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 			root_buf, root_created := vulkan_create_buffer(
-				TERRAIN_ROOT_BYTES,
+				TERRAIN_ROOT_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1399,7 +1403,7 @@ vulkan_debug_init :: proc() -> bool {
 			// Terrain-as-occludee buffers. Optional: without them the terrain keeps
 			// the plain indirect draw path.
 			bounds_buf, bounds_created := vulkan_create_buffer(
-				TERRAIN_BOUNDS_BYTES,
+				TERRAIN_BOUNDS_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1413,7 +1417,7 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 			compact_buf, compact_created := vulkan_create_buffer(
-				TERRAIN_ARGS_BYTES,
+				TERRAIN_ARGS_TOTAL_BYTES,
 				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.GPU_ONLY,
 			)
@@ -1421,7 +1425,7 @@ vulkan_debug_init :: proc() -> bool {
 				st.terrain_compact_args_buffers[slot] = compact_buf
 			}
 			count_buf, count_created := vulkan_create_buffer(
-				vk.DeviceSize(size_of(u32)),
+				TERRAIN_COUNT_TOTAL_BYTES,
 				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST},
 				.GPU_ONLY,
 			)
@@ -1432,7 +1436,7 @@ vulkan_debug_init :: proc() -> bool {
 			// second args/count pair so the shade pass's fresh compaction stays
 			// independent.
 			prepass_compact_buf, prepass_compact_created := vulkan_create_buffer(
-				TERRAIN_ARGS_BYTES,
+				TERRAIN_ARGS_TOTAL_BYTES,
 				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.GPU_ONLY,
 			)
@@ -1440,7 +1444,7 @@ vulkan_debug_init :: proc() -> bool {
 				st.terrain_prepass_compact_args_buffers[slot] = prepass_compact_buf
 			}
 			prepass_count_buf, prepass_count_created := vulkan_create_buffer(
-				vk.DeviceSize(size_of(u32)),
+				TERRAIN_COUNT_TOTAL_BYTES,
 				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST},
 				.GPU_ONLY,
 			)
@@ -1452,7 +1456,7 @@ vulkan_debug_init :: proc() -> bool {
 			// re-uploaded on a terrain edit); the candidate count is GPU-resident
 			// (written by TerrainCull.comp).
 			chunk_buf, chunk_created := vulkan_create_buffer(
-				TERRAIN_CHUNK_DESC_BYTES,
+				TERRAIN_CHUNK_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1466,7 +1470,7 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 			candidate_count_buf, candidate_count_created := vulkan_create_buffer(
-				vk.DeviceSize(size_of(u32)),
+				TERRAIN_COUNT_TOTAL_BYTES,
 				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.GPU_ONLY,
 			)
