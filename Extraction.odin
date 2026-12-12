@@ -528,24 +528,6 @@ Plan_Walk :: struct {
 	scene:  ^Render_Scene,
 	index:  ^ECS.Chunk_Index,
 	total:  u32,
-	// True when the visible set gained a chunk since last frame. A newly visible
-	// cell can overlap a skipped neighbour's instances, so every chunk must be
-	// re-walked once to publish those spills instead of replaying.
-	force_walk: bool,
-}
-
-// plan_new_chunk_visit marks a full walk when any emitted chunk has no previous
-// frame list. `prev_index` was rebuilt from last frame's emitted chunks.
-@(private = "file")
-plan_new_chunk_visit :: proc(id: ECS.Chunk_ID, runtime: ^ECS.Chunk_Runtime, user_data: rawptr) -> bool {
-	_ = runtime
-	check := cast(^Plan_Walk)user_data
-	if check == nil do return false
-	if _, ok := check.plan.prev_index[id]; !ok {
-		check.force_walk = true
-		return false
-	}
-	return true
 }
 
 // chunk_skip_allowed vetoes replay for a chunk with instances still waiting on
@@ -582,7 +564,7 @@ plan_walk_visit :: proc(id: ECS.Chunk_ID, chunk: ^ECS.Chunk_Runtime, user_data: 
 	// Reused chunks keep the render bounds computed when they were last built.
 	reuse_bounds: mth.AABB = chunk.bounds
 	version := chunk.content_version
-	if walk.plan.skip_chunks && !walk.force_walk {
+	if walk.plan.skip_chunks {
 		if prev, ok := walk.plan.prev_index[id]; ok && prev < len(walk.scene.prev_chunks) {
 			prev_chunk := walk.scene.prev_chunks[prev]
 			// Recorded even when the chunk itself has no members: an empty cell can
@@ -660,13 +642,6 @@ extraction_plan :: proc(
 		if index != nil {
 			walk := Plan_Walk{plan = plan, scene = scene, index = index}
 			state := src.scope == .Visible_Chunks ? ECS.Chunk_State.Visible : ECS.Chunk_State.Active
-			if plan.skip_chunks {
-				// A chunk new to this frame's plan can overlap a skipped neighbour's
-				// instances; walk everything once so those spills are published.
-				ECS.chunk_index_for_each_state(
-					index, state, plan_new_chunk_visit, cast(rawptr)&walk,
-				)
-			}
 			ECS.chunk_index_for_each_state(index, state, plan_walk_visit, cast(rawptr)&walk)
 			total = walk.total
 		}
@@ -870,13 +845,47 @@ plan_chunk_skipped :: #force_inline proc(plan: ^Extraction_Plan, id: ECS.Chunk_I
 	return plan.chunks[index].skip
 }
 
+// merge_pull_skipped_spills publishes the base instances of skipped source
+// chunks into a newly visible target chunk. A skipped source replays its
+// previous list, which never contained spills into this frame's new target (it
+// was not visible when that list was built), so the target pulls them directly
+// instead of the planner forcing a full walk of every visible chunk.
+@(private = "file")
+merge_pull_skipped_spills :: proc(
+	scene: ^Render_Scene,
+	plan: ^Extraction_Plan,
+	chunk_size: f32,
+	target_id: ECS.Chunk_ID,
+) {
+	if chunk_size <= 0 do return
+	cell := ECS.chunk_calculate_bounds(target_id, chunk_size)
+	for prev in scene.prev_chunks {
+		if !plan_chunk_skipped(plan, prev.id) do continue
+		// Base entries are the source's own instances; its trailing spill tail is
+		// owned by other chunks and would double-publish here.
+		tail := min(prev.spill_count, prev.instance_count)
+		base_count := prev.instance_count - tail
+		if u64(prev.first_instance) + u64(base_count) > u64(len(scene.prev_chunk_instances)) do continue
+		for k in 0 ..< base_count {
+			slot := scene.prev_chunk_instances[prev.first_instance + k]
+			if int(slot) >= len(scene.spatial) do continue
+			if !aabb_overlaps_inclusive(cell, scene.spatial[slot].bounds) do continue
+			append(&scene.chunk_instances, slot)
+			if int(slot) < len(scene.instances) {
+				scene.instances[slot].last_seen_frame = scene.frame_index
+			}
+		}
+	}
+}
+
 // extraction_merge applies staged records in canonical chunk order, making slot
 // assignment deterministic regardless of how the parallel pass was scheduled.
 //
 // Multi-cell membership: an instance is listed in every cell its world AABB
 // overlaps, so a chunk's own bounds stay the exact grid cell. Duplicates across
-// cells are collapsed at draw time by the GPU claim buffer. Instances that span
-// too many cells keep the old content-expanded home bounds instead.
+// cells are collapsed at draw time by the GPU claim buffer. Oversized finite
+// instances are listed by each emitted cell's exact bounds; only non-finite
+// instances keep content-expanded home bounds.
 extraction_merge :: proc(
 	scene: ^Render_Scene,
 	src: ^Extraction_Source,
@@ -1084,7 +1093,9 @@ extraction_merge :: proc(
 			append(&scene.chunk_instances, plan.slot_of[chunk.first + k])
 		}
 		spill_start := u32(len(scene.chunk_instances))
+		has_prev := false
 		if prev, ok := plan.prev_index[chunk.id]; ok && prev < len(scene.prev_chunks) {
+			has_prev = true
 			prev_chunk := scene.prev_chunks[prev]
 			tail := min(chunk.prev_spill_count, prev_chunk.instance_count)
 			begin := prev_chunk.first_instance + prev_chunk.instance_count - tail
@@ -1106,6 +1117,11 @@ extraction_merge :: proc(
 			if int(slot) < len(scene.instances) {
 				scene.instances[slot].last_seen_frame = scene.frame_index
 			}
+		}
+		// A newly visible target had no previous list, so skipped neighbours'
+		// spills into it were never recorded; pull them directly this frame.
+		if !has_prev {
+			merge_pull_skipped_spills(scene, plan, chunk_size, chunk.id)
 		}
 
 		count := u32(len(scene.chunk_instances)) - first

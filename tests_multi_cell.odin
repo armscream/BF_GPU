@@ -148,6 +148,79 @@ oversized_finite_instance_is_listed_by_visible_chunk_overlap :: proc(t: ^testing
 }
 
 @(test)
+new_chunk_pulls_spills_from_skipped_neighbor_without_full_walk :: proc(t: ^testing.T) {
+	world, _ := extract_test_world(t)
+	if world == nil do return
+	defer ECS.world_destroy(world)
+
+	scene: Render_Scene
+	store: GPU_Resource_Store
+	src: Extraction_Source
+	defer render_scene_destroy(&scene)
+	defer gpu_store_destroy(&store)
+	if !extract_test_begin(t, &scene, &store, &src, world) do return
+
+	a := ECS.chunk_calculate_from_coords(0, 0, 0)
+	b := ECS.chunk_calculate_from_coords(1, 0, 0)
+	a_bounds := ECS.chunk_calculate_bounds(a, 64)
+	b_bounds := ECS.chunk_calculate_bounds(b, 64)
+
+	// Frame 1: A was visible with one instance whose AABB reaches into B's cell.
+	// B was not visible, so no spill into it was ever recorded.
+	crossing := mth.AABB {
+		min = {48, 0, 16},
+		max = {80, 4, 48},
+	}
+	seed_previous_frame(&scene, a)
+	scene.origins[0].chunk = a
+	scene.spatial[0].bounds = crossing
+
+	plan: Extraction_Plan
+	extraction_plan_init(&plan)
+	defer extraction_plan_destroy(&plan)
+
+	// Frame 2: A is unchanged and replays; B becomes newly visible. Replaying A
+	// cannot publish its spill into B, so B must pull it without a full walk.
+	append(&plan.chunks, Chunk_Plan {
+		id               = a,
+		bounds           = a_bounds,
+		render_bounds    = a_bounds,
+		first            = 0,
+		capacity         = 0,
+		emit             = true,
+		skip             = true,
+		reuse_first      = 0,
+		reuse_count      = 1,
+		prev_spill_count = 0,
+		version          = 2,
+	})
+	append(&plan.chunks, Chunk_Plan {
+		id            = b,
+		bounds        = b_bounds,
+		render_bounds = b_bounds,
+		first         = 0,
+		capacity      = 0,
+		accepted      = 0,
+		emit          = true,
+		version       = 1,
+	})
+
+	stats := extraction_merge(&scene, &src, &plan)
+	testing.expect_value(t, len(scene.chunks), 2)
+	// A replayed instead of being re-walked.
+	testing.expect_value(t, stats.chunks_skipped, u32(1))
+	testing.expect_value(t, stats.entities_visited, u32(1))
+	// B's own list is empty; the skipped neighbour's straddling instance arrives
+	// as a spill pulled directly into the new target.
+	testing.expect_value(t, scene.chunks[1].instance_count, u32(1))
+	testing.expect_value(t, scene.chunks[1].spill_count, u32(1))
+	testing.expect_value(t, scene.chunk_instances[scene.chunks[1].first_instance], u32(0))
+	// A keeps its own instance and no spills.
+	testing.expect_value(t, scene.chunks[0].instance_count, u32(1))
+	testing.expect_value(t, scene.chunks[0].spill_count, u32(0))
+}
+
+@(test)
 straddling_instance_is_listed_in_every_cell_and_bounds_stay_exact :: proc(t: ^testing.T) {
 	world, _ := extract_test_world(t)
 	if world == nil do return
