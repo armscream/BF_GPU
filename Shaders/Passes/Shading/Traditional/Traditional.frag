@@ -9,6 +9,7 @@
 #include "../../../Includes/Common/Light.glsl"
 #include "../../../Includes/Common/ShadowCascade.glsl"
 #include "../../../Includes/Utils/Color.glsl"
+#include "../../../Includes/Utils/LodFade.glsl"
 #include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
 
 layout(push_constant) uniform PushConstants {
@@ -28,6 +29,7 @@ layout(location = 1) in vec4 inTangent;
 layout(location = 2) in vec2 inUV;
 layout(location = 3) in flat uvec3 inId;
 layout(location = 4) in vec3 inWorldPos;
+layout(location = 5) in flat uint inLodFade;
 
 layout(location = 0) out vec4 outColor;
 
@@ -373,6 +375,10 @@ vec4 sample_material_texture_ab(uint packedValue, vec2 uv, vec4 bypassValue) {
 // linear radiance into the HDR target.
 
 void main() {
+    // Dithered LOD transition: the depth prepass applies the identical test, so
+    // the level that won a pixel's depth is also the one shaded here.
+    if (bf_lod_fade_discard(inLodFade, gl_FragCoord.xy)) discard;
+
     uint entity  = UNPACK_VISIBILITY_ENTITY(inId.x);
     uint payload = inId.z;
 

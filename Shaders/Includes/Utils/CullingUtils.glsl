@@ -3,7 +3,10 @@
 
 #include "../Common/Material.glsl"
 #include "../Common/Mesh.glsl"
+#include "../Common/Model.glsl"
+#include "../Common/FrameGlobalContext.glsl"
 #include "../Common/Culling.glsl"
+#include "LodFade.glsl"
 
 uint GetMaterialRenderType(Material mat) {
     bool isTransparent = IS_TRANSPARENT(mat);
@@ -62,6 +65,12 @@ uint CalculateLodFromScreenSize(float screenSizePixels, float lodBias, uint lodC
 // so they stayed at LOD0. 2px still reads as crisp at 1080p and lets those
 // meshes drop a level.
 #define LOD_MAX_SCREEN_ERROR_PIXELS 2.0
+
+// Width of the fine->coarse crossfade band as a fraction of the screen size at
+// which the two levels switch. Inside this band both levels draw with a
+// complementary dither, so the switch dissolves over a short distance instead of
+// popping. Mirrored by lod_transition_fade in BF_GPU/Gpu_Types.odin.
+#define LOD_TRANSITION_BAND 0.15
 
 // CalculateLodFromScreenError selects the coarsest cooked LOD whose projected
 // geometric error stays inside the pixel budget. `meshIndex` is the model-local
@@ -135,12 +144,26 @@ bool IsModelSimpleEnoughForFastPath(uint meshCount, uint vertexCount) {
     return (meshCount <= MAX_FAST_PATH_MESHES && vertexCount < MAX_FAST_PATH_VERTICES);
 }
 
+// LodSelection is the result of BfSelectLod. `lod` is always a baked level to
+// draw. When the selector is inside the crossfade band, `coarseLod` is the next
+// coarser baked level and `fade` is the non-zero band weight (1..255).
+struct LodSelection {
+    uint lod;
+    uint coarseLod;
+    uint fade;
+};
+
 // BfSelectLod chooses one mesh's LOD from the per-asset profile: a pinned
 // override wins, then an explicit world-distance table, then the cooked-error
 // heuristic with the model's own bias added to the global bias. It finally
 // walks down to the nearest baked level so a mesh that cooked fewer LODs than
 // its model is never dropped.
-uint BfSelectLod(
+//
+// For the cooked-error path only, it also resolves the dithered transition: the
+// boundary where level `lod + 1` becomes acceptable is
+// `allowedError / error[lod + 1]` pixels. Within LOD_TRANSITION_BAND of that
+// boundary the next baked level is reported so the caller can draw both.
+LodSelection BfSelectLod(
     ModelAllocationInfo alloc,
     LodDescriptorBuffer lodDescriptors,
     uint meshIndex,
@@ -153,26 +176,142 @@ uint BfSelectLod(
     uint count = min(sceneLodCount, alloc.lodCount);
     if (count == 0u) count = 1u;
 
-    uint lod = count - 1u;
+    LodSelection sel;
+    sel.lod = count - 1u;
+    sel.coarseLod = 0u;
+    sel.fade = 0u;
+
+    bool autoPath = false;
     if (alloc.lodOverride != INVALID_INDEX) {
-        lod = min(alloc.lodOverride, count - 1u);
+        sel.lod = min(alloc.lodOverride, count - 1u);
     } else if (alloc.lodDistance[0] > 0.0) {
         for (uint l = 0u; l < count; ++l) {
-            if (cameraDistance <= alloc.lodDistance[l]) { lod = l; break; }
+            if (cameraDistance <= alloc.lodDistance[l]) { sel.lod = l; break; }
         }
     } else {
-        lod = CalculateLodFromScreenError(
+        sel.lod = CalculateLodFromScreenError(
             lodDescriptors, meshIndex, screenSizePixels, localRadius,
             globalBias + alloc.lodBias, count
         );
+        autoPath = true;
     }
 
     for (;;) {
-        GpuLodDescriptor desc = GET_LOD_DESCRIPTOR(lodDescriptors, meshIndex * LOD_ASSET_SLOTS + lod);
-        if (desc.indexCount > 0u || lod == 0u) break;
-        lod -= 1u;
+        GpuLodDescriptor desc = GET_LOD_DESCRIPTOR(lodDescriptors, meshIndex * LOD_ASSET_SLOTS + sel.lod);
+        if (desc.indexCount > 0u || sel.lod == 0u) break;
+        sel.lod -= 1u;
     }
-    return lod;
+
+    if (autoPath && screenSizePixels > 0.0 && localRadius > 0.0) {
+        float allowedError = LOD_MAX_SCREEN_ERROR_PIXELS;
+        float bias = globalBias + alloc.lodBias;
+        if (bias != 0.0) allowedError *= exp2(-bias);
+
+        // The next coarser baked level; empty slots are skipped the same way the
+        // selector skips them.
+        uint next = sel.lod + 1u;
+        for (; next < count; ++next) {
+            if (GET_LOD_DESCRIPTOR(lodDescriptors, meshIndex * LOD_ASSET_SLOTS + next).indexCount > 0u)
+                break;
+        }
+        if (next < count) {
+            float eNext = GET_LOD_DESCRIPTOR(lodDescriptors, meshIndex * LOD_ASSET_SLOTS + next).targetError;
+            if (eNext > 0.0) {
+                float switchScreen = allowedError / eNext;
+                float bandStart = switchScreen * (1.0 + LOD_TRANSITION_BAND);
+                if (screenSizePixels > switchScreen && screenSizePixels < bandStart) {
+                    float t = (bandStart - screenSizePixels) / max(bandStart - switchScreen, 1e-4);
+                    uint tq = uint(clamp(t, 0.0, 1.0) * 255.0 + 0.5);
+                    if (tq > 0u) {
+                        sel.coarseLod = next;
+                        sel.fade = tq;
+                    }
+                }
+            }
+        }
+    }
+    return sel;
+}
+
+// BfEmitMeshDraw appends one instance to the indirect command for (mesh, lod).
+// Returns false when that slot has no baked geometry for the pipeline.
+bool BfEmitMeshDraw(
+    FrameContextBuffer ctx,
+    uint meshAllocBase,
+    uint lod,
+    uint pipeIdx,
+    uint matType,
+    uint payload,
+    uint modelDense,
+    uint transformDense,
+    uint materialOffset,
+    uint lodFade
+) {
+    MeshAllocationInfo meshAlloc = GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, meshAllocBase + lod);
+    if (meshAlloc.activeTypes[pipeIdx][matType] != 1u) return false;
+
+    uint slotIndex = 0u;
+    uint indirectIdx = meshAlloc.indirectIndices[pipeIdx][matType];
+    if (pipeIdx == PIPELINE_MESHLET) {
+        slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
+            ctx.data.globalMeshletCommandBufferAddr, indirectIdx), 1u);
+    } else {
+        slotIndex = atomicAdd(GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(
+            ctx.data.globalIndirectCommandBufferAddr, indirectIdx), 1u);
+    }
+
+    // The fast path bypasses the mesh-culling pass, so it must publish the
+    // traditional draw itself: the first instance in a bucket bumps the
+    // GPU-resident draw count, otherwise vkCmdDrawIndexedIndirectCount executes
+    // zero draws.
+    if (pipeIdx != PIPELINE_MESHLET && slotIndex == 0u && BF_BUFFER_PRESENT(ctx.data.globalDrawCountBufferAddr)) {
+        atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.data.globalDrawCountBufferAddr), 1u);
+    }
+
+    GET_INSTANCE(ctx.data.globalInstanceIndexBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) = payload;
+    GET_INSTANCE_META(ctx.data.globalInstanceMetaBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) =
+        GpuInstanceMeta(modelDense, transformDense, materialOffset, lodFade);
+    return true;
+}
+
+// BfEmitLodDraws draws the selected LOD and, inside the crossfade band, the next
+// coarser baked level with the complementary dither side. Transparent materials
+// and the meshlet pipeline stay single-LOD: the sorted transparent pass and the
+// meshlet shader do not read the per-instance fade.
+//
+// Returns true when the selected level emitted an instance.
+bool BfEmitLodDraws(
+    FrameContextBuffer ctx,
+    uint meshAllocBase,
+    uint pipeIdx,
+    uint matType,
+    LodSelection sel,
+    uint payload,
+    uint modelDense,
+    uint transformDense,
+    uint materialOffset
+) {
+    // Crossfade needs a coarse counterpart that actually draws. If the next
+    // baked level is missing for this pipeline/material, the fine level must
+    // stay undithered or the band would punch holes in the surface.
+    bool crossfade = sel.fade > 0u && matType < 4u && pipeIdx != PIPELINE_MESHLET;
+    if (crossfade) {
+        MeshAllocationInfo coarse = GET_MESH_ALLOC(
+            ctx.data.globalMeshAllocationBufferAddr, meshAllocBase + sel.coarseLod);
+        crossfade = coarse.activeTypes[pipeIdx][matType] == 1u;
+    }
+
+    bool emitted = BfEmitMeshDraw(
+        ctx, meshAllocBase, sel.lod, pipeIdx, matType, payload,
+        modelDense, transformDense, materialOffset, crossfade ? sel.fade : 0u);
+
+    if (crossfade) {
+        BfEmitMeshDraw(
+            ctx, meshAllocBase, sel.coarseLod, pipeIdx, matType, payload,
+            modelDense, transformDense, materialOffset,
+            sel.fade | (1u << BF_LOD_FADE_COARSE_BIT));
+    }
+    return emitted;
 }
 
 #endif

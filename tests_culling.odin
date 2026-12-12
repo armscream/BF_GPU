@@ -159,14 +159,14 @@ lod_select_from_screen_error_prefers_error_budget :: proc(t: ^testing.T) {
 	// Cooked target_error is meshopt's relative deviation (fraction of extent).
 	errors := []f32{0.0, 0.01, 0.03, 0.06}
 
-	// 100 px: LOD 1's 1% deviation is ~1 px, coarser levels exceed the budget.
+	// 100 px: LOD 1's 1% deviation is 1 px and fits the 2 px budget; LOD 2 is 3 px.
 	testing.expect_value(t, lod_select_from_screen_error(errors, 100.0, 10.0, 0.0, 4), u32(1))
 
-	// lod_bias = 1 halves the allowed error, so even LOD 1 (1 px) no longer
-	// fits and the base LOD is kept.
-	testing.expect_value(t, lod_select_from_screen_error(errors, 100.0, 10.0, 1.0, 4), u32(0))
+	// lod_bias = 1 halves the allowed error to 1 px; LOD 1 (1 px) still fits
+	// exactly, so the selector stops there instead of dropping to the base LOD.
+	testing.expect_value(t, lod_select_from_screen_error(errors, 100.0, 10.0, 1.0, 4), u32(1))
 
-	// A small footprint admits the coarsest level: 16 px * 6% < 1 px.
+	// A small footprint admits the coarsest level: 16 px * 6% < 2 px.
 	testing.expect_value(t, lod_select_from_screen_error(errors, 16.0, 10.0, 0.0, 4), u32(3))
 }
 
@@ -187,6 +187,27 @@ lod_select_from_screen_error_guards_degenerate_inputs :: proc(t: ^testing.T) {
 	testing.expect_value(t, lod_select_from_screen_error(errors, 100.0, 0.0, 0.0, 4), u32(0))
 	testing.expect_value(t, lod_select_from_screen_error(errors, 0.0, 1.0, 0.0, 4), u32(0))
 	testing.expect_value(t, lod_select_from_screen_error(errors, 100000.0, 1.0, 0.0, 4), u32(0))
+}
+
+@(test)
+lod_transition_fade_widens_over_the_band :: proc(t: ^testing.T) {
+	// switch at 100 px, 15% band -> [100, 115] px. Outside the band the coarse
+	// level is not emitted, so the fade is zero on both sides.
+	testing.expect_value(t, lod_transition_fade(120.0, 100.0, 0.15), u32(0))
+	testing.expect_value(t, lod_transition_fade(115.0, 100.0, 0.15), u32(0))
+	testing.expect_value(t, lod_transition_fade(100.0, 100.0, 0.15), u32(0))
+	testing.expect_value(t, lod_transition_fade(90.0, 100.0, 0.15), u32(0))
+
+	// Halfway through the band quantizes to half coverage (+0.5 rounding).
+	testing.expect_value(t, lod_transition_fade(107.5, 100.0, 0.15), u32(128))
+
+	// The weight grows monotonically as the surface shrinks toward the switch.
+	a := lod_transition_fade(114.0, 100.0, 0.15)
+	b := lod_transition_fade(112.0, 100.0, 0.15)
+	c := lod_transition_fade(105.0, 100.0, 0.15)
+	// 105 px is two thirds of the way into the band: 0.6667 * 255 -> 170.
+	testing.expect(t, a < b && b < c)
+	testing.expect_value(t, c, u32(170))
 }
 
 // asset_lod_proxy_mode is the CPU mirror of Culling.glsl::BfProxyMode. The mesh

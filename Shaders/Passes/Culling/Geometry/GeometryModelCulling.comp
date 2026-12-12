@@ -164,10 +164,11 @@ void bf_cull_body(FrameContextBuffer ctx)
                     continue;
                 }
             }
-            uint lod = BfSelectLod(
+            LodSelection sel = BfSelectLod(
                 mAlloc, addrs.lodDescriptors, m, screenSizePixels,
                 localGlobalCollider.radius, modelDistance, pc.lodBias, pc.lodCount
             );
+            CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_LOD_0 + sel.lod);
 
             CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_MESH_CANDIDATES);
 
@@ -176,37 +177,15 @@ void bf_cull_body(FrameContextBuffer ctx)
 
             // Determine Material Render Type (Opaque/Transparent + 1/2 Sided)
             uint matType = GetMaterialRenderType(mat);
-
-            MeshAllocationInfo meshAlloc = GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, mAlloc.meshAllocationOffset + (m * 4) + lod);
             uint pipeIdx = GET_PIPELINE_INDEX(ctx.data.pipelineLookupBufferAddr, modelComp.pipelineOffset + m);
 
-            if (meshAlloc.activeTypes[pipeIdx][matType] == 1) {
+            // Write Instance ID (and encode full visibility flag in the MSB).
+            uint payload = SET_BIT_TO(entityId, 31, visibility == INTERSECTION_INSIDE);
+            if (BfEmitLodDraws(
+                ctx, mAlloc.meshAllocationOffset + (m * 4),
+                pipeIdx, matType, sel, payload,
+                link.modelDenseIndex, transformDenseIndex, modelComp.materialOffset)) {
                 CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_MESH_VISIBLE);
-                uint slotIndex = 0;
-                uint indirectIdx = meshAlloc.indirectIndices[pipeIdx][matType];
-
-                // Append instance to the appropriate indirect draw command using atomic additions
-                if (pipeIdx == PIPELINE_MESHLET) {
-                    slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
-                        ctx.data.globalMeshletCommandBufferAddr, indirectIdx), 1);
-                } else {
-                    slotIndex = atomicAdd(GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(
-                        ctx.data.globalIndirectCommandBufferAddr, indirectIdx), 1);
-                }
-
-                // Write Instance ID (and encode full visibility flag in the MSB)
-                uint payload = SET_BIT_TO(entityId, 31, visibility == INTERSECTION_INSIDE);
-                GET_INSTANCE(ctx.data.globalInstanceIndexBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) = payload;
-                GET_INSTANCE_META(ctx.data.globalInstanceMetaBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) =
-                    GpuInstanceMeta(link.modelDenseIndex, transformDenseIndex, modelComp.materialOffset, 0u);
-
-                // The fast path bypasses the mesh-culling pass, so it must
-                // publish the draw itself: the first instance to land in a
-                // bucket increments the GPU-resident draw count, otherwise
-                // vkCmdDrawIndexedIndirectCount executes zero draws.
-                if (pipeIdx != PIPELINE_MESHLET && slotIndex == 0u && BF_BUFFER_PRESENT(ctx.data.globalDrawCountBufferAddr)) {
-                    atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.data.globalDrawCountBufferAddr), 1u);
-                }
             }
         }
         return;

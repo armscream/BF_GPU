@@ -5,6 +5,7 @@
 #include "../../../Includes/Common/Visibility.glsl"
 #include "../../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../../Includes/Common/Material.glsl"
+#include "../../../Includes/Utils/LodFade.glsl"
 #include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
 
 // Depth-only prepass for the opaque traditional bucket. It writes the depth
@@ -22,8 +23,13 @@ layout(push_constant) uniform PushConstants {
 
 layout(location = 2) in vec2 inUV;
 layout(location = 3) in flat uvec3 inId;
+layout(location = 5) in flat uint inLodFade;
 
 void main() {
+    // Must match Traditional.frag's LOD transition discard exactly: a pixel this
+    // pass keeps but the shading pass drops would leave orphan depth.
+    if (bf_lod_fade_discard(inLodFade, gl_FragCoord.xy)) discard;
+
     uint material_id = inId.y;
     // Missing material: Traditional.frag draws it opaque, so keep the depth.
     if (material_id == INVALID_INDEX) return;

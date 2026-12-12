@@ -18,6 +18,9 @@ layout(location = 1) out vec4 outTangent;
 layout(location = 2) out vec2 outUV;
 layout(location = 3) out flat uvec3 outId; // (PackedEntity, Material, PartialPayload)
 layout(location = 4) out vec3 outWorldPos;
+// Dithered LOD transition value (Utils/LodFade.glsl): bit 31 = coarse side,
+// low eight bits = band weight. Zero draws the level undithered.
+layout(location = 5) out flat uint outLodFade;
 
 #include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
 
@@ -34,6 +37,7 @@ void main() {
     // of copying the whole (1.5 KB) FrameGlobalContext into registers per
     // vertex. Only the accessed fields are loaded.
     FrameContextBuffer ctxRef = pc.frameGlobalContextBufferAddr;
+    outLodFade = 0u;
 
     // 1. Fetch Draw Descriptor
     //    Direct draws (sorted transparent) name the descriptor explicitly.
@@ -105,11 +109,13 @@ void main() {
     uint modelDenseIndex;
     uint transformDenseIndex;
     uint materialOffset;
+    uint lodFade = 0u;
     if (useInstanceMeta) {
         GpuInstanceMeta meta = GET_INSTANCE_META(ctxRef.data.globalInstanceMetaBufferAddr, instanceIndex);
         modelDenseIndex = meta.modelDense;
         transformDenseIndex = meta.transformDense;
         materialOffset = meta.materialOffset;
+        lodFade = meta.lodFade;
     } else {
         modelDenseIndex = GET_SPARSE_INDEX(ctxRef.data.modelSparseMapBufferAddr, entityId);
         transformDenseIndex = GET_SPARSE_INDEX(ctxRef.data.transformSparseMapBufferAddr, entityId);
@@ -323,4 +329,5 @@ void main() {
     uint packedEntity = PACK_VISIBILITY_ENTITY(entityId, VIS_PIPELINE_TRADITIONAL);
     uint partialPayload = PACK_PARTIAL_TRADITIONAL(desc.lodIndex, meshIndex);
     outId = uvec3(packedEntity, resolvedMaterialId, partialPayload);
+    outLodFade = lodFade;
 }

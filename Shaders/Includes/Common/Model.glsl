@@ -33,7 +33,9 @@ struct GpuInstanceMeta {
     uint modelDense;
     uint transformDense;
     uint materialOffset;
-    uint pad;
+    // Dithered LOD transition value (see Utils/LodFade.glsl): bit 31 = coarse
+    // side, low eight bits = band weight. Zero draws the level undithered.
+    uint lodFade;
 };
 layout(buffer_reference, std430) readonly restrict buffer InstanceMetaBuffer { GpuInstanceMeta data[]; };
 

@@ -91,8 +91,29 @@ lod_select_from_screen_size :: #force_inline proc(
 }
 
 // Projected-error budget for the cooked-geometric-error selector; mirrors the
-// GLSL constant in CullingUtils.glsl.
-LOD_MAX_SCREEN_ERROR_PIXELS :: f32(1.0)
+// GLSL constant in CullingUtils.glsl (LOD_MAX_SCREEN_ERROR_PIXELS).
+LOD_MAX_SCREEN_ERROR_PIXELS :: f32(2.0)
+
+// Width of the fine->coarse crossfade band as a fraction of the screen size at
+// which the two levels switch; mirrors LOD_TRANSITION_BAND in CullingUtils.glsl.
+LOD_TRANSITION_BAND :: f32(0.15)
+
+// lod_transition_fade mirrors BfSelectLod's cooked-error transition band. Given
+// the screen size where the next coarser level becomes acceptable, it returns
+// 1..255 when the current size is inside the band (0 outside), quantizing how
+// far the crossfade has progressed. The GPU emits the coarse level with the
+// complementary dither side.
+lod_transition_fade :: #force_inline proc(
+	screen_size_px, switch_screen_px, band: f32,
+) -> u32 {
+	if band <= 0.0 || switch_screen_px <= 0.0 || screen_size_px <= switch_screen_px {
+		return 0
+	}
+	band_start := switch_screen_px * (1.0 + band)
+	if screen_size_px >= band_start do return 0
+	t := (band_start - screen_size_px) / (band_start - switch_screen_px)
+	return u32(clamp(t, 0.0, 1.0) * 255.0 + 0.5)
+}
 
 // Reports BF_GPU_FORCE_LOD0=1 once per process; pins both CPU and GPU paths to
 // LOD0 for deterministic readback A/B comparisons.
@@ -759,7 +780,10 @@ Gpu_Instance_Meta :: struct {
 	model_dense:     u32,
 	transform_dense: u32,
 	material_offset: u32,
-	_pad:            u32,
+	// Dithered LOD transition value (mirrors Utils/LodFade.glsl): bit 31 marks
+	// the coarse side, the low eight bits are the band weight. Zero draws the
+	// level undithered.
+	lod_fade:        u32,
 }
 #assert(size_of(Gpu_Instance_Meta) == 16)
 

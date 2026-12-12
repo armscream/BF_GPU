@@ -162,11 +162,11 @@ void bf_cull_body(FrameContextBuffer ctx) {
 
         // 9. Determine LOD from the per-asset profile (pin / distance table /
         //    cooked error). BfSelectLod also walks down to a baked level.
-        uint lod = BfSelectLod(
+        LodSelection sel = BfSelectLod(
             mAlloc, addrs.lodDescriptors, m, screenSizePixels,
             localMeshCollider.radius, cameraDistance, pc.lodBias, pc.lodCount
         );
-        CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_LOD_0 + lod);
+        CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_LOD_0 + sel.lod);
         
         // Resolve Material
         uint matIdx = GET_MATERIAL_INDEX(ctx.data.materialLookupBufferAddr, modelComp.materialOffset + m);
@@ -175,48 +175,17 @@ void bf_cull_body(FrameContextBuffer ctx) {
         // 10. Resolve material render type bitmask
         uint matType = GetMaterialRenderType(mat); 
 
-        MeshAllocationInfo meshAlloc = GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, mAlloc.meshAllocationOffset + (m * 4) + lod);
         uint pipeIdx = GET_PIPELINE_INDEX(ctx.data.pipelineLookupBufferAddr, modelComp.pipelineOffset + m);
 
-        if (meshAlloc.activeTypes[pipeIdx][matType] == 1) {
-            uint slotIndex = 0;
-            uint indirectIdx = meshAlloc.indirectIndices[pipeIdx][matType];
-
-            // 11. Append instance to the appropriate indirect draw command.
-            //     Traditional region uses VkDrawIndexedIndirectCommand
-            //     (20 bytes / slot, matches the host-side GPU_Indirect_Command
-            //     mirror); meshlet region uses VkDrawMeshTasksIndirectCommandEXT
-            //     (12 bytes / slot) and lives at byte offset
-            //     (traditionalCount * 20).
-            if (pipeIdx == PIPELINE_MESHLET) {
-                slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
-                    ctx.data.globalMeshletCommandBufferAddr, indirectIdx), 1);
-            } else {
-                slotIndex = atomicAdd(GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(
-                    ctx.data.globalIndirectCommandBufferAddr, indirectIdx), 1);
-            }
-
-            // 11a. Update the GPU-side indirect draw count (prompt 05).
-            //      Only the first thread to write into a given bucket
-            //      should increment the count, otherwise the count grows
-            //      unbounded. We rely on the per-bucket slotIndex being
-            //      0 for exactly one thread (the very first instance
-            //      to land in the bucket); that thread does the
-            //      atomicAdd. Later threads (slotIndex > 0) skip the
-            //      counter increment.
-            if (slotIndex == 0u && BF_BUFFER_PRESENT(ctx.data.globalDrawCountBufferAddr)) {
-                atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.data.globalDrawCountBufferAddr), 1u);
-            }
-
-            // Repack payload with precise mesh-level visibility flag and write instance data.
-            // The destination is the draw group's visible-instance range; the
-            // host mirror (Gpu_Draw_Group.instanceOffset) points at the same
-            // slot, and the compaction pass emits the command from it.
-            uint payload = SET_BIT_TO(pureEntityId, 31, visibility == INTERSECTION_INSIDE);
-            GET_INSTANCE(ctx.data.globalInstanceIndexBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) = payload;
-            GET_INSTANCE_META(ctx.data.globalInstanceMetaBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) =
-                GpuInstanceMeta(sparseIdx, transformIdx, modelComp.materialOffset, 0u);
-        }
+        // Repack payload with precise mesh-level visibility flag and write instance data.
+        // The destination is the draw group's visible-instance range; the host
+        // mirror (Gpu_Draw_Group.instanceOffset) points at the same slot, and the
+        // compaction pass emits the command from it.
+        uint payload = SET_BIT_TO(pureEntityId, 31, visibility == INTERSECTION_INSIDE);
+        BfEmitLodDraws(
+            ctx, mAlloc.meshAllocationOffset + (m * 4),
+            pipeIdx, matType, sel, payload,
+            sparseIdx, transformIdx, modelComp.materialOffset);
     }
 }
 
