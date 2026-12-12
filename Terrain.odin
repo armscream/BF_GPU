@@ -112,6 +112,13 @@ PC_Terrain_Cull :: struct {
 	origin_z:                         f32,
 	cell_size:                        f32,
 	view_distance:                    f32,
+	// Authored world rectangle (min x/z, max x/z). The cull clips each level's
+	// AABB to it so frustum/Hi-Z culling tracks the drawn (clipped) extent and
+	// levels entirely outside the authored terrain are rejected.
+	world_min_x:                      f32,
+	world_min_z:                      f32,
+	world_max_x:                      f32,
+	world_max_z:                      f32,
 }
 
 #assert(size_of(PC_Terrain_Cull) <= 128)
@@ -133,10 +140,13 @@ Terrain_Node :: struct {
 
 // Terrain_Root is the header reached through the push constant's buffer
 // reference: the clipmap height blocks, the node array buffer, the mesh transform
-// constants, and the micro-decal normal-depth layer. The explicit `pad0` matches
-// std430's 16-byte alignment for the trailing vec4, so the GLSL and Odin layouts
-// agree. mesh.w is the clipmap block width (TERRAIN_CLIP_WIDTH); decal.xy is the
-// layer's world origin, decal.z its resolution and decal.w the world span.
+// constants, the micro-decal normal-depth layer and the authored world rectangle.
+// The explicit `pad0` matches std430's 16-byte alignment for the trailing vec4, so
+// the GLSL and Odin layouts agree. mesh.w is the clipmap block width
+// (TERRAIN_CLIP_WIDTH); decal.xy is the layer's world origin, decal.z its
+// resolution and decal.w the world span. `bounds` is the authored region's XZ
+// extent (min x, min z, max x, max z) in world metres; the surface and depth
+// fragments discard outside it so terrain stops at the authored chunk extent.
 Terrain_Root :: struct {
 	heights: u64, // TerrainHeightBuffer device address
 	nodes:   u64, // TerrainNodeBuffer device address
@@ -144,9 +154,10 @@ Terrain_Root :: struct {
 	decals:  u64, // TerrainDecalBuffer device address (0 = none)
 	pad0:    u64, // std430 alignment before the trailing vec4
 	decal:   [4]f32, // origin.x, origin.z, resolution, span (metres)
+	bounds:  [4]f32, // authored world extent: min x, min z, max x, max z
 }
 
-#assert(size_of(Terrain_Root) == 64)
+#assert(size_of(Terrain_Root) == 80)
 
 // TerrainHzbCulling.comp push constant. The candidate count is published by
 // TerrainCull.comp and read from its buffer; the host dispatch is bounded by the
@@ -633,7 +644,9 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 
 	if st.terrain_slot_clip_generation[slot][index] != clip.build_generation {
 		dst_heights := cast([^]f32)rawptr(uintptr(st.terrain_height_mapped[slot]) + uintptr(height_offset))
-		n := min(len(clip.blocks), int(TERRAIN_CLIP_SAMPLES * TERRAIN_CLIP_LEVELS))
+		// Only the levels the clipmap actually built are referenced by chunks, so
+		// upload just their contiguous blocks instead of the full level stack.
+		n := int(clip.chunk_count) * int(TERRAIN_CLIP_SAMPLES)
 		for i in 0 ..< n do dst_heights[i] = clip.blocks[i]
 		_ = vma.FlushAllocation(
 			VULKAN_STATE.allocator,
@@ -659,6 +672,13 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 	root.nodes = u64(st.terrain_node_buffers[slot].device_address) +
 		u64(terrain_instance_offset(TERRAIN_NODE_BYTES, index))
 	root.mesh = {state.origin.x, state.origin.z, state.cell_size, f32(TERRAIN_CLIP_WIDTH)}
+	span := f32(state.cells) * state.cell_size
+	root.bounds = {
+		state.origin.x,
+		state.origin.z,
+		state.origin.x + span,
+		state.origin.z + span,
+	}
 	// The micro-decal layer is one world-space layer for the active region.
 	if index == 0 {
 		terrain_decals_upload_slot(slot, root)
@@ -848,6 +868,7 @@ terrain_mesh_record_gpu_cull :: proc(
 		sync.mutex_lock(&state.lock)
 		origin := state.origin
 		cell := state.cell_size
+		span := f32(state.cells) * state.cell_size
 		sync.mutex_unlock(&state.lock)
 
 		count_offset := terrain_instance_offset(vk.DeviceSize(size_of(u32)), i)
@@ -864,6 +885,10 @@ terrain_mesh_record_gpu_cull :: proc(
 			origin_z                         = origin.z,
 			cell_size                        = cell,
 			view_distance                    = cfg.view_distance,
+			world_min_x                      = origin.x,
+			world_min_z                      = origin.z,
+			world_max_x                      = origin.x + span,
+			world_max_z                      = origin.z + span,
 		}
 		if !vulkan_culling_dispatch_terrain_cull(cmd, &pc, slot, 1) do return false
 		vulkan_culling_barrier_compute_to_compute(cmd)

@@ -38,7 +38,9 @@ layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {
 };
 
 // Root header: the buffer references plus the mesh transform constants. The
-// decal fields describe the world-space normal-depth layer.
+// decal fields describe the world-space normal-depth layer and `bounds` the
+// authored world rectangle (min x, min z, max x, max z) that the fragments clip
+// the surface to.
 layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainHeightBuffer heights;
     TerrainNodeBuffer nodes;
@@ -46,6 +48,7 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainDecalBuffer decals;
     uvec2 pad; // std430 alignment before the trailing vec4
     vec4 decal; // origin.x, origin.z, resolution, span (metres)
+    vec4 bounds; // authored world extent: min x, min z, max x, max z
 };
 
 layout(push_constant) uniform PushConstants {
@@ -128,13 +131,24 @@ void main() {
     // Distance morph toward the next coarser grid: at k = 1 every odd grid
     // vertex snaps onto a coarse vertex, so the shared edge matches the
     // neighbouring coarser node without a crack.
-    float dist = length(pos_fine - vec3(pc.eye_xy, pc.eye_z));
+    //
+    // The morph factor uses the Chebyshev (square-ring) distance in world XZ, not
+    // the Euclidean 3D distance: every point on a level's square boundary then
+    // shares one morph factor, so a ring's inner edge and the finer level's outer
+    // edge morph by the same amount all the way into the corners. Euclidean
+    // distance made corners morph further than edges and opened diagonal cracks.
+    //
+    // Snapping is done in node-local grid space. All level origins differ by
+    // multiples of the coarse spacing, so local snapping lands the fine level's
+    // coarse lattice exactly on the coarser level's vertices even when the
+    // camera cell (and thus the raw origin) has odd parity.
+    float dist = max(abs(pos_fine.x - pc.eye_xy.x), abs(pos_fine.z - pc.eye_z));
     float span = max(node.morph.y - node.morph.x, LOD_MORPH_MIN_SPAN);
     float k = clamp((dist - node.morph.x) / span, 0.0, 1.0);
 
     float coarse = step * 2.0;
-    float gxc = floor(gx / coarse) * coarse;
-    float gzc = floor(gz / coarse) * coarse;
+    float gxc = node.gp.x + floor((gx - node.gp.x) / coarse) * coarse;
+    float gzc = node.gp.y + floor((gz - node.gp.y) / coarse) * coarse;
     int lxc = (int(gxc) - blockX0) / heightStep;
     int lzc = (int(gzc) - blockZ0) / heightStep;
 

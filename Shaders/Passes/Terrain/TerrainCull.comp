@@ -51,6 +51,13 @@ struct TerrainCullPC {
     float originZ;
     float cellSize;
     float viewDistance;
+    // Authored world rectangle (min x/z, max x/z); each level AABB is clipped to
+    // it so culling follows the drawn (clipped) terrain and levels wholly outside
+    // the authored world are rejected.
+    float worldMinX;
+    float worldMinZ;
+    float worldMaxX;
+    float worldMaxZ;
 };
 
 layout(push_constant) uniform PushConstants {
@@ -79,6 +86,14 @@ void main() {
     }
     CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
 
+    // Authored world rectangle in level cell coordinates (the same space as
+    // chunk.coord). Constant per dispatch, so hoist it out of the loop.
+    float invCell = 1.0 / max(pc.cellSize, 1e-6);
+    float worldCellMinX = (pc.worldMinX - pc.originX) * invCell;
+    float worldCellMinZ = (pc.worldMinZ - pc.originZ) * invCell;
+    float worldCellMaxX = (pc.worldMaxX - pc.originX) * invCell;
+    float worldCellMaxZ = (pc.worldMaxZ - pc.originZ) * invCell;
+
     uint rejected = 0u;
     for (uint ci = tid; ci < n; ci += wg) {
         		TerrainChunk chunk = pc.chunksAddr.data[ci];
@@ -89,8 +104,38 @@ void main() {
         int gz0 = int(chunk.coord.y);
         int nx = int(chunk.size.x);
         int nz = int(chunk.size.y);
+
+        // A ring level covers the annulus outside its central hole. When the whole
+        // authored world sits inside that hole the ring can never contribute, so
+        // reject it instead of rasterizing a ring that the fragments all discard.
+        if (chunk.step > 1u) {
+            float holeLoX = float(gx0 + nx / 4);
+            float holeHiX = float(gx0 + (nx * 3) / 4);
+            float holeLoZ = float(gz0 + nz / 4);
+            float holeHiZ = float(gz0 + (nz * 3) / 4);
+            if (worldCellMinX >= holeLoX && worldCellMaxX <= holeHiX &&
+                worldCellMinZ >= holeLoZ && worldCellMaxZ <= holeHiZ) {
+                rejected += 1u;
+                continue;
+            }
+        }
+
         vec3 bmin = vec3(pc.originX + float(gx0) * pc.cellSize, chunk.minY, pc.originZ + float(gz0) * pc.cellSize);
         vec3 bmax = vec3(pc.originX + float(gx0 + nx) * pc.cellSize, chunk.maxY, pc.originZ + float(gz0 + nz) * pc.cellSize);
+
+        // The clipmap extends past the authored world in every direction. Clip the
+        // level AABB to the authored rectangle so the frustum and Hi-Z tests match
+        // the extent the fragments actually draw; a level entirely outside it is
+        // rejected here instead of being drawn and discarded per pixel.
+        bmin.x = max(bmin.x, pc.worldMinX);
+        bmin.z = max(bmin.z, pc.worldMinZ);
+        bmax.x = min(bmax.x, pc.worldMaxX);
+        bmax.z = min(bmax.z, pc.worldMaxZ);
+        if (bmin.x >= bmax.x || bmin.z >= bmax.z) {
+            rejected += 1u;
+            continue;
+        }
+
         vec3 centre = (bmin + bmax) * 0.5;
         vec3 halfExt = (bmax - bmin) * 0.5;
         float radius = length(halfExt);
