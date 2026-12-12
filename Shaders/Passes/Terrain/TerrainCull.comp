@@ -7,32 +7,34 @@
 #include "../../Includes/Common/IndirectCommand.glsl"
 #include "../../Includes/Utils/CullingMath.glsl"
 
-// Clipmap terrain cull. Each chunk is one square tile of a clipmap level: a
-// camera-centred grid with a fixed step and the level's morph band. The pass
-// frustum-culls the tile bounds and emits a dense indirect command, a Terrain_Node
-// and an AABB per survivor. Culling is driven by ctx.data.cullCameraEntity so the
-// CullingBounds freeze pins terrain like the other geometry passes.
+// World-anchored quadtree terrain cull. Each chunk is one leaf of the CDLOD
+// quadtree: a world-aligned square at a fixed step. The pass frustum-culls the
+// leaf bounds and emits a dense indirect command, a Terrain_Node and an AABB per
+// survivor. Culling is driven by ctx.data.cullCameraEntity so the CullingBounds
+// freeze pins terrain like the other geometry passes.
 
 // Must match BF_GPU/Terrain.odin TERRAIN_CHUNK_CAP: the cull's args/nodes/bounds
-// buffers hold one entry per tile across all levels (16 for level 0 plus 12 per
-// coarser ring at the default 4x4 tile split, 124 max).
-#define TERRAIN_CHUNK_CAP 160
+// buffers hold one entry per visible leaf across all instances.
+#define TERRAIN_CHUNK_CAP 2048
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 // std430 mirror of BF_GPU/Terrain.odin Terrain_Cull_Chunk.
 struct TerrainChunk {
-    ivec2 coord;                    // level grid origin (cells)
+    ivec2 coord;                    // world cell origin
     uvec2 size;                     // cells x, cells z
     float minY;
     float maxY;
-    uint firstIndex;                // index-buffer offset of the level's quad list
-    uint indexCount;                // index count of the level's quad list
+    uint firstIndex;                // index-buffer offset of the shared quad list
+    uint indexCount;                // index count of the shared quad list
     ivec4 page;                     // block base, block grid x0, block grid z0, width
     uint step;                      // cells between level samples
     uint segments;                  // quads per axis
-    float morphLow;
-    float morphHigh;
+    float morphLow;                 // per-edge morph band (segments)
+    float morphHigh;                // unused
+    vec4 hole;                      // per-edge coarse neighbour step (cells); 0 = no morph
+    ivec2 center;                   // unused
+    vec2 pad;
 };
 
 layout(buffer_reference, std430) readonly  buffer TerrainChunkBuffer  { TerrainChunk data[]; };
@@ -130,11 +132,12 @@ void main() {
         float step = float(max(chunk.step, 1u));
         float cols = float(max(chunk.segments, 1u) + 1u);
 
-        uint nodeBase = slot * 4u;
-        pc.nodesAddr.data[nodeBase + 0u] = vec4(float(gx0), float(gz0), float(nx), float(nz));
-        pc.nodesAddr.data[nodeBase + 1u] = vec4(step, cols, cols, 0.0);
-        pc.nodesAddr.data[nodeBase + 2u] = vec4(chunk.morphLow, chunk.morphHigh, step, 0.0);
-        pc.nodesAddr.data[nodeBase + 3u] = vec4(chunk.page);
+        		uint nodeBase = slot * 5u;
+        		pc.nodesAddr.data[nodeBase + 0u] = vec4(float(gx0), float(gz0), float(nx), float(nz));
+        		pc.nodesAddr.data[nodeBase + 1u] = vec4(step, cols, cols, 0.0);
+        		pc.nodesAddr.data[nodeBase + 2u] = vec4(chunk.morphLow, 0.0, step, 0.0);
+        		pc.nodesAddr.data[nodeBase + 3u] = vec4(chunk.page);
+        		pc.nodesAddr.data[nodeBase + 4u] = chunk.hole;
 
         		pc.argsAddr.data[slot] = VkDrawIndexedIndirectCommand(indexCount, 1u, chunk.firstIndex, 0, slot);
 

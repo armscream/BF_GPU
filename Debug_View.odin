@@ -720,6 +720,7 @@ Debug_GPU_State :: struct {
 	// so an unchanged clipmap is not re-uploaded each frame.
 	terrain_slot_index_signature:  [MAX_FRAMES_IN_FLIGHT]u64,
 	terrain_slot_clip_generation:  [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u64,
+	terrain_slot_level_generation: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES][TERRAIN_CLIP_LEVELS]u64,
 	terrain_slot_chunk_count:      [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u32,
 	terrain_slot_draw_count: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u32,
 	terrain_slot_hzb_compacted: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]bool,

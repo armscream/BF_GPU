@@ -29,6 +29,7 @@ struct TerrainNode {
     vec4 grid;
     vec4 morph;
     vec4 page;
+    vec4 hole; // per-edge coarse neighbour step (cells); 0 = no morph
 };
 
 layout(buffer_reference, std430) readonly buffer TerrainHeightBuffer {

@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference2 : require
 
-// Depth-only prepass for the clipmap terrain. Terrain.vert writes the clip-space
+// Depth-only prepass for the quadtree terrain. Terrain.vert writes the clip-space
 // position; this fragment clips the surface to the authored world rectangle and
 // writes depth and nothing else.
 //
@@ -15,8 +15,16 @@ layout(buffer_reference, std430) readonly buffer TerrainHeightBuffer {
     float data[];
 };
 
+struct TerrainNode {
+    vec4 gp;
+    vec4 grid;
+    vec4 morph;
+    vec4 page;
+    vec4 hole; // per-edge coarse neighbour step (cells); 0 = no morph
+};
+
 layout(buffer_reference, std430) readonly buffer TerrainNodeBuffer {
-    vec4 data[];
+    TerrainNode data[];
 };
 
 layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {

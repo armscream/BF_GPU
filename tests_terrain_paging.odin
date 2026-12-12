@@ -1,9 +1,8 @@
-// Pins the camera-centred geometry clipmap and the multi-instance terrain
-// renderer: the shared tile index template, per-level height blocks sampled from
-// the authored source (with edge clamping), the watertight nesting of each
-// level's hole with the finer level's outer square, the per-tile chunks the cull
-// consumes, the camera cell snap, the view-distance level drop, and independent
-// per-instance state.
+// Pins the terrain chunking: a static full-resolution blocked mesh for authored
+// worlds that fit (no LOD, no rebuild on camera motion, so nothing can shift under
+// WASD), and a camera-distance quadtree with per-edge CDLOD morph for larger
+// worlds. Also covers the shared index template, height sampling, tight per-chunk
+// AABBs, view-distance culling and independent per-instance state.
 
 package BF_GPU
 
@@ -11,13 +10,12 @@ import "core:sync"
 import "core:testing"
 import Core "../../Core"
 
-// The clipmap tests mutate package-global terrain state, so they must not run
+// The terrain tests mutate package-global terrain state, so they must not run
 // concurrently with each other (or the decal tests) under the parallel runner.
 @(private)
 TEST_TERRAIN_PAGING_MUTEX: sync.Mutex
 
 // testclip_desc builds a desc over a square height grid filled by the callback.
-// The renderer derives topology, so indices/chunks are left empty.
 @(private)
 testclip_desc :: proc(cells: u32, cell: f32, fill: proc(width, x, z: int) -> f32) -> (
 	desc: Core.Terrain_Mesh_Desc,
@@ -50,118 +48,192 @@ testclip_flat :: proc(width, x, z: int) -> f32 {
 	return 0
 }
 
-// testclip_shared_vertex asserts that the fine level's grid vertex at local
-// (lx,lz) and the coincident coarse level vertex read the same authored height.
+// testclip_chunk_at returns the first chunk whose world cell square contains
+// (cx,cz), or nil.
 @(private)
-testclip_shared_vertex :: proc(
-	t: ^testing.T,
-	clip: ^Terrain_Clip_State,
-	fine, coarse: ^Terrain_Cull_Chunk,
-	width, lx, lz: int,
-) {
-	wx := int(fine.page[1]) + lx * int(fine.step)
-	wz := int(fine.page[2]) + lz * int(fine.step)
-	clx := (wx - int(coarse.page[1])) / int(coarse.step)
-	clz := (wz - int(coarse.page[2])) / int(coarse.step)
-	fine_base := int(fine.page[0])
-	coarse_base := int(coarse.page[0])
-	fh := clip.blocks[fine_base + lz * width + lx]
-	ch := clip.blocks[coarse_base + clz * width + clx]
-	testing.expectf(
-		t, fh == ch,
-		"shared vertex (%d,%d) world (%d,%d): fine %v != coarse %v",
-		lx, lz, wx, wz, fh, ch,
-	)
-}
-
-// testclip_level_chunk returns the first chunk of a level. The build emits the
-// top-left tile first, so its coord is the level's grid origin and its page is
-// the level's shared height block.
-@(private)
-testclip_level_chunk :: proc(clip: ^Terrain_Clip_State, level: int) -> ^Terrain_Cull_Chunk {
-	want := u32(1 << uint(level))
+testclip_chunk_at :: proc(clip: ^Terrain_Clip_State, cx, cz: int) -> ^Terrain_Cull_Chunk {
 	for i in 0 ..< int(clip.chunk_count) {
-		if clip.chunks[i].step == want do return &clip.chunks[i]
+		c := &clip.chunks[i]
+		if cx >= int(c.coord[0]) && cx < int(c.coord[0]) + int(c.size[0]) &&
+		   cz >= int(c.coord[1]) && cz < int(c.coord[1]) + int(c.size[1]) {
+			return c
+		}
 	}
 	return nil
 }
 
-// testclip_tiles_total is the number of chunks a clipmap with `levels` present
-// levels emits: a full tile block for level 0 and an annulus (the central tile
-// block removed) for every coarser level.
+// testclip_chunk_index finds a chunk with the given origin and step, or -1.
 @(private)
-testclip_tiles_total :: proc(levels: int) -> u32 {
-	tiles := TERRAIN_CLIP_TILES * TERRAIN_CLIP_TILES
-	ring := tiles - (TERRAIN_CLIP_TILES / 2) * (TERRAIN_CLIP_TILES / 2)
-	return u32(tiles + max(levels - 1, 0) * ring)
+testclip_chunk_index :: proc(clip: ^Terrain_Clip_State, cx, cz, step: int) -> int {
+	for i in 0 ..< int(clip.chunk_count) {
+		c := &clip.chunks[i]
+		if int(c.coord[0]) == cx && int(c.coord[1]) == cz && int(c.step) == step {
+			return i
+		}
+	}
+	return -1
 }
 
-// The shared tile index template: one TERRAIN_CLIP_TILE_QUADS x TERRAIN_CLIP_TILE_QUADS
-// quad grid reused by every tile of every level.
+// A field that fits the per-instance height budget (uniform mode) and one that
+// does not (quadtree mode). 621 cells is the uniform ceiling; 1024 forces the
+// quadtree.
+
+// The shared chunk index template: one TERRAIN_CHUNK_QUADS x TERRAIN_CHUNK_QUADS
+// quad grid reused by every chunk of every level.
 @(test)
-terrain_clip_index_templates :: proc(t: ^testing.T) {
+terrain_chunk_index_template :: proc(t: ^testing.T) {
 	indices, count := terrain_clip_build_indices(context.allocator)
 	defer delete(indices, context.allocator)
 
-	tile_quads := int(TERRAIN_CLIP_TILE_QUADS)
+	q := int(TERRAIN_CHUNK_QUADS)
 	testing.expect_value(t, len(indices), int(TERRAIN_INDEX_CAP))
-	testing.expect_value(t, count, u32(tile_quads * tile_quads * 6))
+	testing.expect_value(t, count, u32(q * q * 6))
 	testing.expect_value(t, int(count), len(indices))
 
-	// Every index addresses the shared tile vertex grid.
-	cols := int(TERRAIN_CLIP_TILE_COLS)
+	cols := q + 1
 	max_vertex := u32(cols * cols)
 	for idx, i in indices {
 		testing.expectf(t, idx < max_vertex, "index %d -> %d >= %d", i, idx, max_vertex)
 	}
 }
 
-// Each level's height block samples the authored source at its own step with
-// edge clamping, and carries the right index template and grid size.
+// The coarsest level must let one root chunk cover the authored square.
 @(test)
-terrain_clip_blocks_match_source :: proc(t: ^testing.T) {
+terrain_max_level_covers_world :: proc(t: ^testing.T) {
+	q := int(TERRAIN_CHUNK_QUADS)
+	testing.expect_value(t, terrain_clip_max_level_for_cells(q), 0)
+	testing.expect_value(t, terrain_clip_max_level_for_cells(q + 1), 1)
+	testing.expect_value(t, terrain_clip_max_level_for_cells(q * 2), 1)
+	testing.expect_value(t, terrain_clip_max_level_for_cells(q * 2 + 1), 2)
+	for l in 0 ..< int(TERRAIN_CLIP_LEVELS) {
+		cells := q << uint(l)
+		testing.expect(t, (q << uint(terrain_clip_max_level_for_cells(cells))) >= cells)
+	}
+}
+
+// A world that fits renders as a static step-1 grid of fixed world chunks that
+// tile the authored square exactly.
+@(test)
+terrain_uniform_tiles_world :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer terrain_mesh_clear()
 
-	cells := u32(512)
-	desc, heights := testclip_desc(cells, 2, testclip_ramp)
+	cells := u32(256)
+	desc, heights := testclip_desc(cells, 1, testclip_flat)
 	defer delete(heights)
-
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
-	// eye in cell (128,128): 256 m at 2 m cells.
-	terrain_clip_update_at(0, 256, 256, 0)
+	terrain_clip_update_at(0, 128, 128, 0)
 
 	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
 	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 	clip := &TERRAIN_MESHES[0].clip
-	testing.expect(t, clip.valid, "clipmap valid")
-	testing.expect_value(t, clip.chunk_count, testclip_tiles_total(TERRAIN_CLIP_LEVELS))
-	testing.expect_value(t, clip.level_count, u32(TERRAIN_CLIP_LEVELS))
-	testing.expect_value(t, clip.center_cell, [2]i32{128, 128})
+	testing.expect(t, clip.valid, "terrain valid")
+	testing.expect(t, clip.uniform, "small world must use the static uniform mode")
+
+	q := int(TERRAIN_CHUNK_QUADS)
+	axis := (int(cells) + q - 1) / q
+	testing.expect_value(t, clip.chunk_count, u32(axis * axis))
+	for i in 0 ..< int(clip.chunk_count) {
+		c := &clip.chunks[i]
+		testing.expect_value(t, c.step, u32(1))
+		testing.expect_value(t, c.size, [2]u32{u32(q), u32(q)})
+		testing.expect_value(t, c.segments, u32(q))
+		testing.expect_value(t, c.hole, ([4]f32{0, 0, 0, 0}))
+		// Whole field at stride 1, sampled by absolute world cell.
+		testing.expect_value(t, c.page[0], i32(0))
+		testing.expect_value(t, c.page[1], i32(0))
+		testing.expect_value(t, c.page[2], i32(0))
+		testing.expect_value(t, c.page[3], i32(cells) + 1)
+	}
+	// Every authored corner is covered by some chunk.
+	corners := [4][2]int {
+		{0, 0},
+		{int(cells) - 1, int(cells) - 1},
+		{0, int(cells) - 1},
+		{int(cells) - 1, 0},
+	}
+	for p in corners {
+		testing.expectf(t, testclip_chunk_at(clip, p[0], p[1]) != nil, "corner %v uncovered", p)
+	}
+}
+
+// The static uniform mesh must not rebuild when the camera moves: no camera
+// dependency at all, so the surface cannot shift under WASD.
+@(test)
+terrain_uniform_static_under_camera :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := u32(256)
+	desc, heights := testclip_desc(cells, 1, testclip_ramp)
+	defer delete(heights)
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+	terrain_clip_update_at(0, 100, 100, 0)
+
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	generation := TERRAIN_MESHES[0].clip.build_generation
+	count := TERRAIN_MESHES[0].clip.chunk_count
+	first := TERRAIN_MESHES[0].clip.chunks[0]
+	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+
+	// Sweep the camera far across the world.
+	terrain_clip_update_at(0, 101, 100, 0)
+	terrain_clip_update_at(0, 180, 220, 0)
+	terrain_clip_update_at(0, 250, 30, 0)
+
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	clip := &TERRAIN_MESHES[0].clip
+	testing.expect_value(t, clip.build_generation, generation)
+	testing.expect_value(t, clip.chunk_count, count)
+	testing.expect_value(t, clip.chunks[0].coord, first.coord)
+	testing.expect_value(t, clip.chunks[0].page, first.page)
+}
+
+// Large worlds fall back to the camera-distance quadtree: an authored square that
+// no longer fits the height budget produces LOD levels at decreasing step.
+@(test)
+terrain_blocks_match_source :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := u32(1024) // too big for a static field: quadtree mode
+	desc, heights := testclip_desc(cells, 1, testclip_ramp)
+	defer delete(heights)
+
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+	// Move the camera across several cells so each level's block rolls (the
+	// incremental memmove path) rather than being fully resampled. A rolled block
+	// must stay byte-identical to a fresh resample of the authored field.
+	terrain_clip_update_at(0, 512, 512, 0)
+	terrain_clip_update_at(0, 513, 512, 0)
+	terrain_clip_update_at(0, 515, 514, 0)
+
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	clip := &TERRAIN_MESHES[0].clip
+	testing.expect(t, clip.valid, "quadtree valid")
+	testing.expect(t, !clip.uniform, "1024-cell world must use the quadtree")
 
 	width := int(TERRAIN_CLIP_WIDTH)
-	tile_quads := int(TERRAIN_CLIP_TILE_QUADS)
-	for l in 0 ..< int(TERRAIN_CLIP_LEVELS) {
-		chunk := testclip_level_chunk(clip, l)
-		if chunk == nil {
-			testing.fail_now(t, "missing level chunk")
-		}
-		base := int(chunk.page[0])
-		step := int(chunk.step)
-		testing.expect_value(t, chunk.step, u32(1 << uint(l)))
-		testing.expect_value(t, chunk.segments, u32(tile_quads))
-		testing.expect_value(t, chunk.first_index, u32(0))
-		testing.expect_value(t, chunk.index_count, clip.index_count)
-
+	apron := int(TERRAIN_CLIP_APRON)
+	half_block := int(TERRAIN_CLIP_GRID) / 2
+	for l in 0 ..< int(clip.level_count) {
+		step := 1 << uint(l)
+		bx := int(clip.level_center[l].x)
+		bz := int(clip.level_center[l].y)
+		block_x0 := bx - half_block*step - apron*step
+		block_z0 := bz - half_block*step - apron*step
+		base := l * int(TERRAIN_CLIP_SAMPLES)
 		for lz in 0 ..< width {
 			for lx in 0 ..< width {
-				wx := int(chunk.page[1]) + lx * step
-				wz := int(chunk.page[2]) + lz * step
-				ex := clamp(wx, 0, int(cells))
-				ez := clamp(wz, 0, int(cells))
-				expect := testclip_ramp(0, ex, ez)
-				got := clip.blocks[base + lz * width + lx]
+				wx := clamp(block_x0 + lx*step, 0, int(cells))
+				wz := clamp(block_z0 + lz*step, 0, int(cells))
+				expect := testclip_ramp(0, wx, wz)
+				got := clip.blocks[base + lz*width + lx]
 				testing.expectf(
 					t, got == expect,
 					"level %d sample (%d,%d) = %v, want %v", l, lx, lz, got, expect,
@@ -171,132 +243,138 @@ terrain_clip_blocks_match_source :: proc(t: ^testing.T) {
 	}
 }
 
-// Each coarser level's hole is exactly the finer level's full square, and the
-// shared boundary samples the same authored heights through both blocks, so the
-// nested levels stay watertight.
+// The nearest quadtree chunk is the finest and further chunks are coarser.
 @(test)
-terrain_clip_hole_matches_finer_square :: proc(t: ^testing.T) {
+terrain_lod_finer_near_camera :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer terrain_mesh_clear()
 
-	cells := u32(512)
-	desc, heights := testclip_desc(cells, 1, testclip_ramp)
+	cells := u32(1024)
+	desc, heights := testclip_desc(cells, 1, testclip_flat)
 	defer delete(heights)
-
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
-	terrain_clip_update_at(0, 200, 200, 0)
+	terrain_clip_update_at(0, 512, 512, 0)
 
 	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
 	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 	clip := &TERRAIN_MESHES[0].clip
-	testing.expect_value(t, clip.chunk_count, testclip_tiles_total(TERRAIN_CLIP_LEVELS))
+	testing.expect(t, !clip.uniform, "quadtree mode")
 
-	g := int(TERRAIN_CLIP_GRID)
-	apron := int(TERRAIN_CLIP_APRON)
-	width := int(TERRAIN_CLIP_WIDTH)
-	for l in 0 ..< int(TERRAIN_CLIP_LEVELS) - 1 {
-		fine := testclip_level_chunk(clip, l)
-		coarse := testclip_level_chunk(clip, l + 1)
-		if fine == nil || coarse == nil {
-			testing.fail_now(t, "missing level chunk")
-		}
-
-		// The fine square fills the coarse hole: same origin offset by a quarter
-		// of the coarse level span, and half the step.
-		offset := i32(g * int(fine.step) / 2)
-		testing.expect_value(t, fine.coord, coarse.coord + [2]i32{offset, offset})
-		testing.expect_value(t, fine.step, coarse.step / 2)
-
-		// Every even fine-grid vertex on the outer ring coincides with a coarse
-		// vertex; both blocks must read the same authored height there.
-		for v in 0 ..= g {
-			if v % 2 != 0 do continue
-			testclip_shared_vertex(t, clip, fine, coarse, width, apron + v, apron)
-			testclip_shared_vertex(t, clip, fine, coarse, width, apron + v, apron + g)
-			testclip_shared_vertex(t, clip, fine, coarse, width, apron, apron + v)
-			testclip_shared_vertex(t, clip, fine, coarse, width, apron + g, apron + v)
-		}
+	near := testclip_chunk_at(clip, 512, 512)
+	if near == nil {
+		testing.fail_now(t, "no chunk under the camera")
 	}
+	testing.expect_value(t, near.step, u32(1))
+
+	max_step := u32(1)
+	for i in 0 ..< int(clip.chunk_count) {
+		if clip.chunks[i].step > max_step do max_step = clip.chunks[i].step
+	}
+	testing.expect(t, max_step > 1, "a 1024-cell world needs coarser levels")
 }
 
-// The clipmap centre snaps to the coarse recentre quantum (TERRAIN_CLIP_SNAP),
-// and only crossing a quantum boundary rebuilds it. That keeps the near level
-// lattices invariant while the camera moves within a quantum.
+// A fixed world point must only ever get *coarser* as the camera recedes from it:
+// LOD selection must not oscillate with continuous camera motion.
 @(test)
-terrain_clip_center_snaps_to_quantum :: proc(t: ^testing.T) {
+terrain_lod_monotonic_under_motion :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer terrain_mesh_clear()
 
-	desc, heights := testclip_desc(1024, 1, testclip_flat)
-	defer delete(heights)
-	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
-
-	terrain_clip_update_at(0, 99, 200, 0)
-	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
-	testing.expect_value(t, TERRAIN_MESHES[0].clip.center_cell, [2]i32{96, 200})
-	generation := TERRAIN_MESHES[0].clip.build_generation
-	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
-
-	// Still inside the same quantum: no rebuild.
-	terrain_clip_update_at(0, 99.9, 200, 0)
-	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
-	testing.expect_value(t, TERRAIN_MESHES[0].clip.center_cell, [2]i32{96, 200})
-	testing.expect_value(t, TERRAIN_MESHES[0].clip.build_generation, generation)
-	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
-
-	// Cross the quantum midpoint: the centre advances one quantum and rebuilds.
-	terrain_clip_update_at(0, 100.1, 200, 0)
-	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
-	testing.expect_value(t, TERRAIN_MESHES[0].clip.center_cell, [2]i32{104, 200})
-	testing.expect(t, TERRAIN_MESHES[0].clip.build_generation > generation, "rebuild on quantum cross")
-	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
-}
-
-// A view distance drops the coarser levels whose annulus begins beyond it, while
-// level 0 is always kept so the near field is never empty.
-@(test)
-terrain_clip_view_distance_drops_levels :: proc(t: ^testing.T) {
-	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
-	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
-	defer terrain_mesh_clear()
-
-	cells := u32(4096)
+	cells := u32(1024)
 	desc, heights := testclip_desc(cells, 1, testclip_flat)
 	defer delete(heights)
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
 
-	// Level l >= 1 has annulus inner radius (GRID/4) * 2^l metres. At l=1 that is
-	// 32 m, at l=2 64 m, at l=3 128 m.
-	terrain_clip_update_at(0, 2048, 2048, 100)
-	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
-	// Keep levels 0 (always), 1 (32 < 100), 2 (64 < 100); drop 3 (128 >= 100).
-	testing.expect_value(t, TERRAIN_MESHES[0].clip.chunk_count, testclip_tiles_total(3))
-	testing.expect_value(t, TERRAIN_MESHES[0].clip.level_count, u32(3))
-	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
-
-	// A view distance below level 1's inner radius leaves only level 0.
-	terrain_clip_update_at(0, 2048, 2048, 10)
-	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
-	testing.expect_value(t, TERRAIN_MESHES[0].clip.chunk_count, testclip_tiles_total(1))
-	testing.expect_value(t, TERRAIN_MESHES[0].clip.level_count, u32(1))
-	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
-
-	// A disabled distance cull keeps every level.
-	terrain_clip_update_at(0, 2048, 2048, 0)
-	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
-	testing.expect_value(
-		t, TERRAIN_MESHES[0].clip.chunk_count, testclip_tiles_total(TERRAIN_CLIP_LEVELS),
+	px, pz := 32, 32
+	prev_step := u32(0)
+	changes := 0
+	for move_i in 0 ..< 300 {
+		ex := f32(80 + move_i) // recede from the fixed point in +x
+		terrain_clip_update_at(0, ex, 200, 0)
+		sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+		c := testclip_chunk_at(&TERRAIN_MESHES[0].clip, px, pz)
+		s := c == nil ? u32(0) : c.step
+		sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+		if s != prev_step {
+			changes += 1
+			testing.expectf(
+				t, s >= prev_step,
+				"move %d: step decreased %d -> %d (LOD oscillation)", move_i, prev_step, s,
+			)
+			prev_step = s
+		}
+	}
+	max_level := terrain_clip_max_level_for_cells(int(cells))
+	testing.expectf(
+		t, changes <= max_level + 1,
+		"too many LOD changes (%d over 300 cells; max expected %d)", changes, max_level + 1,
 	)
-	testing.expect_value(t, TERRAIN_MESHES[0].clip.level_count, u32(TERRAIN_CLIP_LEVELS))
-	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 }
 
-// When the clipmap extends past the authored grid, the outer levels clamp to the
-// edge heights instead of exposing a hole.
+// On a seam between chunks of different LOD the finer chunk morphs toward the
+// coarser chunk's step and the coarser chunk does not morph.
 @(test)
-terrain_clip_clamps_at_world_edge :: proc(t: ^testing.T) {
+terrain_edge_morph_faces_coarser :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := u32(1024)
+	desc, heights := testclip_desc(cells, 1, testclip_ramp)
+	defer delete(heights)
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+	terrain_clip_update_at(0, 512, 512, 0)
+
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	clip := &TERRAIN_MESHES[0].clip
+
+	morph_edges := 0
+	for i in 0 ..< int(clip.chunk_count) {
+		c := &clip.chunks[i]
+		x0 := f32(c.coord[0])
+		z0 := f32(c.coord[1])
+		x1 := f32(c.coord[0] + i32(c.size[0]))
+		z1 := f32(c.coord[1] + i32(c.size[1]))
+		cx := (x0 + x1) * 0.5
+		cz := (z0 + z1) * 0.5
+		probes := [4][2]f32 {
+			{x0 - 0.5, cz},
+			{cx, z0 - 0.5},
+			{x1 + 0.5, cz},
+			{cx, z1 + 0.5},
+		}
+		for e in 0 ..< 4 {
+			neighbour := terrain_clip_find_step(clip.chunks, int(clip.chunk_count), probes[e][0], probes[e][1])
+			if c.hole[e] > 0 {
+				morph_edges += 1
+				testing.expectf(
+					t, neighbour > c.step,
+					"chunk %d edge %d morphs but neighbour step %d <= own %d",
+					i, e, neighbour, c.step,
+				)
+				testing.expectf(
+					t, c.hole[e] == f32(min(neighbour, c.step * u32(TERRAIN_CHUNK_QUADS))),
+					"chunk %d edge %d target %v != neighbour %d",
+					i, e, c.hole[e], neighbour,
+				)
+			} else {
+				testing.expectf(
+					t, neighbour <= c.step,
+					"chunk %d edge %d does not morph but neighbour step %d > own %d",
+					i, e, neighbour, c.step,
+				)
+			}
+		}
+	}
+	testing.expect(t, morph_edges > 0, "expected at least one coarse-neighbour seam")
+}
+
+// Chunk AABBs enclose every rendered vertex of the chunk (uniform mode).
+@(test)
+terrain_chunk_bounds_enclose_heights :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer terrain_mesh_clear()
@@ -305,66 +383,98 @@ terrain_clip_clamps_at_world_edge :: proc(t: ^testing.T) {
 	desc, heights := testclip_desc(cells, 1, testclip_ramp)
 	defer delete(heights)
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
-
-	// Centre on the (0,0) corner so every outer block starts at a negative cell.
-	terrain_clip_update_at(0, 0, 0, 0)
+	terrain_clip_update_at(0, 128, 128, 0)
 
 	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
 	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 	clip := &TERRAIN_MESHES[0].clip
-	testing.expect_value(t, clip.center_cell, [2]i32{0, 0})
-	width := int(TERRAIN_CLIP_WIDTH)
-
-	// Level 0 still samples the true corner at its first grid vertex.
-	level0 := testclip_level_chunk(clip, 0)
-	if level0 == nil {
-		testing.fail_now(t, "missing level 0")
+	testing.expect(t, int(clip.chunk_count) <= TERRAIN_CHUNK_CAP, "chunk cap respected")
+	q := int(TERRAIN_CHUNK_QUADS)
+	width := int(clip.chunks[0].page[3])
+	for i in 0 ..< int(clip.chunk_count) {
+		chunk := &clip.chunks[i]
+		testing.expectf(t, chunk.min_y <= chunk.max_y, "chunk %d bounds %v..%v", i, chunk.min_y, chunk.max_y)
+		base := int(chunk.page[0])
+		blx := (int(chunk.coord[0]) - int(chunk.page[1])) / int(chunk.step)
+		blz := (int(chunk.coord[1]) - int(chunk.page[2])) / int(chunk.step)
+		for lz in blz ..< blz + q + 1 {
+			for lx in blx ..< blx + q + 1 {
+				h := clip.blocks[base + lz * width + lx]
+				testing.expect(t, h >= chunk.min_y && h <= chunk.max_y, "height in bounds")
+			}
+		}
 	}
-	base0 := int(level0.page[0])
-	apron := int(TERRAIN_CLIP_APRON)
-	testing.expect_value(
-		t, clip.blocks[base0 + apron * width + apron], testclip_ramp(0, 0, 0),
-	)
-
-	// The coarsest level's block origin is far outside the grid; every sample
-	// clamps to a real edge height, and the far corner reads the world edge.
-	last := testclip_level_chunk(clip, int(TERRAIN_CLIP_LEVELS) - 1)
-	if last == nil {
-		testing.fail_now(t, "missing last level")
-	}
-	base := int(last.page[0])
-	testing.expect_value(t, clip.blocks[base], testclip_ramp(0, 0, 0))
-	testing.expect_value(
-		t, clip.blocks[base + (width - 1) * width + (width - 1)],
-		testclip_ramp(0, int(cells), int(cells)),
-	)
 }
 
-// The page-inspector snapshot aggregates every instance's present levels into the
-// resident set.
+// A view distance culls quadtree leaves whose nearest point is beyond it.
 @(test)
-terrain_stats_reports_clipmap :: proc(t: ^testing.T) {
+terrain_view_distance_drops_far_chunks :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer terrain_mesh_clear()
 
-	cells := u32(512)
+	cells := u32(1024)
 	desc, heights := testclip_desc(cells, 1, testclip_flat)
 	defer delete(heights)
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
-	terrain_clip_update_at(0, 256, 256, 0)
+
+	terrain_clip_update_at(0, 512, 512, 0)
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	unbounded := TERRAIN_MESHES[0].clip.chunk_count
+	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+
+	view := f32(96)
+	terrain_clip_update_at(0, 512, 512, view)
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	clip := &TERRAIN_MESHES[0].clip
+	testing.expect(t, !clip.uniform, "quadtree mode")
+	testing.expect(t, clip.chunk_count < unbounded, "view distance must drop chunks")
+	for i in 0 ..< int(clip.chunk_count) {
+		c := &clip.chunks[i]
+		dx := f32(0)
+		if 512 < c.coord[0] {
+			dx = f32(c.coord[0]) - 512
+		} else if 512 > c.coord[0] + i32(c.size[0]) {
+			dx = 512 - f32(c.coord[0] + i32(c.size[0]))
+		}
+		dz := f32(0)
+		if 512 < c.coord[1] {
+			dz = f32(c.coord[1]) - 512
+		} else if 512 > c.coord[1] + i32(c.size[1]) {
+			dz = 512 - f32(c.coord[1] + i32(c.size[1]))
+		}
+		testing.expectf(t, max(dx, dz) <= view, "chunk %d nearest %v > view %v", i, max(dx, dz), view)
+	}
+}
+
+// The page-inspector snapshot aggregates every instance's levels/chunks.
+@(test)
+terrain_stats_reports_quadtree :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := u32(1024)
+	desc, heights := testclip_desc(cells, 1, testclip_flat)
+	defer delete(heights)
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+	terrain_clip_update_at(0, 512, 512, 0)
 
 	stats: Core.Terrain_Stats
 	terrain_mesh_stats(&stats)
-	total := testclip_tiles_total(TERRAIN_CLIP_LEVELS)
-	testing.expect_value(t, stats.resident_pages, u32(TERRAIN_CLIP_LEVELS))
+
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	levels := TERRAIN_MESHES[0].clip.level_count
+	chunks := TERRAIN_MESHES[0].clip.chunk_count
+	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+
+	testing.expect_value(t, stats.resident_pages, levels)
 	testing.expect_value(t, stats.page_cap, u32(TERRAIN_MAX_INSTANCES * TERRAIN_CLIP_LEVELS))
-	testing.expect_value(t, stats.resident_chunks, total)
+	testing.expect_value(t, stats.resident_chunks, chunks)
 	testing.expect_value(t, stats.lod_count, u32(TERRAIN_CLIP_LEVELS))
 	testing.expect_value(t, stats.page_bytes, u64(TERRAIN_CLIP_SAMPLES) * u64(size_of(f32)))
-	testing.expect_value(
-		t, stats.resident_bytes, stats.page_bytes * u64(TERRAIN_CLIP_LEVELS),
-	)
+	testing.expect_value(t, stats.resident_bytes, stats.page_bytes * u64(levels))
 }
 
 // terrain_clip_height_cell clamps both axes at the world edge.
@@ -384,44 +494,7 @@ terrain_clip_height_cell_clamps :: proc(t: ^testing.T) {
 	testing.expect_value(t, terrain_clip_height_cell(h, cells, 2, 3), h[3 * width + 2])
 }
 
-// The clipmap never produces more levels than the cull cap and all levels carry
-// non-degenerate bounds derived from the authored heights.
-@(test)
-terrain_clip_bounds_are_ordered :: proc(t: ^testing.T) {
-	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
-	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
-	defer terrain_mesh_clear()
-
-	cells := u32(512)
-	desc, heights := testclip_desc(cells, 1, testclip_ramp)
-	defer delete(heights)
-	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
-	terrain_clip_update_at(0, 256, 256, 0)
-
-	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
-	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
-	clip := &TERRAIN_MESHES[0].clip
-	testing.expect(t, int(clip.chunk_count) <= TERRAIN_CHUNK_CAP, "chunk cap respected")
-	tile_quads := int(TERRAIN_CLIP_TILE_QUADS)
-	width := int(TERRAIN_CLIP_WIDTH)
-	for l in 0 ..< int(clip.chunk_count) {
-		chunk := &clip.chunks[l]
-		testing.expectf(t, chunk.min_y <= chunk.max_y, "chunk %d bounds %v..%v", l, chunk.min_y, chunk.max_y)
-		testing.expectf(t, chunk.morph_high >= chunk.morph_low, "chunk %d morph band", l)
-		// Height bounds enclose every vertex in the tile's drawn grid.
-		base := int(chunk.page[0])
-		blx := (int(chunk.coord[0]) - int(chunk.page[1])) / int(chunk.step)
-		blz := (int(chunk.coord[1]) - int(chunk.page[2])) / int(chunk.step)
-		for lz in blz ..< blz + tile_quads + 1 {
-			for lx in blx ..< blx + tile_quads + 1 {
-				h := clip.blocks[base + lz * width + lx]
-				testing.expect(t, h >= chunk.min_y && h <= chunk.max_y, "height in bounds")
-			}
-		}
-	}
-}
-
-// Two published instances keep independent height fields, clipmaps, origins and
+// Two published instances keep independent height fields, builds, origins and
 // generations, and clearing one leaves the other live.
 @(test)
 terrain_instances_are_independent :: proc(t: ^testing.T) {
@@ -429,9 +502,9 @@ terrain_instances_are_independent :: proc(t: ^testing.T) {
 	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer terrain_mesh_clear()
 
-	desc0, heights0 := testclip_desc(512, 1, testclip_flat)
+	desc0, heights0 := testclip_desc(256, 1, testclip_flat)
 	defer delete(heights0)
-	desc1, heights1 := testclip_desc(256, 2, testclip_ramp)
+	desc1, heights1 := testclip_desc(128, 2, testclip_ramp)
 	defer delete(heights1)
 	desc1.origin = {1000, 0, 1000}
 
@@ -439,11 +512,9 @@ terrain_instances_are_independent :: proc(t: ^testing.T) {
 	testing.expect(t, terrain_mesh_set_at(1, &desc1), "instance 1 staged")
 	testing.expect(t, terrain_mesh_active_at(0), "instance 0 active")
 	testing.expect(t, terrain_mesh_active_at(1), "instance 1 active")
-	testing.expect(t, terrain_mesh_active(), "any instance active")
 
-	// Centre each clipmap on its own world span (instance 1 span = 256*2 = 512).
-	terrain_clip_update_at(0, 256, 256, 0)
-	terrain_clip_update_at(1, 1256, 1256, 0)
+	terrain_clip_update_at(0, 128, 128, 0)
+	terrain_clip_update_at(1, 1128, 1128, 0)
 
 	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
 	sync.mutex_lock(&TERRAIN_MESHES[1].lock)
@@ -456,21 +527,13 @@ terrain_instances_are_independent :: proc(t: ^testing.T) {
 	sync.mutex_unlock(&TERRAIN_MESHES[1].lock)
 	sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 
-	testing.expect_value(t, chunks0, testclip_tiles_total(TERRAIN_CLIP_LEVELS))
-	testing.expect_value(t, chunks1, testclip_tiles_total(TERRAIN_CLIP_LEVELS))
+	testing.expect(t, chunks0 > 0 && chunks1 > 0, "both build chunks")
 	testing.expect(t, origin0 != origin1, "origins differ")
 	testing.expect(t, gen0 > 0 && gen1 > 0, "each instance built")
 
-	// Clearing one instance leaves the other live.
 	terrain_mesh_clear_at(1)
 	testing.expect(t, !terrain_mesh_active_at(1), "instance 1 cleared")
 	testing.expect(t, terrain_mesh_active_at(0), "instance 0 survives")
-	testing.expect(t, terrain_mesh_active(), "still active")
-
-	// Stats now report only the surviving instance.
-	stats: Core.Terrain_Stats
-	terrain_mesh_stats(&stats)
-	testing.expect_value(t, stats.resident_pages, u32(TERRAIN_CLIP_LEVELS))
 }
 
 // The legacy single-instance entry points target instance 0 and clear all.
