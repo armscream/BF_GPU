@@ -2,13 +2,14 @@
 //
 // Geometry clipmap terrain. The editor publishes the authored height field; the
 // renderer builds a camera-centred stack of nested square grids (level 0 full,
-// each coarser level a ring whose hole matches the finer level's outer square)
-// and uploads one height block plus one cull descriptor per level. TerrainCull.comp
-// frustum-culls the levels and emits one indirect command, node and AABB each;
-// the surface pass samples the height blocks and morphs across level boundaries
-// so the LOD seams are watertight. The authored mesh, indices and per-tile chunk
-// lists the editor still produces are not consumed: the clipmap generates its
-// own topology and height sampling from the single height field.
+// each coarser level a ring whose hole matches the finer level's outer square).
+// Every level is split into square tiles and uploaded as one height block plus
+// one cull descriptor per tile. TerrainCull.comp frustum-culls the tiles and
+// emits one indirect command, node and tight AABB each; the surface pass samples
+// the height blocks and morphs across level boundaries so the LOD seams are
+// watertight. The authored mesh, indices and per-tile chunk lists the editor
+// still produces are not consumed: the clipmap generates its own topology and
+// height sampling from the single height field.
 
 package BF_GPU
 
@@ -38,12 +39,26 @@ TERRAIN_CLIP_LEVELS  :: 10
 // fixed-stride slice of every per-frame GPU buffer. Index 0 is the active region.
 TERRAIN_MAX_INSTANCES :: Core.TERRAIN_MAX_INSTANCES
 
-// One candidate per clipmap level, plus a little headroom.
-TERRAIN_CHUNK_CAP     :: 64
-// Full grid + ring-of-holes index templates, concatenated in the index buffer.
-TERRAIN_CLIP_FULL_QUADS :: TERRAIN_CLIP_GRID * TERRAIN_CLIP_GRID
-TERRAIN_CLIP_RING_QUADS :: TERRAIN_CLIP_FULL_QUADS - (TERRAIN_CLIP_GRID / 2) * (TERRAIN_CLIP_GRID / 2)
-TERRAIN_INDEX_CAP     :: (TERRAIN_CLIP_FULL_QUADS + TERRAIN_CLIP_RING_QUADS) * 6
+// Each clipmap level is split into TERRAIN_CLIP_TILES^2 square tiles so the cull
+// gets a tight AABB per tile instead of one enormous ring bound. Coarse levels
+// drop the central tile block (their hole), so a level contributes at most
+// TERRAIN_CLIP_TILES^2 chunks.
+TERRAIN_CLIP_TILES      :: 4
+TERRAIN_CLIP_TILE_QUADS :: TERRAIN_CLIP_GRID / TERRAIN_CLIP_TILES
+TERRAIN_CLIP_TILE_COLS  :: TERRAIN_CLIP_TILE_QUADS + 1
+TERRAIN_CHUNK_CAP       :: TERRAIN_CLIP_TILES * TERRAIN_CLIP_TILES * TERRAIN_CLIP_LEVELS
+// One shared tile topology: a TERRAIN_CLIP_TILE_QUADS^2 quad grid. Every chunk of
+// every level indexes the same vertex layout.
+TERRAIN_INDEX_CAP       :: TERRAIN_CLIP_TILE_QUADS * TERRAIN_CLIP_TILE_QUADS * 6
+
+// The clipmap is centred on a coarse world quantum, not on every finest cell. A
+// quantum that is a multiple of the near levels' steps (1, 2, 4, 8) leaves their
+// vertex lattices invariant across a recentre, so a moving camera does not
+// resample / shimmer the terrain. The camera may sit up to SNAP/2 cells off the
+// centre, so the morph bands are narrowed by MORPH_PAD to keep level boundaries
+// fully morphed (watertight) despite the offset.
+TERRAIN_CLIP_SNAP      :: 8
+TERRAIN_CLIP_MORPH_PAD :: TERRAIN_CLIP_SNAP / 2 + 1
 
 TERRAIN_INDEX_BYTES  :: vk.DeviceSize(size_of(u32) * TERRAIN_INDEX_CAP)
 TERRAIN_ARGS_BYTES   :: vk.DeviceSize(size_of(GPU_Indirect_Command) * TERRAIN_CHUNK_CAP)
@@ -60,19 +75,20 @@ Terrain_HZB_Bounds :: struct {
 
 TERRAIN_BOUNDS_BYTES :: vk.DeviceSize(size_of(Terrain_HZB_Bounds) * TERRAIN_CHUNK_CAP)
 
-// Terrain_Cull_Chunk is one clipmap level: a full-square grid with a ring index
-// template for levels above 0, a fixed step and a per-level morph band. `coord`
-// is the level's grid origin in cells (the cull runs with tileCells = 1).
+// Terrain_Cull_Chunk is one square tile of a clipmap level: a fixed-step grid
+// with the shared tile index template. `coord` is the tile's grid origin in
+// cells, `size` its extent, and `segments` its quads per axis. The morph band is
+// the owning level's band, so tiles of a level morph identically.
 Terrain_Cull_Chunk :: struct {
 	coord:       [2]i32,
 	size:        [2]u32,
 	min_y:       f32,
 	max_y:       f32,
-	first_index: u32, // index-buffer offset of the level's quad list
-	index_count: u32, // index count of the level's quad list
+	first_index: u32, // index-buffer offset of the shared tile quad list (0)
+	index_count: u32, // index count of the shared tile quad list
 	page:        [4]i32, // level block base (float index), block grid x0, block grid z0, block width
 	step:        u32,    // cells between level samples (1, 2, 4, ...)
-	segments:    u32,    // quads per axis (TERRAIN_CLIP_GRID)
+	segments:    u32,    // quads per axis (TERRAIN_CLIP_TILE_QUADS)
 	morph_low:   f32,    // morph band start (metres)
 	morph_high:  f32,    // morph band end (metres)
 }
@@ -112,9 +128,9 @@ PC_Terrain_Cull :: struct {
 	origin_z:                         f32,
 	cell_size:                        f32,
 	view_distance:                    f32,
-	// Authored world rectangle (min x/z, max x/z). The cull clips each level's
+	// Authored world rectangle (min x/z, max x/z). The cull clips each chunk's
 	// AABB to it so frustum/Hi-Z culling tracks the drawn (clipped) extent and
-	// levels entirely outside the authored terrain are rejected.
+	// chunks entirely outside the authored terrain are rejected.
 	world_min_x:                      f32,
 	world_min_z:                      f32,
 	world_max_x:                      f32,
@@ -123,12 +139,12 @@ PC_Terrain_Cull :: struct {
 
 #assert(size_of(PC_Terrain_Cull) <= 128)
 
-// Terrain_Node is one visible level's GPU constants. The vertex shader reads it
+// Terrain_Node is one visible tile's GPU constants. The vertex shader reads it
 // by gl_InstanceIndex (the indirect command's firstInstance), derives the grid
 // coordinate from gl_VertexIndex, samples the level height block and morphs toward
-// the next coarser grid. Laid out as four std430 vec4s. `grid.x` is the level
-// step in cells, `morph.xy` the morph band in metres and `morph.z` the height
-// block's sample stride in cells (equal to the level step).
+// the next coarser grid. Laid out as four std430 vec4s. `grid.x` is the level step
+// in cells, `morph.xy` the morph band in metres and `morph.z` the height block's
+// sample stride in cells.
 Terrain_Node :: struct {
 	gp:    [4]f32, // grid x0, grid z0, cells x, cells z
 	grid:  [4]f32, // step (cells), cols, rows, lod
@@ -174,8 +190,8 @@ PC_Terrain_HZB :: struct {
 #assert(size_of(PC_Terrain_HZB) == 48)
 
 // Terrain_Clip_State is the CPU-side clipmap for the active terrain: one height
-// block and one cull chunk per level, rebuilt when the camera's cell or the
-// authored heights change. `blocks` and `indices` are uploaded to the frame
+// block per level and one cull chunk per tile, rebuilt when the camera's cell or
+// the authored heights change. `blocks` and `indices` are uploaded to the frame
 // slot's GPU buffers by terrain_mesh_upload_slot.
 Terrain_Clip_State :: struct {
 	valid:            bool,
@@ -186,9 +202,11 @@ Terrain_Clip_State :: struct {
 	blocks:           []f32,
 	chunks:           []Terrain_Cull_Chunk,
 	chunk_count:      u32,
+	// level_count is the number of levels actually built (chunk_count tiles span
+	// them); the height block upload needs the level count, not the tile count.
+	level_count:      u32,
 	indices:          []u32,
-	full_index_count: u32,
-	ring_index_count: u32,
+	index_count:      u32,
 }
 
 @(private)
@@ -312,13 +330,13 @@ terrain_mesh_set_at :: proc(index: int, desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	if allocator.procedure == nil do allocator = context.allocator
 	heights := make([]f32, height_samples, allocator)
 	copy(heights, desc.heights[:height_samples])
-	indices, full_count, ring_count := terrain_clip_build_indices(allocator)
+	indices, index_count := terrain_clip_build_indices(allocator)
 	if indices == nil {
 		delete(heights, allocator)
 		return false
 	}
 	blocks := make([]f32, TERRAIN_CLIP_SAMPLES * TERRAIN_CLIP_LEVELS, allocator)
-	chunks := make([]Terrain_Cull_Chunk, TERRAIN_CLIP_LEVELS, allocator)
+	chunks := make([]Terrain_Cull_Chunk, TERRAIN_CHUNK_CAP, allocator)
 
 	sync.mutex_lock(&state.lock)
 	delete(state.heights, state.allocator)
@@ -332,12 +350,11 @@ terrain_mesh_set_at :: proc(index: int, desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	state.cell_size = desc.cell_size
 	state.origin = desc.origin
 	state.clip = Terrain_Clip_State {
-		blocks           = blocks,
-		chunks           = chunks,
-		indices          = indices,
-		full_index_count = full_count,
-		ring_index_count = ring_count,
-		build_revision   = ~u64(0),
+		blocks         = blocks,
+		chunks         = chunks,
+		indices        = indices,
+		index_count    = index_count,
+		build_revision = ~u64(0),
 	}
 	state.revision += 1
 	cells := state.cells
@@ -417,14 +434,14 @@ terrain_mesh_active :: proc() -> bool {
 }
 
 
-// terrain_clip_update rebuilds the camera-centred clipmap blocks and level
-// terrain_clip_build_indices builds the two shared topology templates: a full
-// GRID x GRID grid for level 0 and a ring that omits the central GRID/2 x GRID/2
-// quads for the coarser levels. Both index into the same (GRID+1)^2 vertex grid.
+// terrain_clip_build_indices builds the one shared tile topology: a
+// TERRAIN_CLIP_TILE_QUADS^2 quad grid. Every tile of every level indexes the
+// same 17x17 vertex layout, so the cull can emit an independent indirect command
+// and tight AABB per tile while the index buffer stays tiny.
 @(private)
-terrain_clip_build_indices :: proc(allocator: mem.Allocator) -> (indices: []u32, full_count, ring_count: u32) {
-	g := int(TERRAIN_CLIP_GRID)
-	cols := g + 1
+terrain_clip_build_indices :: proc(allocator: mem.Allocator) -> (indices: []u32, index_count: u32) {
+	q := int(TERRAIN_CLIP_TILE_QUADS)
+	cols := q + 1
 	indices = make([]u32, int(TERRAIN_INDEX_CAP), allocator)
 	n := 0
 	emit := proc(indices: []u32, n: ^int, cols, i, j: int) {
@@ -439,20 +456,10 @@ terrain_clip_build_indices :: proc(allocator: mem.Allocator) -> (indices: []u32,
 		indices[n^] = v11; n^ += 1
 		indices[n^] = v01; n^ += 1
 	}
-	for j in 0 ..< g {
-		for i in 0 ..< g do emit(indices, &n, cols, i, j)
+	for j in 0 ..< q {
+		for i in 0 ..< q do emit(indices, &n, cols, i, j)
 	}
-	full_count = u32(n)
-	lo := g / 4
-	hi := g - g / 4
-	for j in 0 ..< g {
-		for i in 0 ..< g {
-			if i >= lo && i < hi && j >= lo && j < hi do continue
-			emit(indices, &n, cols, i, j)
-		}
-	}
-	ring_count = u32(n) - full_count
-	return indices[:n], full_count, ring_count
+	return indices[:n], u32(n)
 }
 
 // terrain_clip_height_cell samples the authored height field at a world cell,
@@ -466,7 +473,7 @@ terrain_clip_height_cell :: proc(heights: []f32, cells, cx, cz: int) -> f32 {
 }
 
 // terrain_clip_update_at rebuilds instance `index`'s camera-centred clipmap
-// blocks and level chunks when the camera crosses a cell, the authored heights
+// blocks and per-tile chunks when the camera crosses a cell, the authored heights
 // changed, or the view distance changed.
 @(private)
 terrain_clip_update_at :: proc(index: int, eye_x, eye_z, view_distance: f32) {
@@ -483,8 +490,15 @@ terrain_clip_update_at :: proc(index: int, eye_x, eye_z, view_distance: f32) {
 
 	origin := state.origin
 	revision := state.revision
-	cx := clamp(int(math.floor((eye_x - origin.x) / cell + 0.5)), 0, cells)
-	cz := clamp(int(math.floor((eye_z - origin.z) / cell + 0.5)), 0, cells)
+	// Snap the clipmap centre to a coarse world quantum instead of every finest
+	// cell. For the near levels (steps dividing the quantum) this leaves the
+	// sampled vertex lattice invariant, so a moving camera does not resample or
+	// shimmer the terrain.
+	snap := f32(TERRAIN_CLIP_SNAP)
+	raw_x := (eye_x - origin.x) / cell
+	raw_z := (eye_z - origin.z) / cell
+	cx := clamp(int(math.floor(raw_x / snap + 0.5)) * int(TERRAIN_CLIP_SNAP), 0, cells)
+	cz := clamp(int(math.floor(raw_z / snap + 0.5)) * int(TERRAIN_CLIP_SNAP), 0, cells)
 
 	clip := &state.clip
 	if clip.valid && clip.center_cell.x == i32(cx) && clip.center_cell.y == i32(cz) &&
@@ -498,19 +512,27 @@ terrain_clip_update_at :: proc(index: int, eye_x, eye_z, view_distance: f32) {
 	state.clip_generation += 1
 	clip.build_generation = state.clip_generation
 	clip.chunk_count = 0
+	clip.level_count = 0
 
 	g := int(TERRAIN_CLIP_GRID)
+	tiles := int(TERRAIN_CLIP_TILES)
+	tile_quads := int(TERRAIN_CLIP_TILE_QUADS)
 	width := int(TERRAIN_CLIP_WIDTH)
 	apron := int(TERRAIN_CLIP_APRON)
+	// The central hole of a ring level is exactly the central tile block, so the
+	// tiles with a coordinate in [hole_lo, hole_hi) on both axes are omitted.
+	hole_lo := tiles / 4
+	hole_hi := tiles - tiles / 4
+	last_level_start := -1
 	for l in 0 ..< int(TERRAIN_CLIP_LEVELS) {
 		step := 1 << uint(l)
-		outer_cells := g * step
-		outer_m := f32(outer_cells) * 0.5 * cell
-		ring_m := f32(g / 4 * step) * cell
+		half_cells := f32(g / 2 * step)
+		ring_cells := f32(g / 4 * step)
+		ring_m := ring_cells * cell
 		// Level 0 is a full square, so it always covers the near field. A coarser
-		// level only contributes the annulus [ring_m, outer_m]; drop it (and every
-		// coarser level, whose annulus starts even farther out) once that annulus
-		// begins beyond the view distance.
+		// level only contributes the annulus [ring_m, half_cells*cell]; drop it (and
+		// every coarser level, whose annulus starts even farther out) once that
+		// annulus begins beyond the view distance.
 		if view_distance > 0 && l > 0 && ring_m >= view_distance do break
 
 		half := g / 2 * step
@@ -530,76 +552,92 @@ terrain_clip_update_at :: proc(index: int, eye_x, eye_z, view_distance: f32) {
 			}
 		}
 
-		min_y := f32(1e30)
-		max_y := f32(-1e30)
-		for lz in apron ..< apron + g + 1 {
-			row := lz * width
-			for lx in apron ..< apron + g + 1 {
-				h := block[row + lx]
-				min_y = min(min_y, h)
-				max_y = max(max_y, h)
+		// The camera can be up to TERRAIN_CLIP_MORPH_PAD cells off the clipmap
+		// centre. Narrow each band by that pad so a level's outer boundary is
+		// always fully morphed (k=1) and the next level's inner boundary is never
+		// morphed (k=0), regardless of where the eye sits inside the cell quantum.
+		// The distance itself is still measured from the live eye by the vertex
+		// shader, so the morph does not step when the clipmap recentres.
+		pad := f32(TERRAIN_CLIP_MORPH_PAD)
+		band_hi := (half_cells - pad) * cell
+		band_lo := (ring_cells + (l > 0 ? pad : 0.0)) * cell
+		last_level_start = int(clip.chunk_count)
+
+		for tz in 0 ..< tiles {
+			for tx in 0 ..< tiles {
+				if l > 0 && tx >= hole_lo && tx < hole_hi && tz >= hole_lo && tz < hole_hi {
+					continue
+				}
+				blx := apron + tx * tile_quads
+				blz := apron + tz * tile_quads
+				min_y := f32(1e30)
+				max_y := f32(-1e30)
+				for lz in blz ..< blz + tile_quads + 1 {
+					row := lz * width
+					for lx in blx ..< blx + tile_quads + 1 {
+						h := block[row + lx]
+						min_y = min(min_y, h)
+						max_y = max(max_y, h)
+					}
+				}
+
+				tile_cells := tile_quads * step
+				clip.chunks[clip.chunk_count] = Terrain_Cull_Chunk {
+					coord       = {i32(ox + tx * tile_cells), i32(oz + tz * tile_cells)},
+					size        = {u32(tile_cells), u32(tile_cells)},
+					min_y       = min_y,
+					max_y       = max_y,
+					first_index = 0,
+					index_count = clip.index_count,
+					page        = {i32(block_base), i32(block_x0), i32(block_z0), i32(width)},
+					step        = u32(step),
+					segments    = u32(tile_quads),
+					morph_low   = band_lo,
+					morph_high  = band_hi,
+				}
+				clip.chunk_count += 1
 			}
 		}
-
-		first: u32 = 0
-		count := clip.full_index_count
-		if l > 0 {
-			first = clip.full_index_count
-			count = clip.ring_index_count
-		}
-		band_lo := outer_m - ring_m
-		band_hi := outer_m
-
-		chunk := Terrain_Cull_Chunk {
-			coord       = {i32(ox), i32(oz)},
-			size        = {u32(outer_cells), u32(outer_cells)},
-			min_y       = min_y,
-			max_y       = max_y,
-			page        = {i32(block_base), i32(block_x0), i32(block_z0), i32(width)},
-			step        = u32(step),
-			segments    = u32(g),
-			morph_low   = band_lo,
-			morph_high  = band_hi,
-		}
-		chunk.first_index = first
-		chunk.index_count = count
-		clip.chunks[clip.chunk_count] = chunk
-		clip.chunk_count += 1
+		clip.level_count += 1
 	}
 	// The outermost present level has no coarser neighbour to morph toward (it
 	// may be the global coarsest, or the last level the view distance kept): pin
-	// its morph band out of range so it draws at full resolution.
-	if clip.chunk_count > 0 {
-		last := &clip.chunks[clip.chunk_count - 1]
-		last.morph_low = 1e30
-		last.morph_high = 1e30
+	// every one of its tiles out of range so it draws at full resolution.
+	if last_level_start >= 0 {
+		for i in last_level_start ..< int(clip.chunk_count) {
+			last := &clip.chunks[i]
+			last.morph_low = 1e30
+			last.morph_high = 1e30
+		}
 	}
 	clip.valid = clip.chunk_count > 0
 }
 
 // terrain_mesh_stats aggregates the clipmap instances as the page inspector's
-// resident set: levels are the resident blocks/chunks across instances.
+// resident set: one "page" is a level's height block, one "chunk" is a cull tile.
 terrain_mesh_stats :: proc(out: ^Core.Terrain_Stats) {
 	if out == nil do return
 	out^ = {}
-	total: u32
+	total_levels: u32
+	total_chunks: u32
 	for i in 0 ..< TERRAIN_MAX_INSTANCES {
 		state := &TERRAIN_MESHES[i]
 		sync.mutex_lock(&state.lock)
-		total += state.clip.chunk_count
+		total_levels += state.clip.level_count
+		total_chunks += state.clip.chunk_count
 		sync.mutex_unlock(&state.lock)
 	}
 	page_bytes := u64(TERRAIN_CLIP_SAMPLES) * u64(size_of(f32))
 	out^ = Core.Terrain_Stats {
-		resident_pages  = total,
+		resident_pages  = total_levels,
 		page_cap        = u32(TERRAIN_MAX_INSTANCES * TERRAIN_CLIP_LEVELS),
 		window_pages_x  = 0,
 		window_pages_z  = 0,
-		resident_chunks = total,
-		world_chunks    = total,
+		resident_chunks = total_chunks,
+		world_chunks    = total_chunks,
 		lod_count       = u32(TERRAIN_CLIP_LEVELS),
 		page_bytes      = page_bytes,
-		resident_bytes  = page_bytes * u64(total),
+		resident_bytes  = page_bytes * u64(total_levels),
 	}
 }
 
@@ -646,7 +684,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 		dst_heights := cast([^]f32)rawptr(uintptr(st.terrain_height_mapped[slot]) + uintptr(height_offset))
 		// Only the levels the clipmap actually built are referenced by chunks, so
 		// upload just their contiguous blocks instead of the full level stack.
-		n := int(clip.chunk_count) * int(TERRAIN_CLIP_SAMPLES)
+		n := int(clip.level_count) * int(TERRAIN_CLIP_SAMPLES)
 		for i in 0 ..< n do dst_heights[i] = clip.blocks[i]
 		_ = vma.FlushAllocation(
 			VULKAN_STATE.allocator,
@@ -656,7 +694,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 		)
 
 		dst_chunks := cast([^]Terrain_Cull_Chunk)rawptr(uintptr(st.terrain_chunk_mapped[slot]) + uintptr(chunk_offset))
-		nc := min(int(clip.chunk_count), int(TERRAIN_CLIP_LEVELS))
+		nc := min(int(clip.chunk_count), int(TERRAIN_CHUNK_CAP))
 		for i in 0 ..< nc do dst_chunks[i] = clip.chunks[i]
 		_ = vma.FlushAllocation(
 			VULKAN_STATE.allocator,

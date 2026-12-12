@@ -138,10 +138,12 @@ void main() {
     // edge morph by the same amount all the way into the corners. Euclidean
     // distance made corners morph further than edges and opened diagonal cracks.
     //
-    // Snapping is done in node-local grid space. All level origins differ by
-    // multiples of the coarse spacing, so local snapping lands the fine level's
-    // coarse lattice exactly on the coarser level's vertices even when the
-    // camera cell (and thus the raw origin) has odd parity.
+    // The distance is measured from the live eye so it changes smoothly as the
+    // camera moves. The host narrows each band by the clipmap's max centre-to-eye
+    // drift, so even though the camera-centred clipmap is snapped to a coarse
+    // world quantum, a level boundary is always fully morphed (k = 1) and the
+    // next level's inner boundary is always untouched (k = 0). That keeps the
+    // seams watertight without having to track the sub-cell eye exactly.
     float dist = max(abs(pos_fine.x - pc.eye_xy.x), abs(pos_fine.z - pc.eye_z));
     float span = max(node.morph.y - node.morph.x, LOD_MORPH_MIN_SPAN);
     float k = clamp((dist - node.morph.x) / span, 0.0, 1.0);

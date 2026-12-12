@@ -7,14 +7,16 @@
 #include "../../Includes/Common/IndirectCommand.glsl"
 #include "../../Includes/Utils/CullingMath.glsl"
 
-// Clipmap terrain cull. Each chunk is one clipmap level: a camera-centred square
-// grid with a fixed step and morph band. The pass frustum-culls the level bounds
-// and emits a dense indirect command, a Terrain_Node and an AABB per survivor.
-// Culling is driven by ctx.data.cullCameraEntity so the CullingBounds freeze pins
-// terrain like the other geometry passes. There is no LOD selection or adjacency
-// work: every level already carries its own step.
+// Clipmap terrain cull. Each chunk is one square tile of a clipmap level: a
+// camera-centred grid with a fixed step and the level's morph band. The pass
+// frustum-culls the tile bounds and emits a dense indirect command, a Terrain_Node
+// and an AABB per survivor. Culling is driven by ctx.data.cullCameraEntity so the
+// CullingBounds freeze pins terrain like the other geometry passes.
 
-#define TERRAIN_CHUNK_CAP 64
+// Must match BF_GPU/Terrain.odin TERRAIN_CHUNK_CAP: the cull's args/nodes/bounds
+// buffers hold one entry per tile across all levels (16 for level 0 plus 12 per
+// coarser ring at the default 4x4 tile split, 124 max).
+#define TERRAIN_CHUNK_CAP 160
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -51,8 +53,8 @@ struct TerrainCullPC {
     float originZ;
     float cellSize;
     float viewDistance;
-    // Authored world rectangle (min x/z, max x/z); each level AABB is clipped to
-    // it so culling follows the drawn (clipped) terrain and levels wholly outside
+    // Authored world rectangle (min x/z, max x/z); each tile AABB is clipped to
+    // it so culling follows the drawn (clipped) terrain and tiles wholly outside
     // the authored world are rejected.
     float worldMinX;
     float worldMinZ;
@@ -86,14 +88,6 @@ void main() {
     }
     CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
 
-    // Authored world rectangle in level cell coordinates (the same space as
-    // chunk.coord). Constant per dispatch, so hoist it out of the loop.
-    float invCell = 1.0 / max(pc.cellSize, 1e-6);
-    float worldCellMinX = (pc.worldMinX - pc.originX) * invCell;
-    float worldCellMinZ = (pc.worldMinZ - pc.originZ) * invCell;
-    float worldCellMaxX = (pc.worldMaxX - pc.originX) * invCell;
-    float worldCellMaxZ = (pc.worldMaxZ - pc.originZ) * invCell;
-
     uint rejected = 0u;
     for (uint ci = tid; ci < n; ci += wg) {
         		TerrainChunk chunk = pc.chunksAddr.data[ci];
@@ -105,27 +99,12 @@ void main() {
         int nx = int(chunk.size.x);
         int nz = int(chunk.size.y);
 
-        // A ring level covers the annulus outside its central hole. When the whole
-        // authored world sits inside that hole the ring can never contribute, so
-        // reject it instead of rasterizing a ring that the fragments all discard.
-        if (chunk.step > 1u) {
-            float holeLoX = float(gx0 + nx / 4);
-            float holeHiX = float(gx0 + (nx * 3) / 4);
-            float holeLoZ = float(gz0 + nz / 4);
-            float holeHiZ = float(gz0 + (nz * 3) / 4);
-            if (worldCellMinX >= holeLoX && worldCellMaxX <= holeHiX &&
-                worldCellMinZ >= holeLoZ && worldCellMaxZ <= holeHiZ) {
-                rejected += 1u;
-                continue;
-            }
-        }
-
         vec3 bmin = vec3(pc.originX + float(gx0) * pc.cellSize, chunk.minY, pc.originZ + float(gz0) * pc.cellSize);
         vec3 bmax = vec3(pc.originX + float(gx0 + nx) * pc.cellSize, chunk.maxY, pc.originZ + float(gz0 + nz) * pc.cellSize);
 
         // The clipmap extends past the authored world in every direction. Clip the
-        // level AABB to the authored rectangle so the frustum and Hi-Z tests match
-        // the extent the fragments actually draw; a level entirely outside it is
+        // tile AABB to the authored rectangle so the frustum and Hi-Z tests match
+        // the extent the fragments actually draw; a tile entirely outside it is
         // rejected here instead of being drawn and discarded per pixel.
         bmin.x = max(bmin.x, pc.worldMinX);
         bmin.z = max(bmin.z, pc.worldMinZ);
