@@ -773,9 +773,10 @@ extraction_parallel_chunk :: proc(user: rawptr, begin, end, worker_id: int) {
 }
 
 
-// MULTI_CELL_MAX_CELLS bounds the per-instance cell scan. An instance whose AABB
-// spans more cells keeps the old content-expanded home bounds instead of being
-// listed in every cell, which would make the merge walk unbounded.
+// MULTI_CELL_MAX_CELLS bounds the fast per-cell scan. An instance whose AABB
+// spans more cells is listed by testing each emitted chunk's exact cell bounds
+// instead, so its home chunk's bounds never have to widen. Only a non-finite
+// instance still falls back to content-expanded home bounds.
 MULTI_CELL_MAX_CELLS :: 256
 
 @(private = "file")
@@ -783,11 +784,31 @@ vec3_finite :: #force_inline proc(v: mth.Vec3) -> bool {
 	return abs(v.x) < 1e30 && abs(v.y) < 1e30 && abs(v.z) < 1e30
 }
 
-// spill_cell_range returns the inclusive cell coordinate range an AABB covers.
-// ok is false when the AABB is not finite or spans too many cells to list
-// individually; the caller then falls back to expanding the home chunk bounds.
+// spill_cell_range is the fast-path query: the inclusive cell coordinate range
+// an AABB covers, valid only when the AABB is finite and spans at most
+// MULTI_CELL_MAX_CELLS cells. When ok is false the caller falls back to
+// spill_cell_range_finite plus a visible-chunk overlap scan, so a large finite
+// instance is still listed in every visible cell without iterating an
+// unbounded range.
 @(private = "package")
 spill_cell_range :: proc(
+	bounds: mth.AABB,
+	chunk_size: f32,
+) -> (
+	lo, hi: [3]i64,
+	ok: bool,
+) {
+	lo, hi, ok = spill_cell_range_finite(bounds, chunk_size)
+	if !ok do return
+	if !spill_cell_range_within_cap(lo, hi) do return [3]i64{}, [3]i64{}, false
+	return
+}
+
+// spill_cell_range_finite returns the inclusive cell range for any finite AABB,
+// however many cells it spans. ok is false only for a non-positive chunk size or
+// a non-finite AABB (an unbounded instance cannot be listed per cell at all).
+@(private = "package")
+spill_cell_range_finite :: proc(
 	bounds: mth.AABB,
 	chunk_size: f32,
 ) -> (
@@ -820,15 +841,17 @@ spill_cell_range :: proc(
 	for axis in 0 ..< 3 {
 		if hi[axis] < lo[axis] do return
 	}
+	ok = true
+	return
+}
 
+@(private = "package")
+spill_cell_range_within_cap :: #force_inline proc(lo, hi: [3]i64) -> bool {
 	sx := u64(hi[0] - lo[0] + 1)
 	sy := u64(hi[1] - lo[1] + 1)
 	sz := u64(hi[2] - lo[2] + 1)
 	limit := u64(MULTI_CELL_MAX_CELLS)
-	if sx > limit || sy > limit || sz > limit do return
-	if sx * sy * sz > limit do return
-	ok = true
-	return
+	return sx <= limit && sy <= limit && sz <= limit && sx * sy * sz <= limit
 }
 
 @(private = "file")
@@ -898,27 +921,42 @@ extraction_merge :: proc(
 		}
 	}
 
-	// Phase 2: count fresh cross-cell spills. An instance whose AABB spans too
-	// many cells expands its home chunk's bounds instead (bounded merge work).
+	// Phase 2: count fresh cross-cell spills. Normal instances iterate their cell
+	// range directly; a finite instance spanning more cells than the cap is
+	// listed by testing every emitted chunk's exact cell bounds, so the home
+	// chunk's bounds never have to widen. Only a non-finite instance still
+	// expands the home chunk (bounded merge work).
 	if chunk_size > 0 {
 		for &chunk in plan.chunks {
 			if chunk.skip || !chunk.emit do continue
 			for k in 0 ..< chunk.accepted {
 				staged := plan.staging[chunk.first + k]
 				lo, hi, ok := spill_cell_range(staged.bounds, chunk_size)
-				if !ok {
+				if ok {
+					for cz in lo[2] ..= hi[2] {
+						for cy in lo[1] ..= hi[1] {
+							for cx in lo[0] ..= hi[0] {
+								target_id := ECS.chunk_calculate_from_coords(cx, cy, cz)
+								if target_id == chunk.id do continue
+								target, found := plan.chunk_by_id[target_id]
+								if !found do continue
+								plan.chunks[target].spill_count += 1
+							}
+						}
+					}
+					continue
+				}
+				_, _, finite := spill_cell_range_finite(staged.bounds, chunk_size)
+				if !finite {
 					chunk.render_bounds = aabb_union(chunk.render_bounds, staged.bounds)
 					continue
 				}
-				for cz in lo[2] ..= hi[2] {
-					for cy in lo[1] ..= hi[1] {
-						for cx in lo[0] ..= hi[0] {
-							target_id := ECS.chunk_calculate_from_coords(cx, cy, cz)
-							if target_id == chunk.id do continue
-							target, found := plan.chunk_by_id[target_id]
-							if !found do continue
-							plan.chunks[target].spill_count += 1
-						}
+				for target_idx in 0 ..< len(plan.chunks) {
+					target := &plan.chunks[target_idx]
+					if !target.emit || target.id == chunk.id do continue
+					cell := ECS.chunk_calculate_bounds(target.id, chunk_size)
+					if aabb_overlaps_inclusive(cell, staged.bounds) {
+						target.spill_count += 1
 					}
 				}
 			}
@@ -941,18 +979,32 @@ extraction_merge :: proc(
 			for k in 0 ..< chunk.accepted {
 				staged := plan.staging[chunk.first + k]
 				lo, hi, ok := spill_cell_range(staged.bounds, chunk_size)
-				if !ok do continue
-				slot := plan.slot_of[chunk.first + k]
-				for cz in lo[2] ..= hi[2] {
-					for cy in lo[1] ..= hi[1] {
-						for cx in lo[0] ..= hi[0] {
-							target_id := ECS.chunk_calculate_from_coords(cx, cy, cz)
-							if target_id == chunk.id do continue
-							target, found := plan.chunk_by_id[target_id]
-							if !found do continue
-							plan.spill_slots[plan.chunks[target].spill_fill] = slot
-							plan.chunks[target].spill_fill += 1
+				if ok {
+					slot := plan.slot_of[chunk.first + k]
+					for cz in lo[2] ..= hi[2] {
+						for cy in lo[1] ..= hi[1] {
+							for cx in lo[0] ..= hi[0] {
+								target_id := ECS.chunk_calculate_from_coords(cx, cy, cz)
+								if target_id == chunk.id do continue
+								target, found := plan.chunk_by_id[target_id]
+								if !found do continue
+								plan.spill_slots[plan.chunks[target].spill_fill] = slot
+								plan.chunks[target].spill_fill += 1
+							}
 						}
+					}
+					continue
+				}
+				_, _, finite := spill_cell_range_finite(staged.bounds, chunk_size)
+				if !finite do continue
+				slot := plan.slot_of[chunk.first + k]
+				for target_idx in 0 ..< len(plan.chunks) {
+					target := &plan.chunks[target_idx]
+					if !target.emit || target.id == chunk.id do continue
+					cell := ECS.chunk_calculate_bounds(target.id, chunk_size)
+					if aabb_overlaps_inclusive(cell, staged.bounds) {
+						plan.spill_slots[target.spill_fill] = slot
+						target.spill_fill += 1
 					}
 				}
 			}
@@ -1482,9 +1534,9 @@ mat4_is_zero :: #force_inline proc(world: [16]f32) -> bool {
 	return world[0] == 0 && world[5] == 0 && world[10] == 0 && world[15] == 0
 }
 
-// aabb_union grows `a` to cover `b`. Used only for the oversized-instance
-// fallback that keeps a home chunk's bounds content-expanded; normal instances
-// are listed in every cell they overlap instead.
+// aabb_union grows `a` to cover `b`. Used only for the non-finite-instance
+// fallback that keeps a home chunk's bounds content-expanded; finite instances
+// (including oversized ones) are listed in every cell they overlap instead.
 @(private = "file")
 aabb_union :: #force_inline proc(a, b: mth.AABB) -> mth.AABB {
 	out := a
@@ -1495,6 +1547,17 @@ aabb_union :: #force_inline proc(a, b: mth.AABB) -> mth.AABB {
 	out.max.y = max(out.max.y, b.max.y)
 	out.max.z = max(out.max.z, b.max.z)
 	return out
+}
+
+// aabb_overlaps_inclusive reports whether two AABBs share any point, treating a
+// shared face or edge as overlap. The cell-range path includes a cell touched
+// only at its boundary (chunk_calculate_from_position floors the max), so the
+// visible-chunk fallback must match that inclusive test.
+@(private = "file")
+aabb_overlaps_inclusive :: #force_inline proc(a, b: mth.AABB) -> bool {
+	return a.min.x <= b.max.x && b.min.x <= a.max.x &&
+	       a.min.y <= b.max.y && b.min.y <= a.max.y &&
+	       a.min.z <= b.max.z && b.min.z <= a.max.z
 }
 
 @(private = "file")

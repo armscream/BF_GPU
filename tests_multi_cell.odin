@@ -55,6 +55,99 @@ spill_cell_range_covers_every_overlapped_cell :: proc(t: ^testing.T) {
 }
 
 @(test)
+oversized_finite_instance_is_listed_by_visible_chunk_overlap :: proc(t: ^testing.T) {
+	size := f32(64)
+	// Finite but spans more than MULTI_CELL_MAX_CELLS cells along X, so the fast
+	// per-cell path is rejected while the AABB is still spatially listable.
+	bounds := mth.AABB {
+		min = {0, 0, 16},
+		max = {20000, 4, 48},
+	}
+
+	_, _, fast := spill_cell_range(bounds, size)
+	testing.expect(t, !fast)
+
+	lo, hi, finite := spill_cell_range_finite(bounds, size)
+	testing.expect(t, finite)
+	testing.expect_value(t, lo, [3]i64{0, 0, 0})
+	testing.expect_value(t, hi, [3]i64{312, 0, 0})
+	testing.expect(t, !spill_cell_range_within_cap(lo, hi))
+
+	world, _ := extract_test_world(t)
+	if world == nil do return
+	defer ECS.world_destroy(world)
+
+	scene: Render_Scene
+	store: GPU_Resource_Store
+	src: Extraction_Source
+	defer render_scene_destroy(&scene)
+	defer gpu_store_destroy(&store)
+	if !extract_test_begin(t, &scene, &store, &src, world) do return
+
+	a := ECS.chunk_calculate_from_coords(0, 0, 0)
+	b := ECS.chunk_calculate_from_coords(1, 0, 0)
+	d := ECS.chunk_calculate_from_coords(100, 0, 0)
+	a_bounds := ECS.chunk_calculate_bounds(a, 64)
+	b_bounds := ECS.chunk_calculate_bounds(b, 64)
+	d_bounds := ECS.chunk_calculate_bounds(d, 64)
+
+	plan: Extraction_Plan
+	extraction_plan_init(&plan)
+	defer extraction_plan_destroy(&plan)
+	append(&plan.chunks, Chunk_Plan {
+		id            = a,
+		bounds        = a_bounds,
+		render_bounds = a_bounds,
+		first         = 0,
+		capacity      = 1,
+		accepted      = 1,
+		emit          = true,
+		version       = 1,
+	})
+	// Empty visible cells that the oversized instance reaches; their own base
+	// lists stay empty and the instance arrives as a spill.
+	append(&plan.chunks, Chunk_Plan {
+		id            = b,
+		bounds        = b_bounds,
+		render_bounds = b_bounds,
+		first         = 1,
+		capacity      = 0,
+		emit          = true,
+		version       = 1,
+	})
+	append(&plan.chunks, Chunk_Plan {
+		id            = d,
+		bounds        = d_bounds,
+		render_bounds = d_bounds,
+		first         = 1,
+		capacity      = 0,
+		emit          = true,
+		version       = 1,
+	})
+	append(&plan.staging, multi_cell_staged(0, a, bounds))
+	plan.staging_count = 1
+
+	_ = extraction_merge(&scene, &src, &plan)
+
+	testing.expect_value(t, len(scene.chunks), 3)
+	// No content-expanded fallback: every chunk keeps its exact grid cell.
+	testing.expect_value(t, scene.chunks[0].bounds, a_bounds)
+	testing.expect_value(t, scene.chunks[1].bounds, b_bounds)
+	testing.expect_value(t, scene.chunks[2].bounds, d_bounds)
+
+	// The source cell owns the instance; the two visible overlapped cells carry
+	// it as a spill (the far one is far outside the fast cell range).
+	testing.expect_value(t, scene.chunks[0].instance_count, u32(1))
+	testing.expect_value(t, scene.chunks[0].spill_count, u32(0))
+	testing.expect_value(t, scene.chunks[1].instance_count, u32(1))
+	testing.expect_value(t, scene.chunks[1].spill_count, u32(1))
+	testing.expect_value(t, scene.chunks[2].instance_count, u32(1))
+	testing.expect_value(t, scene.chunks[2].spill_count, u32(1))
+	testing.expect_value(t, scene.chunk_instances[scene.chunks[1].first_instance], u32(0))
+	testing.expect_value(t, scene.chunk_instances[scene.chunks[2].first_instance], u32(0))
+}
+
+@(test)
 straddling_instance_is_listed_in_every_cell_and_bounds_stay_exact :: proc(t: ^testing.T) {
 	world, _ := extract_test_world(t)
 	if world == nil do return
