@@ -1230,15 +1230,18 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// The prepass path culls against this frame's pyramid, so it needs no settled
 	// camera; the fallback path still waits for the slot ring to catch up.
 	terrain_pyramid_fresh := vulkan_traditional_hzb_prepass_available()
-	TERRAIN_HZB_ALLOWED = s.settings.hiz_occlusion &&
-		hiz_camera_valid &&
-		terrain_hzb_env_enabled() &&
-		terrain_mesh_active() &&
-		(terrain_pyramid_fresh || terrain_settled >= u32(MAX_FRAMES_IN_FLIGHT)) &&
-		!s.gpu.cpu_visibility &&
-		!vulkan_async_compute_active() &&
-		vulkan_hiz_initialized() &&
-		s.gpu.frame_active_camera != INVALID_INDEX
+	TERRAIN_HZB_ALLOWED = terrain_hzb_gate(
+		occlusion_enabled = s.settings.hiz_occlusion,
+		camera_valid      = hiz_camera_valid,
+		env_enabled       = terrain_hzb_env_enabled(),
+		terrain_active    = terrain_mesh_active(),
+		pyramid_fresh     = terrain_pyramid_fresh,
+		settled           = terrain_settled,
+		cpu_visibility    = s.gpu.cpu_visibility,
+		async_active      = vulkan_async_compute_active(),
+		hiz_initialized   = vulkan_hiz_initialized(),
+		camera_present    = s.gpu.frame_active_camera != INVALID_INDEX,
+	)
 	terrain_mesh_prepare_frame()
 
 	// Point / spot lighting needs the tile lists the Forward+ compute pass

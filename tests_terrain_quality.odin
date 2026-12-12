@@ -1,11 +1,13 @@
-// Pins the terrain view-distance policy shared by the editor presets and the
-// clipmap: the preset table, the settings round-trip, and the per-frame runtime
-// config the clipmap consumes (quality off-switch and view distance).
+// Pins the terrain view-distance policy and the CPU distance/LOD helpers the
+// paged CDLOD renderer relies on: the preset view distance, the nearest-point
+// AABB distance, the doubling LOD bands and the hysteresis dead band.
 
 package BF_GPU
 
+import "core:math"
 import "core:testing"
 import Core "../../Core"
+import mth "../../Core/BF_Math"
 
 @(test)
 graphics_settings_terrain_quality_maps_presets :: proc(t: ^testing.T) {
@@ -26,7 +28,7 @@ graphics_settings_terrain_quality_maps_presets :: proc(t: ^testing.T) {
 	Core.graphics_settings_set_terrain_quality(&settings, .Off, 1.0)
 	testing.expect_value(t, settings.terrain_view_distance, f32(0))
 
-	// .Custom leaves the manual fields alone.
+	// .Custom leaves the manual field alone.
 	Core.graphics_settings_set_terrain_quality(&settings, .High, 1.0)
 	settings.terrain_view_distance = 123
 	Core.graphics_settings_set_terrain_quality(&settings, .Custom, 1.0)
@@ -60,8 +62,56 @@ graphics_settings_terrain_quality_round_trips :: proc(t: ^testing.T) {
 	testing.expect_value(t, restored.mesh_shaders, base.mesh_shaders)
 }
 
-// The clipmap reads only the quality off-switch and view distance from runtime
-// settings.
+@(test)
+terrain_distance_to_aabb_is_nearest_point :: proc(t: ^testing.T) {
+	eye := mth.Vec3{0, 0, 0}
+	bmin := mth.Vec3{10, 0, 10}
+	bmax := mth.Vec3{20, 4, 20}
+	testing.expect(t, math.abs(terrain_distance_to_aabb(eye, bmin, bmax) - math.sqrt(f32(200))) < 1e-4)
+
+	// Eye projected onto the box face is the distance to that plane.
+	testing.expect_value(t, terrain_distance_to_aabb(mth.Vec3{5, 0, 15}, bmin, bmax), f32(5))
+
+	// Eye inside the box is zero.
+	testing.expect_value(t, terrain_distance_to_aabb(mth.Vec3{15, 2, 15}, bmin, bmax), f32(0))
+}
+
+@(test)
+terrain_lod_from_distance_uses_doubling_bands :: proc(t: ^testing.T) {
+	lod0 := f32(10)
+	count := 4
+	testing.expect_value(t, terrain_lod_from_distance(5, lod0, count), 0)
+	testing.expect_value(t, terrain_lod_from_distance(10, lod0, count), 0)
+	testing.expect_value(t, terrain_lod_from_distance(10.001, lod0, count), 1)
+	testing.expect_value(t, terrain_lod_from_distance(20, lod0, count), 1)
+	testing.expect_value(t, terrain_lod_from_distance(20.001, lod0, count), 2)
+	testing.expect_value(t, terrain_lod_from_distance(40, lod0, count), 2)
+	testing.expect_value(t, terrain_lod_from_distance(40.001, lod0, count), 3)
+	testing.expect_value(t, terrain_lod_from_distance(10000, lod0, count), 3)
+}
+
+@(test)
+terrain_lod_hysteresis_prevents_boundary_flicker :: proc(t: ^testing.T) {
+	lod0 := f32(10)
+	count := 4
+	band := TERRAIN_LOD_HYSTERESIS
+
+	// Coarsening from LOD0 needs to clear 10 * 1.1.
+	testing.expect_value(t, terrain_lod_with_hysteresis(10.5, lod0, 0, count, band), 0)
+	testing.expect_value(t, terrain_lod_with_hysteresis(11.5, lod0, 0, count, band), 1)
+
+	// Refining from LOD1 needs to drop below 10 * 0.9.
+	testing.expect_value(t, terrain_lod_with_hysteresis(9.5, lod0, 1, count, band), 1)
+	testing.expect_value(t, terrain_lod_with_hysteresis(8.5, lod0, 1, count, band), 0)
+
+	// A large jump still moves only one level per call.
+	testing.expect_value(t, terrain_lod_with_hysteresis(1000, lod0, 0, count, band), 1)
+	testing.expect_value(t, terrain_lod_with_hysteresis(0, lod0, 3, count, band), 2)
+
+	// No band returns the raw level.
+	testing.expect_value(t, terrain_lod_with_hysteresis(11.5, lod0, 0, count, 0), 1)
+}
+
 @(test)
 terrain_runtime_config_maps_settings :: proc(t: ^testing.T) {
 	settings := GPU_Runtime_Settings {
@@ -70,14 +120,20 @@ terrain_runtime_config_maps_settings :: proc(t: ^testing.T) {
 	}
 	cfg := terrain_runtime_config(&settings)
 	testing.expect(t, !cfg.hidden)
+	// The runtime settings carry only view distance now: LOD comes from the
+	// authored lod_distance, so there is no runtime LOD override.
+	testing.expect(t, !cfg.use_runtime)
 	testing.expect_value(t, cfg.view_distance, f32(1024))
+	testing.expect_value(t, cfg.lod0_chunks, f32(0))
+	testing.expect_value(t, cfg.lod_count, u32(TERRAIN_MESH_LOD_COUNT))
 
 	settings.terrain_quality = u8(Core.Terrain_Quality.Off)
 	hidden := terrain_runtime_config(&settings)
 	testing.expect(t, hidden.hidden)
+	testing.expect(t, !hidden.use_runtime)
 
-	// An unconfigured runtime draws nothing hidden and disables the distance cull.
 	empty := terrain_runtime_config(&GPU_Runtime_Settings{})
+	testing.expect(t, !empty.use_runtime)
 	testing.expect(t, !empty.hidden)
-	testing.expect_value(t, empty.view_distance, f32(0))
+	testing.expect_value(t, empty.lod_count, u32(TERRAIN_MESH_LOD_COUNT))
 }

@@ -29,7 +29,6 @@ struct TerrainNode {
     vec4 grid;
     vec4 morph;
     vec4 page;
-    vec4 hole; // per-edge coarse neighbour step (cells); 0 = no morph
 };
 
 layout(buffer_reference, std430) readonly buffer TerrainHeightBuffer {
@@ -44,8 +43,7 @@ layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {
     uint data[];
 };
 
-// Root header: heights, nodes, the mesh transform, the micro-decal layer and the
-// authored world rectangle the surface is clipped to.
+// Root header: heights, nodes, the mesh transform and the micro-decal layer.
 layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainHeightBuffer heights;
     TerrainNodeBuffer nodes;
@@ -53,7 +51,6 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainDecalBuffer decals;
     uvec2 pad;   // std430 alignment before the trailing vec4
     vec4 decal;  // origin.x, origin.z, resolution, span (metres)
-    vec4 bounds; // authored world extent: min x, min z, max x, max z
 };
 
 layout(push_constant) uniform PushConstants {
@@ -99,13 +96,6 @@ vec4 terrain_decal_sample(vec2 world_xz) {
 }
 
 void main() {
-    // The clipmap extends past the authored terrain and samples clamped edge
-    // heights. Discard those fragments so the surface only covers the authored
-    // chunk extent instead of continuing flat to the horizon.
-    vec4 bounds = pc.terrain.bounds;
-    if (v_world.x < bounds.x || v_world.z < bounds.y ||
-        v_world.x > bounds.z || v_world.z > bounds.w) discard;
-
     vec3 normal = normalize(v_normal);
 
     vec3 base = pc.material0.rgb;

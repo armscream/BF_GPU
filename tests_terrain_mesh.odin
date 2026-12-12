@@ -1,9 +1,8 @@
-// Pins the GPU terrain surface math: the per-chunk grid-coordinate derivation and
-// the world-anchored per-edge CDLOD geomorph. These mirror Terrain.vert exactly,
-// so the shader's inputs (node constants, height field, per-edge morph targets)
-// are validated without a running device. The cross-LOD cases assert the seam
-// closes when the finer chunk is fully morphed onto the coarser neighbour's grid
-// and the coarser chunk does not morph.
+// Pins the Stage 2 GPU terrain surface math: the per-node grid-coordinate
+// derivation and the CDLOD morph. These mirror Terrain.vert exactly, so the
+// shader's inputs (node constants, height field, morph band) are validated
+// without a running device. The cross-LOD case asserts the seam closes when the
+// finer node is fully morphed and the coarser node is not.
 
 package BF_GPU
 
@@ -17,40 +16,6 @@ testterrain_height :: proc(h: []f32, base, width, lx, lz: int) -> f32 {
 	return h[base + z * width + x]
 }
 
-// testterrain_grid decodes a vertex index into the chunk's world cell coordinate.
-@(private)
-testterrain_grid :: proc(node: Terrain_Node, vid: u32) -> (gx, gz: f32) {
-	cols := max(int(node.grid[1]), 1)
-	rows := max(int(node.grid[2]), 1)
-	i := int(vid) % cols
-	j := min(int(vid) / cols, rows - 1)
-	step := max(node.grid[0], 1)
-	gx = node.gp[0] + min(f32(i) * step, node.gp[2])
-	gz = node.gp[1] + min(f32(j) * step, node.gp[3])
-	return
-}
-
-// testterrain_morph_k mirrors the shader's per-edge geomorph factor and target.
-@(private)
-testterrain_morph_k :: proc(node: Terrain_Node, gx, gz: f32) -> (k, target: f32) {
-	step := max(node.grid[0], 1)
-	band := max(node.morph[0], 1)
-	ex_min := (gx - node.gp[0]) / step
-	ex_max := ((node.gp[0] + node.gp[2]) - gx) / step
-	ez_min := (gz - node.gp[1]) / step
-	ez_max := ((node.gp[1] + node.gp[3]) - gz) / step
-	target = step
-	kk := clamp(1.0 - ex_min / band, 0, 1)
-	if node.hole[0] > 0.5 && kk > k { k = kk; target = node.hole[0] }
-	kk = clamp(1.0 - ez_min / band, 0, 1)
-	if node.hole[1] > 0.5 && kk > k { k = kk; target = node.hole[1] }
-	kk = clamp(1.0 - ex_max / band, 0, 1)
-	if node.hole[2] > 0.5 && kk > k { k = kk; target = node.hole[2] }
-	kk = clamp(1.0 - ez_max / band, 0, 1)
-	if node.hole[3] > 0.5 && kk > k { k = kk; target = node.hole[3] }
-	return clamp(k, 0, 1), target
-}
-
 // testterrain_vertex mirrors Terrain.vert's grid decode + morph for one
 // index-buffer entry.
 @(private)
@@ -60,43 +25,60 @@ testterrain_vertex :: proc(
 	width: int,
 	cell: f32,
 	origin: [2]f32,
+	eye: [3]f32,
 	vid: u32,
 ) -> [3]f32 {
-	gx, gz := testterrain_grid(node, vid)
+	cols := max(int(node.grid[1]), 1)
+	rows := max(int(node.grid[2]), 1)
+	i := int(vid) % cols
+	j := min(int(vid) / cols, rows - 1)
+	step := max(node.grid[0], 1)
+
+	gx := node.gp[0] + min(f32(i) * step, node.gp[2])
+	gz := node.gp[1] + min(f32(j) * step, node.gp[3])
+	// page[0] is now the absolute pool base; morph[2] the sample stride in cells.
 	base := int(node.page[0])
 	bx := int(node.page[1])
 	bz := int(node.page[2])
 	hstep := max(int(node.morph[2]), 1)
+	hcell := cell * f32(hstep)
 
-	p_fine := [3]f32 {
+	lx := (int(gx) - bx) / hstep
+	lz := (int(gz) - bz) / hstep
+	p_fine := [3]f32{
 		origin[0] + gx * cell,
-		testterrain_height(h, base, width, (int(gx) - bx) / hstep, (int(gz) - bz) / hstep),
+		testterrain_height(h, base, width, lx, lz),
 		origin[1] + gz * cell,
 	}
 
-	k, target := testterrain_morph_k(node, gx, gz)
-	if k <= 0 do return p_fine
+	dx := p_fine[0] - eye[0]
+	dy := p_fine[1] - eye[1]
+	dz := p_fine[2] - eye[2]
+	dist := math.sqrt(dx * dx + dy * dy + dz * dz)
+	span := max(node.morph[1] - node.morph[0], 1e-3)
+	k := clamp((dist - node.morph[0]) / span, 0, 1)
 
-	step := max(node.grid[0], 1)
-	tstep := max(target, step * 2)
-	gxc := f32(math.floor(gx / tstep + 0.5)) * tstep
-	gzc := f32(math.floor(gz / tstep + 0.5)) * tstep
-	p_coarse := [3]f32 {
+	coarse := step * 2
+	gxc := f32(math.floor(gx / coarse)) * coarse
+	gzc := f32(math.floor(gz / coarse)) * coarse
+	lxc := (int(gxc) - bx) / hstep
+	lzc := (int(gzc) - bz) / hstep
+	p_coarse := [3]f32{
 		origin[0] + gxc * cell,
-		testterrain_height(h, base, width, (int(gxc) - bx) / hstep, (int(gzc) - bz) / hstep),
+		testterrain_height(h, base, width, lxc, lzc),
 		origin[1] + gzc * cell,
 	}
+
 	return p_fine * (1 - k) + p_coarse * k
 }
 
 @(private)
-testterrain_normal :: proc(h: []f32, base, width: int, cell: f32, lx, lz, stride: int) -> [3]f32 {
-	s := max(stride, 1)
-	hl := testterrain_height(h, base, width, lx - s, lz)
-	hr := testterrain_height(h, base, width, lx + s, lz)
-	hd := testterrain_height(h, base, width, lx, lz - s)
-	hu := testterrain_height(h, base, width, lx, lz + s)
-	inv := 1.0 / max(2.0 * cell * f32(s), 1e-6)
+testterrain_normal :: proc(h: []f32, base, width: int, cell: f32, lx, lz: int) -> [3]f32 {
+	hl := testterrain_height(h, base, width, lx - 1, lz)
+	hr := testterrain_height(h, base, width, lx + 1, lz)
+	hd := testterrain_height(h, base, width, lx, lz - 1)
+	hu := testterrain_height(h, base, width, lx, lz + 1)
+	inv := 1.0 / max(2.0 * cell, 1e-6)
 	n := [3]f32{(hl - hr) * inv, 1.0, (hd - hu) * inv}
 	l := math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
 	if l > 1e-8 do n = {n[0] / l, n[1] / l, n[2] / l}
@@ -104,35 +86,80 @@ testterrain_normal :: proc(h: []f32, base, width: int, cell: f32, lx, lz, stride
 }
 
 // testterrain_morph_normal mirrors the shader's normal morph: fine/coarse normals
-// blended by the same edge factor as the position.
+// blended by the same distance factor as the position.
 @(private)
 testterrain_morph_normal :: proc(
 	node: Terrain_Node,
 	h: []f32,
 	width: int,
 	cell: f32,
+	origin: [2]f32,
+	eye: [3]f32,
 	vid: u32,
 ) -> [3]f32 {
-	gx, gz := testterrain_grid(node, vid)
+	cols := max(int(node.grid[1]), 1)
+	rows := max(int(node.grid[2]), 1)
+	i := int(vid) % cols
+	j := min(int(vid) / cols, rows - 1)
+	step := max(node.grid[0], 1)
+	gx := node.gp[0] + min(f32(i) * step, node.gp[2])
+	gz := node.gp[1] + min(f32(j) * step, node.gp[3])
 	base := int(node.page[0])
 	bx := int(node.page[1])
 	bz := int(node.page[2])
 	hstep := max(int(node.morph[2]), 1)
 	hcell := cell * f32(hstep)
 
-	n_fine := testterrain_normal(h, base, width, hcell, (int(gx) - bx) / hstep, (int(gz) - bz) / hstep, 1)
-	k, target := testterrain_morph_k(node, gx, gz)
-	if k <= 0 do return n_fine
+	px := origin[0] + gx * cell
+	py := testterrain_height(h, base, width, (int(gx) - bx) / hstep, (int(gz) - bz) / hstep)
+	pz := origin[1] + gz * cell
+	dx := px - eye[0]
+	dy := py - eye[1]
+	dz := pz - eye[2]
+	dist := math.sqrt(dx * dx + dy * dy + dz * dz)
+	span := max(node.morph[1] - node.morph[0], 1e-3)
+	k := clamp((dist - node.morph[0]) / span, 0, 1)
 
-	step := max(node.grid[0], 1)
-	tstep := max(target, step * 2)
-	gxc := f32(math.floor(gx / tstep + 0.5)) * tstep
-	gzc := f32(math.floor(gz / tstep + 0.5)) * tstep
-	n_coarse := testterrain_normal(h, base, width, hcell, (int(gxc) - bx) / hstep, (int(gzc) - bz) / hstep, 2)
-	n := n_fine * (1 - k) + n_coarse * k
+	coarse := step * 2
+	gxc := f32(math.floor(gx / coarse)) * coarse
+	gzc := f32(math.floor(gz / coarse)) * coarse
+	nf := testterrain_normal(h, base, width, hcell, (int(gx) - bx) / hstep, (int(gz) - bz) / hstep)
+	nc := testterrain_normal(h, base, width, hcell, (int(gxc) - bx) / hstep, (int(gzc) - bz) / hstep)
+	n := nf * (1 - k) + nc * k
 	l := math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
 	if l > 1e-8 do n = {n[0] / l, n[1] / l, n[2] / l}
 	return n
+}
+
+// The morphed normal matches the coarse neighbour across a LOD seam: both sample
+// the same height neighbourhood once the fine node is fully morphed.
+@(test)
+terrain_cross_lod_normals_match_after_morph :: proc(t: ^testing.T) {
+	width := 17
+	h := make([]f32, width * width)
+	defer delete(h)
+	for z in 0 ..< width {
+		for x in 0 ..< width do h[z * width + x] = f32(x * x + z * 3)
+	}
+	origin := [2]f32{0, 0}
+	cell := f32(1)
+	eye := [3]f32{0, 1e6, 0}
+
+	fine := Terrain_Node {gp = {0, 0, 16, 16}, grid = {1, 17, 17, 0}, morph = {0, 1e-3, 0, 0}}
+	coarse := Terrain_Node {gp = {16, 0, 16, 16}, grid = {2, 9, 9, 1}, morph = {1e9, 2e9, 0, 0}}
+
+	for row in 1 ..< 16 {
+		if row % 2 == 0 do continue
+		fn := testterrain_morph_normal(fine, h, width, cell, origin, eye, u32(row * 17 + 16))
+		cn := testterrain_morph_normal(coarse, h, width, cell, origin, eye, u32(((row - 1) / 2) * 9))
+		testing.expectf(
+			t,
+			math.abs(fn[0] - cn[0]) < 1e-4 &&
+			math.abs(fn[1] - cn[1]) < 1e-4 &&
+			math.abs(fn[2] - cn[2]) < 1e-4,
+			"row %d: normal %v != %v", row, fn, cn,
+		)
+	}
 }
 
 @(test)
@@ -140,23 +167,22 @@ terrain_node_grid_coordinate_decodes_index :: proc(t: ^testing.T) {
 	node := Terrain_Node {
 		gp    = {0, 0, 16, 16},
 		grid  = {1, 17, 17, 0},
-		morph = {1e9, 0, 1, 0},
+		morph = {1e9, 2e9, 0, 0},
 	}
 	h := make([]f32, 17 * 17)
 	defer delete(h)
+	eye := [3]f32{0, 100, 0}
 	origin := [2]f32{10, 20}
 
-	// (i=0,j=0) is the chunk corner; (i=16,j=0) its +X edge; (i=0,j=16) +Z.
-	p00 := testterrain_vertex(node, h, 17, 1.0, origin, 0)
-	p10 := testterrain_vertex(node, h, 17, 1.0, origin, 16)
-	p01 := testterrain_vertex(node, h, 17, 1.0, origin, u32(16 * 17))
+	// (i=0,j=0) is the tile corner; (i=16,j=0) is its +X edge; (i=0,j=16) +Z.
+	p00 := testterrain_vertex(node, h, 17, 1.0, origin, eye, 0)
+	p10 := testterrain_vertex(node, h, 17, 1.0, origin, eye, 16)
+	p01 := testterrain_vertex(node, h, 17, 1.0, origin, eye, u32(16 * 17))
 	testing.expect_value(t, p00, ([3]f32{10, 0, 20}))
 	testing.expect_value(t, p10, ([3]f32{26, 0, 20}))
 	testing.expect_value(t, p01, ([3]f32{10, 0, 36}))
 }
 
-// The interior of a chunk is untouched (no morph targets); an edge that faces a
-// coarser neighbour snaps its boundary vertices onto the coarser lattice.
 @(test)
 terrain_morph_identity_and_full_coarse :: proc(t: ^testing.T) {
 	width := 17
@@ -167,32 +193,29 @@ terrain_morph_identity_and_full_coarse :: proc(t: ^testing.T) {
 		for x in 0 ..< width do h[z * width + x] = f32(x * 2 + z * 3)
 	}
 	origin := [2]f32{0, 0}
+	eye := [3]f32{0, 1e6, 0}
 
-	// All four edges morph onto a step-2 neighbour; band = 1 segment so only the
-	// exact boundary row snaps.
-	node := Terrain_Node {
-		gp    = {0, 0, 16, 16},
-		grid  = {1, 17, 17, 0},
-		morph = {1.0, 0, 1, 0},
-		hole  = {2, 2, 2, 2},
-	}
+	// k = 0: the fine vertex is unchanged.
+	node_fine := Terrain_Node {gp = {0, 0, 16, 16}, grid = {1, 17, 17, 0}, morph = {1e9, 2e9, 0, 0}}
+	// k = 1: fully morphed toward the next coarser grid.
+	node_coarse := Terrain_Node {gp = {0, 0, 16, 16}, grid = {1, 17, 17, 0}, morph = {0, 1e-3, 0, 0}}
 
-	// Interior (i=8,j=8) has k = 0 and samples the true height: h = 2*8 + 3*8 = 40.
-	interior := testterrain_vertex(node, h, width, 1.0, origin, 8 * 17 + 8)
-	testing.expect_value(t, interior, ([3]f32{8, 40, 8}))
+	odd := testterrain_vertex(node_fine, h, width, 1.0, origin, eye, 1 * 17 + 1)
+	// Odd (i=1,j=1) samples the true height, not a snapped one.
+	testing.expect_value(t, odd, ([3]f32{1, 5, 1}))
 
-	// Boundary vertex (i=1,j=0) snaps onto the step-2 lattice: (2,0), h = 4.
-	edge := testterrain_vertex(node, h, width, 1.0, origin, 1)
-	testing.expect_value(t, edge, ([3]f32{2, 4, 0}))
+	morphed := testterrain_vertex(node_coarse, h, width, 1.0, origin, eye, 1 * 17 + 1)
+	// floor(1/2)*2 = 0 on both axes, so it lands on the (0,0) coarse vertex.
+	testing.expect_value(t, morphed, ([3]f32{0, 0, 0}))
 
-	// The (0,0) corner is already on the coarse lattice and does not move.
-	corner := testterrain_vertex(node, h, width, 1.0, origin, 0)
-	testing.expect_value(t, corner, ([3]f32{0, 0, 0}))
+	// An even vertex is already on the coarse grid and does not move.
+	even := testterrain_vertex(node_coarse, h, width, 1.0, origin, eye, 2 * 17 + 2)
+	testing.expect_value(t, even, ([3]f32{2, 10, 2}))
 }
 
-// A finer chunk fully morphed on its +X edge and a neighbouring coarser chunk at
-// its own LOD agree on the shared edge: every fine edge vertex lands on a coarse
-// vertex of the adjacent column, so no crack remains.
+// A finer node fully morphed (k = 1) and a neighbouring coarser node at its own
+// LOD (k = 0) agree on the shared edge: every odd fine edge vertex collapses onto
+// the coarse vertex below it, so no crack remains.
 @(test)
 terrain_cross_lod_edge_closes_after_morph :: proc(t: ^testing.T) {
 	width := 17
@@ -203,89 +226,42 @@ terrain_cross_lod_edge_closes_after_morph :: proc(t: ^testing.T) {
 			h[z * width + x] = f32(x * 5 + z * 7)
 		}
 	}
-	// The coarse chunk's height block is sampled at stride 2 (its own step).
-	cw := (width - 1) / 2 + 1
-	hc := make([]f32, cw * cw)
-	defer delete(hc)
-	for z in 0 ..< cw {
-		for x in 0 ..< cw do hc[z * cw + x] = h[(2 * z) * width + 2 * x]
-	}
 	origin := [2]f32{0, 0}
 	cell := f32(1)
+	eye := [3]f32{0, 1e6, 0}
 
-	// Fine chunk (0..16) at step 1; only its +X edge morphs (toward step 2). A
-	// wide band makes the whole edge column snap.
+	// Fine tile (0..16) at step 1, fully morphed to the next coarser grid.
 	fine := Terrain_Node {
 		gp    = {0, 0, 16, 16},
 		grid  = {1, 17, 17, 0},
-		morph = {1e6, 0, 1, 0},
-		hole  = {0, 0, 2, 0},
+		morph = {0, 1e-3, 0, 0},
 	}
-	// Coarse chunk (16..32) at step 2; its +X edge faces nothing coarser, so it
-	// draws at its own LOD. The shared edge is gx = 16.
+	// Coarse tile (16..32) at step 2, at its own LOD (no morph). The shared edge
+	// is gx = 16, which is the fine tile's right column and the coarse tile's
+	// left column.
 	coarse := Terrain_Node {
 		gp    = {16, 0, 16, 16},
-		grid  = {2, 9, 9, 0},
-		morph = {1e6, 0, 2, 0},
-		hole  = {0, 0, 0, 0},
+		grid  = {2, 9, 9, 1},
+		morph = {1e9, 2e9, 0, 0},
 	}
 
-	for row in 0 ..< 17 {
-		fine_p := testterrain_vertex(fine, h, width, cell, origin, u32(row * 17 + 16))
-		// The shader snaps gz to the nearest step-2 lattice row.
-		j := int(math.floor(f32(row) / 2.0 + 0.5))
-		coarse_p := testterrain_vertex(coarse, hc, cw, cell, origin, u32(j * 9 + 0))
-		testing.expectf(
-			t,
-			math.abs(fine_p[0] - coarse_p[0]) < 1e-4 &&
-			math.abs(fine_p[1] - coarse_p[1]) < 1e-4 &&
-			math.abs(fine_p[2] - coarse_p[2]) < 1e-4,
-			"row %d: fine edge %v != coarse edge %v", row, fine_p, coarse_p,
-		)
-	}
-}
-
-// The morphed normal matches the coarse neighbour across a LOD seam: both sample
-// the same height neighbourhood once the fine chunk is fully morphed.
-@(test)
-terrain_cross_lod_normals_match_after_morph :: proc(t: ^testing.T) {
-	width := 17
-	h := make([]f32, width * width)
-	defer delete(h)
-	for z in 0 ..< width {
-		for x in 0 ..< width do h[z * width + x] = f32(x * x + z * 3)
-	}
-	cw := (width - 1) / 2 + 1
-	hc := make([]f32, cw * cw)
-	defer delete(hc)
-	for z in 0 ..< cw {
-		for x in 0 ..< cw do hc[z * cw + x] = h[(2 * z) * width + 2 * x]
-	}
-	cell := f32(1)
-
-	fine := Terrain_Node {
-		gp    = {0, 0, 16, 16},
-		grid  = {1, 17, 17, 0},
-		morph = {1e6, 0, 1, 0},
-		hole  = {0, 0, 2, 0},
-	}
-	coarse := Terrain_Node {
-		gp    = {16, 0, 16, 16},
-		grid  = {2, 9, 9, 0},
-		morph = {1e6, 0, 2, 0},
-		hole  = {0, 0, 0, 0},
-	}
-
-	for row in 0 ..< 17 {
-		fn := testterrain_morph_normal(fine, h, width, cell, u32(row * 17 + 16))
-		j := int(math.floor(f32(row) / 2.0 + 0.5))
-		cn := testterrain_morph_normal(coarse, hc, cw, cell, u32(j * 9 + 0))
-		testing.expectf(
-			t,
-			math.abs(fn[0] - cn[0]) < 1e-4 &&
-			math.abs(fn[1] - cn[1]) < 1e-4 &&
-			math.abs(fn[2] - cn[2]) < 1e-4,
-			"row %d: normal %v != %v", row, fn, cn,
-		)
+	// For every odd row on gx = 16, the fine vertex collapses to the even coarse
+	// vertex below it, and that coarse vertex is present on the coarse tile's
+	// left column.
+	for row in 1 ..< 16 {
+		// Fine tile: i = 16, j = row.
+		fine_p := testterrain_vertex(fine, h, width, cell, origin, eye, u32(row * 17 + 16))
+		if row % 2 == 1 {
+			// The odd fine vertex maps to the coarse vertex at row-1 (coarse tile
+			// i = 0, j = (row-1)/2 on its step-2 grid).
+			below := testterrain_vertex(coarse, h, width, cell, origin, eye, u32(((row - 1) / 2) * 9))
+			testing.expectf(
+				t,
+				math.abs(fine_p[0] - below[0]) < 1e-4 &&
+				math.abs(fine_p[1] - below[1]) < 1e-4 &&
+				math.abs(fine_p[2] - below[2]) < 1e-4,
+				"row %d: fine edge %v != coarse edge %v", row, fine_p, below,
+			)
+		}
 	}
 }

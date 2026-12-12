@@ -384,6 +384,29 @@ terrain_prepass_compact_ready_requires_list_and_buffers :: proc(t: ^testing.T) {
 	testing.expect(t, !terrain_prepass_compact_ready(true, true, false))
 }
 
+// terrain_hzb_gate allows async compute on the previous-frame (fallback) path,
+// where the pyramid was written by a completed graphics submission, but keeps
+// the depth-prepass path gated until its mid-frame pyramid is proven safe
+// across queues.
+@(test)
+terrain_hzb_gate_async_fallback_vs_prepass :: proc(t: ^testing.T) {
+	// Fallback (fresh=false): camera settled, async on, everything else valid.
+	testing.expect(t, terrain_hzb_gate(true, true, true, true, false, 2, false, true, true, true))
+	// Same but not settled -> no occlusion (slot ring not covered).
+	testing.expect(t, !terrain_hzb_gate(true, true, true, true, false, 1, false, true, true, true))
+	// Prepass (fresh=true): async on is rejected; async off is allowed.
+	testing.expect(t, !terrain_hzb_gate(true, true, true, true, true, 0, false, true, true, true))
+	testing.expect(t, terrain_hzb_gate(true, true, true, true, true, 0, false, false, true, true))
+	// Any hard prerequisite disables occlusion.
+	testing.expect(t, !terrain_hzb_gate(false, true, true, true, false, 2, false, false, true, true))
+	testing.expect(t, !terrain_hzb_gate(true, false, true, true, false, 2, false, false, true, true))
+	testing.expect(t, !terrain_hzb_gate(true, true, false, true, false, 2, false, false, true, true))
+	testing.expect(t, !terrain_hzb_gate(true, true, true, false, false, 2, false, false, true, true))
+	testing.expect(t, !terrain_hzb_gate(true, true, true, true, false, 2, true, false, true, true))
+	testing.expect(t, !terrain_hzb_gate(true, true, true, true, false, 2, false, false, false, true))
+	testing.expect(t, !terrain_hzb_gate(true, true, true, true, false, 2, false, false, true, false))
+}
+
 // culling_dynamic_fallback names the case where chunks own the statics but
 // Morton cannot cover the dynamic subset, so the direct model pass must render
 // the dynamics instead of leaving them unowned.
