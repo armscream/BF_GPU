@@ -1,116 +1,201 @@
 // BF_GPU/Terrain.odin
 //
-// Indexed terrain mega mesh. The editor publishes one shared vertex/index
-// buffer plus per-chunk index ranges; the renderer derives each chunk's XZ
-// bounds, selects a pre-baked LOD from camera distance and writes one indirect
-// command per visible chunk. Visible chunks are drawn with a single
-// vkCmdDrawIndexedIndirect, or vkCmdDrawIndexedIndirectCount when the Hi-Z
-// terrain-as-occludee compaction runs. Unlike the old overlay mesh path, the
-// terrain is only re-uploaded when its revision changes.
+// World-anchored CDLOD quadtree terrain. The editor publishes the authored height
+// field; the renderer walks a per-instance quadtree of world-anchored square
+// chunks whose size scales with their step. Each level keeps one camera-windowed
+// height block; leaves partition the authored square and carry a tight AABB.
+// TerrainCull.comp frustum-culls the leaves (AABB) and emits one indirect command,
+// node and AABB each; Terrain.vert samples the height block. LOD seams stay
+// watertight two ways: a height-only geomorph (each vertex eases its Y toward the
+// parent lattice as the eye recedes, completing exactly at the LOD switch, with XZ
+// world-fixed) and a morph-aware per-edge weld (a fine edge follows the coarser
+// neighbour's rendered edge). The authored mesh, indices and per-tile chunk lists
+// are not consumed: the quadtree generates its own topology and height sampling
+// from the single height field.
 
 package BF_GPU
 
+import "base:runtime"
+import "core:fmt"
 import "core:log"
 import "core:math"
 import "core:mem"
 import "core:os"
+import "core:strconv"
 import "core:sync"
+import "core:thread"
+import "core:time"
 import vma "../../dependencies/odin-vma"
 import vk "vendor:vulkan"
-import Core "../../Core"
 import mth "../../Core/BF_Math"
+import Core "../../Core"
 
-// Page geometry. A page is a fixed block of tiles; each resident page owns one
-// height block in the GPU pool. The block carries a one-cell apron on every side
-// so central-difference normals and the LOD morph sample the neighbouring page's
-// real heights: page boundaries are watertight without depending on residency.
-//
-// A tile is a big LOD node (64 cells) so it carries seven doubling LOD levels:
-// step 1,2,4,8,16,32,64. Near detail stays at one sample per cell while distant
-// terrain coarsens four times further than a 16-cell tile could, and the larger
-// tile cuts the chunk count per unit area, which is what lets the residency
-// window grow. A page stays 128 cells, so height blocks and page seams are
-// unchanged.
-TERRAIN_TILE_CELLS  :: 64
-TERRAIN_PAGE_TILES  :: 2
-TERRAIN_PAGE_CELLS  :: TERRAIN_TILE_CELLS * TERRAIN_PAGE_TILES
-TERRAIN_PAGE_APRON  :: 1
-TERRAIN_PAGE_WIDTH  :: TERRAIN_PAGE_CELLS + 2 * TERRAIN_PAGE_APRON + 1
-TERRAIN_PAGE_SAMPLES :: TERRAIN_PAGE_WIDTH * TERRAIN_PAGE_WIDTH
+// World-anchored quadtree terrain (CDLOD). The authored square is partitioned by
+// a quadtree of square chunks: a level-L chunk is TERRAIN_CHUNK_QUADS quads of
+// step 2^L cells, so every chunk of every level shares one index template. Chunks
+// are anchored to the world grid, never to the camera. LOD is chosen by planar
+// distance and the height field is sampled from a per-level camera-windowed block;
+// only the sample indices move with the camera, never the base XZ positions a chunk
+// derives from its own origin and step. The quadtree is balanced
+// (terrain_clip_balance): adjacent leaves differ by at most one level, which bounds
+// the morph-aware weld band and the morph chord to a single LOD step. The
+// height-only geomorph keeps the LOD switch height-continuous; because it moves
+// only Y and derives its weight from the shared vertex position, it does not slide
+// the surface sideways and cannot crack a shared edge.
+TERRAIN_CHUNK_QUADS  :: 32
+TERRAIN_CLIP_APRON   :: 2
+// Height-block window per LOD, in cells of that level. Must cover the farthest
+// leaf of the level (terrain_clip_update_at bounds a level-L leaf to 2.7 * its
+// side from the camera), so no leaf ever samples a clamped edge.
+TERRAIN_CLIP_GRID    :: 192
+TERRAIN_CLIP_WIDTH   :: TERRAIN_CLIP_GRID + 1 + 2 * TERRAIN_CLIP_APRON
+TERRAIN_CLIP_SAMPLES :: TERRAIN_CLIP_WIDTH * TERRAIN_CLIP_WIDTH
+// Max LOD levels (step up to 2^(LEVELS-1)); the coarsest level actually used is
+// bounded by the authored world size, not this array.
+TERRAIN_CLIP_LEVELS  :: 10
 
-// Residency window: a 16x16 page square around the camera. A page is 128 cells,
-// so the window covers 2048 cells per axis (twice the old 8x8 block). With
-// 64-cell tiles the window is 32x32 tiles, which still fits the chunk budget.
-// The window follows the runtime view-distance setting within this bound. Extra
-// slots above the window are grace slots: a page that leaves the window survives
-// a few frames so camera jitter does not re-upload it.
-TERRAIN_RESIDENT_PAGE_AXIS   :: 16
-TERRAIN_RESIDENT_PAGE_WINDOW :: TERRAIN_RESIDENT_PAGE_AXIS * TERRAIN_RESIDENT_PAGE_AXIS
-TERRAIN_RESIDENT_PAGE_CAP    :: 288
-TERRAIN_PAGE_GRACE_FRAMES    :: u64(30)
+// Independent terrain instances (authored regions). Each owns a quadtree and a
+// fixed-stride slice of every per-frame GPU buffer. Index 0 is the active region.
+TERRAIN_MAX_INSTANCES :: Core.TERRAIN_MAX_INSTANCES
 
-// Far tier (strictly coarse): a far page is TERRAIN_FAR_PAGE_CELLS wide and is
-// sampled every TERRAIN_FAR_STEP cells, so one far block is (cells/step)^2 floats
-// instead of (cells)^2. A far chunk reuses the shared 64-segment LOD index
-// templates at a base step of TERRAIN_FAR_STEP, giving page-sized chunks that
-// extend the drawn radius cheaply. The far pool lives after the near pool in the
-// same height buffer, so Terrain.vert keeps a single buffer reference.
-TERRAIN_FAR_PAGE_CELLS :: 1024
-TERRAIN_FAR_STEP       :: 16
-TERRAIN_FAR_SEGMENTS   :: TERRAIN_FAR_PAGE_CELLS / TERRAIN_FAR_STEP
-TERRAIN_FAR_WIDTH      :: TERRAIN_FAR_SEGMENTS + 2 * TERRAIN_PAGE_APRON + 1
-TERRAIN_FAR_SAMPLES    :: TERRAIN_FAR_WIDTH * TERRAIN_FAR_WIDTH
-// Far window around the camera: 20x20 pages of 1024 cells = ~20k cells per axis,
-// so at 1 m cells the far tier reaches ~10 km radius. A few grace slots absorb
-// camera jitter.
-TERRAIN_FAR_PAGE_AXIS  :: 20
-TERRAIN_FAR_PAGE_CAP   :: TERRAIN_FAR_PAGE_AXIS * TERRAIN_FAR_PAGE_AXIS + 64
-// Float offset of the far pool inside the combined height buffer.
-TERRAIN_FAR_POOL_BASE  :: TERRAIN_PAGE_SAMPLES * TERRAIN_RESIDENT_PAGE_CAP
-// Positive normalized-depth bias that tucks the coarse far tier behind the
-// detailed near tier where they overlap, so the near surface always wins depth.
-TERRAIN_FAR_DEPTH_BIAS :: f32(0.0005)
+// Every chunk is frustum/Hi-Z culled individually, so each carries its own tight
+// AABB. The cap bounds a build's chunk set; the distance-driven quadtree keeps the
+// live leaf count to a few hundred at any world size.
+TERRAIN_CHUNK_CAP       :: 2048
+// Open-addressing leaf index capacity: a power of two comfortably above the chunk
+// cap so the previous build's leaf set can be probed in O(1) with < 50% load.
+TERRAIN_LEAF_SLOTS      :: 2 * TERRAIN_CHUNK_CAP
 
-// One chunk per resident tile. With 64-cell tiles a 16-page window is 32x32
-// tiles (1024 chunks); the template holds every LOD of one tile, including the
-// coarsest step-64 quad. Far pages add one page-sized chunk each.
-TERRAIN_CHUNK_CAP     :: 4_096
-TERRAIN_TILE_AXIS_MAX :: 64
-TERRAIN_INDEX_CAP     :: 32_768
+// Worlds no larger than this render as a static full-resolution block grid (no
+// LOD, no camera-dependent rebuild). It is deliberately small: above it the real
+// quadtree runs and coarsens with distance, which is what gives LOD at scale.
+// Every world at or below this fits one height block and the chunk cap.
+TERRAIN_UNIFORM_MAX_CELLS :: 192
+// One shared chunk topology: a TERRAIN_CHUNK_QUADS^2 quad grid reused by every
+// chunk of every level (a chunk's world size scales with its step).
+TERRAIN_INDEX_CAP       :: TERRAIN_CHUNK_QUADS * TERRAIN_CHUNK_QUADS * 6
+// Block-sample margin the per-chunk AABB scan adds around a leaf's footprint. The
+// height-only geomorph eases a vertex toward a coarser neighbour's rendered edge,
+// which is a bilinear combination of coarse-parent lattice samples up to a couple
+// of block samples outside the leaf; the scan must include them or the AABB can be
+// too tight and cull a visible chunk.
+TERRAIN_MORPH_SCAN_MARGIN :: 8
 
-// Per-LOD index templates. A tile is TERRAIN_TILE_CELLS cells and carries one
-// regular grid per doubling step (1, 2, 4, ... 64); Terrain.vert reconstructs the
-// per-LOD grid from the shared template sent with each chunk.
-TERRAIN_MESH_LOD_COUNT :: 7
-
-// Terrain_Lod_Template is the shared per-tile index layout: the index range of
-// each LOD's regular grid inside the one shared index buffer.
-Terrain_Lod_Template :: struct {
-	first_index: [TERRAIN_MESH_LOD_COUNT]u32,
-	index_count: [TERRAIN_MESH_LOD_COUNT]u32,
+// terrain_clip_max_level_for_cells is the coarsest quadtree level a world of
+// `cells` needs: the smallest L with TERRAIN_CHUNK_QUADS<<L >= cells, so a single
+// root chunk covers the authored square and the traversal always bounds.
+@(private)
+terrain_clip_max_level_for_cells :: proc(cells: int) -> (max_level: int) {
+	q := int(TERRAIN_CHUNK_QUADS)
+	for q << uint(max_level) < cells && max_level < int(TERRAIN_CLIP_LEVELS) - 1 {
+		max_level += 1
+	}
+	return
 }
 
-// Terrain_Chunk is the runtime-generated per-tile descriptor. The old editor
-// published Core.Terrain_Mesh_Chunk; the renderer now derives these from the
-// authored height field, so no authoring topology/indices cross the boundary.
-Terrain_Chunk :: struct {
-	coord:       [2]i32,
-	size:        [2]u32,
-	min_y:       f32,
-	max_y:       f32,
-	first_index: [TERRAIN_MESH_LOD_COUNT]u32,
-	index_count: [TERRAIN_MESH_LOD_COUNT]u32,
+// Quadtree LOD selection: a node subdivides when the camera is nearer than
+// TERRAIN_LOD_SUBDIVIDE * its side, measured as planar (XZ) distance to the node
+// square. Selection runs only when the camera crosses a cell, so the leaf set is
+// stable in between. LOD seams are closed in Terrain.vert two ways: a height-only
+// geomorph eases each vertex's Y (XZ fixed) from its own lattice toward the parent
+// lattice with a weight derived from the shared vertex position (so the switch is
+// height-continuous and no shared edge cracks), and a morph-aware per-edge weld
+// makes a fine edge follow the coarser neighbour's rendered edge. (The per-build
+// leaf set is kept to reuse cached AABBs and to keep the outer view ring from
+// popping.)
+TERRAIN_LOD_SUBDIVIDE    :: 0.35
+// Live value from project/editor settings. Defaults to the compile-time constant;
+// terrain_mesh_prepare_frame refreshes it from GPU_Runtime_Settings each frame and
+// a change re-triggers the clip rebuild (see terrain_clip_up_to_date).
+TERRAIN_LOD_SUBDIVIDE_RUNTIME: f32 = TERRAIN_LOD_SUBDIVIDE
+// Selection hysteresis: a node that was a leaf in the previous build must be this
+// fraction of the subdivide distance before it splits, so a camera hovering at a
+// threshold cannot make it toggle every frame (visible flicker). terrain_clip_balance
+// still splits a held node when a neighbour is two or more levels finer, so
+// hysteresis can never widen the static weld band.
+TERRAIN_LOD_HYSTERESIS   :: 0.8
+// Fraction of the view distance drawn *beyond* it as a coarse ring. The ring puts
+// the quadtree's outer boundary past the fog cutoff, so leaves appearing or
+// disappearing there are hidden; a previously emitted leaf is also kept one more
+// ring so a camera hovering at the cutoff cannot toggle it every update.
+TERRAIN_VIEW_MARGIN    :: 0.1
+
+// GPU-driven build. The quadtree leaf set is selected and emitted on the GPU by
+// TerrainBuild.comp from a per-level height store, so a camera cell-crossing runs no
+// CPU traversal. Small worlds keep the full pyramid (uploaded once per revision, no
+// per-crossing work); worlds over TERRAIN_GPU_BUILD_MAX_CELLS use the camera-windowed
+// store (O(1) memory) instead of the CPU fallback. This is the default at runtime; set
+// BF_GPU_TERRAIN_GPU_BUILD=0 to force the CPU reference build. tiled/streamed pages
+// with a budgeted upload for the 40 km reach are the remaining step.
+TERRAIN_GPU_BUILD_ENV_READ: bool
+TERRAIN_GPU_BUILD_ENV: bool
+// Largest world (cells) the GPU path holds as a full per-level pyramid. Above this the
+// pyramid would not fit, so the build uses the camera-windowed store instead.
+TERRAIN_GPU_BUILD_MAX_CELLS :: 1536
+// Worst-case pyramid sample count for TERRAIN_GPU_BUILD_MAX_CELLS (sum of
+// (cells/2^L + 1)^2 for L = 0..max_level; 1536 needs 3,151,639). Rounded up; the CPU
+// and GPU height buffers are sized to this when the pyramid may run.
+TERRAIN_PYRAMID_SAMPLES_MAX :: 3_300_000
+
+@(private)
+terrain_gpu_build_enabled :: proc() -> bool {
+	if !TERRAIN_GPU_BUILD_ENV_READ {
+		TERRAIN_GPU_BUILD_ENV_READ = true
+		value := os.get_env("BF_GPU_TERRAIN_GPU_BUILD", context.allocator)
+		defer delete(value)
+		// Explicit env wins both ways; otherwise default ON at runtime and OFF under the
+		// test runner (the CPU reference build is the unit-tested oracle).
+		switch {
+		case value == "0" || value == "off" || value == "false":
+			TERRAIN_GPU_BUILD_ENV = false
+		case value == "1" || value == "on" || value == "true":
+			TERRAIN_GPU_BUILD_ENV = true
+		case:
+			TERRAIN_GPU_BUILD_ENV = !ODIN_TEST
+		}
+	}
+	return TERRAIN_GPU_BUILD_ENV
 }
 
-#assert(TERRAIN_RESIDENT_PAGE_WINDOW * TERRAIN_PAGE_TILES * TERRAIN_PAGE_TILES <= TERRAIN_CHUNK_CAP)
-#assert(TERRAIN_RESIDENT_PAGE_CAP >= TERRAIN_RESIDENT_PAGE_WINDOW)
-#assert(TERRAIN_RESIDENT_PAGE_AXIS * TERRAIN_PAGE_TILES <= TERRAIN_TILE_AXIS_MAX)
-#assert(TERRAIN_FAR_PAGE_CELLS == TERRAIN_FAR_STEP * TERRAIN_TILE_CELLS)
-#assert(TERRAIN_RESIDENT_PAGE_WINDOW * TERRAIN_PAGE_TILES * TERRAIN_PAGE_TILES + TERRAIN_FAR_PAGE_CAP <= TERRAIN_CHUNK_CAP)
+// terrain_gpu_window_enabled forces the camera-windowed height store for the GPU
+// build on every world (BF_GPU_TERRAIN_GPU_WINDOW). A windowed block per level is O(1)
+// memory (TERRAIN_CLIP_SAMPLES each), so the GPU build works at any world size. It is
+// also the default for worlds above TERRAIN_GPU_BUILD_MAX_CELLS, which otherwise fell
+// back to the CPU traversal. Small worlds keep the full pyramid (no per-crossing
+// rebuild). Both stores use the same vertex-shader `page` layout, so seam/morph math
+// is unchanged.
+TERRAIN_GPU_WINDOW_ENV_READ: bool
+TERRAIN_GPU_WINDOW_ENV: bool
+
+@(private)
+terrain_gpu_window_enabled :: proc() -> bool {
+	if !TERRAIN_GPU_WINDOW_ENV_READ {
+		TERRAIN_GPU_WINDOW_ENV_READ = true
+		value := os.get_env("BF_GPU_TERRAIN_GPU_WINDOW", context.allocator)
+		defer delete(value)
+		TERRAIN_GPU_WINDOW_ENV = value == "1" || value == "on" || value == "true"
+	}
+	return TERRAIN_GPU_WINDOW_ENV
+}
+
+// terrain_pyramid_samples is the exact sample count of a world's per-level pyramid.
+@(private)
+terrain_pyramid_samples :: proc(cells: int) -> int {
+	if cells <= 0 do return 0
+	total := 0
+	for l in 0 ..= terrain_clip_max_level_for_cells(cells) {
+		step := 1 << uint(l)
+		w := cells / step + 1
+		total += w * w
+	}
+	return total
+}
 
 TERRAIN_INDEX_BYTES  :: vk.DeviceSize(size_of(u32) * TERRAIN_INDEX_CAP)
 TERRAIN_ARGS_BYTES   :: vk.DeviceSize(size_of(GPU_Indirect_Command) * TERRAIN_CHUNK_CAP)
-TERRAIN_HEIGHT_BYTES :: vk.DeviceSize(size_of(f32) * (TERRAIN_FAR_POOL_BASE + TERRAIN_FAR_SAMPLES * TERRAIN_FAR_PAGE_CAP))
+// One height buffer holds either the camera-windowed per-level blocks (CPU path) or
+// the full per-level pyramid (GPU path); sized for the larger pyramid.
+TERRAIN_HEIGHT_BYTES :: vk.DeviceSize(size_of(f32) * max(TERRAIN_CLIP_SAMPLES * TERRAIN_CLIP_LEVELS, TERRAIN_PYRAMID_SAMPLES_MAX))
 TERRAIN_NODE_BYTES   :: vk.DeviceSize(size_of(Terrain_Node) * TERRAIN_CHUNK_CAP)
 TERRAIN_ROOT_BYTES   :: vk.DeviceSize(size_of(Terrain_Root))
 
@@ -123,24 +208,50 @@ Terrain_HZB_Bounds :: struct {
 
 TERRAIN_BOUNDS_BYTES :: vk.DeviceSize(size_of(Terrain_HZB_Bounds) * TERRAIN_CHUNK_CAP)
 
-// Terrain_Cull_Chunk is the GPU cull's per-chunk input: the authored chunk plus
-// the page that owns its height block. TerrainCull.comp copies `page` into the
-// node so Terrain.vert can index the resident height slot.
+// Terrain_Cull_Chunk is one world-anchored quadtree chunk. `coord` is its world
+// cell origin, `size` its cell extent (TERRAIN_CHUNK_QUADS << level), `step` its
+// sample spacing and `segments` its quads per axis (always TERRAIN_CHUNK_QUADS).
+// `edges_x`/`edges_z` pack the *coarser* neighbour level per edge (two u8 each:
+// low byte = -axis edge, high byte = +axis edge; 0 = no coarser neighbour). A
+// chunk welds such an edge's height onto the coarser neighbour's rendered (morphed)
+// edge so the shared edge is watertight; only Y moves, and only as a function of
+// world position, so the surface never slides sideways with the eye.
 Terrain_Cull_Chunk :: struct {
 	coord:       [2]i32,
 	size:        [2]u32,
 	min_y:       f32,
 	max_y:       f32,
-	first_index: [TERRAIN_MESH_LOD_COUNT]u32,
-	index_count: [TERRAIN_MESH_LOD_COUNT]u32,
-	page:        [4]i32, // absolute pool base (float index), block grid x0, block grid z0, block width
+	first_index: u32, // index-buffer offset of the shared tile quad list (0)
+	index_count: u32, // index count of the shared tile quad list
+	page:        [4]i32, // level block base (float index), block grid x0, block grid z0, block width
+	step:        u32,    // cells between level samples (1, 2, 4, ...)
+	segments:    u32,    // quads per axis (TERRAIN_CHUNK_QUADS)
+	edges_x:     u32,    // coarser neighbour level: byte0 = -X edge, byte1 = +X edge (0 = none)
+	edges_z:     u32,    // coarser neighbour level: byte0 = -Z edge, byte1 = +Z edge (0 = none)
 }
 
-#assert(size_of(Terrain_Cull_Chunk) == 96)
 TERRAIN_CHUNK_DESC_BYTES :: vk.DeviceSize(size_of(Terrain_Cull_Chunk) * TERRAIN_CHUNK_CAP)
 
-// TerrainCull.comp push constant. One workgroup owns every chunk so the CDLOD
-// adjacency relax can run in shared memory.
+// Per-frame GPU buffers hold one fixed-stride slice per terrain instance; the
+// cull/draw push constant addresses each instance's slice by adding its offset to
+// the buffer's device address, and the host uploads into the matching mapped
+// offset. Index buffers are shared (the clipmap topology is identical).
+TERRAIN_ARGS_TOTAL_BYTES   :: TERRAIN_ARGS_BYTES * TERRAIN_MAX_INSTANCES
+TERRAIN_HEIGHT_TOTAL_BYTES :: TERRAIN_HEIGHT_BYTES * TERRAIN_MAX_INSTANCES
+TERRAIN_NODE_TOTAL_BYTES   :: TERRAIN_NODE_BYTES * TERRAIN_MAX_INSTANCES
+TERRAIN_ROOT_TOTAL_BYTES   :: TERRAIN_ROOT_BYTES * TERRAIN_MAX_INSTANCES
+TERRAIN_CHUNK_TOTAL_BYTES  :: TERRAIN_CHUNK_DESC_BYTES * TERRAIN_MAX_INSTANCES
+TERRAIN_BOUNDS_TOTAL_BYTES :: TERRAIN_BOUNDS_BYTES * TERRAIN_MAX_INSTANCES
+TERRAIN_COUNT_TOTAL_BYTES  :: vk.DeviceSize(size_of(u32) * TERRAIN_MAX_INSTANCES)
+
+// The GLSL std430 mirror (TerrainCull.comp) has a 16-byte base alignment (ivec4
+// page) but a 64-byte size; keep the Odin size at that boundary so array strides
+// match.
+#assert(size_of(Terrain_Cull_Chunk) == 64)
+
+// The clipmap cull push constant: frame context plus the pointers the cull writes
+// and the per-frame camera/origin constants. No LOD selection or adjacency state:
+// every level carries its own fixed step and morph band.
 PC_Terrain_Cull :: struct {
 	frame_global_context_buffer_addr: u64,
 	chunks_addr:                      u64,
@@ -148,67 +259,106 @@ PC_Terrain_Cull :: struct {
 	nodes_addr:                       u64,
 	bounds_addr:                      u64,
 	candidate_count_addr:             u64,
-	lod_state_addr:                   u64,
-	chunk_count:                      u32, // near chunk count
-	lod_count:                        u32,
-	// Packed flags: bit0 use_runtime, bit1 auto_lod, bit2 use_frustum,
-	// bit3 reset_state, bit4 commit_state (final pass only; the prepass + shade
-	// re-run must not step LOD twice).
+	chunk_count:                      u32,
+	// bit0 use_frustum
 	flags:                            u32,
 	origin_x:                         f32,
 	origin_z:                         f32,
 	cell_size:                        f32,
-	// Packed resident grid origin (tile coords, 16 bits each) so the cull's
-	// adjacency grid is local to the window instead of the whole world.
-	grid_min:                         u32,
-	tile_cells:                       f32,
-	authored_lod:                     f32,
-	lod0_distance:                    f32,
-	band_unit:                        f32,
 	view_distance:                    f32,
-	// Far tier: far chunks are chunk_count-adjacent in the same buffer, in
-	// [far_offset, far_offset + far_count). They are page-sized and skip the
-	// near-tile adjacency grid. near_radius is the near window's inscribed radius
-	// in metres; far chunks closer than min(view_distance, near_radius) are skipped
-	// so the coarse tier only fills beyond the detailed tier.
-	far_offset:                       u32,
-	far_count:                        u32,
-	near_radius:                      f32,
+	// Authored world rectangle (min x/z, max x/z). The cull clips each chunk's
+	// AABB to it so frustum/Hi-Z culling tracks the drawn (clipped) extent and
+	// chunks entirely outside the authored terrain are rejected.
+	world_min_x:                      f32,
+	world_min_z:                      f32,
+	world_max_x:                      f32,
+	world_max_z:                      f32,
+	// GPU build: when use_build_count != 0 the cull reads the leaf count from
+	// build_count_addr (written by TerrainBuild.comp) instead of chunk_count.
+	build_count_addr:                 u64,
+	use_build_count:                  u32,
 }
 
 #assert(size_of(PC_Terrain_Cull) <= 128)
 
+// TerrainBuild.comp push constant. One dispatch per quadtree level emits that level's
+// leaves. Heights are read from level `level`'s grid (`height_base`/`height_width`,
+// sample spacing `step`). The layout matches the GLSL struct exactly.
+PC_Terrain_Build :: struct {
+	heights_addr:  u64,
+	chunks_addr:   u64,
+	count_addr:    u64,
+	origin_x:      f32,
+	origin_z:      f32,
+	cell_size:     f32,
+	eye_x:         f32,
+	eye_z:         f32,
+	view_distance: f32,
+	subdivide:     f32,
+	world_min_x:   f32,
+	world_min_z:   f32,
+	world_max_x:   f32,
+	world_max_z:   f32,
+	cells:         u32,
+	level:         u32,
+	n_axis:        u32,
+	max_level:     u32,
+	height_base:   u32,
+	height_width:  u32,
+	step:          u32,
+	segments:      u32,
+	index_count:   u32,
+	// node_x0/node_z0 select the dispatched sub-grid (bounded to the leaf band), so
+	// the per-frame dispatch stays O(1) regardless of world size. height_block_x0/z0
+	// are the level window's world-cell origin (0 for the full pyramid).
+	node_x0:          i32,
+	node_z0:          i32,
+	height_block_x0:  i32,
+	height_block_z0:  i32,
+}
+
+#assert(size_of(PC_Terrain_Build) == 120)
+#assert(size_of(PC_Terrain_Build) <= 128)
+
 // Terrain_Node is one visible chunk's GPU constants. The vertex shader reads it
 // by gl_InstanceIndex (the indirect command's firstInstance), derives the grid
-// coordinate from gl_VertexIndex, samples the height field and morphs toward the
-// next coarser grid. Laid out as three std430 vec4s. `grid.morph.z` carries the
-// height-pool sample stride (1 near, 16 far) and `morph.w` a positive far depth
-// bias.
+// coordinate from gl_VertexIndex, samples the level height block, applies the
+// height-only geomorph, and welds a boundary edge to a coarser neighbour's rendered
+// edge. `grid.x` is the chunk step in cells, which is also the height block's sample
+// stride; `morph` holds the four per-edge coarser-neighbour steps in world cells
+// (-X, +X, -Z, +Z; 0 = no coarser neighbour).
 Terrain_Node :: struct {
-	gp:    [4]f32, // grid x0, grid z0, cells x, cells z
-	grid:  [4]f32, // step (cells), cols, rows, lod
-	morph: [4]f32, // morph band low/high (metres), reserved, reserved
-	page:  [4]f32, // absolute pool base (float index), block grid x0, block grid z0, block width
+	gp:    [4]f32, // chunk world origin x, z (cells), extent x, z (cells)
+	grid:  [4]f32, // step (cells), vertex cols (segments + 1), vertex rows (segments + 1), unused
+	morph: [4]f32, // per-edge coarser-neighbour step (cells): -X, +X, -Z, +Z; 0 = none
+	page:  [4]f32, // block base (float index), block grid x0, block grid z0, block width
 }
 
 #assert(size_of(Terrain_Node) == 64)
 
 // Terrain_Root is the header reached through the push constant's buffer
-// reference: the height page pool, the node array buffer, the mesh transform
-// constants, and the micro-decal normal-depth layer. The explicit `pad0` matches
-// std430's 16-byte alignment for the trailing vec4, so the GLSL and Odin layouts
-// agree. mesh.w is the page block width, not the world width; decal.xy is the
-// layer's world origin, decal.z its resolution and decal.w the world span.
+// reference: the clipmap height blocks, the node array buffer, the mesh transform
+// constants, the micro-decal normal-depth layer and the authored world rectangle.
+// The explicit `pad0` matches std430's 16-byte alignment for the trailing vec4, so
+// the GLSL and Odin layouts agree. mesh.w is the clipmap block width
+// (TERRAIN_CLIP_WIDTH); decal.xy is the layer's world origin, decal.z its
+// resolution and decal.w the world span. `bounds` is the authored region's XZ
+// extent (min x, min z, max x, max z) in world metres; the surface and depth
+// fragments discard outside it so terrain stops at the authored chunk extent.
 Terrain_Root :: struct {
 	heights: u64, // TerrainHeightBuffer device address
 	nodes:   u64, // TerrainNodeBuffer device address
-	mesh:    [4]f32, // origin.x, origin.z, cell_size, page_block_width
+	mesh:    [4]f32, // origin.x, origin.z, cell_size, clip block width
 	decals:  u64, // TerrainDecalBuffer device address (0 = none)
 	pad0:    u64, // std430 alignment before the trailing vec4
 	decal:   [4]f32, // origin.x, origin.z, resolution, span (metres)
+	bounds:  [4]f32, // authored world extent: min x, min z, max x, max z
+	// lod.x is the quadtree subdivide ratio the build used, published to the vertex
+	// shader so its height-only geomorph completes exactly at the LOD switch.
+	lod:     [4]f32,
 }
 
-#assert(size_of(Terrain_Root) == 64)
+#assert(size_of(Terrain_Root) == 96)
 
 // TerrainHzbCulling.comp push constant. The candidate count is published by
 // TerrainCull.comp and read from its buffer; the host dispatch is bounded by the
@@ -220,105 +370,163 @@ PC_Terrain_HZB :: struct {
 	dest_args_addr:                   u64,
 	draw_count_addr:                  u64,
 	candidate_count_addr:             u64,
+	// 0 = fresh pyramid (tight test), 2 = stale pyramid (conservative test).
+	occlusion_mode:                   u32,
 }
 
-#assert(size_of(PC_Terrain_HZB) == 48)
+#assert(size_of(PC_Terrain_HZB) == 56)
+
+// Terrain_Leaf_Key identifies a quadtree leaf between rebuilds so a leaf that
+// survives a rebuild can reuse its AABB instead of rescanning its height samples,
+// and so the outer view ring can tell whether a just-beyond-cutoff node was a leaf
+// last build. Bounds depend only on (level, ix, iz) and the height revision.
+@(private)
+Terrain_Leaf_Key :: struct {
+	ix:    i32,
+	iz:    i32,
+	level: i32,
+	min_y: f32,
+	max_y: f32,
+}
+
+// Terrain_Clip_State is the CPU-side world-anchored quadtree for the active
+// terrain: one height block per level and one cull chunk per visible leaf,
+// rebuilt when the camera crosses a cell, the view distance changes or the
+// authored heights change. The surface is world-fixed, so it never needs a
+// per-frame rebuild. `blocks`, `chunks` and `indices` are uploaded to the frame
+// slot's GPU buffers by terrain_mesh_upload_slot.
+Terrain_Clip_State :: struct {
+	valid:            bool,
+	center_cell:      [2]i32, // finest-snapped camera cell (rebuild gate + block centre)
+	build_revision:   u64,
+	build_generation: u64,
+	build_view_distance: f32,
+	build_lod_subdivide: f32,
+	blocks:           []f32,
+	chunks:           []Terrain_Cull_Chunk,
+	// chunks_alt is the scratch buffer the LOD-balance pass writes the next
+	// restricted-quadtree leaf set into; the two slices are swapped per pass.
+	chunks_alt:       []Terrain_Cull_Chunk,
+	chunk_count:      u32,
+	// level_count is the number of height blocks built (one per LOD up to the
+	// world's coarsest level); the block upload needs the level count.
+	level_count:      u32,
+	// Per-level camera-windowed block centre (cells) and the generation bumped when
+	// that block is rebuilt. The centre only affects which sample indices a chunk
+	// reads, never its world positions, so recentring cannot move the surface.
+	level_center:     [TERRAIN_CLIP_LEVELS][2]i32,
+	level_generation: [TERRAIN_CLIP_LEVELS]u64,
+	// Previous build's leaf set, for AABB reuse and the outer view-ring survival
+	// check. `leaf_slots` is an open-addressing index into it (value = key index + 1,
+	// 0 = empty) so a leaf lookup is O(1) rather than O(leaf count).
+	leaf_keys:        []Terrain_Leaf_Key,
+	leaf_slots:       []u32,
+	leaf_key_count:   u32,
+	// uniform is set when the authored world fits as a static full-resolution
+	// block grid: every chunk is step 1 at a fixed world position and the build does
+	// not depend on the camera at all, so the surface cannot move under WASD.
+	uniform:          bool,
+	uniform_samples:  u32,
+	indices:          []u32,
+	index_count:      u32,
+	// GPU-driven build. When `gpu_build` is set the CPU only fills the per-level
+	// height pyramid (uploaded once per revision); TerrainBuild.comp selects the leaf
+	// set from the camera every frame, so there is no CPU traversal, no per-crossing
+	// upload and no hysteresis/balance. `gpu_offset`/`gpu_width` are the pyramid layout
+	// (float base and grid width per level); `gpu_generation` gates the pyramid upload.
+	gpu_build:      bool,
+	// gpu_windowed selects the camera-windowed per-level blocks (arbitrary world
+	// size) instead of the full pyramid. gpu_block_x0/z0 are the world-cell origin of
+	// each level's window; with gpu_width/offset they feed TerrainBuild.comp's block
+	// sample base and the chunk `page` the vertex shader already reads.
+	gpu_windowed:  bool,
+	gpu_levels:     u32,
+	gpu_max_level:  u32,
+	gpu_samples:    u32,
+	gpu_offset:     [TERRAIN_CLIP_LEVELS]u32,
+	gpu_width:      [TERRAIN_CLIP_LEVELS]u32,
+	gpu_block_x0:   [TERRAIN_CLIP_LEVELS]i32,
+	gpu_block_z0:   [TERRAIN_CLIP_LEVELS]i32,
+	gpu_generation: u64,
+}
+
+// Terrain_Clip_Request is the immutable input of one clipmap build. It is
+// snapshotted under the state lock and handed to the background worker, which
+// only reads it (never `Terrain_Mesh_State`), so a build cannot race a publish.
+// `prev` is the published clip at snapshot time: the build reuses its leaf index
+// for cached AABBs and rolls its height blocks. Its arrays stay alive because a
+// republish joins the worker before freeing them.
+@(private)
+Terrain_Clip_Request :: struct {
+	heights:       []f32,
+	cells:         int,
+	cell_size:     f32,
+	origin:        [3]f32,
+	revision:      u64,
+	eye_x:         f32,
+	eye_z:         f32,
+	view_distance: f32,
+	generation:    u64,
+	prev:          Terrain_Clip_State,
+}
 
 @(private)
 Terrain_Mesh_State :: struct {
 	lock:            sync.Mutex,
 	revision:        u64,
-	index_count:     int,
-	chunk_count:     int,
 	cells:           u32,
-	// tile_axis is the dense row-major tile grid the editor publishes: chunk
-	// index == tile_z * tile_axis + tile_x.
-	tile_axis:       int,
-	tile_cells:      int,
 	height_width:    u32,
 	cell_size:       f32,
 	origin:          [3]f32,
-	chunk_edge:      f32,
-	lod_distance:    f32,
-	auto_lod:        bool,
-	index_signature: u64,
 	allocator:       mem.Allocator,
-	// heights is the authored whole-world source (the editor owns the document,
-	// so it is the streaming source); indices is the shared uniform LOD template.
+	// heights is the authored whole-world source; the clipmap samples it by
+	// world cell. The editor owns the document, so this is the streaming source.
 	heights:         []f32,
-	indices:         []u32,
-	chunks:          []Terrain_Chunk,
+	// clip_generation is a process-monotonic build counter. terrain_mesh_set and
+	// clear reset `clip` but not this, so the GPU slot's uploaded-generation gate
+	// can never coincide with a fresh clipmap built from a reallocated buffer.
+	clip_generation: u64,
+	// clip is the published clip: what uploads and stats read. clip_build is the
+	// background worker's private target; on completion the frame thread swaps the
+	// two whole structs. The arrays are disjoint, so a build never writes what an
+	// upload reads and the swap needs no copy.
+	clip:            Terrain_Clip_State,
+	clip_build:      Terrain_Clip_State,
+	// Background build handshake. The frame thread writes `build_request` and
+	// raises `build_requested`; the worker clears it, builds, then raises
+	// `build_done`; the frame thread consumes and swaps. `build_in_flight` spans
+	// request -> consume, so a second request never overwrites a pending one.
+	build_thread:    ^thread.Thread,
+	build_stop:      b32,
+	build_in_flight: b32,
+	build_requested: b32,
+	build_done:      b32,
+	build_request:   Terrain_Clip_Request,
+	// last_build_ns is the wall time of the most recent clipmap build (inline or
+	// worker). Read only by the env-gated terrain probe.
+	last_build_ns:   i64,
 }
 
 @(private)
-TERRAIN_MESH: Terrain_Mesh_State
+TERRAIN_MESHES: [TERRAIN_MAX_INSTANCES]Terrain_Mesh_State
 
-// Residency: a fixed pool of page slots. Each slot holds one page's height block
-// in every frame slot's height buffer, so GPU height memory is bounded by the
-// pool instead of the authored world size.
 @(private)
-Terrain_Page_Slot :: struct {
-	valid:     bool,
-	px:        i32,
-	pz:        i32,
-	last_used: u64,
+terrain_mesh_state_at :: proc(index: int) -> ^Terrain_Mesh_State {
+	if index < 0 || index >= TERRAIN_MAX_INSTANCES do return nil
+	return &TERRAIN_MESHES[index]
 }
 
+// terrain_instance_offset is the byte offset of instance `index` into a fixed-
+// stride buffer whose per-instance stride is `stride`.
 @(private)
-TERRAIN_PAGE_SLOTS: [TERRAIN_RESIDENT_PAGE_CAP]Terrain_Page_Slot
-@(private)
-TERRAIN_RESIDENCY_FRAME: u64
-@(private)
-TERRAIN_RESIDENCY_GENERATION: u64
-@(private)
-TERRAIN_PAGE_LAYOUT: u64
+terrain_instance_offset :: #force_inline proc(stride: vk.DeviceSize, index: int) -> vk.DeviceSize {
+	return stride * vk.DeviceSize(index)
+}
 
-// Per-page content hashes of the staged height blocks (index pz*axis + px), so
-// the upload step re-uploads only pages whose samples changed instead of every
-// resident page on each sculpt stroke.
-@(private)
-TERRAIN_PAGE_HASH: []u64
-@(private)
-TERRAIN_PAGE_HASH_AXIS: int
-
-// Current resident window in page coordinates: [min, max). The chunk builder and
-// the cull's grid origin both derive from it.
-@(private)
-TERRAIN_WINDOW_MIN_X: i32
-@(private)
-TERRAIN_WINDOW_MIN_Z: i32
-@(private)
-TERRAIN_WINDOW_MAX_X: i32
-@(private)
-TERRAIN_WINDOW_MAX_Z: i32
-
-// Far tier residency: a fixed pool of coarse page blocks in the same height
-// buffer as the near pool (base offset TERRAIN_FAR_POOL_BASE). The window follows
-// the camera in far-page coords; there is no per-page grace (the far tier is
-// cheap and fully re-extracted only when its hash moves).
-@(private)
-TERRAIN_FAR_SLOTS: [TERRAIN_FAR_PAGE_CAP]Terrain_Page_Slot
-@(private)
-TERRAIN_FAR_FRAME: u64
-@(private)
-TERRAIN_FAR_GENERATION: u64
-@(private)
-TERRAIN_FAR_WINDOW_MIN_X: i32
-@(private)
-TERRAIN_FAR_WINDOW_MIN_Z: i32
-@(private)
-TERRAIN_FAR_WINDOW_MAX_X: i32
-@(private)
-TERRAIN_FAR_WINDOW_MAX_Z: i32
-@(private)
-TERRAIN_FAR_PAGE_HASH: []u64
-@(private)
-TERRAIN_FAR_PAGE_HASH_AXIS: int
-
-// Set per frame by the upload step. True only when the previous-frame Hi-Z
-// pyramid may cull terrain chunks: occlusion on, camera unchanged this frame,
-// the active camera is the one the pyramid was built from, and the pyramid is
-// initialized. False leaves the plain indirect draw path untouched.
+// Set per frame by the upload step. True only when the shade pass may compact the
+// terrain candidates against this frame's fresh depth pyramid: occlusion on, the
+// depth prepass is available (so the pyramid was built from a complete terrain
+// pass), the camera is usable, and the feature is explicitly requested.
 @(private)
 TERRAIN_HZB_ALLOWED: bool
 
@@ -327,87 +535,203 @@ TERRAIN_HZB_ENV_READ: bool
 @(private)
 TERRAIN_HZB_ENV: bool
 
-// terrain_hzb_env_enabled defaults to on; BF_GPU_TERRAIN_HZB=0 turns the
-// terrain-as-occludee path off for A/B measurement.
+// terrain_hzb_env_enabled is opt-in: BF_GPU_TERRAIN_HZB=1 enables it.
+//
+// Terrain-as-occludee is deliberately off by default. The depth prepass is what
+// supplies terrain depth to the pyramid, so any false occlusion rejection in the
+// prepass removes that chunk's own depth and lets the shade pass confirm the
+// rejection - visible as a one-frame hole under camera motion. Frustum-only
+// terrain is the safe default; this knob remains for measurement.
 @(private)
 terrain_hzb_env_enabled :: proc() -> bool {
 	if !TERRAIN_HZB_ENV_READ {
 		TERRAIN_HZB_ENV_READ = true
-		TERRAIN_HZB_ENV = os.get_env_alloc("BF_GPU_TERRAIN_HZB", context.temp_allocator) != "0"
+		value := os.get_env_alloc("BF_GPU_TERRAIN_HZB", context.temp_allocator)
+		TERRAIN_HZB_ENV = value == "1" || value == "on" || value == "true"
 	}
 	return TERRAIN_HZB_ENV
 }
 
 // terrain_hzb_gate resolves whether terrain-as-occludee culling may run this
-// frame. The previous-frame (fallback) pyramid is safe under async compute: it is
-// written at end of frame on the graphics queue, every image uses concurrent
-// sharing, and the submission that wrote it completes before this frame's leading
-// compute cull. The depth-prepass path keeps async-off until its mid-frame pyramid
-// visibility across queues is proven.
+// frame. It requires the fresh depth-prepass pyramid: that is the only pyramid
+// that contains this frame's complete terrain (the prepass draws every
+// frustum-visible chunk), so the tight test cannot confirm a stale, motion-induced
+// false rejection. With the fallback (N-1) pyramid there is no such guarantee, so
+// terrain stays frustum-only there.
 terrain_hzb_gate :: proc(
 	occlusion_enabled, camera_valid, env_enabled, terrain_active: bool,
-	pyramid_fresh: bool,
-	settled: u32,
-	cpu_visibility, async_active, hiz_initialized, camera_present: bool,
+	fresh_pyramid: bool,
+	cpu_visibility, hiz_initialized, camera_present: bool,
 ) -> bool {
 	if !occlusion_enabled || !camera_valid || !env_enabled || !terrain_active do return false
-	if !(pyramid_fresh || settled >= u32(MAX_FRAMES_IN_FLIGHT)) do return false
+	if !fresh_pyramid do return false
 	if cpu_visibility || !hiz_initialized || !camera_present do return false
-	if pyramid_fresh && async_active do return false
 	return true
 }
 
-// The Hi-Z pyramid each frame slot reads is MAX_FRAMES_IN_FLIGHT frames old (one
-// slot per in-flight frame), and the cull projects with the current camera. That
-// is only sound once the camera has been static long enough that every slot's
-// pyramid was built from the current viewpoint; otherwise strafing/turning culls
-// visible chunks. Track consecutive static frames and enable terrain culling
-// only once the counter covers the slot ring.
+// terrain_async_build_enabled defaults to on; BF_GPU_TERRAIN_ASYNC_BUILD=0 forces
+// the synchronous clipmap rebuild, for A/B measurement of the camera-motion hitch.
 @(private)
-TERRAIN_HZB_CAMERA: Gpu_Camera
+TERRAIN_ASYNC_BUILD_ENV_READ: bool
 @(private)
-TERRAIN_HZB_CAMERA_VALID: bool
-@(private)
-TERRAIN_HZB_SETTLED: u32
+TERRAIN_ASYNC_BUILD_ENV: bool
 
 @(private)
-terrain_camera_equal :: proc(a, b: ^Gpu_Camera) -> bool {
-	EPS :: f32(1e-4)
-	for i in 0 ..< 16 {
-		if abs(a.view[i] - b.view[i]) > EPS do return false
-		if abs(a.proj_vulkan[i] - b.proj_vulkan[i]) > EPS do return false
+terrain_async_build_enabled :: proc() -> bool {
+	if !TERRAIN_ASYNC_BUILD_ENV_READ {
+		TERRAIN_ASYNC_BUILD_ENV_READ = true
+		TERRAIN_ASYNC_BUILD_ENV = os.get_env_alloc("BF_GPU_TERRAIN_ASYNC_BUILD", context.temp_allocator) != "0"
 	}
-	for i in 0 ..< 4 {
-		if abs(a.eye[i] - b.eye[i]) > EPS do return false
-		if abs(a.params[i] - b.params[i]) > EPS do return false
-	}
-	return true
+	return TERRAIN_ASYNC_BUILD_ENV
 }
 
-// terrain_hzb_track_camera advances the consecutive-static-frame counter for the
-// camera the terrain is drawn with and returns it.
-terrain_hzb_track_camera :: proc(camera: ^Gpu_Camera) -> u32 {
-	if camera == nil {
-		TERRAIN_HZB_CAMERA_VALID = false
-		TERRAIN_HZB_SETTLED = 0
-		return 0
+// terrain_sweep_enabled is BF_GPU_TERRAIN_SWEEP=1: pan the active camera along +X
+// each frame so a delayed headless capture exercises LOD cell crossings (the bench
+// orbit only runs in the game build). Pure translation keeps the view rotation fixed,
+// so the view/view_proj update is exact and needs no look-at.
+@(private)
+TERRAIN_SWEEP_ENV_READ: bool
+@(private)
+TERRAIN_SWEEP_ENV: bool
+
+@(private)
+terrain_sweep_enabled :: proc() -> bool {
+	if !TERRAIN_SWEEP_ENV_READ {
+		TERRAIN_SWEEP_ENV_READ = true
+		value := os.get_env("BF_GPU_TERRAIN_SWEEP", context.allocator)
+		defer delete(value)
+		TERRAIN_SWEEP_ENV = value == "1" || value == "on" || value == "true"
 	}
-	if TERRAIN_HZB_CAMERA_VALID && terrain_camera_equal(camera, &TERRAIN_HZB_CAMERA) {
-		if TERRAIN_HZB_SETTLED < 1_000_000 do TERRAIN_HZB_SETTLED += 1
-	} else {
-		TERRAIN_HZB_SETTLED = 0
-	}
-	TERRAIN_HZB_CAMERA = camera^
-	TERRAIN_HZB_CAMERA_VALID = true
-	return TERRAIN_HZB_SETTLED
+	return TERRAIN_SWEEP_ENV
 }
 
-// terrain_mesh_set copies the authored height field, LOD index templates and
-// per-tile chunks into the renderer's staging state. The renderer then streams
-// height pages to a bounded GPU pool by camera interest; the staging copy is the
-// source, so a world far larger than the GPU pool still renders.
-terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
-	if desc == nil do return false
+@(private)
+TERRAIN_SWEEP_T: f32
+
+@(private)
+terrain_sweep_camera :: proc(gpu: ^GPU_Scene) {
+	ci := int(gpu.frame_active_camera)
+	if ci < 0 || ci >= len(gpu.cameras.data) do return
+	// GPU camera data is rebuilt from the (static) scene camera every frame, so apply a
+	// deterministic growing offset from that pristine pose rather than accumulating on
+	// the overwritten copy.
+	TERRAIN_SWEEP_T = min(TERRAIN_SWEEP_T + 2.0, 300.0)
+	t := TERRAIN_SWEEP_T
+	cam := &gpu.cameras.data[ci]
+	v := cam.view
+	// t_new = t - R*d for a world-space camera translation d = (t, 0, 0).
+	v[12] -= v[0] * t
+	v[13] -= v[1] * t
+	v[14] -= v[2] * t
+	cam.view = v
+	cam.eye = mth.Vec4{cam.eye.x + t, cam.eye.y, cam.eye.z, 1}
+	cam.view_proj_vulkan = mat4_mul(cam.proj_vulkan, v)
+}
+
+// terrain_test_scaffold is BF_GPU_TERRAIN_TEST_CELLS=<n>: publish a procedural height
+// field of n cells as instance 0 for a few frames, so a large terrain can be exercised
+// without authoring a map. The editor's terrain sync is signature-gated, so after these
+// frames it does not fight the scaffold.
+@(private)
+TERRAIN_TEST_CELLS_ENV_READ: bool
+@(private)
+TERRAIN_TEST_CELLS: int
+@(private)
+TERRAIN_TEST_FRAMES: u32
+
+@(private)
+terrain_test_cells :: proc() -> int {
+	if !TERRAIN_TEST_CELLS_ENV_READ {
+		TERRAIN_TEST_CELLS_ENV_READ = true
+		value := os.get_env("BF_GPU_TERRAIN_TEST_CELLS", context.allocator)
+		defer delete(value)
+		if n, ok := strconv.parse_int(value); ok && n > 0 do TERRAIN_TEST_CELLS = n
+	}
+	return TERRAIN_TEST_CELLS
+}
+
+@(private)
+terrain_test_publish :: proc(cells: int) -> bool {
+	// Reuse the current instance 0 origin so the editor's framed camera (on the map
+	// region) still sees the larger procedural terrain.
+	origin: [3]f32
+	{
+		state := &TERRAIN_MESHES[0]
+		sync.mutex_lock(&state.lock)
+		if int(state.cells) > 0 do origin = state.origin
+		sync.mutex_unlock(&state.lock)
+	}
+	width := cells + 1
+	heights := make([]f32, width * width, context.allocator)
+	defer delete(heights, context.allocator)
+	for z in 0 ..< width {
+		fz := f64(z)
+		row := z * width
+		for x in 0 ..< width {
+			fx := f64(x)
+			h := 40.0 * math.sin(fx*0.0121) * math.cos(fz*0.0098)
+			h += 14.0 * math.sin((fx+fz)*0.031)
+			h += 5.0 * math.sin(fx*0.19) * math.cos(fz*0.23)
+			heights[row + x] = f32(h)
+		}
+	}
+	desc := Core.Terrain_Mesh_Desc {
+		heights      = raw_data(heights),
+		height_width = u32(width),
+		cell_size    = 1.0,
+		origin       = origin,
+	}
+	return terrain_mesh_set(&desc)
+}
+
+@(private)
+terrain_test_scaffold :: proc() {
+	target := terrain_test_cells()
+	if target <= 0 || TERRAIN_TEST_FRAMES > 8 do return
+	TERRAIN_TEST_FRAMES += 1
+	state := &TERRAIN_MESHES[0]
+	sync.mutex_lock(&state.lock)
+	active := int(state.cells) == target && len(state.heights) > 0
+	sync.mutex_unlock(&state.lock)
+	if active do return
+	_ = terrain_test_publish(target)
+}
+
+// terrain_probe_enabled is BF_GPU_TERRAIN_PROBE=1: log one line per active instance
+// when the published clip changes (chunk count, build ms, upload ms), and shout when a
+// build publishes zero chunks while the terrain is active. That distinguishes a
+// data/cull hole (count drops or upload was skipped) from a raster seam (count is
+// stable and only pixels are missing) on the exact frame.
+@(private)
+TERRAIN_PROBE_ENV_READ: bool
+@(private)
+TERRAIN_PROBE_ENV: bool
+@(private)
+TERRAIN_PROBE_LAST_CHUNKS: [TERRAIN_MAX_INSTANCES]u32
+
+@(private)
+TERRAIN_PROBE_ONCE: bool
+
+@(private)
+terrain_probe_enabled :: proc() -> bool {
+	if !TERRAIN_PROBE_ENV_READ {
+		TERRAIN_PROBE_ENV_READ = true
+		// os.get_env (heap) rather than get_env_alloc(temp): the frame DAG
+		// thread's temp allocator is not reliable.
+		value := os.get_env("BF_GPU_TERRAIN_PROBE", context.allocator)
+		defer delete(value)
+		TERRAIN_PROBE_ENV = value == "1" || value == "on" || value == "true"
+	}
+	return TERRAIN_PROBE_ENV
+}
+
+// terrain_mesh_set_at copies one authored height field into renderer instance
+// `index`. The clipmap samples it by world cell each frame; topology is generated
+// by the renderer, so the authoring-side index and chunk lists are not consumed.
+// Instance 0 is the active region and owns the shared micro-decal layer.
+terrain_mesh_set_at :: proc(index: int, desc: ^Core.Terrain_Mesh_Desc) -> bool {
+	state := terrain_mesh_state_at(index)
+	if state == nil || desc == nil do return false
 	if !(desc.cell_size > 0) {
 		log.warn("[BF_GPU] terrain rejected: non-positive cell size")
 		return false
@@ -415,103 +739,197 @@ terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	height_samples := int(desc.height_width) * int(desc.height_width)
 	if height_samples <= 0 || desc.heights == nil do return false
 
-	cells := u32(0)
-	if desc.height_width > 0 do cells = desc.height_width - 1
-	if cells == 0 do return false
-	tile_cells := int(TERRAIN_TILE_CELLS)
-	tile_axis := int((cells + u32(tile_cells) - 1) / u32(tile_cells))
-
-	allocator := TERRAIN_MESH.allocator
+	allocator := state.allocator
 	if allocator.procedure == nil do allocator = context.allocator
+
+	sync.mutex_lock(&state.lock)
+	// A background build may be reading the current arrays. Join it before this
+	// publish replaces (and frees) them.
+	terrain_clip_stop_worker_locked(state)
+
 	heights := make([]f32, height_samples, allocator)
 	copy(heights, desc.heights[:height_samples])
-
-	indices, template := terrain_grid_build_template(allocator)
-	if indices == nil {
+	// Two independent clip buffers: the published one and the worker's target. The
+	// topology is identical, so allocate the shared index template twice rather
+	// than share one slice across the swap.
+	indices, index_count := terrain_clip_build_indices(allocator)
+	indices_b, index_count_b := terrain_clip_build_indices(allocator)
+	if indices == nil || indices_b == nil {
 		delete(heights, allocator)
+		if indices != nil do delete(indices, allocator)
+		if indices_b != nil do delete(indices_b, allocator)
+		sync.mutex_unlock(&state.lock)
 		return false
 	}
-	chunks := terrain_grid_build_chunks(heights, int(desc.height_width), int(cells), tile_cells, tile_axis, template, allocator)
-	if chunks == nil {
-		delete(heights, allocator)
-		delete(indices, allocator)
-		return false
-	}
-
-	// Hash each page block so the upload step can skip unchanged pages.
-	page_axis: int
-	if cells > 0 do page_axis = int((cells + u32(TERRAIN_PAGE_CELLS) - 1) / u32(TERRAIN_PAGE_CELLS))
-	page_hashes := make([]u64, page_axis * page_axis, allocator)
-	for pz in 0 ..< page_axis {
-		for px in 0 ..< page_axis {
-			page_hashes[pz * page_axis + px] =
-				terrain_page_hash(heights, int(desc.height_width), int(cells), px, pz)
+	blocks_samples := int(TERRAIN_CLIP_SAMPLES) * int(TERRAIN_CLIP_LEVELS)
+	pyramid_cells := int(desc.height_width) - 1
+	if terrain_gpu_build_enabled() && pyramid_cells > int(TERRAIN_UNIFORM_MAX_CELLS) &&
+		pyramid_cells <= int(TERRAIN_GPU_BUILD_MAX_CELLS) {
+		if ps := terrain_pyramid_samples(pyramid_cells); ps > 0 && ps <= int(TERRAIN_PYRAMID_SAMPLES_MAX) {
+			blocks_samples = max(blocks_samples, ps)
 		}
 	}
+	blocks := make([]f32, blocks_samples, allocator)
+	chunks := make([]Terrain_Cull_Chunk, TERRAIN_CHUNK_CAP, allocator)
+	chunks_alt := make([]Terrain_Cull_Chunk, TERRAIN_CHUNK_CAP, allocator)
+	leaf_keys := make([]Terrain_Leaf_Key, TERRAIN_CHUNK_CAP, allocator)
+	leaf_slots := make([]u32, TERRAIN_LEAF_SLOTS, allocator)
+	blocks_b := make([]f32, blocks_samples, allocator)
+	chunks_b := make([]Terrain_Cull_Chunk, TERRAIN_CHUNK_CAP, allocator)
+	chunks_alt_b := make([]Terrain_Cull_Chunk, TERRAIN_CHUNK_CAP, allocator)
+	leaf_keys_b := make([]Terrain_Leaf_Key, TERRAIN_CHUNK_CAP, allocator)
+	leaf_slots_b := make([]u32, TERRAIN_LEAF_SLOTS, allocator)
 
-	// Hash each far page's coarse block for the same dirty-skip.
-	far_page_axis: int
-	if cells > 0 do far_page_axis = int((cells + u32(TERRAIN_FAR_PAGE_CELLS) - 1) / u32(TERRAIN_FAR_PAGE_CELLS))
-	far_hashes := make([]u64, far_page_axis * far_page_axis, allocator)
-	for fpz in 0 ..< far_page_axis {
-		for fpx in 0 ..< far_page_axis {
-			far_hashes[fpz * far_page_axis + fpx] =
-				terrain_far_page_hash(heights, int(desc.height_width), int(cells), fpx, fpz)
-		}
+	delete(state.heights, state.allocator)
+	delete(state.clip.indices, state.allocator)
+	delete(state.clip.blocks, state.allocator)
+	delete(state.clip.chunks, state.allocator)
+	delete(state.clip.chunks_alt, state.allocator)
+	delete(state.clip.leaf_keys, state.allocator)
+	delete(state.clip.leaf_slots, state.allocator)
+	delete(state.clip_build.indices, state.allocator)
+	delete(state.clip_build.blocks, state.allocator)
+	delete(state.clip_build.chunks, state.allocator)
+	delete(state.clip_build.chunks_alt, state.allocator)
+	delete(state.clip_build.leaf_keys, state.allocator)
+	delete(state.clip_build.leaf_slots, state.allocator)
+	state.allocator = allocator
+	state.heights = heights
+	state.cells = desc.height_width - 1
+	state.height_width = desc.height_width
+	state.cell_size = desc.cell_size
+	state.origin = desc.origin
+	state.clip = Terrain_Clip_State {
+		blocks         = blocks,
+		chunks         = chunks,
+		chunks_alt     = chunks_alt,
+		leaf_keys      = leaf_keys,
+		leaf_slots     = leaf_slots,
+		indices        = indices,
+		index_count    = index_count,
+		build_revision = ~u64(0),
 	}
+	state.clip_build = Terrain_Clip_State {
+		blocks         = blocks_b,
+		chunks         = chunks_b,
+		chunks_alt     = chunks_alt_b,
+		leaf_keys      = leaf_keys_b,
+		leaf_slots     = leaf_slots_b,
+		indices        = indices_b,
+		index_count    = index_count_b,
+		build_revision = ~u64(0),
+	}
+	state.revision += 1
+	cells := state.cells
+	sync.mutex_unlock(&state.lock)
 
-	signature := u64(14695981039346656037)
-	for v in indices do terrain_hash_mix(&signature, u64(v))
-
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	TERRAIN_MESH.allocator = allocator
-	delete(TERRAIN_MESH.heights, allocator)
-	delete(TERRAIN_MESH.indices, allocator)
-	delete(TERRAIN_MESH.chunks, allocator)
-	delete(TERRAIN_PAGE_HASH, allocator)
-	delete(TERRAIN_FAR_PAGE_HASH, allocator)
-	TERRAIN_PAGE_HASH = page_hashes
-	TERRAIN_PAGE_HASH_AXIS = page_axis
-	TERRAIN_FAR_PAGE_HASH = far_hashes
-	TERRAIN_FAR_PAGE_HASH_AXIS = far_page_axis
-	TERRAIN_MESH.heights = heights
-	TERRAIN_MESH.indices = indices
-	TERRAIN_MESH.chunks = chunks
-	TERRAIN_MESH.cells = cells
-	TERRAIN_MESH.tile_axis = tile_axis
-	TERRAIN_MESH.tile_cells = tile_cells
-	TERRAIN_MESH.height_width = desc.height_width
-	TERRAIN_MESH.cell_size = desc.cell_size
-	TERRAIN_MESH.index_count = len(indices)
-	TERRAIN_MESH.chunk_count = len(chunks)
-	TERRAIN_MESH.origin = desc.origin
-	TERRAIN_MESH.chunk_edge = f32(tile_cells) * desc.cell_size
-	TERRAIN_MESH.lod_distance = desc.lod_distance
-	TERRAIN_MESH.auto_lod = desc.auto_lod
-	TERRAIN_MESH.index_signature = signature
-	TERRAIN_MESH.revision += 1
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
-
-	// Size the micro-decal layer to the authored footprint. Configure is a no-op
-	// when the bounds did not move, so a sculpt revision keeps painted decals.
-	span := f32(cells) * desc.cell_size
-	res := u32(clamp(int(cells) * 2, int(TERRAIN_DECAL_MIN_RES), int(TERRAIN_DECAL_MAX_RES)))
-	_ = terrain_decals_configure(desc.origin.x, desc.origin.z, span, res)
+	if index == 0 && cells > 0 {
+		span := f32(cells) * desc.cell_size
+		res := u32(clamp(int(cells) * 2, int(TERRAIN_DECAL_MIN_RES), int(TERRAIN_DECAL_MAX_RES)))
+		_ = terrain_decals_configure(desc.origin.x, desc.origin.z, span, res)
+	}
 	return true
 }
 
-// terrain_grid_build_template builds the shared per-tile index template: one
-// regular grid per doubling step (1..64) over a TERRAIN_TILE_CELLS square. Every
-// tile and every LOD reuses it; Terrain.vert reconstructs the grid from cols.
+// terrain_mesh_set publishes instance 0 (the active region).
+terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
+	return terrain_mesh_set_at(0, desc)
+}
+
+// terrain_mesh_edited reports a revision the render thread has not consumed. It
+// is called at frame setup, before culling, so a sculpt edit cannot use the
+// previous frame's terrain depth as an occluder. Tracked per instance.
 @(private)
-terrain_grid_build_template :: proc(allocator: mem.Allocator) -> (indices: []u32, tpl: Terrain_Lod_Template) {
-	q := int(TERRAIN_TILE_CELLS)
-	total := 0
-	for l in 0 ..< TERRAIN_MESH_LOD_COUNT {
-		seg := q >> uint(l)
-		total += seg * seg * 6
+TERRAIN_EDITED_REVISIONS: [TERRAIN_MAX_INSTANCES]u64
+
+terrain_mesh_edited :: proc() -> bool {
+	changed := false
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		sync.mutex_lock(&TERRAIN_MESHES[i].lock)
+		revision := TERRAIN_MESHES[i].revision
+		sync.mutex_unlock(&TERRAIN_MESHES[i].lock)
+		if revision != TERRAIN_EDITED_REVISIONS[i] {
+			TERRAIN_EDITED_REVISIONS[i] = revision
+			changed = true
+		}
 	}
-	indices = make([]u32, total, allocator)
+	return changed
+}
+
+terrain_mesh_clear_at :: proc(index: int) {
+	state := terrain_mesh_state_at(index)
+	if state == nil do return
+	sync.mutex_lock(&state.lock)
+	terrain_clip_stop_worker_locked(state)
+	delete(state.heights, state.allocator)
+	delete(state.clip.indices, state.allocator)
+	delete(state.clip.blocks, state.allocator)
+	delete(state.clip.chunks, state.allocator)
+	delete(state.clip.chunks_alt, state.allocator)
+	delete(state.clip.leaf_keys, state.allocator)
+	delete(state.clip.leaf_slots, state.allocator)
+	delete(state.clip_build.indices, state.allocator)
+	delete(state.clip_build.blocks, state.allocator)
+	delete(state.clip_build.chunks, state.allocator)
+	delete(state.clip_build.chunks_alt, state.allocator)
+	delete(state.clip_build.leaf_keys, state.allocator)
+	delete(state.clip_build.leaf_slots, state.allocator)
+	state.heights = nil
+	state.clip = {}
+	state.clip_build = {}
+	state.cells = 0
+	state.height_width = 0
+	state.allocator = {}
+	state.revision += 1
+	sync.mutex_unlock(&state.lock)
+	if index == 0 do terrain_decals_clear()
+}
+
+// terrain_mesh_stop_background_builds joins every instance's clipmap worker. Must
+// run before the module (and therefore the worker's code) is unloaded; republish
+// and clear call the per-instance form under the state lock.
+terrain_mesh_stop_background_builds :: proc() {
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		state := &TERRAIN_MESHES[i]
+		sync.mutex_lock(&state.lock)
+		terrain_clip_stop_worker_locked(state)
+		sync.mutex_unlock(&state.lock)
+	}
+}
+
+terrain_mesh_clear :: proc() {
+	for i in 0 ..< TERRAIN_MAX_INSTANCES do terrain_mesh_clear_at(i)
+}
+
+@(private)
+terrain_mesh_active_at :: proc(index: int) -> bool {
+	state := terrain_mesh_state_at(index)
+	if state == nil do return false
+	sync.mutex_lock(&state.lock)
+	active := state.cells > 0 && len(state.heights) > 0
+	sync.mutex_unlock(&state.lock)
+	return active
+}
+
+@(private)
+terrain_mesh_active :: proc() -> bool {
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if terrain_mesh_active_at(i) do return true
+	}
+	return false
+}
+
+
+// terrain_clip_build_indices builds the one shared chunk topology: a
+// TERRAIN_CHUNK_QUADS^2 quad grid. Every chunk of every level indexes the same
+// vertex layout because a chunk's world size scales with its step, so the cull
+// can emit an independent command and tight AABB per leaf with one tiny index
+// buffer.
+@(private)
+terrain_clip_build_indices :: proc(allocator: mem.Allocator) -> (indices: []u32, index_count: u32) {
+	q := int(TERRAIN_CHUNK_QUADS)
+	cols := q + 1
+	indices = make([]u32, int(TERRAIN_INDEX_CAP), allocator)
 	n := 0
 	emit := proc(indices: []u32, n: ^int, cols, i, j: int) {
 		v00 := u32(j * cols + i)
@@ -525,490 +943,1050 @@ terrain_grid_build_template :: proc(allocator: mem.Allocator) -> (indices: []u32
 		indices[n^] = v11; n^ += 1
 		indices[n^] = v01; n^ += 1
 	}
-	for l in 0 ..< TERRAIN_MESH_LOD_COUNT {
+	for j in 0 ..< q {
+		for i in 0 ..< q do emit(indices, &n, cols, i, j)
+	}
+	return indices[:n], u32(n)
+}
+
+// terrain_clip_height_cell samples the authored height field at a world cell,
+// clamping outside the grid so the clipmap's outer levels extend the edge
+// height instead of exposing a hole.
+@(private)
+terrain_clip_height_cell :: proc(heights: []f32, cells, cx, cz: int) -> f32 {
+	x := clamp(cx, 0, cells)
+	z := clamp(cz, 0, cells)
+	return heights[z * (cells + 1) + x]
+}
+
+// terrain_clip_block_fill fills one level's height block, either by sampling the
+// authored field at every block cell or, when `shift_x`/`shift_z` are a recentre
+// shift (whole level steps), by rolling the existing block in place and sampling
+// only the newly exposed edge strips. The rolled result is byte-identical to a
+// full resample: a recentre moves the block origin by a multiple of the step, so
+// new[lz][lx] equals old[lz+shift_z][lx+shift_x] wherever both are in range.
+@(private)
+terrain_clip_block_fill :: proc(
+	block: []f32,
+	heights: []f32,
+	cells, width, step: int,
+	block_x0, block_z0: int,
+	shift_x, shift_z: int,
+) {
+	rollable := (shift_x != 0 || shift_z != 0) &&
+		shift_x > -width && shift_x < width && shift_z > -width && shift_z < width
+	if !rollable {
+		for lz in 0 ..< width {
+			wz := block_z0 + lz * step
+			row := lz * width
+			for lx in 0 ..< width {
+				block[row + lx] = terrain_clip_height_cell(heights, cells, block_x0 + lx * step, wz)
+			}
+		}
+		return
+	}
+
+	zlo := shift_z >= 0 ? 0 : -shift_z
+	zhi := shift_z >= 0 ? width - shift_z : width
+	xlo := shift_x >= 0 ? 0 : -shift_x
+	xhi := shift_x >= 0 ? width - shift_x : width
+
+	// Shift the overlap in place: new[lz][lx] = old[lz+shift_z][lx+shift_x]. Rows
+	// are walked so each source row is read before it is overwritten, and mem.copy
+	// (memmove) handles the in-row overlap.
+	if shift_z >= 0 {
+		for lz in zlo ..< zhi {
+			dst := rawptr(&block[lz * width + xlo])
+			src := rawptr(&block[(lz + shift_z) * width + xlo + shift_x])
+			mem.copy(dst, src, (xhi - xlo) * size_of(f32))
+		}
+	} else {
+		for lz := zhi - 1; lz >= zlo; lz -= 1 {
+			dst := rawptr(&block[lz * width + xlo])
+			src := rawptr(&block[(lz + shift_z) * width + xlo + shift_x])
+			mem.copy(dst, src, (xhi - xlo) * size_of(f32))
+		}
+	}
+
+	// Sample the newly exposed strips from the authored field (clamped at edges).
+	for lz in 0 ..< width {
+		wz := block_z0 + lz * step
+		row := lz * width
+		if lz < zlo || lz >= zhi {
+			for lx in 0 ..< width {
+				block[row + lx] = terrain_clip_height_cell(heights, cells, block_x0 + lx * step, wz)
+			}
+		} else {
+			for lx in 0 ..< xlo {
+				block[row + lx] = terrain_clip_height_cell(heights, cells, block_x0 + lx * step, wz)
+			}
+			for lx in xhi ..< width {
+				block[row + lx] = terrain_clip_height_cell(heights, cells, block_x0 + lx * step, wz)
+			}
+		}
+	}
+}
+
+// terrain_clip_fill_level_blocks fills the camera-windowed per-level blocks into
+// `clip.blocks` and records each level's block origin and upload generation. Shared
+// by the CPU reference build and the GPU windowed build (which then skips the CPU
+// traversal). `structure_same` lets it roll the previous window in place instead of
+// a full resample.
+@(private)
+terrain_clip_fill_level_blocks :: proc(
+	clip: ^Terrain_Clip_State,
+	req: ^Terrain_Clip_Request,
+	cells: int,
+	eye_cell_x, eye_cell_z: f32,
+	structure_same: bool,
+	block_base: ^[TERRAIN_CLIP_LEVELS]int,
+	block_x0: ^[TERRAIN_CLIP_LEVELS]int,
+	block_z0: ^[TERRAIN_CLIP_LEVELS]int,
+) {
+	prev := &req.prev
+	width := int(TERRAIN_CLIP_WIDTH)
+	apron := int(TERRAIN_CLIP_APRON)
+
+	// The rolling fill shifts the target's existing samples, so a two-buffer build
+	// must start from the published blocks. An in-place rebuild already owns them.
+	if structure_same {
+		blocks_to_copy := min(int(prev.level_count), int(clip.level_count))
+		for l in 0 ..< blocks_to_copy {
+			src := prev.blocks[l * int(TERRAIN_CLIP_SAMPLES):]
+			dst := clip.blocks[l * int(TERRAIN_CLIP_SAMPLES):]
+			if raw_data(src) == raw_data(dst) do continue
+			mem.copy(raw_data(dst), raw_data(src), int(TERRAIN_CLIP_SAMPLES) * size_of(f32))
+		}
+	}
+
+	// Per-level camera-windowed height blocks. Only the sample indices a chunk reads
+	// move with the camera; its world positions come from its own origin and step, so
+	// recentring these blocks cannot move the surface.
+	for l in 0 ..< int(clip.level_count) {
 		step := 1 << uint(l)
-		cols := q / step + 1
-		tpl.first_index[l] = u32(n)
-		for j in 0 ..< cols - 1 {
-			for i in 0 ..< cols - 1 do emit(indices, &n, cols, i, j)
-		}
-		tpl.index_count[l] = u32(n) - tpl.first_index[l]
-	}
-	return indices, tpl
-}
-
-// terrain_grid_build_chunks partitions the authored square into fixed
-// TERRAIN_TILE_CELLS tiles and scans each tile's heights for the cull AABB. The
-// shared LOD template is assigned to every tile.
-@(private)
-terrain_grid_build_chunks :: proc(
-	heights: []f32, width, cells, tile_cells, tile_axis: int,
-	tpl: Terrain_Lod_Template, allocator: mem.Allocator,
-) -> (chunks: []Terrain_Chunk) {
-	chunks = make([]Terrain_Chunk, tile_axis * tile_axis, allocator)
-	for tz in 0 ..< tile_axis {
-		for tx in 0 ..< tile_axis {
-			ox := tx * tile_cells
-			oz := tz * tile_cells
-			ex := min(tile_cells, cells - ox)
-			ez := min(tile_cells, cells - oz)
-			if ex <= 0 || ez <= 0 do continue
-			min_y := f32(1e30)
-			max_y := f32(-1e30)
-			// Include the far edge row/col: a step-1 tile has vertices at
-			// cells ox..ox+ex and oz..oz+ez (size is an extent, not a count).
-			for lz in 0 ..< ez + 1 {
-				row := (oz + lz) * width
-				for lx in 0 ..< ex + 1 {
-					h := heights[row + ox + lx]
-					min_y = min(min_y, h)
-					max_y = max(max_y, h)
-				}
+		half_block := int(TERRAIN_CLIP_GRID) / 2
+		bx := int(math.floor(f64(eye_cell_x) / f64(step) + 0.5)) * step
+		bz := int(math.floor(f64(eye_cell_z) / f64(step) + 0.5)) * step
+		block_x0_l := bx - half_block*step - apron*step
+		block_z0_l := bz - half_block*step - apron*step
+		block_base_l := l * int(TERRAIN_CLIP_SAMPLES)
+		changed := !structure_same || prev.level_center[l] != [2]i32{i32(bx), i32(bz)}
+		if changed {
+			shift_x, shift_z := 0, 0
+			if structure_same {
+				shift_x = (bx - int(prev.level_center[l].x)) / step
+				shift_z = (bz - int(prev.level_center[l].y)) / step
 			}
-			chunks[tz * tile_axis + tx] = Terrain_Chunk {
-				coord       = {i32(tx), i32(tz)},
-				size        = {u32(ex), u32(ez)},
-				min_y       = min_y,
-				max_y       = max_y,
-				first_index = tpl.first_index,
-				index_count = tpl.index_count,
+			block := clip.blocks[block_base_l:block_base_l + int(TERRAIN_CLIP_SAMPLES)]
+			terrain_clip_block_fill(block, req.heights, cells, width, step, block_x0_l, block_z0_l, shift_x, shift_z)
+			// Key the per-level upload generation to the monotonic build generation so
+			// it never collides with a stale slot after a terrain re-publish.
+			clip.level_generation[l] = clip.build_generation
+		} else {
+			// Unchanged block: carry the generation forward so a slot that already
+			// uploaded it can skip the copy (the content is identical).
+			clip.level_generation[l] = prev.level_generation[l]
+		}
+		clip.level_center[l] = [2]i32{i32(bx), i32(bz)}
+		block_base^[l] = block_base_l
+		block_x0^[l] = block_x0_l
+		block_z0^[l] = block_z0_l
+	}
+}
+
+// Terrain_Clip_Build carries the state shared by the recursive quadtree walk.
+@(private)
+Terrain_Clip_Build :: struct {
+	clip:       ^Terrain_Clip_State,
+	cells:      int,
+	eye_x:      f32, // camera in world cells
+	eye_z:      f32,
+	// view_cells is the base view distance in cells (<= 0 disables the cutoff);
+	// view_margin is the extra ring drawn beyond it.
+	view_cells:  f32,
+	view_margin: f32,
+	q:          int,
+	width:      int,
+	block_base: [TERRAIN_CLIP_LEVELS]int,
+	block_x0:   [TERRAIN_CLIP_LEVELS]int,
+	block_z0:   [TERRAIN_CLIP_LEVELS]int,
+	overflow:   bool,
+	// bounds_valid: the previous build sampled the same heights (same revision),
+	// so a surviving leaf's cached AABB can be reused instead of rescanned.
+	bounds_valid: bool,
+}
+
+// terrain_leaf_hash mixes a (level, ix, iz) key into a probe start.
+@(private)
+terrain_leaf_hash :: #force_inline proc(level, ix, iz: i32) -> u32 {
+	h := (u64(u32(ix)) * 0x9E3779B97F4A7C15) ~ (u64(u32(iz)) * 0xC2B2AE3D27D4EB4F) ~
+		(u64(u32(level)) * 0x165667B19E3779F9)
+	h ~= h >> 32
+	return u32(h)
+}
+
+// terrain_leaf_slot answers the index of (level,ix,iz) in the previous build's
+// leaf set, or -1. O(1) via the open-addressing slot table.
+@(private)
+terrain_leaf_slot :: proc(clip: ^Terrain_Clip_State, level, ix, iz: int) -> int {
+	n := len(clip.leaf_slots)
+	if n == 0 do return -1
+	mask := u32(n - 1)
+	i := terrain_leaf_hash(i32(level), i32(ix), i32(iz)) & mask
+	for _ in 0 ..< u32(n) {
+		v := clip.leaf_slots[i]
+		if v == 0 do return -1
+		// A slot may be stale (e.g. left over from a uniform build that reset
+		// leaf_key_count without clearing the table); treat an out-of-range index
+		// as empty so a transition cannot read a bogus key.
+		if int(v - 1) >= int(clip.leaf_key_count) {
+			i = (i + 1) & mask
+			continue
+		}
+		k := &clip.leaf_keys[int(v - 1)]
+		if int(k.level) == level && int(k.ix) == ix && int(k.iz) == iz do return int(v - 1)
+		i = (i + 1) & mask
+	}
+	return -1
+}
+
+// terrain_leaf_has reports whether the previous build left a leaf at (level,ix,iz).
+@(private)
+terrain_leaf_has :: proc(clip: ^Terrain_Clip_State, level, ix, iz: int) -> bool {
+	return terrain_leaf_slot(clip, level, ix, iz) >= 0
+}
+
+// terrain_leaf_slots_rebuild refills the open-addressing index from leaf_keys.
+@(private)
+terrain_leaf_slots_rebuild :: proc(clip: ^Terrain_Clip_State) {
+	n := len(clip.leaf_slots)
+	if n == 0 do return
+	mem.zero_slice(clip.leaf_slots)
+	mask := u32(n - 1)
+	for i in 0 ..< int(clip.leaf_key_count) {
+		k := clip.leaf_keys[i]
+		slot := terrain_leaf_hash(k.level, k.ix, k.iz) & mask
+		for clip.leaf_slots[slot] != 0 do slot = (slot + 1) & mask
+		clip.leaf_slots[slot] = u32(i + 1)
+	}
+}
+
+// terrain_clip_leaf_level_at_cell returns the level of the leaf covering world
+// cell (cx,cz), or -1 if the cell is outside the authored square or uncovered.
+// Leaves partition the square, so exactly one level answers true.
+@(private)
+terrain_clip_leaf_level_at_cell :: proc(
+	clip: ^Terrain_Clip_State,
+	cells, cx, cz, max_level: int,
+) -> int {
+	if cx < 0 || cz < 0 || cx >= cells || cz >= cells do return -1
+	for l in 0 ..= max_level {
+		sz := int(TERRAIN_CHUNK_QUADS) << uint(l)
+		if terrain_leaf_has(clip, l, cx / sz, cz / sz) do return l
+	}
+	return -1
+}
+
+// terrain_clip_make_leaf builds one world-anchored leaf descriptor and its tight
+// AABB. Shared by the distance traversal and the LOD-balance pass.
+@(private)
+terrain_clip_make_leaf :: proc(ctx: ^Terrain_Clip_Build, level, ix, iz: int) -> Terrain_Cull_Chunk {
+	clip := ctx.clip
+	q := ctx.q
+	step := 1 << uint(level)
+	sz := q * step
+	ox := ix * sz
+	oz := iz * sz
+	base := ctx.block_base[level]
+	width := ctx.width
+	// Block-local sample index of the chunk's first vertex. Clamped so a leaf can
+	// never read past its level block even if a coverage bound is ever exceeded.
+	blx := clamp((ox - ctx.block_x0[level]) / step, 0, width - 1 - q)
+	blz := clamp((oz - ctx.block_z0[level]) / step, 0, width - 1 - q)
+	min_y := f32(1e30)
+	max_y := f32(-1e30)
+	// A leaf that existed in the previous build (same heights) keeps the exact AABB
+	// it already had: bounds depend only on the world cells it samples, which are
+	// fixed by (level, ix, iz). This avoids rescanning (q+1)^2 samples for every
+	// unchanged leaf on every camera cell crossing, the dominant rebuild cost.
+	if ctx.bounds_valid {
+		if slot := terrain_leaf_slot(clip, level, ix, iz); slot >= 0 {
+			k := clip.leaf_keys[slot]
+			min_y = k.min_y
+			max_y = k.max_y
+		}
+	}
+	if min_y > max_y {
+		// Scan a margin around the leaf. The height-only geomorph and the morph-aware
+		// weld ease a vertex toward a coarser neighbour's rendered edge, which
+		// interpolates coarse-lattice samples up to one coarse-parent spacing (a few
+		// block samples) outside the leaf's own footprint. A bounds scan limited to the
+		// footprint could then be too tight and let the GPU frustom-cull a chunk that is
+		// in fact visible - a one-frame hole. TERRAIN_MORPH_SCAN_MARGIN covers the
+		// balanced quadtree's <= one coarser level with room to spare.
+		lz_lo := max(blz - TERRAIN_MORPH_SCAN_MARGIN, 0)
+		lz_hi := min(blz + q + 1 + TERRAIN_MORPH_SCAN_MARGIN, width)
+		for lz in lz_lo ..< lz_hi {
+			row := lz * width
+			lx_lo := max(blx - TERRAIN_MORPH_SCAN_MARGIN, 0)
+			lx_hi := min(blx + q + 1 + TERRAIN_MORPH_SCAN_MARGIN, width)
+			for lx in lx_lo ..< lx_hi {
+				h := clip.blocks[base + row + lx]
+				min_y = min(min_y, h)
+				max_y = max(max_y, h)
 			}
 		}
 	}
-	return chunks
-}
-
-// terrain_mesh_edited reports a revision the render thread has not consumed.
-// It is called at frame setup, before culling, so a sculpt edit cannot use the
-// previous frame's terrain depth as an occluder.
-@(private)
-TERRAIN_EDITED_REVISION: u64
-
-terrain_mesh_edited :: proc() -> bool {
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	revision := TERRAIN_MESH.revision
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
-	if revision == TERRAIN_EDITED_REVISION do return false
-	TERRAIN_EDITED_REVISION = revision
-	return true
-}
-
-terrain_mesh_clear :: proc() {
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	delete(TERRAIN_MESH.heights, TERRAIN_MESH.allocator)
-	delete(TERRAIN_MESH.indices, TERRAIN_MESH.allocator)
-	delete(TERRAIN_MESH.chunks, TERRAIN_MESH.allocator)
-	delete(TERRAIN_PAGE_HASH, TERRAIN_MESH.allocator)
-	delete(TERRAIN_FAR_PAGE_HASH, TERRAIN_MESH.allocator)
-	TERRAIN_PAGE_HASH = nil
-	TERRAIN_PAGE_HASH_AXIS = 0
-	TERRAIN_FAR_PAGE_HASH = nil
-	TERRAIN_FAR_PAGE_HASH_AXIS = 0
-	TERRAIN_MESH.heights = nil
-	TERRAIN_MESH.indices = nil
-	TERRAIN_MESH.chunks = nil
-	TERRAIN_MESH.index_count = 0
-	TERRAIN_MESH.chunk_count = 0
-	TERRAIN_MESH.cells = 0
-	TERRAIN_MESH.tile_axis = 0
-	TERRAIN_MESH.height_width = 0
-	TERRAIN_MESH.allocator = {}
-	TERRAIN_MESH.revision += 1
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
-	terrain_decals_clear()
-}
-
-// terrain_mesh_set_at / terrain_mesh_clear_at keep the renderer-service ABI
-// (which is region-indexed) while the paged CDLOD renderer is single-instance:
-// only instance 0 owns the terrain; other region indexes are rejected so the
-// editor publishes just the active region.
-terrain_mesh_set_at :: proc(index: int, desc: ^Core.Terrain_Mesh_Desc) -> bool {
-	if index != 0 do return false
-	return terrain_mesh_set(desc)
-}
-
-terrain_mesh_clear_at :: proc(index: int) {
-	if index != 0 do return
-	terrain_mesh_clear()
+	return Terrain_Cull_Chunk {
+		coord       = {i32(ox), i32(oz)},
+		size        = {u32(sz), u32(sz)},
+		min_y       = min_y,
+		max_y       = max_y,
+		first_index = 0,
+		index_count = clip.index_count,
+		page        = {i32(base), i32(ctx.block_x0[level]), i32(ctx.block_z0[level]), i32(width)},
+		step        = u32(step),
+		segments    = u32(q),
+	}
 }
 
 @(private)
-terrain_mesh_active :: proc() -> bool {
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	active := TERRAIN_MESH.chunk_count > 0 && TERRAIN_MESH.index_count > 0 && len(TERRAIN_MESH.heights) > 0
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
-	return active
-}
-
-@(private = "file")
-terrain_hash_mix :: #force_inline proc(h: ^u64, v: u64) {
-	h^ ~= v
-	h^ *= 1099511628211
-}
-
-@(private = "file")
-terrain_page_layout_signature :: proc(cells: u32, tile_axis: int) -> u64 {
-	h := u64(14695981039346656037)
-	terrain_hash_mix(&h, u64(cells))
-	terrain_hash_mix(&h, u64(tile_axis))
-	return h
-}
-
-@(private)
-terrain_page_in_window :: proc(px, pz: i32) -> bool {
-	return px >= TERRAIN_WINDOW_MIN_X && px < TERRAIN_WINDOW_MAX_X &&
-		pz >= TERRAIN_WINDOW_MIN_Z && pz < TERRAIN_WINDOW_MAX_Z
-}
-
-@(private)
-terrain_far_page_in_window :: proc(fpx, fpz: i32) -> bool {
-	return fpx >= TERRAIN_FAR_WINDOW_MIN_X && fpx < TERRAIN_FAR_WINDOW_MAX_X &&
-		fpz >= TERRAIN_FAR_WINDOW_MIN_Z && fpz < TERRAIN_FAR_WINDOW_MAX_Z
-}
-
-@(private)
-terrain_residency_reset :: proc() {
-	for &s in TERRAIN_PAGE_SLOTS do s = {}
-	TERRAIN_WINDOW_MIN_X = 0
-	TERRAIN_WINDOW_MIN_Z = 0
-	TERRAIN_WINDOW_MAX_X = 0
-	TERRAIN_WINDOW_MAX_Z = 0
-	for &s in TERRAIN_FAR_SLOTS do s = {}
-	TERRAIN_FAR_WINDOW_MIN_X = 0
-	TERRAIN_FAR_WINDOW_MIN_Z = 0
-	TERRAIN_FAR_WINDOW_MAX_X = 0
-	TERRAIN_FAR_WINDOW_MAX_Z = 0
-	TERRAIN_RESIDENCY_GENERATION += 1
-}
-
-// terrain_mesh_update_residency moves the resident page window to follow the
-// camera and allocates/evicts page slots. A page that leaves the window keeps
-// its slot for TERRAIN_PAGE_GRACE_FRAMES so small camera jitter does not
-// re-upload it; under pressure the least-recently-used slot is reused instead.
-// TERRAIN_RESIDENCY_GENERATION changes whenever the resident set changes, which
-// is what resets the GPU LOD hysteresis state.
-//
-// `view_distance` is the runtime graphics view-distance setting (metres; <= 0
-// disables the distance cull). The window is sized to cover it so a small view
-// distance loads fewer pages and a large one loads the full supported block.
-@(private)
-terrain_mesh_update_residency :: proc(eye_x, eye_z, view_distance: f32, has_eye: bool) {
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	cells := TERRAIN_MESH.cells
-	cell := TERRAIN_MESH.cell_size
-	origin := TERRAIN_MESH.origin
-	chunk_count := TERRAIN_MESH.chunk_count
-	tile_axis := TERRAIN_MESH.tile_axis
-	if cells == 0 || !(cell > 0) || chunk_count == 0 {
-		sync.mutex_unlock(&TERRAIN_MESH.lock)
+terrain_clip_emit_leaf :: proc(ctx: ^Terrain_Clip_Build, level, ix, iz: int) {
+	clip := ctx.clip
+	if int(clip.chunk_count) >= TERRAIN_CHUNK_CAP {
+		ctx.overflow = true
 		return
 	}
+	clip.chunks[clip.chunk_count] = terrain_clip_make_leaf(ctx, level, ix, iz)
+	clip.chunk_count += 1
+}
 
-	signature := terrain_page_layout_signature(cells, tile_axis)
-	if signature != TERRAIN_PAGE_LAYOUT {
-		TERRAIN_PAGE_LAYOUT = signature
-		terrain_residency_reset()
-	}
-	if !has_eye {
-		sync.mutex_unlock(&TERRAIN_MESH.lock)
-		return
-	}
-
-	page_axis := i32((cells + u32(TERRAIN_PAGE_CELLS) - 1) / u32(TERRAIN_PAGE_CELLS))
-	if page_axis < 1 do page_axis = 1
-	cam_px := clamp(i32(math.floor((eye_x - origin.x) / (cell * f32(TERRAIN_PAGE_CELLS)))), 0, page_axis - 1)
-	cam_pz := clamp(i32(math.floor((eye_z - origin.z) / (cell * f32(TERRAIN_PAGE_CELLS)))), 0, page_axis - 1)
-
-	// Size the window from the runtime view distance, in pages. One page of extra
-	// margin each side keeps the eye's own (up to one-page offset) cell covered.
-	axis := i32(TERRAIN_RESIDENT_PAGE_AXIS)
-	if view_distance > 0 {
-		page_world := cell * f32(TERRAIN_PAGE_CELLS)
-		if page_world > 0 {
-			half_pages := i32(math.ceil(view_distance / page_world)) + 1
-			axis = clamp(2 * half_pages, 1, i32(TERRAIN_RESIDENT_PAGE_AXIS))
+// terrain_clip_rebuild_leaf_index rebuilds the (level, ix, iz) -> leaf index from
+// the current chunk set. Used after the traversal, after each balance pass and by
+// the weld probe.
+@(private)
+terrain_clip_rebuild_leaf_index :: proc(clip: ^Terrain_Clip_State) {
+	clip.leaf_key_count = 0
+	for i in 0 ..< int(clip.chunk_count) {
+		if int(clip.leaf_key_count) >= len(clip.leaf_keys) do break
+		c := &clip.chunks[i]
+		level := 0
+		for s := c.step; s > 1; s >>= 1 do level += 1
+		sz := int(TERRAIN_CHUNK_QUADS) << uint(level)
+		clip.leaf_keys[clip.leaf_key_count] = Terrain_Leaf_Key {
+			ix    = c.coord[0] / i32(sz),
+			iz    = c.coord[1] / i32(sz),
+			level = i32(level),
+			min_y = c.min_y,
+			max_y = c.max_y,
 		}
+		clip.leaf_key_count += 1
 	}
-	half := axis / 2
-	min_x := clamp(cam_px - half, 0, max(0, page_axis - axis))
-	min_z := clamp(cam_pz - half, 0, max(0, page_axis - axis))
-	max_x := min(min_x + axis, page_axis)
-	max_z := min(min_z + axis, page_axis)
+	terrain_leaf_slots_rebuild(clip)
+}
 
-	if min_x != TERRAIN_WINDOW_MIN_X || min_z != TERRAIN_WINDOW_MIN_Z ||
-	   max_x != TERRAIN_WINDOW_MAX_X || max_z != TERRAIN_WINDOW_MAX_Z {
-		TERRAIN_WINDOW_MIN_X = min_x
-		TERRAIN_WINDOW_MIN_Z = min_z
-		TERRAIN_WINDOW_MAX_X = max_x
-		TERRAIN_WINDOW_MAX_Z = max_z
-		TERRAIN_RESIDENCY_GENERATION += 1
-	}
-
-	frame := TERRAIN_RESIDENCY_FRAME + 1
-	TERRAIN_RESIDENCY_FRAME = frame
-	for &s in TERRAIN_PAGE_SLOTS {
-		if s.valid && terrain_page_in_window(s.px, s.pz) do s.last_used = frame
-	}
-
-	for pz in min_z ..< max_z {
-		for px in min_x ..< max_x {
-			found := false
-			for &s in TERRAIN_PAGE_SLOTS {
-				if s.valid && s.px == px && s.pz == pz {
-					found = true
-					break
-				}
-			}
-			if found do continue
-
-			slot := -1
-			for &s, i in TERRAIN_PAGE_SLOTS {
-				if !s.valid {
-					slot = i
-					break
-				}
-			}
-			if slot < 0 {
-				oldest := -1
-				oldest_used := ~u64(0)
-				for &s, i in TERRAIN_PAGE_SLOTS {
-					if terrain_page_in_window(s.px, s.pz) do continue
-					if s.last_used < oldest_used {
-						oldest_used = s.last_used
-						oldest = i
-					}
-				}
-				if oldest < 0 {
-					for &s, i in TERRAIN_PAGE_SLOTS {
-						if s.last_used < oldest_used {
-							oldest_used = s.last_used
-							oldest = i
+// terrain_clip_balance enforces a restricted quadtree: adjacent leaves may differ
+// by at most one level. Without this, hysteresis can briefly hold a coarse leaf
+// next to a finer region 2-3 levels down; the static edge weld then has to pull
+// the fine edge onto a much coarser chord over a band `coarseStep` wide, which
+// reads as a large transient notch/gap along the LOD boundary. Splitting the
+// offending leaf (its four children are one level finer) bounds both the weld
+// band and the chord error to a single LOD step.
+@(private)
+terrain_clip_balance :: proc(ctx: ^Terrain_Clip_Build, max_level: int) {
+	clip := ctx.clip
+	q := ctx.q
+	for _ in 0 ..= max_level {
+		terrain_clip_rebuild_leaf_index(clip)
+		any_split := false
+		dst := clip.chunks_alt
+		dst_count := 0
+		for i in 0 ..< int(clip.chunk_count) {
+			c := &clip.chunks[i]
+			level := 0
+			for s := c.step; s > 1; s >>= 1 do level += 1
+			cx0 := int(c.coord[0])
+			cz0 := int(c.coord[1])
+			sx := int(c.size[0])
+			szz := int(c.size[1])
+			need_split := false
+			if level > 0 {
+				for side in 0 ..< 4 {
+					for k in 0 ..< 4 {
+						t8 := 2 * k + 1
+						px, pz: int
+						switch side {
+						case 0: px, pz = cx0 + sx, cz0 + szz*t8/8
+						case 1: px, pz = cx0 - 1, cz0 + szz*t8/8
+						case 2: px, pz = cx0 + sx*t8/8, cz0 + szz
+						case:   px, pz = cx0 + sx*t8/8, cz0 - 1
+						}
+						if px < 0 || pz < 0 || px >= ctx.cells || pz >= ctx.cells do continue
+						nl := terrain_clip_leaf_level_at_cell(clip, ctx.cells, px, pz, max_level)
+						if nl >= 0 && nl <= level - 2 {
+							need_split = true
+							break
 						}
 					}
-				}
-				if oldest >= 0 {
-					TERRAIN_PAGE_SLOTS[oldest] = {}
-					slot = oldest
+					if need_split do break
 				}
 			}
-			if slot < 0 do break
-			TERRAIN_PAGE_SLOTS[slot] = {valid = true, px = px, pz = pz, last_used = frame}
-			TERRAIN_RESIDENCY_GENERATION += 1
-		}
-	}
-
-	for &s in TERRAIN_PAGE_SLOTS {
-		if !s.valid || terrain_page_in_window(s.px, s.pz) do continue
-		if frame - s.last_used > TERRAIN_PAGE_GRACE_FRAMES {
-			s = {}
-			TERRAIN_RESIDENCY_GENERATION += 1
-		}
-	}
-
-	// Far tier residency: a coarse page window that follows the camera. Far pages
-	// are cheap, so there is no grace ring; a page outside the window is freed so
-	// the coarse pool stays exactly window-sized and its generation only changes
-	// when the far chunk list must be rebuilt (never on camera jitter inside a
-	// far page).
-	{
-		far_axis_world := i32((cells + u32(TERRAIN_FAR_PAGE_CELLS) - 1) / u32(TERRAIN_FAR_PAGE_CELLS))
-		if far_axis_world < 1 do far_axis_world = 1
-		far_world := cell * f32(TERRAIN_FAR_PAGE_CELLS)
-		cam_fpx := clamp(
-			i32(math.floor((eye_x - origin.x) / far_world)), 0, far_axis_world - 1,
-		)
-		cam_fpz := clamp(
-			i32(math.floor((eye_z - origin.z) / far_world)), 0, far_axis_world - 1,
-		)
-		faxis := min(i32(TERRAIN_FAR_PAGE_AXIS), far_axis_world)
-		fhalf := faxis / 2
-		fmin_x := clamp(cam_fpx - fhalf, 0, max(0, far_axis_world - faxis))
-		fmin_z := clamp(cam_fpz - fhalf, 0, max(0, far_axis_world - faxis))
-		fmax_x := min(fmin_x + faxis, far_axis_world)
-		fmax_z := min(fmin_z + faxis, far_axis_world)
-		if fmin_x != TERRAIN_FAR_WINDOW_MIN_X || fmin_z != TERRAIN_FAR_WINDOW_MIN_Z ||
-		   fmax_x != TERRAIN_FAR_WINDOW_MAX_X || fmax_z != TERRAIN_FAR_WINDOW_MAX_Z {
-			TERRAIN_FAR_WINDOW_MIN_X = fmin_x
-			TERRAIN_FAR_WINDOW_MIN_Z = fmin_z
-			TERRAIN_FAR_WINDOW_MAX_X = fmax_x
-			TERRAIN_FAR_WINDOW_MAX_Z = fmax_z
-			TERRAIN_FAR_GENERATION += 1
-		}
-		TERRAIN_FAR_FRAME += 1
-		far_frame := TERRAIN_FAR_FRAME
-		for &s in TERRAIN_FAR_SLOTS {
-			if s.valid && terrain_far_page_in_window(s.px, s.pz) {
-				s.last_used = far_frame
-				continue
-			}
-			if s.valid {
-				s = {}
-				TERRAIN_FAR_GENERATION += 1
-			}
-		}
-		for fpz in fmin_z ..< fmax_z {
-			for fpx in fmin_x ..< fmax_x {
-				found := false
-				for &s in TERRAIN_FAR_SLOTS {
-					if s.valid && s.px == fpx && s.pz == fpz {
-						found = true
-						break
+			if need_split {
+				any_split = true
+				ci := cx0 / (q << uint(level))
+				cj := cz0 / (q << uint(level))
+				child_sz := q << uint(level - 1)
+				for dz in 0 ..< 2 {
+					for dx in 0 ..< 2 {
+						cox := (2*ci + dx) * child_sz
+						coz := (2*cj + dz) * child_sz
+						// Children wholly outside the authored square contribute nothing.
+						if cox >= ctx.cells || coz >= ctx.cells || cox + child_sz <= 0 || coz + child_sz <= 0 do continue
+						if dst_count >= len(dst) {
+							ctx.overflow = true
+							break
+						}
+						dst[dst_count] = terrain_clip_make_leaf(ctx, level - 1, 2*ci + dx, 2*cj + dz)
+						dst_count += 1
 					}
+					if ctx.overflow do break
 				}
-				if found do continue
-				slot := -1
-				for &s, i in TERRAIN_FAR_SLOTS {
-					if !s.valid {
-						slot = i
-						break
-					}
+			} else {
+				if dst_count >= len(dst) {
+					ctx.overflow = true
+					break
 				}
-				if slot < 0 do break
-				TERRAIN_FAR_SLOTS[slot] = {valid = true, px = fpx, pz = fpz, last_used = far_frame}
-				TERRAIN_FAR_GENERATION += 1
+				dst[dst_count] = c^
+				dst_count += 1
 			}
+			if ctx.overflow do break
 		}
+		if ctx.overflow do break
+		clip.chunks, clip.chunks_alt = dst, clip.chunks
+		clip.chunk_count = u32(dst_count)
+		if !any_split do break
 	}
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
 }
 
-// terrain_mesh_stats snapshots the streaming residency for the editor's page
-// inspector: resident height pages, the follow window's page extent, resident
-// chunk descriptors and the bounded GPU height memory. It only reads state the
-// upload and residency steps maintain, so it is safe to call between frames.
+// terrain_clip_emit_node subdivides a quadtree node while the camera is close
+// enough, otherwise emits it as a leaf. The selection distance is planar (XZ): LOD
+// must not change as the camera's height changes, or the whole surface would
+// breathe under vertical motion. A node that was a leaf last build must be pulled
+// TERRAIN_LOD_HYSTERESIS closer before it splits, so hovering at a threshold cannot
+// flip it every update; the static weld keeps a held node watertight because it
+// follows the actual neighbour level, not a distance band.
+@(private)
+terrain_clip_emit_node :: proc(ctx: ^Terrain_Clip_Build, level, ix, iz: int) {
+	if ctx.overflow do return
+	sz := ctx.q << uint(level)
+	ox := ix * sz
+	oz := iz * sz
+	// A node wholly outside the authored square contributes nothing.
+	if ox >= ctx.cells || oz >= ctx.cells || ox + sz <= 0 || oz + sz <= 0 do return
+
+	// Planar (XZ) Euclidean distance from the camera to the node square, in cells.
+	gx := f32(0)
+	if ctx.eye_x < f32(ox) {
+		gx = f32(ox) - ctx.eye_x
+	} else if ctx.eye_x > f32(ox + sz) {
+		gx = ctx.eye_x - f32(ox + sz)
+	}
+	gz := f32(0)
+	if ctx.eye_z < f32(oz) {
+		gz = f32(oz) - ctx.eye_z
+	} else if ctx.eye_z > f32(oz + sz) {
+		gz = ctx.eye_z - f32(oz + sz)
+	}
+	dist := math.sqrt(gx * gx + gz * gz)
+	if ctx.view_cells > 0 {
+		// Draw a coarse ring out to view + margin so the outer boundary falls beyond
+		// the fog cutoff instead of popping at the view distance. A leaf emitted last
+		// build survives one extra ring so hovering at the cutoff cannot toggle it
+		// every update.
+		limit := ctx.view_cells + ctx.view_margin
+		if dist > limit {
+			if !(dist <= limit + ctx.view_margin && terrain_leaf_has(ctx.clip, level, ix, iz)) do return
+		}
+	}
+
+	if level > 0 {
+		thresh := f32(TERRAIN_LOD_SUBDIVIDE_RUNTIME) * f32(sz)
+		// Hysteresis: a node that was already subdivided splits at the full distance,
+		// but a node that was a leaf must be pulled this much closer before it splits,
+		// so a boundary-hovering camera cannot flip it every frame.
+		if terrain_leaf_has(ctx.clip, level, ix, iz) {
+			thresh *= f32(TERRAIN_LOD_HYSTERESIS)
+		}
+		if dist < thresh {
+			terrain_clip_emit_node(ctx, level - 1, 2 * ix, 2 * iz)
+			terrain_clip_emit_node(ctx, level - 1, 2 * ix + 1, 2 * iz)
+			terrain_clip_emit_node(ctx, level - 1, 2 * ix, 2 * iz + 1)
+			terrain_clip_emit_node(ctx, level - 1, 2 * ix + 1, 2 * iz + 1)
+			return
+		}
+	}
+	terrain_clip_emit_leaf(ctx, level, ix, iz)
+}
+
+
+// terrain_clip_edge_neighbour_level samples the leaf set just outside an edge at
+// four interior points and returns the coarsest covering leaf level, or 0 when
+// none of them abuts a coarser leaf (0 is the "no weld" sentinel). A single
+// midpoint probe can miss a coarser neighbour when part of the edge falls outside
+// the emitted set (view cutoff / hysteresis survival), which left an unwelded
+// T-junction crack; sampling along the whole edge makes the weld flag follow the
+// actual neighbour over its extent.
+@(private)
+terrain_clip_edge_neighbour_level :: proc(
+	clip: ^Terrain_Clip_State, cells, max_level: int,
+	x0, z0, x1, z1, own_level: int,
+) -> int {
+	best := 0
+	for k in 0 ..< 4 {
+		t8 := 2 * k + 1 // 1/8, 3/8, 5/8, 7/8 along the edge
+		cx := x0 + (x1 - x0) * t8 / 8
+		cz := z0 + (z1 - z0) * t8 / 8
+		nl := terrain_clip_leaf_level_at_cell(clip, cells, cx, cz, max_level)
+		if nl > own_level && nl > best do best = nl
+	}
+	return best
+}
+
+// terrain_clip_is_uniform reports whether a world of `cells` fits as one static
+// full-resolution block grid (no LOD, no camera-driven rebuild).
+@(private)
+terrain_clip_is_uniform :: proc(cells: int) -> bool {
+	q := int(TERRAIN_CHUNK_QUADS)
+	field_samples := (cells + 1) * (cells + 1)
+	level_budget := int(TERRAIN_CLIP_SAMPLES) * int(TERRAIN_CLIP_LEVELS)
+	chunks_axis := (cells + q - 1) / q
+	return cells <= TERRAIN_UNIFORM_MAX_CELLS &&
+		field_samples <= level_budget &&
+		chunks_axis * chunks_axis <= int(TERRAIN_CHUNK_CAP)
+}
+
+// terrain_clip_center_cell snaps the planar eye to the finest cell centre; it is
+// the rebuild gate and the block centre.
+@(private)
+terrain_clip_center_cell :: proc(origin: [3]f32, cell, eye_x, eye_z: f32) -> [2]i32 {
+	ex := (eye_x - origin.x) / cell
+	ez := (eye_z - origin.z) / cell
+	return {i32(math.floor(f64(ex) + 0.5)), i32(math.floor(f64(ez) + 0.5))}
+}
+
+// terrain_clip_up_to_date reports whether the published clip already matches the
+// requested camera cell, view distance and height revision.
+@(private)
+terrain_clip_up_to_date :: proc(
+	clip: ^Terrain_Clip_State, revision: u64, view_distance: f32,
+	center: [2]i32, uniform: bool,
+) -> bool {
+	if !(clip.valid && clip.build_revision == revision && clip.uniform == uniform) do return false
+	if uniform do return true
+	// Full-pyramid GPU build: the leaf set is rebuilt from the camera every frame on
+	// the GPU and the pyramid only depends on the heights, so nothing camera-driven
+	// needs a CPU rebuild. The windowed GPU build DOES follow the camera (its blocks
+	// recentre on a cell crossing), so it falls through to the same gate as the CPU
+	// path below.
+	if clip.gpu_build && !clip.gpu_windowed do return true
+	return clip.build_view_distance == view_distance &&
+		clip.build_lod_subdivide == TERRAIN_LOD_SUBDIVIDE_RUNTIME &&
+		clip.center_cell == center
+}
+
+// terrain_clip_state_ready reports whether the instance fields and both clip
+// buffers are allocated.
+@(private)
+terrain_clip_state_ready :: proc(state: ^Terrain_Mesh_State) -> bool {
+	if int(state.cells) <= 0 || !(state.cell_size > 0) || len(state.heights) == 0 do return false
+	clip := &state.clip
+	if len(clip.blocks) == 0 || len(clip.chunks) == 0 || len(clip.chunks_alt) == 0 ||
+	   len(clip.leaf_keys) == 0 || len(clip.leaf_slots) == 0 {
+		return false
+	}
+	build := &state.clip_build
+	return len(build.blocks) != 0 && len(build.chunks) != 0 && len(build.chunks_alt) != 0 &&
+		len(build.leaf_keys) != 0 && len(build.leaf_slots) != 0
+}
+
+// terrain_clip_build_pyramid fills the per-level full height pyramid the GPU build
+// samples: level L is the authored field strided by 2^L cells, stored contiguously at
+// gpu_offset[L]. No camera state is involved, so it only reruns when the heights change.
+@(private)
+terrain_clip_build_pyramid :: proc(clip: ^Terrain_Clip_State, req: ^Terrain_Clip_Request, cells: int) -> bool {
+	samples := terrain_pyramid_samples(cells)
+	if samples <= 0 || samples > len(clip.blocks) do return false
+	max_level := terrain_clip_max_level_for_cells(cells)
+	clip.gpu_build = true
+	clip.gpu_windowed = false
+	clip.gpu_levels = u32(max_level + 1)
+	clip.gpu_max_level = u32(max_level)
+	clip.gpu_samples = u32(samples)
+	clip.uniform = false
+	clip.uniform_samples = 0
+	clip.chunk_count = 0
+	clip.level_count = u32(max_level + 1)
+	offset := 0
+	for l in 0 ..= max_level {
+		step := 1 << uint(l)
+		w := cells / step + 1
+		clip.gpu_offset[l] = u32(offset)
+		clip.gpu_width[l] = u32(w)
+		grid := clip.blocks[offset : offset + w * w]
+		for lz in 0 ..< w {
+			srcrow := (lz * step) * (cells + 1)
+			row := lz * w
+			for lx in 0 ..< w {
+				grid[row + lx] = req.heights[srcrow + lx * step]
+			}
+		}
+		offset += w * w
+	}
+	clip.gpu_generation = clip.build_generation
+	clip.valid = samples > 0
+	return clip.valid
+}
+
+// terrain_clip_build_windowed fills the camera-windowed per-level blocks and stops.
+// TerrainBuild.comp selects the leaf set on the GPU from these blocks (and the live
+// camera) each frame, so there is no CPU traversal. Unlike the pyramid this is O(1)
+// memory, so it works for any world size; the vertex shader already samples windowed
+// blocks through the chunk `page` field (block base, block x0/z0, width).
+@(private)
+terrain_clip_build_windowed :: proc(
+	clip: ^Terrain_Clip_State,
+	req: ^Terrain_Clip_Request,
+	cells: int,
+	eye_cell_x, eye_cell_z: f32,
+) -> bool {
+	prev := &req.prev
+	// Roll the previous windows only when the previous build was the same windowed
+	// quadtree over the same revision and view distance.
+	structure_same := prev.valid && !prev.uniform && prev.gpu_windowed &&
+		prev.build_revision == req.revision &&
+		prev.build_view_distance == req.view_distance
+	max_level := terrain_clip_max_level_for_cells(cells)
+	level_count := max_level + 1
+	clip.level_count = u32(level_count)
+	clip.uniform = false
+	clip.uniform_samples = 0
+	clip.chunk_count = 0
+	clip.gpu_build = true
+	clip.gpu_windowed = true
+	clip.gpu_levels = u32(level_count)
+	clip.gpu_max_level = u32(max_level)
+	clip.gpu_samples = 0
+	clip.gpu_generation = clip.build_generation
+	for l in 0 ..< level_count {
+		clip.gpu_offset[l] = u32(l * int(TERRAIN_CLIP_SAMPLES))
+		clip.gpu_width[l] = u32(int(TERRAIN_CLIP_WIDTH))
+	}
+	block_base, block_x0, block_z0: [TERRAIN_CLIP_LEVELS]int
+	terrain_clip_fill_level_blocks(
+		clip, req, cells, eye_cell_x, eye_cell_z, structure_same,
+		&block_base, &block_x0, &block_z0,
+	)
+	for l in 0 ..< level_count {
+		clip.gpu_block_x0[l] = i32(block_x0[l])
+		clip.gpu_block_z0[l] = i32(block_z0[l])
+	}
+	clip.valid = level_count > 0
+	return clip.valid
+}
+
+// terrain_clip_build_into builds `dst` from an immutable request snapshot. It is
+// the only build body: the synchronous test path calls it on the published clip,
+// the worker calls it on `clip_build`. `req.prev` supplies the previous leaf set
+// (hysteresis, view-ring survival, cached AABBs) and the height blocks to roll.
+// When the caller is the same clip (in-place rebuild) those arrays alias and the
+// copy/seed steps are skipped; otherwise `dst` is private to this build.
+@(private)
+terrain_clip_build_into :: proc(req: ^Terrain_Clip_Request, dst: ^Terrain_Clip_State, allow_gpu := true) -> bool {
+	clip := dst
+	cells := req.cells
+	cell := req.cell_size
+	origin := req.origin
+	revision := req.revision
+	prev := &req.prev
+	if cells <= 0 || !(cell > 0) || len(req.heights) == 0 do return false
+	if len(clip.blocks) == 0 || len(clip.chunks) == 0 || len(clip.chunks_alt) == 0 ||
+	   len(clip.leaf_keys) == 0 || len(clip.leaf_slots) == 0 {
+		return false
+	}
+
+	center := terrain_clip_center_cell(origin, cell, req.eye_x, req.eye_z)
+	eye_cell_x := (req.eye_x - origin.x) / cell
+	eye_cell_z := (req.eye_z - origin.z) / cell
+	q := int(TERRAIN_CHUNK_QUADS)
+	field_samples := (cells + 1) * (cells + 1)
+	chunks_axis := (cells + q - 1) / q
+	uniform := terrain_clip_is_uniform(cells)
+
+	// Rolling a level block is only valid when the previous build was the same
+	// quadtree over the same revision (its level_center still matches the block
+	// layout). Any other transition full-resamples.
+	structure_same := prev.valid && !prev.uniform && prev.build_revision == revision &&
+		prev.build_view_distance == req.view_distance
+	// A surviving leaf's cached AABB stays valid whenever the previous build sampled
+	// the same heights, independent of view distance: bounds depend only on the
+	// leaf's world cells and the revision.
+	bounds_valid := prev.valid && !prev.uniform && prev.build_revision == revision
+
+	clip.valid = false
+	clip.build_revision = revision
+	clip.build_view_distance = req.view_distance
+	clip.build_lod_subdivide = TERRAIN_LOD_SUBDIVIDE_RUNTIME
+	clip.build_generation = req.generation
+	clip.chunk_count = 0
+	clip.center_cell = center
+	clip.uniform = uniform
+	clip.gpu_build = false
+	clip.gpu_windowed = false
+
+	// GPU-driven build: fill the height store and stop; TerrainBuild.comp selects the
+	// leaf set from the camera every frame, so there is no CPU traversal, balance or
+	// hysteresis. Small worlds keep the full pyramid (uploads once per revision, no
+	// per-crossing work). Worlds above the pyramid cap use the windowed store, which is
+	// O(1) memory at any size, instead of falling back to the CPU traversal.
+	if allow_gpu && !uniform && terrain_gpu_build_enabled() {
+		if !terrain_gpu_window_enabled() && cells <= TERRAIN_GPU_BUILD_MAX_CELLS &&
+		   terrain_pyramid_samples(cells) <= TERRAIN_PYRAMID_SAMPLES_MAX {
+			return terrain_clip_build_pyramid(clip, req, cells)
+		}
+		return terrain_clip_build_windowed(clip, req, cells, eye_cell_x, eye_cell_z)
+	}
+
+	// Seed the previous build's leaf set: the traversal uses it for hysteresis and
+	// view-ring survival, and (same heights) for cached AABBs. A private target with
+	// no reusable previous set must clear its stale index instead.
+	if !uniform {
+		if prev.valid && !prev.uniform && len(prev.leaf_keys) > 0 {
+			if raw_data(prev.leaf_keys) != raw_data(clip.leaf_keys) {
+				n := min(int(prev.leaf_key_count), len(clip.leaf_keys))
+				mem.copy(raw_data(clip.leaf_keys), raw_data(prev.leaf_keys), n * size_of(Terrain_Leaf_Key))
+				clip.leaf_key_count = u32(n)
+				terrain_leaf_slots_rebuild(clip)
+			}
+		} else if raw_data(prev.leaf_keys) != raw_data(clip.leaf_keys) {
+			clip.leaf_key_count = 0
+			mem.zero_slice(clip.leaf_slots)
+		}
+	}
+
+	if uniform {
+		clip.uniform_samples = u32(field_samples)
+		clip.level_count = 1
+		clip.level_generation[0] = clip.build_generation
+		clip.leaf_key_count = 0
+		if len(clip.blocks) < field_samples do return false
+		copy(clip.blocks[:field_samples], req.heights)
+		width := cells + 1
+		for cz in 0 ..< chunks_axis {
+			for cx in 0 ..< chunks_axis {
+				ox := cx * q
+				oz := cz * q
+				min_y := f32(1e30)
+				max_y := f32(-1e30)
+				for lz in oz ..< oz + q + 1 {
+					for lx in ox ..< ox + q + 1 {
+						h := terrain_clip_height_cell(req.heights, cells, lx, lz)
+						min_y = min(min_y, h)
+						max_y = max(max_y, h)
+					}
+				}
+				if int(clip.chunk_count) >= TERRAIN_CHUNK_CAP do break
+				clip.chunks[clip.chunk_count] = Terrain_Cull_Chunk {
+					coord       = {i32(ox), i32(oz)},
+					size        = {u32(q), u32(q)},
+					min_y       = min_y,
+					max_y       = max_y,
+					first_index = 0,
+					index_count = clip.index_count,
+					page        = {0, 0, 0, i32(width)},
+					step        = 1,
+					segments    = u32(q),
+				}
+				clip.chunk_count += 1
+			}
+		}
+		clip.valid = clip.chunk_count > 0
+		return true
+	}
+
+	clip.uniform_samples = 0
+
+	max_level := terrain_clip_max_level_for_cells(cells)
+	level_count := max_level + 1
+	width := int(TERRAIN_CLIP_WIDTH)
+
+	clip.level_count = u32(level_count)
+
+	view_cells := req.view_distance > 0 ? req.view_distance / cell : 0
+	view_margin := view_cells * f32(TERRAIN_VIEW_MARGIN)
+
+	ctx := Terrain_Clip_Build {
+		clip       = clip,
+		cells      = cells,
+		eye_x      = eye_cell_x,
+		eye_z      = eye_cell_z,
+		view_cells = view_cells,
+		view_margin = view_margin,
+		q          = q,
+		width      = width,
+		bounds_valid = bounds_valid,
+	}
+
+	// Per-level camera-windowed height blocks. Only the sample indices a chunk
+	// reads move with the camera; its world positions come from its own origin and
+	// step, so recentring these blocks cannot move the surface.
+	terrain_clip_fill_level_blocks(
+		clip, req, cells, eye_cell_x, eye_cell_z, structure_same,
+		&ctx.block_base, &ctx.block_x0, &ctx.block_z0,
+	)
+
+	// Traverse from a world-covering root (max_level makes one root cover `cells`).
+	root := q << uint(max_level)
+	root_x := (cells + root - 1) / root
+	if root_x < 1 do root_x = 1
+	for rz in 0 ..< root_x {
+		for rx in 0 ..< root_x {
+			terrain_clip_emit_node(&ctx, max_level, rx, rz)
+		}
+	}
+	clip.valid = clip.chunk_count > 0
+
+	// Enforce a restricted quadtree (neighbour LODs differ by at most one) and
+	// rebuild the leaf index the weld pass and the next update reuse. Balance
+	// amplifies one distance flip into a graded cascade (measured: a cell crossing
+	// changes up to 9 chunks with it vs 3 without), so it bounds the weld band at
+	// the cost of a larger per-crossing pop; see
+	// terrain_cell_crossing_tessellation_delta_bounded.
+	terrain_clip_balance(&ctx, max_level)
+	clip.valid = clip.valid && clip.chunk_count > 0
+
+	// Seam weld: for every chunk, record which of its four edges abut a *coarser*
+	// leaf and that leaf's level. The vertex shader then drops a welded edge's height
+	// onto the coarse neighbour's rendered (morphed) edge, so the two stay watertight
+	// at every camera distance. The edge step is a pure function of the leaf set, so
+	// it only changes when a leaf switches LOD by distance.
+	for i in 0 ..< int(clip.chunk_count) {
+		c := &clip.chunks[i]
+		level := 0
+		{
+			s := c.step
+			for s > 1 {
+				s >>= 1
+				level += 1
+			}
+		}
+		cx0 := int(c.coord[0])
+		cz0 := int(c.coord[1])
+		sx := int(c.size[0])
+		szz := int(c.size[1])
+		// Probe the full edge, not just its midpoint: a partially covered edge would
+		// otherwise keep a coarser neighbour undetected and crack at the unwelded
+		// part. Only levels strictly above ours are returned (0 = none).
+		enx := terrain_clip_edge_neighbour_level(clip, cells, max_level, cx0 - 1, cz0, cx0 - 1, cz0 + szz, level)
+		epx := terrain_clip_edge_neighbour_level(clip, cells, max_level, cx0 + sx, cz0, cx0 + sx, cz0 + szz, level)
+		enz := terrain_clip_edge_neighbour_level(clip, cells, max_level, cx0, cz0 - 1, cx0 + sx, cz0 - 1, level)
+		epz := terrain_clip_edge_neighbour_level(clip, cells, max_level, cx0, cz0 + szz, cx0 + sx, cz0 + szz, level)
+		c.edges_x = u32(enx) | (u32(epx) << 8)
+		c.edges_z = u32(enz) | (u32(epz) << 8)
+	}
+
+	return clip.valid
+}
+
+// ---------------------------------------------------------------------------
+//* Background clipmap build
+
+// terrain_clip_worker owns the per-instance build thread. It polls (rebuilds are
+// a few per second, so a 1 ms sleep is cheaper and simpler than a condition
+// variable) and only touches `clip_build` plus the request snapshot: never
+// `clip`, `heights`, or the host-mapped GPU buffers the frame thread reads.
+@(private)
+terrain_clip_worker :: proc(state: ^Terrain_Mesh_State) {
+	context = runtime.default_context()
+	for !sync.atomic_load(&state.build_stop) {
+		if !sync.atomic_load(&state.build_requested) {
+			time.sleep(1 * time.Millisecond)
+			continue
+		}
+		req := state.build_request
+		sync.atomic_store(&state.build_requested, false)
+		start := time.tick_now()
+		_ = terrain_clip_build_into(&req, &state.clip_build)
+		state.last_build_ns = time.duration_nanoseconds(time.tick_since(start))
+		sync.atomic_store(&state.build_done, true)
+	}
+}
+
+// terrain_clip_stop_worker_locked joins the instance's worker. The caller holds
+// `state.lock`, so the frame thread cannot request a build while the arrays the
+// worker reads are being torn down.
+@(private)
+terrain_clip_stop_worker_locked :: proc(state: ^Terrain_Mesh_State) {
+	if state.build_thread != nil {
+		sync.atomic_store(&state.build_stop, true)
+		thread.join(state.build_thread)
+		thread.destroy(state.build_thread)
+		state.build_thread = nil
+	}
+	sync.atomic_store(&state.build_stop, false)
+	sync.atomic_store(&state.build_requested, false)
+	sync.atomic_store(&state.build_done, false)
+	sync.atomic_store(&state.build_in_flight, false)
+}
+
+// terrain_clip_publish_done_locked swaps in a finished background build.
+@(private)
+terrain_clip_publish_done_locked :: proc(state: ^Terrain_Mesh_State) {
+	if sync.atomic_load(&state.build_done) == false do return
+	sync.atomic_store(&state.build_done, false)
+	sync.atomic_store(&state.build_in_flight, false)
+	state.clip, state.clip_build = state.clip_build, state.clip
+}
+
+// terrain_clip_request_locked snapshots the instance for a rebuild.
+@(private)
+terrain_clip_request_locked :: proc(
+	state: ^Terrain_Mesh_State, eye_x, eye_z, view_distance: f32,
+) {
+	state.clip_generation += 1
+	state.build_request = Terrain_Clip_Request {
+		heights       = state.heights,
+		cells         = int(state.cells),
+		cell_size     = state.cell_size,
+		origin        = state.origin,
+		revision      = state.revision,
+		eye_x         = eye_x,
+		eye_z         = eye_z,
+		view_distance = view_distance,
+		generation    = state.clip_generation,
+		prev          = state.clip,
+	}
+}
+
+// terrain_clip_service_async advances one instance by a frame: publishes a
+// finished build, then requests a new one when the camera cell, view distance or
+// height revision changed. The first build (and the no-worker fallback) runs
+// inline so the first drawn frame is complete; every camera-driven rebuild runs
+// on the worker, which keeps a cell crossing off the frame's critical path.
+@(private)
+terrain_clip_service_async :: proc(index: int, eye_x, eye_z, view_distance: f32) {
+	state := terrain_mesh_state_at(index)
+	if state == nil do return
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+
+	terrain_clip_publish_done_locked(state)
+	if !terrain_clip_state_ready(state) do return
+
+	clip := &state.clip
+	center := terrain_clip_center_cell(state.origin, state.cell_size, eye_x, eye_z)
+	uniform := terrain_clip_is_uniform(int(state.cells))
+	if terrain_clip_up_to_date(clip, state.revision, view_distance, center, uniform) do return
+
+	// A build is already running; it will be published and re-checked next frame.
+	if sync.atomic_load(&state.build_in_flight) != false do return
+
+	// The first build (and the opt-out path) runs inline so the first drawn frame
+	// is complete; camera-driven rebuilds go to the worker.
+	if !clip.valid || !terrain_async_build_enabled() {
+		terrain_clip_request_locked(state, eye_x, eye_z, view_distance)
+		start := time.tick_now()
+		_ = terrain_clip_build_into(&state.build_request, clip)
+		state.last_build_ns = time.duration_nanoseconds(time.tick_since(start))
+		return
+	}
+
+	if state.build_thread == nil {
+		state.build_thread = thread.create_and_start_with_poly_data(
+			state,
+			terrain_clip_worker,
+			name = "BF_GPU.TerrainClip",
+		)
+		if state.build_thread == nil {
+			// No worker available: stay correct by building inline.
+			terrain_clip_request_locked(state, eye_x, eye_z, view_distance)
+			start := time.tick_now()
+			_ = terrain_clip_build_into(&state.build_request, clip)
+			state.last_build_ns = time.duration_nanoseconds(time.tick_since(start))
+			return
+		}
+	}
+
+	terrain_clip_request_locked(state, eye_x, eye_z, view_distance)
+	sync.atomic_store(&state.build_in_flight, true)
+	sync.atomic_store(&state.build_requested, true)
+}
+
+// terrain_clip_update_at is the synchronous build path (tests and the no-worker
+// fallback). Production camera-driven updates go through
+// terrain_clip_service_async.
+@(private)
+terrain_clip_update_at :: proc(index: int, eye_x, eye_z, view_distance: f32) {
+	state := terrain_mesh_state_at(index)
+	if state == nil do return
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+
+	terrain_clip_stop_worker_locked(state)
+	if !terrain_clip_state_ready(state) do return
+
+	clip := &state.clip
+	center := terrain_clip_center_cell(state.origin, state.cell_size, eye_x, eye_z)
+	uniform := terrain_clip_is_uniform(int(state.cells))
+	if terrain_clip_up_to_date(clip, state.revision, view_distance, center, uniform) do return
+
+	terrain_clip_request_locked(state, eye_x, eye_z, view_distance)
+	// Synchronous/test/no-worker path: always the CPU reference build (the GPU build is
+	// produced per frame by TerrainBuild.comp at runtime).
+	_ = terrain_clip_build_into(&state.build_request, clip, false)
+}
+
+// terrain_mesh_stats aggregates the clipmap instances as the page inspector's
+// resident set: one "page" is a level's height block, one "chunk" is a cull leaf.
 terrain_mesh_stats :: proc(out: ^Core.Terrain_Stats) {
 	if out == nil do return
 	out^ = {}
-
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	world_chunks := u32(max(TERRAIN_MESH.chunk_count, 0))
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
-
-	resident := u32(0)
-	for s in TERRAIN_PAGE_SLOTS {
-		if s.valid do resident += 1
+	total_levels: u32
+	total_chunks: u32
+	total_bytes: u64
+	page_bytes := u64(TERRAIN_CLIP_SAMPLES) * u64(size_of(f32))
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		state := &TERRAIN_MESHES[i]
+		sync.mutex_lock(&state.lock)
+		total_levels += state.clip.level_count
+		total_chunks += state.clip.chunk_count
+		if state.clip.uniform {
+			total_bytes += u64(state.clip.uniform_samples) * u64(size_of(f32))
+		} else {
+			total_bytes += page_bytes * u64(state.clip.level_count)
+		}
+		sync.mutex_unlock(&state.lock)
 	}
-
-	resident_chunks := u32(0)
-	if slot := int(VULKAN_STATE.frame_index); slot >= 0 && slot < MAX_FRAMES_IN_FLIGHT {
-		resident_chunks = DEBUG_STATE.terrain_slot_chunk_count[slot]
-	}
-
-	page_bytes := u64(TERRAIN_PAGE_SAMPLES) * u64(size_of(f32))
 	out^ = Core.Terrain_Stats {
-		resident_pages  = resident,
-		page_cap        = u32(TERRAIN_RESIDENT_PAGE_CAP),
-		window_pages_x  = u32(max(TERRAIN_WINDOW_MAX_X - TERRAIN_WINDOW_MIN_X, 0)),
-		window_pages_z  = u32(max(TERRAIN_WINDOW_MAX_Z - TERRAIN_WINDOW_MIN_Z, 0)),
-		resident_chunks = resident_chunks,
-		world_chunks    = world_chunks,
-		lod_count       = u32(TERRAIN_MESH_LOD_COUNT),
+		resident_pages  = total_levels,
+		page_cap        = u32(TERRAIN_MAX_INSTANCES * TERRAIN_CLIP_LEVELS),
+		window_pages_x  = 0,
+		window_pages_z  = 0,
+		resident_chunks = total_chunks,
+		world_chunks    = total_chunks,
+		lod_count       = u32(TERRAIN_CLIP_LEVELS),
 		page_bytes      = page_bytes,
-		resident_bytes  = page_bytes * u64(resident),
+		resident_bytes  = total_bytes,
 	}
 }
 
-// terrain_page_hash hashes a page's block exactly as terrain_page_extract reads
-// it, so the upload step can tell whether a page's GPU content actually changed
-// and skip re-uploading it. The apron samples are included: an edit on a page
-// boundary dirties both neighbours.
-terrain_page_hash :: proc(src: []f32, src_width, cells, px, pz: int) -> u64 {
-	h := u64(14695981039346656037)
-	block_x0 := px * TERRAIN_PAGE_CELLS - TERRAIN_PAGE_APRON
-	block_z0 := pz * TERRAIN_PAGE_CELLS - TERRAIN_PAGE_APRON
-	for lz in 0 ..< TERRAIN_PAGE_WIDTH {
-		gz := clamp(block_z0 + lz, 0, cells)
-		row := gz * src_width
-		for lx in 0 ..< TERRAIN_PAGE_WIDTH {
-			gx := clamp(block_x0 + lx, 0, cells)
-			terrain_hash_mix(&h, u64(transmute(u32) src[row + gx]))
-		}
-	}
-	return h
-}
-
-// terrain_page_extract fills dst with one page's height block plus apron from the
-// authored whole-world grid. Samples outside the world clamp to the edge, so the
-// blocks at the world boundary duplicate their last row/column and every page is
-// self-contained for sampling and central-difference normals.
-terrain_page_extract :: proc(src: []f32, src_width, cells, px, pz: int, dst: []f32) {
-	block_x0 := px * TERRAIN_PAGE_CELLS - TERRAIN_PAGE_APRON
-	block_z0 := pz * TERRAIN_PAGE_CELLS - TERRAIN_PAGE_APRON
-	for lz in 0 ..< TERRAIN_PAGE_WIDTH {
-		gz := clamp(block_z0 + lz, 0, cells)
-		row := gz * src_width
-		drow := lz * TERRAIN_PAGE_WIDTH
-		for lx in 0 ..< TERRAIN_PAGE_WIDTH {
-			gx := clamp(block_x0 + lx, 0, cells)
-			dst[drow + lx] = src[row + gx]
-		}
-	}
-}
-
-// terrain_far_page_hash hashes a far page's coarse block exactly as
-// terrain_far_page_extract reads it (every TERRAIN_FAR_STEP cells plus a
-// one-sample apron), so an edit re-uploads only the far pages whose samples move.
-terrain_far_page_hash :: proc(src: []f32, src_width, cells, fpx, fpz: int) -> u64 {
-	h := u64(14695981039346656037)
-	block_x0 := fpx * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
-	block_z0 := fpz * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
-	for lz in 0 ..< TERRAIN_FAR_WIDTH {
-		gz := clamp(block_z0 + lz * TERRAIN_FAR_STEP, 0, cells)
-		row := gz * src_width
-		for lx in 0 ..< TERRAIN_FAR_WIDTH {
-			gx := clamp(block_x0 + lx * TERRAIN_FAR_STEP, 0, cells)
-			terrain_hash_mix(&h, u64(transmute(u32) src[row + gx]))
-		}
-	}
-	return h
-}
-
-// terrain_far_page_extract fills dst with one far page's coarse block: samples
-// every TERRAIN_FAR_STEP cells with a one-sample (TERRAIN_FAR_STEP cell) apron, so
-// Terrain.vert can sample neighbours for normals and the CDLOD morph.
-terrain_far_page_extract :: proc(src: []f32, src_width, cells, fpx, fpz: int, dst: []f32) {
-	block_x0 := fpx * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
-	block_z0 := fpz * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
-	for lz in 0 ..< TERRAIN_FAR_WIDTH {
-		gz := clamp(block_z0 + lz * TERRAIN_FAR_STEP, 0, cells)
-		row := gz * src_width
-		drow := lz * TERRAIN_FAR_WIDTH
-		for lx in 0 ..< TERRAIN_FAR_WIDTH {
-			gx := clamp(block_x0 + lx * TERRAIN_FAR_STEP, 0, cells)
-			dst[drow + lx] = src[row + gx]
-		}
-	}
-}
-
-// terrain_far_page_minmax returns the coarse block's height range for the far
-// chunk AABB (culling / Hi-Z bounds). It includes the apron, which only widens
-// the box conservatively.
-terrain_far_page_minmax :: proc(src: []f32, src_width, cells, fpx, fpz: int) -> (min_y, max_y: f32) {
-	min_y = 1e30
-	max_y = -1e30
-	block_x0 := fpx * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
-	block_z0 := fpz * TERRAIN_FAR_PAGE_CELLS - TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON
-	for lz in 0 ..< TERRAIN_FAR_WIDTH {
-		gz := clamp(block_z0 + lz * TERRAIN_FAR_STEP, 0, cells)
-		row := gz * src_width
-		for lx in 0 ..< TERRAIN_FAR_WIDTH {
-			gx := clamp(block_x0 + lx * TERRAIN_FAR_STEP, 0, cells)
-			v := src[row + gx]
-			if v < min_y do min_y = v
-			if v > max_y do max_y = v
-		}
-	}
-	return
-}
-
-// terrain_mesh_upload_slot streams the resident pages this frame slot lacks into
-// its height page pool, uploads the shared LOD index template when it changed and
-// builds the resident chunk descriptors the GPU cull consumes. Only in-window
-// pages contribute chunks, so the chunk budget stays bounded.
+// terrain_mesh_upload_slot copies instance `index`'s shared index template, height
+// blocks and visible leaf chunks into this frame slot's fixed-stride slice when
+// they changed, then publishes the instance root header the vertex shader reads.
 @(private)
-terrain_mesh_upload_slot :: proc(slot: int) -> (chunk_count: u32, ok: bool) {
+terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: bool) {
 	st := &DEBUG_STATE
-	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return 0, false
+	state := terrain_mesh_state_at(index)
+	if state == nil || slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return 0, false
 	if st.terrain_index_mapped[slot] == nil ||
 	   st.terrain_height_mapped[slot] == nil ||
 	   st.terrain_root_mapped[slot] == nil ||
@@ -1016,270 +1994,156 @@ terrain_mesh_upload_slot :: proc(slot: int) -> (chunk_count: u32, ok: bool) {
 		return 0, false
 	}
 
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	revision := TERRAIN_MESH.revision
-	if TERRAIN_MESH.index_count == 0 || TERRAIN_MESH.chunk_count == 0 || len(TERRAIN_MESH.heights) == 0 {
-		sync.mutex_unlock(&TERRAIN_MESH.lock)
-		return 0, true
-	}
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+	clip := &state.clip
+	if !clip.valid do return 0, true
 
-	nindices := min(TERRAIN_MESH.index_count, TERRAIN_INDEX_CAP)
-	if st.terrain_slot_index_signature[slot] != TERRAIN_MESH.index_signature {
-		dst_indices := cast([^]u32)st.terrain_index_mapped[slot]
-		for i in 0 ..< nindices do dst_indices[i] = TERRAIN_MESH.indices[i]
-		st.terrain_slot_index_signature[slot] = TERRAIN_MESH.index_signature
+	height_offset := terrain_instance_offset(TERRAIN_HEIGHT_BYTES, index)
+	chunk_offset := terrain_instance_offset(TERRAIN_CHUNK_DESC_BYTES, index)
+	root_offset := terrain_instance_offset(TERRAIN_ROOT_BYTES, index)
+
+	// The index template is identical for every instance, so it is uploaded once
+	// per slot and shared.
+	if st.terrain_slot_index_signature[slot] != 1 {
+		dst := cast([^]u32)st.terrain_index_mapped[slot]
+		n := min(len(clip.indices), int(TERRAIN_INDEX_CAP))
+		for i in 0 ..< n do dst[i] = clip.indices[i]
+		st.terrain_slot_index_signature[slot] = 1
 		_ = vma.FlushAllocation(
 			VULKAN_STATE.allocator,
 			st.terrain_index_buffers[slot].allocation,
 			0,
-			vk.DeviceSize(u64(nindices) * u64(size_of(u32))),
+			vk.DeviceSize(u64(n) * u64(size_of(u32))),
 		)
 	}
 
-	dst_heights := cast([^]f32)st.terrain_height_mapped[slot]
-	src_width := int(TERRAIN_MESH.height_width)
-	cells := int(TERRAIN_MESH.cells)
-	tile_axis := TERRAIN_MESH.tile_axis
-	page_tiles := TERRAIN_PAGE_TILES
-	page_cells := TERRAIN_PAGE_CELLS
-	hash_axis := TERRAIN_PAGE_HASH_AXIS
-	page_hashes := TERRAIN_PAGE_HASH
-
-	for &s, si in TERRAIN_PAGE_SLOTS {
-		if !s.valid || !terrain_page_in_window(s.px, s.pz) do continue
-		hash := u64(0)
-		if hash_axis > 0 {
-			pi := int(s.pz) * hash_axis + int(s.px)
-			if pi >= 0 && pi < len(page_hashes) do hash = page_hashes[pi]
-		}
-		if st.terrain_slot_page_hash[slot][si] == hash &&
-		   st.terrain_slot_page_coord[slot][si].x == s.px &&
-		   st.terrain_slot_page_coord[slot][si].y == s.pz {
-			continue
-		}
-		base := si * TERRAIN_PAGE_SAMPLES
-		terrain_page_extract(
-			TERRAIN_MESH.heights, src_width, cells,
-			int(s.px), int(s.pz),
-			dst_heights[base:base + TERRAIN_PAGE_SAMPLES],
-		)
-		st.terrain_slot_page_hash[slot][si] = hash
-		st.terrain_slot_page_coord[slot][si] = {s.px, s.pz}
+	// Chunks change whenever the build changes (quadtree leaf set or uniform grid),
+	// so they are gated on the whole-build generation. The height field is gated
+	// separately: a uniform build uploads the whole field once, while the quadtree
+	// uploads one camera-windowed block per level.
+	if !clip.gpu_build && st.terrain_slot_clip_generation[slot][index] != clip.build_generation {
+		dst_chunks := cast([^]Terrain_Cull_Chunk)rawptr(uintptr(st.terrain_chunk_mapped[slot]) + uintptr(chunk_offset))
+		nc := min(int(clip.chunk_count), int(TERRAIN_CHUNK_CAP))
+		mem.copy(rawptr(dst_chunks), rawptr(raw_data(clip.chunks)), nc * size_of(Terrain_Cull_Chunk))
 		_ = vma.FlushAllocation(
 			VULKAN_STATE.allocator,
-			st.terrain_height_buffers[slot].allocation,
-			vk.DeviceSize(u64(base) * u64(size_of(f32))),
-			vk.DeviceSize(u64(TERRAIN_PAGE_SAMPLES) * u64(size_of(f32))),
+			st.terrain_chunk_buffers[slot].allocation,
+			chunk_offset,
+			vk.DeviceSize(u64(nc) * u64(size_of(Terrain_Cull_Chunk))),
 		)
+		st.terrain_slot_clip_generation[slot][index] = clip.build_generation
 	}
 
-	// Far pages: coarse blocks appended after the near pool in the same buffer.
-	far_hash_axis := TERRAIN_FAR_PAGE_HASH_AXIS
-	far_hashes := TERRAIN_FAR_PAGE_HASH
-	for &s, si in TERRAIN_FAR_SLOTS {
-		if !s.valid || !terrain_far_page_in_window(s.px, s.pz) do continue
-		hash := u64(0)
-		if far_hash_axis > 0 {
-			pi := int(s.pz) * far_hash_axis + int(s.px)
-			if pi >= 0 && pi < len(far_hashes) do hash = far_hashes[pi]
-		}
-		if st.terrain_slot_far_hash[slot][si] == hash &&
-		   st.terrain_slot_far_coord[slot][si].x == s.px &&
-		   st.terrain_slot_far_coord[slot][si].y == s.pz {
-			continue
-		}
-		base := TERRAIN_FAR_POOL_BASE + si * TERRAIN_FAR_SAMPLES
-		terrain_far_page_extract(
-			TERRAIN_MESH.heights, src_width, cells,
-			int(s.px), int(s.pz),
-			dst_heights[base:base + TERRAIN_FAR_SAMPLES],
-		)
-		st.terrain_slot_far_hash[slot][si] = hash
-		st.terrain_slot_far_coord[slot][si] = {s.px, s.pz}
-		_ = vma.FlushAllocation(
-			VULKAN_STATE.allocator,
-			st.terrain_height_buffers[slot].allocation,
-			vk.DeviceSize(u64(base) * u64(size_of(f32))),
-			vk.DeviceSize(u64(TERRAIN_FAR_SAMPLES) * u64(size_of(f32))),
-		)
-	}
-
-	chunks_dirty := st.terrain_slot_chunk_generation[slot] != TERRAIN_RESIDENCY_GENERATION ||
-		st.terrain_slot_chunk_revision[slot] != revision
-	n := 0
-	if chunks_dirty {
-		dst_chunks := cast([^]Terrain_Cull_Chunk)st.terrain_chunk_mapped[slot]
-		for &s, si in TERRAIN_PAGE_SLOTS {
-			if !s.valid || !terrain_page_in_window(s.px, s.pz) do continue
-			block_x0 := i32(s.px) * i32(page_cells) - i32(TERRAIN_PAGE_APRON)
-			block_z0 := i32(s.pz) * i32(page_cells) - i32(TERRAIN_PAGE_APRON)
-			for tz in 0 ..< page_tiles {
-				tile_z := int(s.pz) * page_tiles + tz
-				if tile_z < 0 || tile_z >= tile_axis do continue
-				for tx in 0 ..< page_tiles {
-					tile_x := int(s.px) * page_tiles + tx
-					if tile_x < 0 || tile_x >= tile_axis do continue
-					ci := tile_z * tile_axis + tile_x
-					if ci >= TERRAIN_MESH.chunk_count do continue
-					if n >= TERRAIN_CHUNK_CAP do break
-					src := &TERRAIN_MESH.chunks[ci]
-					dst_chunks[n] = Terrain_Cull_Chunk {
-						coord       = src.coord,
-						size        = src.size,
-						min_y       = src.min_y,
-						max_y       = src.max_y,
-						first_index = src.first_index,
-						index_count = src.index_count,
-						page        = {i32(si) * i32(TERRAIN_PAGE_SAMPLES), block_x0, block_z0, i32(TERRAIN_PAGE_WIDTH)},
-					}
-					n += 1
-				}
-				if n >= TERRAIN_CHUNK_CAP do break
-			}
-			if n >= TERRAIN_CHUNK_CAP do break
-		}
-		st.terrain_slot_chunk_count[slot] = u32(n)
-	} else {
-		// Nothing in the resident set changed; the buffer already holds this list.
-		n = int(st.terrain_slot_chunk_count[slot])
-	}
-
-	// Far chunks are page-sized and appended after the near list. They rebuild
-	// whenever the near list does (so the offset stays valid), the far window
-	// moves, or the authored heights change.
-	far_dirty := chunks_dirty ||
-		st.terrain_slot_far_generation[slot] != TERRAIN_FAR_GENERATION ||
-		st.terrain_slot_far_revision[slot] != revision
-	far_n := 0
-	if far_dirty {
-		dst_chunks := cast([^]Terrain_Cull_Chunk)st.terrain_chunk_mapped[slot]
-		template := &TERRAIN_MESH.chunks[0]
-		for &s, si in TERRAIN_FAR_SLOTS {
-			if !s.valid || !terrain_far_page_in_window(s.px, s.pz) do continue
-			if n + far_n >= TERRAIN_CHUNK_CAP do break
-			min_y, max_y := terrain_far_page_minmax(
-				TERRAIN_MESH.heights, src_width, cells, int(s.px), int(s.pz),
+	if clip.gpu_build && !clip.gpu_windowed {
+		// Full per-level pyramid, uploaded once per revision (TerrainBuild.comp and the
+		// vertex shader sample it by level base/width from the chunk/node page).
+		if st.terrain_slot_level_generation[slot][index][0] != clip.gpu_generation {
+			n := int(min(clip.gpu_samples, u32(len(clip.blocks))))
+			bytes := vk.DeviceSize(u64(n) * u64(size_of(f32)))
+			dst_heights := cast([^]f32)rawptr(uintptr(st.terrain_height_mapped[slot]) + uintptr(height_offset))
+			mem.copy(rawptr(dst_heights), rawptr(raw_data(clip.blocks)), int(bytes))
+			_ = vma.FlushAllocation(
+				VULKAN_STATE.allocator,
+				st.terrain_height_buffers[slot].allocation,
+				height_offset,
+				bytes,
 			)
-			block_x0 := i32(s.px) * i32(TERRAIN_FAR_PAGE_CELLS) - i32(TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON)
-			block_z0 := i32(s.pz) * i32(TERRAIN_FAR_PAGE_CELLS) - i32(TERRAIN_FAR_STEP * TERRAIN_PAGE_APRON)
-			dst_chunks[n + far_n] = Terrain_Cull_Chunk {
-				coord       = {s.px, s.pz},
-				size        = {u32(TERRAIN_FAR_PAGE_CELLS), u32(TERRAIN_FAR_PAGE_CELLS)},
-				min_y       = min_y,
-				max_y       = max_y,
-				first_index = template.first_index,
-				index_count = template.index_count,
-				page        = {i32(TERRAIN_FAR_POOL_BASE + si * TERRAIN_FAR_SAMPLES), block_x0, block_z0, i32(TERRAIN_FAR_WIDTH)},
-			}
-			far_n += 1
+			st.terrain_slot_level_generation[slot][index][0] = clip.gpu_generation
 		}
-		st.terrain_slot_far_count[slot] = u32(far_n)
+	} else if clip.uniform {
+		// Static full-resolution field: one contiguous block at the instance's height
+		// base, sampled by absolute world cell (page = {0, 0, 0, cells+1}).
+		if st.terrain_slot_level_generation[slot][index][0] != clip.level_generation[0] {
+			n := int(min(clip.uniform_samples, u32(len(clip.blocks))))
+			bytes := vk.DeviceSize(u64(n) * u64(size_of(f32)))
+			dst_heights := cast([^]f32)rawptr(uintptr(st.terrain_height_mapped[slot]) + uintptr(height_offset))
+			mem.copy(rawptr(dst_heights), rawptr(raw_data(clip.blocks)), int(bytes))
+			_ = vma.FlushAllocation(
+				VULKAN_STATE.allocator,
+				st.terrain_height_buffers[slot].allocation,
+				height_offset,
+				bytes,
+			)
+			st.terrain_slot_level_generation[slot][index][0] = clip.level_generation[0]
+		}
 	} else {
-		far_n = int(st.terrain_slot_far_count[slot])
+		block_bytes := vk.DeviceSize(u64(TERRAIN_CLIP_SAMPLES) * u64(size_of(f32)))
+		for l in 0 ..< int(clip.level_count) {
+			if st.terrain_slot_level_generation[slot][index][l] == clip.level_generation[l] do continue
+			block_offset := height_offset + vk.DeviceSize(u64(l)) * block_bytes
+			dst_heights := cast([^]f32)rawptr(uintptr(st.terrain_height_mapped[slot]) + uintptr(block_offset))
+			mem.copy(rawptr(dst_heights), rawptr(&clip.blocks[l * int(TERRAIN_CLIP_SAMPLES)]), int(block_bytes))
+			_ = vma.FlushAllocation(
+				VULKAN_STATE.allocator,
+				st.terrain_height_buffers[slot].allocation,
+				block_offset,
+				block_bytes,
+			)
+			st.terrain_slot_level_generation[slot][index][l] = clip.level_generation[l]
+		}
 	}
 
-	total := n + far_n
-	root := cast(^Terrain_Root)st.terrain_root_mapped[slot]
-	root.heights = u64(st.terrain_height_buffers[slot].device_address)
-	root.nodes = u64(st.terrain_node_buffers[slot].device_address)
-	root.mesh = {
-		TERRAIN_MESH.origin.x, TERRAIN_MESH.origin.z,
-		TERRAIN_MESH.cell_size, f32(TERRAIN_PAGE_WIDTH),
+	root := cast(^Terrain_Root)rawptr(uintptr(st.terrain_root_mapped[slot]) + uintptr(root_offset))
+	root.heights = u64(st.terrain_height_buffers[slot].device_address) + u64(height_offset)
+	root.nodes = u64(st.terrain_node_buffers[slot].device_address) +
+		u64(terrain_instance_offset(TERRAIN_NODE_BYTES, index))
+	root.mesh = {state.origin.x, state.origin.z, state.cell_size, f32(TERRAIN_CLIP_WIDTH)}
+	// A static uniform world has no coarser LOD to morph to, so disable the geomorph
+	// there (0 = off); the quadtree path eases toward the parent by the live ratio.
+	root.lod = {clip.uniform ? 0 : TERRAIN_LOD_SUBDIVIDE_RUNTIME, 0, 0, 0}
+	span := f32(state.cells) * state.cell_size
+	root.bounds = {
+		state.origin.x,
+		state.origin.z,
+		state.origin.x + span,
+		state.origin.z + span,
 	}
-	terrain_decals_upload_slot(slot, root)
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
-
+	// The micro-decal layer is one world-space layer for the active region.
+	if index == 0 {
+		terrain_decals_upload_slot(slot, root)
+	} else {
+		root.decals = 0
+		root.decal = {0, 0, 0, 0}
+	}
 	_ = vma.FlushAllocation(
 		VULKAN_STATE.allocator,
 		st.terrain_root_buffers[slot].allocation,
-		0,
+		root_offset,
 		TERRAIN_ROOT_BYTES,
 	)
-	if chunks_dirty && n > 0 {
+	// The depth prepass draws the same surface but reads the prepass cull's own node
+	// array, so it needs a root header whose `nodes` points at that set.
+	if st.terrain_prepass_root_mapped[slot] != nil &&
+	   st.terrain_prepass_node_buffers[slot].buffer != {} {
+		prepass_root := cast(^Terrain_Root)rawptr(
+			uintptr(st.terrain_prepass_root_mapped[slot]) + uintptr(root_offset),
+		)
+		prepass_root^ = root^
+		prepass_root.nodes = u64(st.terrain_prepass_node_buffers[slot].device_address) +
+			u64(terrain_instance_offset(TERRAIN_NODE_BYTES, index))
 		_ = vma.FlushAllocation(
 			VULKAN_STATE.allocator,
-			st.terrain_chunk_buffers[slot].allocation,
-			0,
-			vk.DeviceSize(u64(n) * u64(size_of(Terrain_Cull_Chunk))),
+			st.terrain_prepass_root_buffers[slot].allocation,
+			root_offset,
+			TERRAIN_ROOT_BYTES,
 		)
 	}
-	if far_dirty && far_n > 0 {
-		_ = vma.FlushAllocation(
-			VULKAN_STATE.allocator,
-			st.terrain_chunk_buffers[slot].allocation,
-			vk.DeviceSize(u64(n) * u64(size_of(Terrain_Cull_Chunk))),
-			vk.DeviceSize(u64(far_n) * u64(size_of(Terrain_Cull_Chunk))),
-		)
-	}
-	if chunks_dirty {
-		st.terrain_slot_chunk_generation[slot] = TERRAIN_RESIDENCY_GENERATION
-		st.terrain_slot_chunk_revision[slot] = revision
-	}
-	if far_dirty {
-		st.terrain_slot_far_generation[slot] = TERRAIN_FAR_GENERATION
-		st.terrain_slot_far_revision[slot] = revision
-	}
-	return u32(total), true
+	if clip.gpu_build do return u32(TERRAIN_CHUNK_CAP), true
+	return clip.chunk_count, true
 }
 
-// terrain_distance_to_aabb is the distance from `eye` to the nearest point of the
-// box. The runtime view-distance cull and LOD use it (not the centre), so a large
-// tile is not culled or coarsened just because its centre is far.
-terrain_distance_to_aabb :: proc(eye: mth.Vec3, bmin, bmax: mth.Vec3) -> f32 {
-	dx := max(max(bmin.x - eye.x, 0), eye.x - bmax.x)
-	dy := max(max(bmin.y - eye.y, 0), eye.y - bmax.y)
-	dz := max(max(bmin.z - eye.z, 0), eye.z - bmax.z)
-	return math.sqrt(dx * dx + dy * dy + dz * dz)
-}
-
-// terrain_lod_from_distance maps a distance to the LOD whose doubling band
-// contains it. `lod0_distance` is the LOD0 band in metres; LOD l covers
-// (lod0*2^(l-1), lod0*2^l]. The last level is open-ended.
-terrain_lod_from_distance :: proc(distance, lod0_distance: f32, lod_count: int) -> int {
-	if lod_count <= 1 || !(lod0_distance > 0) do return 0
-	lod := 0
-	threshold := lod0_distance
-	for lod + 1 < lod_count && distance > threshold {
-		threshold *= 2
-		lod += 1
-	}
-	return lod
-}
-
-// Hysteresis band applied to the runtime LOD thresholds: +/-10% so a chunk on a
-// boundary does not flick between two levels as the camera drifts.
-TERRAIN_LOD_HYSTERESIS :: f32(0.1)
-
-// terrain_lod_with_hysteresis is terrain_lod_from_distance with a dead band. It
-// steps at most one level per call: coarsening requires distance >
-// boundary*(1+band), refining requires distance < boundary*(1-band).
-terrain_lod_with_hysteresis :: proc(
-	distance, lod0_distance: f32,
-	current, lod_count: int,
-	band: f32,
-) -> int {
-	cur := clamp(current, 0, max(lod_count - 1, 0))
-	raw := terrain_lod_from_distance(distance, lod0_distance, lod_count)
-	if band <= 0 || cur == raw do return raw
-	if raw > cur {
-		// Boundary between `cur` and `cur+1`.
-		up := lod0_distance * f32(u32(1) << uint(cur))
-		return distance > up * (1 + band) ? cur + 1 : cur
-	}
-	// raw < cur: boundary between `cur-1` and `cur`.
-	down := lod0_distance * f32(u32(1) << uint(cur - 1))
-	return distance < down * (1 - band) ? cur - 1 : cur
-}
+// terrain_lod_from_distance and the old per-chunk distance LOD were removed with
+// the paged renderer: the clipmap derives each level's step from its index and
+// drops whole coarse levels by view distance in terrain_clip_update.
 
 // Terrain_Runtime_Config is the per-frame terrain draw policy derived from
-// GPU_Runtime_Settings so a menu change applies live. An unconfigured runtime
-// (`use_runtime == false`) falls back to the authored mesh LOD distance.
+// GPU_Runtime_Settings so a menu change applies live. The clipmap uses only the
+// quality off-switch and the view distance.
 Terrain_Runtime_Config :: struct {
 	hidden:        bool, // terrain_quality == .Off
-	use_runtime:   bool, // LOD override on (terrain_lod0_chunks > 0)
 	view_distance: f32,  // metres; <= 0 disables the distance cull
-	lod0_chunks:   f32,  // LOD0 band in chunk units
-	lod_count:     u32,
+	lod_subdivide: f32,  // quadtree subdivide ratio; <= 0 falls back to the constant
 }
 
 // Node lookup uses the indirect command's firstInstance (gl_InstanceIndex), so
@@ -1288,18 +2152,14 @@ Terrain_Runtime_Config :: struct {
 @(private)
 TERRAIN_FIRST_INSTANCE_WARNED: bool
 
-// terrain_runtime_config snapshots the current runtime terrain policy. The
-// runtime settings carry only the quality off-switch and the view distance now,
-// so LOD comes from the authored `lod_distance` (auto_lod): every published LOD
-// level is available and distance doubling coarsens it.
+// terrain_runtime_config snapshots the current runtime terrain policy. Only the
+// quality off-switch and view distance drive the clipmap.
 terrain_runtime_config :: proc(settings: ^GPU_Runtime_Settings) -> Terrain_Runtime_Config {
 	if settings == nil do return {}
 	return Terrain_Runtime_Config {
 		hidden        = settings.terrain_quality == u8(Core.Terrain_Quality.Off),
-		use_runtime   = false,
 		view_distance = settings.terrain_view_distance,
-		lod0_chunks   = 0,
-		lod_count     = u32(TERRAIN_MESH_LOD_COUNT),
+		lod_subdivide = settings.terrain_lod_subdivide > 0 ? settings.terrain_lod_subdivide : TERRAIN_LOD_SUBDIVIDE,
 	}
 }
 
@@ -1328,25 +2188,33 @@ terrain_mesh_bind_pipeline :: proc(cmd: vk.CommandBuffer, slot: int, debug_code:
 	return pipeline_layout, true
 }
 
-// terrain_mesh_prepare_frame stages this frame's uploaded pages and publishes the
-// candidate command capacity. The per-chunk cull itself runs on the GPU in the
-// culling pass (terrain_mesh_record_gpu_cull), so the host no longer writes the
-// indirect args.
+// terrain_mesh_prepare_frame builds every active instance's camera-centred
+// clipmap, uploads the changed blocks/chunks to each frame-slot slice and
+// publishes the per-instance level counts. The cull itself runs on the GPU in the
+// culling pass (terrain_mesh_record_gpu_cull).
 terrain_mesh_prepare_frame :: proc() {
 	st := &DEBUG_STATE
 	slot := int(VULKAN_STATE.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
-	st.terrain_slot_draw_count[slot] = 0
-	st.terrain_slot_hzb_compacted[slot] = false
-	st.terrain_slot_prepass_compacted[slot] = false
-	st.terrain_slot_upload_ok[slot] = false
-	st.terrain_slot_cull_built[slot] = false
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		st.terrain_slot_draw_count[slot][i] = 0
+		st.terrain_slot_chunk_count[slot][i] = 0
+		st.terrain_slot_hzb_compacted[slot][i] = false
+		st.terrain_slot_upload_ok[slot][i] = false
+		st.terrain_slot_cull_built[slot][i] = false
+		st.terrain_slot_build_done[slot][i] = false
+	}
+	terrain_test_scaffold()
 	if !terrain_mesh_active() do return
-	if st.terrain_args_mapped[slot] == nil do return
+	if st.terrain_root_mapped[slot] == nil do return
 
 	gpu := &MODULE_STATE_VALUE.gpu
+	if terrain_sweep_enabled() do terrain_sweep_camera(gpu)
 	cfg := terrain_runtime_config(&gpu.settings)
 	if cfg.hidden do return
+	// Publish the live LOD ratio; a value change makes terrain_clip_up_to_date
+	// rebuild. Set before the per-instance build loop so the worker reads it.
+	TERRAIN_LOD_SUBDIVIDE_RUNTIME = cfg.lod_subdivide
 	if !VULKAN_STATE.draw_indirect_first_instance_available {
 		if !TERRAIN_FIRST_INSTANCE_WARNED {
 			TERRAIN_FIRST_INSTANCE_WARNED = true
@@ -1355,8 +2223,6 @@ terrain_mesh_prepare_frame :: proc() {
 		return
 	}
 
-	// Keep residency around the active camera, then stream the pages this frame
-	// slot lacks. The GPU cull and the draw read the same uploaded set.
 	eye_x, eye_z: f32
 	has_eye := false
 	if cam_index := int(gpu.frame_active_camera); cam_index >= 0 && cam_index < len(gpu.cameras.data) {
@@ -1364,157 +2230,358 @@ terrain_mesh_prepare_frame :: proc() {
 		eye_z = gpu.cameras.data[cam_index].eye.z
 		has_eye = true
 	}
-	terrain_mesh_update_residency(eye_x, eye_z, cfg.view_distance, has_eye)
 
-	nchunks, upload_ok := terrain_mesh_upload_slot(slot)
-	if !upload_ok do return
-	st.terrain_slot_upload_ok[slot] = true
-	st.terrain_slot_draw_count[slot] = nchunks
-	// A changed resident set shifts the chunk indices the hysteresis state is keyed
-	// by, so clear it for this slot.
-	if st.terrain_slot_residency_gen[slot] != TERRAIN_RESIDENCY_GENERATION {
-		st.terrain_slot_residency_gen[slot] = TERRAIN_RESIDENCY_GENERATION
-		st.terrain_slot_reset_lod[slot] = true
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		state := &TERRAIN_MESHES[i]
+		sync.mutex_lock(&state.lock)
+		active := state.cells > 0 && len(state.heights) > 0
+		origin := state.origin
+		span := f32(state.cells) * state.cell_size * 0.5
+		sync.mutex_unlock(&state.lock)
+		if !active do continue
+
+		ix, iz := eye_x, eye_z
+		if !has_eye {
+			// No active camera yet: centre on the instance so the first frame is valid.
+			ix = origin.x + span
+			iz = origin.z + span
+		}
+		terrain_clip_service_async(i, ix, iz, cfg.view_distance)
+		probe := terrain_probe_enabled()
+		upload_start := time.tick_now()
+		nchunks, upload_ok := terrain_mesh_upload_slot_at(i, slot)
+		if probe {
+			upload_ns := time.duration_nanoseconds(time.tick_since(upload_start))
+			if !TERRAIN_PROBE_ONCE {
+				TERRAIN_PROBE_ONCE = true
+				state_diag := &TERRAIN_MESHES[i]
+				sync.mutex_lock(&state_diag.lock)
+				cells := int(state_diag.cells)
+				csize := state_diag.cell_size
+				uniform := state_diag.clip.uniform
+				levels := state_diag.clip.level_count
+				chunk_cap := TERRAIN_CHUNK_CAP
+				sync.mutex_unlock(&state_diag.lock)
+				cell_x := int((ix - origin.x) / csize)
+				cell_z := int((iz - origin.z) / csize)
+				fmt.printfln("[BF_GPU/TERRAIN] probe ON inst %d frame %d chunks=%d ok=%v cells=%d cell=%.2f uniform=%v levels=%d cap=%d eye_cell=(%d,%d) view=%.1f",
+					i, MODULE_STATE_VALUE.frame_ctx.frame_idx, nchunks, upload_ok, cells, csize, uniform, levels, chunk_cap, cell_x, cell_z, cfg.view_distance)
+			}
+			prev := TERRAIN_PROBE_LAST_CHUNKS[i]
+			if nchunks != prev || !upload_ok {
+				state_probe := &TERRAIN_MESHES[i]
+				sync.mutex_lock(&state_probe.lock)
+				build_ns := state_probe.last_build_ns
+				gen := state_probe.clip.build_generation
+				sync.mutex_unlock(&state_probe.lock)
+				fmt.printfln(
+					"[BF_GPU/TERRAIN] inst %d frame %d slot %d chunks %d->%d gen %d build=%.2fms upload=%.3fms ok=%v",
+					i, MODULE_STATE_VALUE.frame_ctx.frame_idx, slot, prev, nchunks, gen,
+					f64(build_ns) / 1.0e6, f64(upload_ns) / 1.0e6, upload_ok,
+				)
+				if nchunks == 0 && upload_ok {
+					fmt.printfln("[BF_GPU/TERRAIN] inst %d published 0 chunks while active - terrain missing this frame", i)
+				}
+				TERRAIN_PROBE_LAST_CHUNKS[i] = nchunks
+			}
+		}
+		if probe && (MODULE_STATE_VALUE.frame_ctx.frame_idx % 60) == 0 {
+			csz := f32(0)
+			sync.mutex_lock(&state.lock)
+			csz = state.cell_size
+			sync.mutex_unlock(&state.lock)
+			ecx := 0
+			ecz := 0
+			if csz > 0 {
+				ecx = int((ix - origin.x) / csz)
+				ecz = int((iz - origin.z) / csz)
+			}
+			fmt.printfln("[BF_GPU/TERRAIN] tick frame %d eye_cell=(%d,%d) chunks=%d ok=%v", MODULE_STATE_VALUE.frame_ctx.frame_idx, ecx, ecz, nchunks, upload_ok)
+		}
+		if !upload_ok do continue
+		st.terrain_slot_upload_ok[slot][i] = true
+		st.terrain_slot_draw_count[slot][i] = nchunks
+		st.terrain_slot_chunk_count[slot][i] = nchunks
 	}
 }
 
-// terrain_mesh_record_gpu_cull runs TerrainCull.comp to build this frame's
-// frustum / distance / LOD selected candidate list. It resolves the camera from
-// ctx.cullCameraEntity, so the CullingBounds freeze pins terrain to the frozen
-// frustum. It runs every culling pass (a two-pass chain rebuilds identical
-// candidates) so its GPU counters survive the per-pass stats reset; only the
-// final pass commits the hysteresis state.
+// terrain_prepass_cull_outputs_ready reports whether the depth prepass has its
+// own cull output set. When allocation failed, both the prepass cull and the
+// prepass draw fall back to the shade set (the old aliasing behaviour).
+@(private)
+terrain_prepass_cull_outputs_ready :: proc(slot: int) -> bool {
+	st := &DEBUG_STATE
+	return st.terrain_prepass_args_buffers[slot].buffer != {} &&
+		st.terrain_prepass_node_buffers[slot].buffer != {} &&
+		st.terrain_prepass_bounds_buffers[slot].buffer != {} &&
+		st.terrain_prepass_candidate_count_buffers[slot].buffer != {} &&
+		st.terrain_prepass_root_mapped[slot] != nil
+}
+
+// terrain_mesh_record_gpu_build dispatches TerrainBuild.comp for one level per call
+// site (once per frame per instance) to fill that instance's chunk-descriptor buffer
+// and leaf count from the per-level height pyramid, using the same live camera and LOD
+// knobs the vertex shader will use. The existing TerrainCull.comp then consumes the
+// emitted descriptors. No CPU leaf traversal or per-crossing upload happens.
+@(private)
+terrain_mesh_record_gpu_build :: proc(
+	cmd: vk.CommandBuffer,
+	slot, i: int,
+	eye_x, eye_z, view_distance, subdivide: f32,
+) -> bool {
+	st := &DEBUG_STATE
+	state := terrain_mesh_state_at(i)
+	if state == nil do return false
+
+	count_buf := st.terrain_build_count_buffers[slot]
+	chunk_buf := st.terrain_chunk_buffers[slot]
+	height_buf := st.terrain_height_buffers[slot]
+	if count_buf.buffer == {} || chunk_buf.buffer == {} || height_buf.buffer == {} do return false
+
+	sync.mutex_lock(&state.lock)
+	gpu_build := state.clip.gpu_build
+	windowed := state.clip.gpu_windowed
+	origin := state.origin
+	cell := state.cell_size
+	cells := int(state.cells)
+	max_level := int(state.clip.gpu_max_level)
+	index_count := state.clip.index_count
+	offsets := state.clip.gpu_offset
+	widths := state.clip.gpu_width
+	block_x0 := state.clip.gpu_block_x0
+	block_z0 := state.clip.gpu_block_z0
+	sync.mutex_unlock(&state.lock)
+	if !gpu_build || cells <= 0 || cell <= 0 do return false
+
+	count_off := terrain_instance_offset(vk.DeviceSize(size_of(u32)), i)
+	// Reset the leaf count (transfer op, so no thread races the reset).
+	vk.CmdFillBuffer(cmd, count_buf.buffer, count_off, 4, 0)
+	indirect_count_barrier(cmd, {.TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
+
+	height_base := u64(height_buf.device_address) + u64(terrain_instance_offset(TERRAIN_HEIGHT_BYTES, i))
+	chunk_base := u64(chunk_buf.device_address) + u64(terrain_instance_offset(TERRAIN_CHUNK_DESC_BYTES, i))
+	count_base := u64(count_buf.device_address) + u64(count_off)
+	span := f32(cells) * cell
+	eye_cell_x := (eye_x - origin.x) / cell
+	eye_cell_z := (eye_z - origin.z) / cell
+	view_cells := f32(0)
+	if view_distance > 0 do view_cells = view_distance / cell
+
+	for l in 0 ..= max_level {
+		axis := int(TERRAIN_CHUNK_QUADS) << uint(l)
+		full_axis := max((cells + axis - 1) / axis, 1)
+		// Bound the dispatch to the leaf band: a level-L leaf's node lies within
+		// ~2.7*axis cells of the eye (parent-subdivided reach), so anything farther is
+		// a coarser level's leaf. This keeps the per-frame dispatch O(1) regardless of
+		// world size instead of visiting every world node at every level. The node is
+		// also culled beyond the view distance, so clamp the box to that too.
+		reach := (2.0 * subdivide + 1.5) * f32(axis)
+		if view_cells > 0 {
+			if lim := view_cells * 1.1 + f32(axis); lim < reach do reach = lim
+		}
+		// Exact node range covering every node whose square is within `reach` of the
+		// eye, padded by one on each side to absorb rounding. Emitting a few extra
+		// nodes is harmless (they fail the leaf predicate); missing one is a hole.
+		nx0 := clamp(int(math.floor(f64((eye_cell_x - reach) / f32(axis)))) - 1, 0, full_axis - 1)
+		nx1 := clamp(int(math.floor(f64((eye_cell_x + reach) / f32(axis)))) + 1, 0, full_axis - 1)
+		nz0 := clamp(int(math.floor(f64((eye_cell_z - reach) / f32(axis)))) - 1, 0, full_axis - 1)
+		nz1 := clamp(int(math.floor(f64((eye_cell_z + reach) / f32(axis)))) + 1, 0, full_axis - 1)
+		node_x0 := nx0
+		node_z0 := nz0
+		sub := max(max(nx1 - nx0, nz1 - nz0) + 1, 1)
+		pc := PC_Terrain_Build {
+			heights_addr     = height_base,
+			chunks_addr      = chunk_base,
+			count_addr       = count_base,
+			origin_x         = origin.x,
+			origin_z         = origin.z,
+			cell_size        = cell,
+			eye_x            = eye_x,
+			eye_z            = eye_z,
+			view_distance    = view_distance,
+			subdivide        = subdivide,
+			world_min_x      = origin.x,
+			world_min_z      = origin.z,
+			world_max_x      = origin.x + span,
+			world_max_z      = origin.z + span,
+			cells            = u32(cells),
+			level            = u32(l),
+			n_axis           = u32(sub),
+			max_level        = u32(max_level),
+			height_base      = offsets[l],
+			height_width     = widths[l],
+			step             = u32(1 << uint(l)),
+			segments         = u32(TERRAIN_CHUNK_QUADS),
+			index_count      = index_count,
+			node_x0          = i32(node_x0),
+			node_z0          = i32(node_z0),
+			height_block_x0  = windowed ? block_x0[l] : 0,
+			height_block_z0  = windowed ? block_z0[l] : 0,
+		}
+		if !vulkan_culling_dispatch_terrain_build(cmd, &pc, slot, 1) do return false
+	}
+	vulkan_culling_barrier_compute_to_compute(cmd)
+	return true
+}
+
+// terrain_mesh_record_gpu_cull runs TerrainCull.comp once per active instance:
+// frustum and view-distance cull, then emit a node, indirect command and AABB per
+// surviving level. It resolves the camera from ctx.cullCameraEntity so the
+// CullingBounds freeze pins terrain like the other geometry. `prepass_request`
+// selects the prepass output set; it is ignored when there is no prepass draw
+// (frozen cull) or the set is unavailable.
 @(private)
 terrain_mesh_record_gpu_cull :: proc(
 	cmd: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
 	gpu: ^GPU_Scene,
-	commit_state: bool,
+	prepass_request: bool,
 ) -> bool {
 	if cmd == {} || frame == nil || gpu == nil do return false
 	if !terrain_mesh_active() do return false
 	st := &DEBUG_STATE
 	slot := int(VULKAN_STATE.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
-	if !st.terrain_slot_upload_ok[slot] do return false
-	near_count := st.terrain_slot_chunk_count[slot]
-	far_count := st.terrain_slot_far_count[slot]
-	if near_count == 0 && far_count == 0 {
-		st.terrain_slot_cull_built[slot] = true
-		return true
+
+	any_uploaded := false
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if st.terrain_slot_upload_ok[slot][i] do any_uploaded = true
 	}
+	if !any_uploaded do return false
 
 	cfg := terrain_runtime_config(&gpu.settings)
 	if cfg.hidden {
-		st.terrain_slot_cull_built[slot] = true
+		for i in 0 ..< TERRAIN_MAX_INSTANCES do st.terrain_slot_cull_built[slot][i] = true
 		return true
 	}
+
+	// GPU build uses the same eye the vertex shader's morph uses, so the emitted LOD
+	// set and the morph agree.
+	eye_x, eye_z: f32
+	eye_valid := false
+	if ci := int(gpu.frame_active_camera); ci >= 0 && ci < len(gpu.cameras.data) {
+		eye_x = gpu.cameras.data[ci].eye.x
+		eye_z = gpu.cameras.data[ci].eye.z
+		eye_valid = true
+	}
+
+	// Which output set this cull fills. `disable_occlusion` alone is not enough to
+	// pick the prepass set: the frozen-cull path disables occlusion too but draws
+	// no depth prepass, so its single cull feeds the shading draw.
+	prepass := prepass_request && !renderer_get_culling_debug_frozen() &&
+		terrain_prepass_cull_outputs_ready(slot)
+
+	args := st.terrain_args_buffers[slot]
+	nodes := st.terrain_node_buffers[slot]
+	bounds := st.terrain_bounds_buffers[slot]
+	candidates := st.terrain_candidate_count_buffers[slot]
+	if prepass {
+		args = st.terrain_prepass_args_buffers[slot]
+		nodes = st.terrain_prepass_node_buffers[slot]
+		bounds = st.terrain_prepass_bounds_buffers[slot]
+		candidates = st.terrain_prepass_candidate_count_buffers[slot]
+	}
 	if st.terrain_chunk_buffers[slot].buffer == {} ||
-	   st.terrain_args_buffers[slot].buffer == {} ||
-	   st.terrain_node_buffers[slot].buffer == {} ||
-	   st.terrain_bounds_buffers[slot].buffer == {} ||
-	   st.terrain_candidate_count_buffers[slot].buffer == {} ||
-	   st.terrain_lod_buffers[slot].buffer == {} {
+	   args.buffer == {} || nodes.buffer == {} || bounds.buffer == {} || candidates.buffer == {} {
 		return false
 	}
 
-	sync.mutex_lock(&TERRAIN_MESH.lock)
-	origin := TERRAIN_MESH.origin
-	edge := TERRAIN_MESH.chunk_edge
-	cell := TERRAIN_MESH.cell_size
-	authored_lod := TERRAIN_MESH.lod_distance
-	auto_lod := TERRAIN_MESH.auto_lod
-	sync.mutex_unlock(&TERRAIN_MESH.lock)
-
-	lod0_distance := cfg.lod0_chunks * edge
-	lod_count := clamp(cfg.lod_count, 1, u32(TERRAIN_MESH_LOD_COUNT))
-	tile_cells := int(edge / cell + 0.5)
-	if tile_cells < 1 do tile_cells = 1
-	band_unit := f32(0)
-	if cfg.use_runtime && lod0_distance > 0 {
-		band_unit = lod0_distance
-	} else if authored_lod > 0 {
-		band_unit = authored_lod
-	}
-
-	// The cull's adjacency grid is local to the resident window: 8 pages of 8
-	// tiles is exactly TERRAIN_TILE_AXIS_MAX.
-	grid_min_x := u32(max(TERRAIN_WINDOW_MIN_X, 0)) * u32(TERRAIN_PAGE_TILES)
-	grid_min_z := u32(max(TERRAIN_WINDOW_MIN_Z, 0)) * u32(TERRAIN_PAGE_TILES)
-	grid_min := (grid_min_x & 0xFFFF) | ((grid_min_z & 0xFFFF) << 16)
-
-	// Inscribed radius of the near window; far chunks closer than this (or than
-	// the runtime view distance, whichever is smaller) are skipped so the coarse
-	// tier only fills beyond the detailed one.
-	near_axis := min(
-		TERRAIN_WINDOW_MAX_X - TERRAIN_WINDOW_MIN_X,
-		TERRAIN_WINDOW_MAX_Z - TERRAIN_WINDOW_MIN_Z,
-	)
-	near_radius := f32(max(near_axis, 0)) * f32(TERRAIN_PAGE_CELLS) * cell * 0.5
-
 	flags: u32
-	if cfg.use_runtime do flags |= 1
-	if auto_lod do flags |= 2
 	if gpu.settings.frustum_culling do flags |= 4
-	if st.terrain_slot_reset_lod[slot] do flags |= 8
-	if commit_state do flags |= 16
 
-	pc := PC_Terrain_Cull {
-		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
-		chunks_addr                      = u64(st.terrain_chunk_buffers[slot].device_address),
-		args_addr                        = u64(st.terrain_args_buffers[slot].device_address),
-		nodes_addr                       = u64(st.terrain_node_buffers[slot].device_address),
-		bounds_addr                      = u64(st.terrain_bounds_buffers[slot].device_address),
-		candidate_count_addr             = u64(st.terrain_candidate_count_buffers[slot].device_address),
-		lod_state_addr                   = u64(st.terrain_lod_buffers[slot].device_address),
-		chunk_count                      = near_count,
-		lod_count                        = lod_count,
-		flags                            = flags,
-		origin_x                         = origin.x,
-		origin_z                         = origin.z,
-		cell_size                        = cell,
-		grid_min                         = grid_min,
-		tile_cells                       = f32(tile_cells),
-		authored_lod                     = authored_lod,
-		lod0_distance                    = lod0_distance,
-		band_unit                        = band_unit,
-		view_distance                    = cfg.view_distance,
-		far_offset                       = near_count,
-		far_count                        = far_count,
-		near_radius                      = near_radius,
+	frame_ctx := frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
+	chunk_base := u64(st.terrain_chunk_buffers[slot].device_address)
+	args_base := u64(args.device_address)
+	node_base := u64(nodes.device_address)
+	bounds_base := u64(bounds.device_address)
+	candidate_base := u64(candidates.device_address)
+
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if !st.terrain_slot_upload_ok[slot][i] do continue
+		chunk_count := st.terrain_slot_chunk_count[slot][i]
+		if chunk_count == 0 {
+			st.terrain_slot_cull_built[slot][i] = true
+			continue
+		}
+
+		state := &TERRAIN_MESHES[i]
+		sync.mutex_lock(&state.lock)
+		origin := state.origin
+		cell := state.cell_size
+		span := f32(state.cells) * state.cell_size
+		gpu_build := state.clip.gpu_build
+		sync.mutex_unlock(&state.lock)
+
+		if gpu_build && !st.terrain_slot_build_done[slot][i] {
+			built := eye_valid && terrain_mesh_record_gpu_build(cmd, slot, i, eye_x, eye_z, cfg.view_distance, cfg.lod_subdivide)
+			st.terrain_slot_build_done[slot][i] = true
+			if !built {
+				// No camera or a missing buffer: draw nothing this frame rather than
+				// letting the cull dereference a null build count.
+				st.terrain_slot_upload_ok[slot][i] = false
+				st.terrain_slot_cull_built[slot][i] = true
+				continue
+			}
+		}
+
+		count_offset := terrain_instance_offset(vk.DeviceSize(size_of(u32)), i)
+		pc := PC_Terrain_Cull {
+			frame_global_context_buffer_addr = frame_ctx,
+			chunks_addr                      = chunk_base + u64(terrain_instance_offset(TERRAIN_CHUNK_DESC_BYTES, i)),
+			args_addr                        = args_base + u64(terrain_instance_offset(TERRAIN_ARGS_BYTES, i)),
+			nodes_addr                       = node_base + u64(terrain_instance_offset(TERRAIN_NODE_BYTES, i)),
+			bounds_addr                      = bounds_base + u64(terrain_instance_offset(TERRAIN_BOUNDS_BYTES, i)),
+			candidate_count_addr             = candidate_base + u64(count_offset),
+			chunk_count                      = chunk_count,
+			flags                            = flags,
+			origin_x                         = origin.x,
+			origin_z                         = origin.z,
+			cell_size                        = cell,
+			view_distance                    = cfg.view_distance,
+			world_min_x                      = origin.x,
+			world_min_z                      = origin.z,
+			world_max_x                      = origin.x + span,
+			world_max_z                      = origin.z + span,
+		}
+		if gpu_build {
+			pc.chunk_count = u32(TERRAIN_CHUNK_CAP)
+			pc.use_build_count = 1
+			pc.build_count_addr = u64(st.terrain_build_count_buffers[slot].device_address) + u64(count_offset)
+		}
+		if !vulkan_culling_dispatch_terrain_cull(cmd, &pc, slot, 1) do return false
+		vulkan_culling_barrier_compute_to_compute(cmd)
+		st.terrain_slot_cull_built[slot][i] = true
 	}
-	// One workgroup owns the whole terrain so the CDLOD adjacency relax can run in
-	// shared memory.
-	if !vulkan_culling_dispatch_terrain_cull(cmd, &pc, slot, 1) do return false
-	// Make the candidate args / bounds / count visible to the compaction.
-	vulkan_culling_barrier_compute_to_compute(cmd)
-	st.terrain_slot_reset_lod[slot] = false
-	st.terrain_slot_cull_built[slot] = true
 	return true
 }
 
-// terrain_mesh_compact_against_hzb compacts the candidate args built by
-// TerrainCull.comp against the bound Hi-Z pyramid into `dest_args`, bumping
-// `dest_count`. The prepass and shade passes use separate destination buffers so
-// the temporal prepass list never clobbers the shade pass's fresh list.
+// terrain_mesh_compact_against_hzb compacts instance `index`'s candidate args
+// against the bound Hi-Z pyramid into `dest_args`, bumping `dest_count`. The
+// prepass and shade passes use separate source and destination buffers so neither
+// list clobbers the other.
 @(private)
 terrain_mesh_compact_against_hzb :: proc(
 	cmd: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
+	index: int,
+	source_args: Vulkan_Buffer,
+	source_bounds: Vulkan_Buffer,
+	source_candidates: Vulkan_Buffer,
 	dest_args: Vulkan_Buffer,
 	dest_count: Vulkan_Buffer,
+	occlusion_mode: u32,
 ) -> bool {
 	if cmd == {} || frame == nil do return false
 	st := &DEBUG_STATE
 	slot := int(VULKAN_STATE.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 
-	count := st.terrain_slot_draw_count[slot]
-	if st.terrain_args_buffers[slot].buffer == {} ||
-	   st.terrain_bounds_buffers[slot].buffer == {} ||
+	count := st.terrain_slot_draw_count[slot][index]
+	if source_args.buffer == {} ||
+	   source_bounds.buffer == {} ||
+	   source_candidates.buffer == {} ||
 	   dest_args.buffer == {} ||
-	   dest_count.buffer == {} ||
-	   st.terrain_candidate_count_buffers[slot].buffer == {} {
+	   dest_count.buffer == {} {
 		return false
 	}
 	if count == 0 do return true
@@ -1522,17 +2589,21 @@ terrain_mesh_compact_against_hzb :: proc(
 	// The candidates were built earlier this frame; make them visible here.
 	vulkan_culling_barrier_compute_to_compute(cmd)
 
+	args_offset := terrain_instance_offset(TERRAIN_ARGS_BYTES, index)
+	count_offset := terrain_instance_offset(vk.DeviceSize(size_of(u32)), index)
+
 	// Reset the draw count as a transfer op so no thread races the reset.
-	vk.CmdFillBuffer(cmd, dest_count.buffer, 0, 4, 0)
+	vk.CmdFillBuffer(cmd, dest_count.buffer, count_offset, 4, 0)
 	indirect_count_barrier(cmd, {.TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
 
 	pc := PC_Terrain_HZB {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
-		source_args_addr                 = u64(st.terrain_args_buffers[slot].device_address),
-		bounds_addr                      = u64(st.terrain_bounds_buffers[slot].device_address),
-		dest_args_addr                   = u64(dest_args.device_address),
-		draw_count_addr                  = u64(dest_count.device_address),
-		candidate_count_addr             = u64(st.terrain_candidate_count_buffers[slot].device_address),
+		source_args_addr                 = u64(source_args.device_address) + u64(args_offset),
+		bounds_addr                      = u64(source_bounds.device_address) + u64(terrain_instance_offset(TERRAIN_BOUNDS_BYTES, index)),
+		dest_args_addr                   = u64(dest_args.device_address) + u64(args_offset),
+		draw_count_addr                  = u64(dest_count.device_address) + u64(count_offset),
+		candidate_count_addr             = u64(source_candidates.device_address) + u64(count_offset),
+		occlusion_mode                   = occlusion_mode,
 	}
 	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
 	groups := (count + workgroup - 1) / workgroup
@@ -1545,10 +2616,10 @@ terrain_mesh_compact_against_hzb :: proc(
 	return true
 }
 
-// terrain_mesh_record_hzb_cull compacts this frame's GPU-built terrain candidates
-// against the freshly built Hi-Z pyramid for the shading draw. Runs inside the
-// shade culling compute chain before the traditional pass; on success the draw
-// uses vkCmdDrawIndexedIndirectCount.
+// terrain_mesh_record_hzb_cull compacts each active instance's GPU-built terrain
+// candidates against the freshly built Hi-Z pyramid for the shading draw. Runs
+// inside the shade culling compute chain before the traditional pass; on success
+// the draw uses vkCmdDrawIndexedIndirectCount.
 @(private)
 terrain_mesh_record_hzb_cull :: proc(cmd: vk.CommandBuffer, frame: ^Frame_Context_State) -> bool {
 	if cmd == {} || frame == nil do return false
@@ -1561,75 +2632,81 @@ terrain_mesh_record_hzb_cull :: proc(cmd: vk.CommandBuffer, frame: ^Frame_Contex
 	st := &DEBUG_STATE
 	slot := int(VULKAN_STATE.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
-	if st.terrain_slot_hzb_compacted[slot] do return true
-	if !terrain_mesh_compact_against_hzb(
-		cmd,
-		frame,
-		st.terrain_compact_args_buffers[slot],
-		st.terrain_count_buffers[slot],
-	) {
-		return false
+
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if !st.terrain_slot_upload_ok[slot][i] do continue
+		if st.terrain_slot_hzb_compacted[slot][i] do continue
+		// Shade pass: the depth prepass rebuilt this frame's pyramid, so use the
+		// tight test (0); without a prepass we read an N-1-old pyramid (2).
+		mode := u32(vulkan_traditional_hzb_prepass_available() ? 0 : 2)
+		if !terrain_mesh_compact_against_hzb(
+			cmd, frame, i,
+			st.terrain_args_buffers[slot],
+			st.terrain_bounds_buffers[slot],
+			st.terrain_candidate_count_buffers[slot],
+			st.terrain_compact_args_buffers[slot],
+			st.terrain_count_buffers[slot],
+			mode,
+		) {
+			return false
+		}
+		st.terrain_slot_hzb_compacted[slot][i] = true
 	}
-	st.terrain_slot_hzb_compacted[slot] = true
 	return true
 }
 
-// terrain_mesh_record_prepass_hzb_cull is the temporal (N-1) counterpart: it
-// compacts the same candidates against the resident previous-frame pyramid for
-// the depth prepass only. The shade pass later recompacts against this frame's
-// fresh pyramid, so the two lists stay independent.
+// Terrain_Draw_Source resolves which args/count list an instance draws from this
+// frame (the Hi-Z compacted list when the compaction ran, otherwise the raw
+// candidate list), plus the fixed-stride offsets into those buffers.
 @(private)
-terrain_mesh_record_prepass_hzb_cull :: proc(cmd: vk.CommandBuffer, frame: ^Frame_Context_State) -> bool {
-	if cmd == {} || frame == nil do return false
-	if renderer_get_culling_debug_frozen() do return false
-	if !TERRAIN_HZB_ALLOWED do return false
-	if !terrain_mesh_active() do return false
+Terrain_Draw_Source :: struct {
+	args_buffer:  vk.Buffer,
+	args_offset:  vk.DeviceSize,
+	count_buffer: vk.Buffer,
+	count_offset: vk.DeviceSize,
+	count:        u32,
+}
+
+@(private)
+terrain_draw_source :: proc(
+	slot, index: int,
+	compacted: bool,
+	compact_args: Vulkan_Buffer,
+	compact_count: Vulkan_Buffer,
+	raw_args: Vulkan_Buffer,
+	raw_count: Vulkan_Buffer,
+) -> (src: Terrain_Draw_Source, ok: bool) {
 	st := &DEBUG_STATE
-	slot := int(VULKAN_STATE.frame_index)
-	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
-	if st.terrain_slot_prepass_compacted[slot] do return true
-	if !terrain_mesh_compact_against_hzb(
-		cmd,
-		frame,
-		st.terrain_prepass_compact_args_buffers[slot],
-		st.terrain_prepass_count_buffers[slot],
-	) {
-		return false
-	}
-	st.terrain_slot_prepass_compacted[slot] = true
-	return true
+	count := st.terrain_slot_draw_count[slot][index]
+	if count == 0 do return {}, false
+	use_compact := compacted && compact_args.buffer != {} && compact_count.buffer != {}
+	src.args_buffer = use_compact ? compact_args.buffer : raw_args.buffer
+	src.count_buffer = use_compact ? compact_count.buffer : raw_count.buffer
+	if src.count_buffer == {} do return {}, false
+	src.args_offset = terrain_instance_offset(TERRAIN_ARGS_BYTES, index)
+	src.count_offset = terrain_instance_offset(vk.DeviceSize(size_of(u32)), index)
+	src.count = count
+	return src, true
 }
 
-// terrain_prepass_compact_ready reports whether the prepass draw should use the
-// temporally compacted args instead of the raw candidate list.
-terrain_prepass_compact_ready :: proc(compacted: bool, args_ready, count_ready: bool) -> bool {
-	return compacted && args_ready && count_ready
-}
-
-// terrain_mesh_record draws the mega mesh. It uploads the revision, binds the
-// shared index buffer and issues one draw over the frame's prepared args.
+// terrain_mesh_record_indirect draws every active instance: it binds the shared
+// index buffer once and issues one DrawIndexedIndirectCount per instance, pushing
+// that instance's root header. The cull built each instance's args earlier this
+// frame.
 @(private)
 terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
 	st := &DEBUG_STATE
 	slot := int(VULKAN_STATE.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
-	if !st.terrain_slot_upload_ok[slot] do return false
-	// The GPU cull must have published this frame's count before the draw reads it.
-	if !st.terrain_slot_cull_built[slot] do return false
 	if st.terrain_index_buffers[slot].buffer == {} || st.terrain_args_buffers[slot].buffer == {} do return false
 
-	command_count := st.terrain_slot_draw_count[slot]
-	if command_count == 0 do return true
-
-	// Draw from the compacted list when the Hi-Z compaction ran, otherwise from
-	// the candidate list. Both publish a GPU-resident count, so the draw is a
-	// DrawIndexedIndirectCount with `command_count` as the upper bound.
-	use_compact := st.terrain_slot_hzb_compacted[slot] &&
-		st.terrain_compact_args_buffers[slot].buffer != {} &&
-		st.terrain_count_buffers[slot].buffer != {}
-	args_buffer := use_compact ? st.terrain_compact_args_buffers[slot].buffer : st.terrain_args_buffers[slot].buffer
-	count_buffer := use_compact ? st.terrain_count_buffers[slot].buffer : st.terrain_candidate_count_buffers[slot].buffer
-	if count_buffer == {} do return false
+	any_ready := false
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if st.terrain_slot_upload_ok[slot][i] && st.terrain_slot_cull_built[slot][i] {
+			any_ready = true
+		}
+	}
+	if !any_ready do return false
 
 	gpu := &MODULE_STATE_VALUE.gpu
 	camera_index := int(gpu.frame_active_camera)
@@ -1642,108 +2719,149 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
 
 	mat: Terrain_Material
 	terrain_material_snapshot(&mat)
-	pc := PC_Terrain {
-		terrain_buffer_addr = u64(st.terrain_root_buffers[slot].device_address),
-		eye_xy             = {camera.eye.x, camera.eye.y},
-		view_proj          = camera.view_proj_vulkan,
-		vertex_count       = 0,
-		eye_z              = camera.eye.z,
-		debug_view         = u64(debug_code),
-		material0          = {mat.base_color.x, mat.base_color.y, mat.base_color.z, mat.grid_spacing},
-		material1          = {mat.grid_strength, TERRAIN_SUN.x, TERRAIN_SUN.y, TERRAIN_SUN.z},
+	base := PC_Terrain {
+		eye_xy       = {camera.eye.x, camera.eye.y},
+		view_proj    = camera.view_proj_vulkan,
+		vertex_count = 0,
+		eye_z        = camera.eye.z,
+		debug_view   = u64(debug_code),
+		material0    = {mat.base_color.x, mat.base_color.y, mat.base_color.z, mat.grid_spacing},
+		material1    = {mat.grid_strength, TERRAIN_SUN.x, TERRAIN_SUN.y, TERRAIN_SUN.z},
 	}
-	vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
-	vk.CmdDrawIndexedIndirectCount(
-		cmd,
-		args_buffer,
-		0,
-		count_buffer,
-		0,
-		command_count,
-		u32(size_of(GPU_Indirect_Command)),
-	)
+
+	root_base := u64(st.terrain_root_buffers[slot].device_address)
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if !st.terrain_slot_upload_ok[slot][i] || !st.terrain_slot_cull_built[slot][i] do continue
+		src, ok := terrain_draw_source(
+			slot, i,
+			st.terrain_slot_hzb_compacted[slot][i],
+			st.terrain_compact_args_buffers[slot],
+			st.terrain_count_buffers[slot],
+			st.terrain_args_buffers[slot],
+			st.terrain_candidate_count_buffers[slot],
+		)
+		if !ok do continue
+		pc := base
+		pc.terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
+		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
+		vk.CmdDrawIndexedIndirectCount(
+			cmd,
+			src.args_buffer,
+			src.args_offset,
+			src.count_buffer,
+			src.count_offset,
+			src.count,
+			u32(size_of(GPU_Indirect_Command)),
+		)
+	}
 	return true
 }
 
-// terrain_mesh_record_depth_prepass draws the frustum-visible terrain depth
-// into the Hi-Z prepass render scope. It uses the temporally compacted args when
-// the temporal prepass cull ran, otherwise the raw candidate list, and the
-// depth-only terrain pipeline, so the heightfield contributes occluders to this
-// frame's pyramid without shading.
+// terrain_mesh_record_depth_prepass draws every active instance's frustum-visible
+// terrain depth into the Hi-Z prepass render scope. It draws the prepass cull's
+// raw candidate list (frustum-only; terrain is never temporally occlusion-culled
+// here - see vulkan_record_culling_passes) with the depth-only terrain pipeline,
+// so the heightfield contributes complete occluders to this frame's pyramid.
 @(private)
 terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 	st := &DEBUG_STATE
 	if cmd == {} || st.terrain_depth_pipeline == nil do return false
 	slot := int(VULKAN_STATE.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
-	if !st.terrain_slot_upload_ok[slot] do return false
-	if !st.terrain_slot_cull_built[slot] do return false
-	if st.terrain_index_buffers[slot].buffer == {} || st.terrain_args_buffers[slot].buffer == {} do return false
-	if st.terrain_candidate_count_buffers[slot].buffer == {} do return false
+	if st.terrain_index_buffers[slot].buffer == {} do return false
 
-	command_count := st.terrain_slot_draw_count[slot]
-	if command_count == 0 do return true
+	// The prepass draws the prepass cull's own args/node set when it exists, so an
+	// earlier prepass draw can never alias the shade cull's later writes.
+	use_prepass := terrain_prepass_cull_outputs_ready(slot)
+	if use_prepass {
+		if st.terrain_prepass_root_mapped[slot] == nil ||
+		   st.terrain_prepass_args_buffers[slot].buffer == {} ||
+		   st.terrain_prepass_candidate_count_buffers[slot].buffer == {} {
+			return false
+		}
+	} else if st.terrain_args_buffers[slot].buffer == {} ||
+	          st.terrain_candidate_count_buffers[slot].buffer == {} {
+		return false
+	}
 
-	use_compact := terrain_prepass_compact_ready(
-		st.terrain_slot_prepass_compacted[slot],
-		st.terrain_prepass_compact_args_buffers[slot].buffer != {},
-		st.terrain_prepass_count_buffers[slot].buffer != {},
-	)
-	args_buffer := use_compact ? st.terrain_prepass_compact_args_buffers[slot].buffer : st.terrain_args_buffers[slot].buffer
-	count_buffer := use_compact ? st.terrain_prepass_count_buffers[slot].buffer : st.terrain_candidate_count_buffers[slot].buffer
+	any_ready := false
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if st.terrain_slot_upload_ok[slot][i] && st.terrain_slot_cull_built[slot][i] {
+			any_ready = true
+		}
+	}
+	if !any_ready do return false
 
 	gpu := &MODULE_STATE_VALUE.gpu
 	camera_index := int(gpu.frame_active_camera)
 	if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return false
 	camera := &gpu.cameras.data[camera_index]
 
-	pipeline, layout := vulkan_pipeline_vk(st.terrain_depth_pipeline)
+	use_generated := st.terrain_generated && st.terrain_generated_depth_pipeline != nil
+	active := st.terrain_depth_pipeline
+	if use_generated do active = st.terrain_generated_depth_pipeline
+	pipeline, layout := vulkan_pipeline_vk(active)
 	if pipeline == {} || layout == {} do return false
 
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
-	pc := PC_Terrain {
-		terrain_buffer_addr = u64(st.terrain_root_buffers[slot].device_address),
-		eye_xy             = {camera.eye.x, camera.eye.y},
-		view_proj          = camera.view_proj_vulkan,
-		eye_z              = camera.eye.z,
+	if use_generated {
+		// The generated depth fragment samples the opacity-mask texture, so its
+		// pipeline layout includes the bindless set (set 1).
+		vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, slot)
 	}
-	vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
+	base := PC_Terrain {
+		eye_xy    = {camera.eye.x, camera.eye.y},
+		view_proj = camera.view_proj_vulkan,
+		eye_z     = camera.eye.z,
+	}
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
-	vk.CmdDrawIndexedIndirectCount(
-		cmd,
-		args_buffer,
-		0,
-		count_buffer,
-		0,
-		command_count,
-		u32(size_of(GPU_Indirect_Command)),
-	)
+
+	root_header := st.terrain_root_buffers[slot]
+	if use_prepass do root_header = st.terrain_prepass_root_buffers[slot]
+	root_base := u64(root_header.device_address)
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if !st.terrain_slot_upload_ok[slot][i] || !st.terrain_slot_cull_built[slot][i] do continue
+		src, ok := terrain_draw_source(
+			slot, i,
+			false, {}, {},
+			use_prepass ? st.terrain_prepass_args_buffers[slot] : st.terrain_args_buffers[slot],
+			use_prepass ? st.terrain_prepass_candidate_count_buffers[slot] : st.terrain_candidate_count_buffers[slot],
+		)
+		if !ok do continue
+		pc := base
+		pc.terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
+		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
+		vk.CmdDrawIndexedIndirectCount(
+			cmd,
+			src.args_buffer,
+			src.args_offset,
+			src.count_buffer,
+			src.count_offset,
+			src.count,
+			u32(size_of(GPU_Indirect_Command)),
+		)
+	}
 	return true
 }
 
-// terrain_mesh_record_overdraw replays the same indirect commands into the
-// additive overdraw target. The args were built earlier in the frame.
+// terrain_mesh_record_overdraw replays every active instance's indirect commands
+// into the additive overdraw target. The args were built earlier in the frame.
 @(private)
 terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 	st := &DEBUG_STATE
 	slot := int(VULKAN_STATE.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 	if st.terrain_overdraw_pipeline == nil do return false
-	command_count := st.terrain_slot_draw_count[slot]
-	if command_count == 0 do return false
-	if !st.terrain_slot_upload_ok[slot] do return false
-	if !st.terrain_slot_cull_built[slot] do return false
 	if st.terrain_index_buffers[slot].buffer == {} || st.terrain_args_buffers[slot].buffer == {} do return false
 
-	// Mirror the main draw's arg source: the compacted list + count when the Hi-Z
-	// compaction ran, otherwise the candidate args + candidate count.
-	use_compact := st.terrain_slot_hzb_compacted[slot] &&
-		st.terrain_compact_args_buffers[slot].buffer != {} &&
-		st.terrain_count_buffers[slot].buffer != {}
-	args_buffer := use_compact ? st.terrain_compact_args_buffers[slot].buffer : st.terrain_args_buffers[slot].buffer
-	count_buffer := use_compact ? st.terrain_count_buffers[slot].buffer : st.terrain_candidate_count_buffers[slot].buffer
-	if count_buffer == {} do return false
+	any_ready := false
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if st.terrain_slot_upload_ok[slot][i] && st.terrain_slot_cull_built[slot][i] {
+			any_ready = true
+		}
+	}
+	if !any_ready do return false
 
 	pipeline, layout := vulkan_pipeline_vk(st.terrain_overdraw_pipeline)
 	if pipeline == {} || layout == {} do return false
@@ -1754,23 +2872,38 @@ terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 	camera := &gpu.cameras.data[camera_index]
 
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
-	pc := PC_Terrain {
-		terrain_buffer_addr = u64(st.terrain_root_buffers[slot].device_address),
-		eye_xy             = {camera.eye.x, camera.eye.y},
-		view_proj          = camera.view_proj_vulkan,
-		vertex_count       = 0,
-		eye_z              = camera.eye.z,
+	base := PC_Terrain {
+		eye_xy       = {camera.eye.x, camera.eye.y},
+		view_proj    = camera.view_proj_vulkan,
+		vertex_count = 0,
+		eye_z        = camera.eye.z,
 	}
-	vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
-	vk.CmdDrawIndexedIndirectCount(
-		cmd,
-		args_buffer,
-		0,
-		count_buffer,
-		0,
-		command_count,
-		u32(size_of(GPU_Indirect_Command)),
-	)
+
+	root_base := u64(st.terrain_root_buffers[slot].device_address)
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if !st.terrain_slot_upload_ok[slot][i] || !st.terrain_slot_cull_built[slot][i] do continue
+		src, ok := terrain_draw_source(
+			slot, i,
+			st.terrain_slot_hzb_compacted[slot][i],
+			st.terrain_compact_args_buffers[slot],
+			st.terrain_count_buffers[slot],
+			st.terrain_args_buffers[slot],
+			st.terrain_candidate_count_buffers[slot],
+		)
+		if !ok do continue
+		pc := base
+		pc.terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
+		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
+		vk.CmdDrawIndexedIndirectCount(
+			cmd,
+			src.args_buffer,
+			src.args_offset,
+			src.count_buffer,
+			src.count_offset,
+			src.count,
+			u32(size_of(GPU_Indirect_Command)),
+		)
+	}
 	return true
 }

@@ -338,10 +338,55 @@ hiz_camera_cut_detection :: proc(t: ^testing.T) {
 	camera.proj_vulkan[0] = 1.0
 
 	// A large turn invalidates it.
-	camera.view[8] = 1.0
-	camera.view[10] = 0.0
-	testing.expect(t, !vulkan_hiz_camera_matches(&camera))
-}
+		camera.view[8] = 1.0
+		camera.view[10] = 0.0
+		testing.expect(t, !vulkan_hiz_camera_matches(&camera))
+	}
+
+	// The depth-prepass temporal overlap cull must only reuse an N-1 pyramid while
+	// the viewpoint is effectively unchanged: a small drift that the coarse
+	// camera-cut test still tolerates must not reuse stale occluder depth (that
+	// rejects newly disoccluded geometry for a frame). Pin the tight match.
+	@(test)
+	temporal_cull_match_is_tighter_than_camera_cut :: proc(t: ^testing.T) {
+		state := &VULKAN_HIZ_STATE
+		previous := state^
+		defer state^ = previous
+
+		state.initialized = true
+		slot := vulkan_hiz_slot()
+		testing.expect(t, slot != nil)
+		if slot == nil do return
+
+		camera := Gpu_Camera {
+			view        = mth.MAT4_IDENTITY,
+			proj_vulkan = mth.MAT4_IDENTITY,
+			eye         = {0, 0, 0, 1},
+			params      = {0.1, 1000, 0, 0}, // far = 1000
+		}
+		vulkan_hiz_snapshot_camera(&camera)
+
+		// The coarse cut test tolerates a 50 m drift (far * 0.1 = 100 m).
+		camera.eye = {50, 0, 0, 1}
+		testing.expect(t, vulkan_hiz_camera_matches(&camera), "cut test still matches 50 m")
+		// The temporal cull must not: 50 m > far * 0.02 = 20 m.
+		testing.expect(t, !vulkan_hiz_camera_matches_temporal(&camera), "temporal rejects 50 m drift")
+
+		// Within the tight tolerance both agree.
+		camera.eye = {10, 0, 0, 1}
+		testing.expect(t, vulkan_hiz_camera_matches(&camera))
+		testing.expect(t, vulkan_hiz_camera_matches_temporal(&camera), "temporal matches 10 m drift")
+
+		// A ~20 deg turn is fine for the coarse cut (dot 0.94 > 0.5) but not for the
+		// temporal cull (dot 0.94 < 0.98).
+		camera.eye = {0, 0, 0, 1}
+		sin20 := f32(0.3420201)
+		cos20 := f32(0.9396926)
+		camera.view[8] = -sin20
+		camera.view[10] = cos20
+		testing.expect(t, vulkan_hiz_camera_matches(&camera), "cut test tolerates 20 deg")
+		testing.expect(t, !vulkan_hiz_camera_matches_temporal(&camera), "temporal rejects 20 deg")
+	}
 
 // culling_occlusion_mode selects the Hi-Z test a pass uses. The depth-prepass
 // cull stays occlusion-off unless temporal culling has a matched previous
@@ -372,39 +417,6 @@ temporal_cull_parse_only_zero_disables :: proc(t: ^testing.T) {
 	testing.expect(t, temporal_cull_parse("") == true)
 	testing.expect(t, temporal_cull_parse("1") == true)
 	testing.expect(t, temporal_cull_parse("true") == true)
-}
-
-// terrain_prepass_compact_ready gates the prepass draw onto the temporal compact
-// list only when the compaction actually produced both buffers.
-@(test)
-terrain_prepass_compact_ready_requires_list_and_buffers :: proc(t: ^testing.T) {
-	testing.expect(t, terrain_prepass_compact_ready(true, true, true))
-	testing.expect(t, !terrain_prepass_compact_ready(false, true, true))
-	testing.expect(t, !terrain_prepass_compact_ready(true, false, true))
-	testing.expect(t, !terrain_prepass_compact_ready(true, true, false))
-}
-
-// terrain_hzb_gate allows async compute on the previous-frame (fallback) path,
-// where the pyramid was written by a completed graphics submission, but keeps
-// the depth-prepass path gated until its mid-frame pyramid is proven safe
-// across queues.
-@(test)
-terrain_hzb_gate_async_fallback_vs_prepass :: proc(t: ^testing.T) {
-	// Fallback (fresh=false): camera settled, async on, everything else valid.
-	testing.expect(t, terrain_hzb_gate(true, true, true, true, false, 2, false, true, true, true))
-	// Same but not settled -> no occlusion (slot ring not covered).
-	testing.expect(t, !terrain_hzb_gate(true, true, true, true, false, 1, false, true, true, true))
-	// Prepass (fresh=true): async on is rejected; async off is allowed.
-	testing.expect(t, !terrain_hzb_gate(true, true, true, true, true, 0, false, true, true, true))
-	testing.expect(t, terrain_hzb_gate(true, true, true, true, true, 0, false, false, true, true))
-	// Any hard prerequisite disables occlusion.
-	testing.expect(t, !terrain_hzb_gate(false, true, true, true, false, 2, false, false, true, true))
-	testing.expect(t, !terrain_hzb_gate(true, false, true, true, false, 2, false, false, true, true))
-	testing.expect(t, !terrain_hzb_gate(true, true, false, true, false, 2, false, false, true, true))
-	testing.expect(t, !terrain_hzb_gate(true, true, true, false, false, 2, false, false, true, true))
-	testing.expect(t, !terrain_hzb_gate(true, true, true, true, false, 2, true, false, true, true))
-	testing.expect(t, !terrain_hzb_gate(true, true, true, true, false, 2, false, false, false, true))
-	testing.expect(t, !terrain_hzb_gate(true, true, true, true, false, 2, false, false, true, false))
 }
 
 // culling_dynamic_fallback names the case where chunks own the statics but
@@ -562,6 +574,33 @@ frustum_mirror_matches_plane_side :: proc(t: ^testing.T) {
 	testing.expect(t, sphere_inside_frustum({0, 0, 0}, 1, planes))
 	testing.expect(t, !sphere_inside_frustum({9.5, 0, 0}, 1, planes))
 	testing.expect(t, !sphere_inside_frustum({100, 0, 0}, 1, planes))
+}
+
+// Guards the GPU terrain AABB frustum path headlessly: "counter-clockwise" planes
+// extracted from a real perspective VP must reject a chunk behind the camera and
+// one far off to the side, while keeping a chunk in front. TerrainCull.comp uses
+// exactly this AABB test (mirrored by aabb_frustum_state) after building the leaf
+// bounds from coord/size/cellSize.
+@(test)
+terrain_chunk_aabb_frustum_rejects_outside :: proc(t: ^testing.T) {
+	vp := mat4_mul(mat4_perspective(math.PI / 3, 1.0, 0.1, 1000.0), mth.MAT4_IDENTITY)
+	planes := frustum_planes_from_view_proj(vp)
+
+	front_min := mth.Vec3{-10, -2, -60}
+	front_max := mth.Vec3{10, 2, -40}
+	testing.expect(
+		t,
+		aabb_frustum_state(front_min, front_max, planes) != 0,
+		"chunk in front of the camera must survive",
+	)
+
+	back_min := mth.Vec3{-10, -2, 40}
+	back_max := mth.Vec3{10, 2, 60}
+	testing.expect_value(t, aabb_frustum_state(back_min, back_max, planes), u8(0))
+
+	side_min := mth.Vec3{1000, -2, -60}
+	side_max := mth.Vec3{1100, 2, -40}
+	testing.expect_value(t, aabb_frustum_state(side_min, side_max, planes), u8(0))
 }
 
 @(test)

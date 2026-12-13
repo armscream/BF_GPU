@@ -2,10 +2,23 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference2 : require
 
-// Terrain surface pass (Render_Domain.Terrain). The CPU publishes only a height
-// field plus, per visible chunk, a uniform index grid and node constants; this
-// stage derives the world position and normal on the GPU and morphs toward the
-// next coarser grid by distance (CDLOD), so LOD transitions have no seam.
+// Terrain surface pass (Render_Domain.Terrain). The CPU publishes a world-anchored
+// quadtree (CDLOD): the authored height field plus, per visible leaf, a chunk
+// descriptor. This stage derives the world position and normal on the GPU.
+//
+// The geometry is world-fixed in XZ: every vertex keeps the world cell its own LOD
+// lattice assigns, so the surface never slides sideways as the camera moves. Only
+// Y eases between LODs: a vertex blends from its own lattice sample toward the
+// bilinear value of the next-coarser (parent) lattice as the eye recedes, reaching
+// the parent exactly when the coarser chunk would take over. That removes the
+// discrete one-frame height pop at an LOD switch without the lateral shake of an
+// eye-distance XZ morph. Because the weight is a pure function of the vertex's
+// shared world position and the parent lattice is the same global grid for every
+// chunk of a level, two chunks that touch a vertex compute the same morphed Y
+// there, so the morph alone cannot crack a seam. Different LODs are joined by a
+// morph-aware per-edge weld (see node.morph): a fine edge follows the coarser
+// neighbour's *rendered* (morphed) edge, so the surface stays watertight at every
+// camera distance.
 // It forwards the interface the Shader Graph emitter targets:
 //   location 0: vec2 v_uv     (world XZ, world-aligned)
 //   location 1: vec3 v_world
@@ -21,10 +34,10 @@ layout(buffer_reference, std430) readonly buffer TerrainHeightBuffer {
 };
 
 struct TerrainNode {
-    vec4 gp;    // grid x0, grid z0, cells x, cells z
-    vec4 grid;  // step (cells), cols, rows, lod
-    vec4 morph; // morph band low/high (metres), reserved, reserved
-    vec4 page;  // height slot, block grid x0, block grid z0, block width
+    vec4 gp;    // chunk world origin x, z (cells), extent x, z (cells)
+    vec4 grid;  // step (cells), vertex cols (segments + 1), vertex rows (segments + 1), unused
+    vec4 morph; // per-edge coarser-neighbour step (cells): -X, +X, -Z, +Z; 0 = none
+    vec4 page;  // block base (float index), block grid x0, block grid z0, block width
 };
 
 layout(buffer_reference, std430) readonly buffer TerrainNodeBuffer {
@@ -37,14 +50,18 @@ layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {
 };
 
 // Root header: the buffer references plus the mesh transform constants. The
-// decal fields describe the world-space normal-depth layer.
+// decal fields describe the world-space normal-depth layer and `bounds` the
+// authored world rectangle (min x, min z, max x, max z) that the fragments clip
+// the surface to.
 layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainHeightBuffer heights;
     TerrainNodeBuffer nodes;
-    vec4 mesh; // origin.x, origin.z, cell_size, height_width
+    vec4 mesh; // origin.x, origin.z, cell_size, clip block width
     TerrainDecalBuffer decals;
     uvec2 pad; // std430 alignment before the trailing vec4
     vec4 decal; // origin.x, origin.z, resolution, span (metres)
+    vec4 bounds; // authored world extent: min x, min z, max x, max z
+    vec4 lod; // x = LOD subdivide ratio (matches the CPU distance selection)
 };
 
 layout(push_constant) uniform PushConstants {
@@ -62,25 +79,118 @@ layout(location = 0) out vec2 v_uv;
 layout(location = 1) out vec3 v_world;
 layout(location = 2) out vec3 v_normal;
 
-const float LOD_MORPH_MIN_SPAN = 1e-3;
-
-// Height samples live in a resident page pool: `base` selects the page's slot and
-// `lx`/`lz` are block-local. The block carries a one-cell apron, so normals and
-// the morph sample the neighbouring page's real heights at a seam.
+// Height samples live in a per-level block: `base` selects the block and
+// `lx`/`lz` are block-local. The block carries a two-sample apron, so normals and
+// the seam weld sample the neighbouring block's real heights at a boundary.
 float terrain_height(TerrainHeightBuffer h, int base, int width, int lx, int lz) {
     int x = clamp(lx, 0, width - 1);
     int z = clamp(lz, 0, width - 1);
     return h.data[base + z * width + x];
 }
 
-// Central-difference normal from the height field (matches the editor's CPU
-// normal bake; the fragment lights from it and the graph reads it unchanged).
-vec3 terrain_normal(TerrainHeightBuffer h, int base, int width, float cell, int lx, int lz) {
-    float hl = terrain_height(h, base, width, lx - 1, lz);
-    float hr = terrain_height(h, base, width, lx + 1, lz);
-    float hd = terrain_height(h, base, width, lx, lz - 1);
-    float hu = terrain_height(h, base, width, lx, lz + 1);
-    float inv = 1.0 / max(2.0 * cell, 1e-6);
+// Planar (XZ) distance, in world cells, from the eye to a vertex at (gx, gz). The
+// LOD weight is keyed to the *vertex* position (not the chunk), so two chunks that
+// share a vertex derive the same weight there and the morph cannot crack a seam.
+float vertex_dist_cells(vec2 eye_cell, float gx, float gz) {
+    float dx = gx - eye_cell.x;
+    float dz = gz - eye_cell.y;
+    return sqrt(dx * dx + dz * dz);
+}
+
+// Morph weight in [0,1]: 0 while the vertex is within a level's subdivision
+// distance, ramping to 1 at twice that distance, which is exactly when the
+// next-coarser chunk takes over. The surface is fully settled onto the parent
+// lattice at the LOD switch, so the switch shows no height pop.
+float morph_weight(float dist_cells, float extent_cells, float subdivide) {
+    if (subdivide <= 0.0) return 0.0;
+    float subdist = subdivide * max(extent_cells, 1.0);
+    return clamp((dist_cells - subdist) / subdist, 0.0, 1.0);
+}
+
+// Bilinear sample of the height field on a lattice of `spacing` world cells (a
+// multiple of the block stride). The parent (2*step) and grandparent (2*coarse)
+// lattices are both expressed in the current level's block, which samples finer.
+float sample_lattice_bilinear(
+    TerrainHeightBuffer h, int base, int width, int blockX0, int blockZ0,
+    int heightStep, float gx, float gz, float spacing)
+{
+    float x0 = floor(gx / spacing) * spacing;
+    float z0 = floor(gz / spacing) * spacing;
+    float tx = (gx - x0) / spacing;
+    float tz = (gz - z0) / spacing;
+    int lx0 = (int(x0) - blockX0) / heightStep;
+    int lz0 = (int(z0) - blockZ0) / heightStep;
+    int lx1 = (int(x0 + spacing) - blockX0) / heightStep;
+    int lz1 = (int(z0 + spacing) - blockZ0) / heightStep;
+    float h00 = terrain_height(h, base, width, lx0, lz0);
+    float h10 = terrain_height(h, base, width, lx1, lz0);
+    float h01 = terrain_height(h, base, width, lx0, lz1);
+    float h11 = terrain_height(h, base, width, lx1, lz1);
+    return mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
+}
+
+// Rendered Y of a single coarse-neighbour lattice vertex at (ex, ez): the coarse
+// chunk eases from its own lattice sample toward the next-coarser lattice with the
+// same per-vertex weight, so targeting this value makes a fine welded edge lie
+// exactly on the coarse neighbour's *rendered* (morphed) edge at every distance.
+float coarse_vertex_y(
+    TerrainHeightBuffer h, int base, int width, int blockX0, int blockZ0,
+    int heightStep, float ex, float ez, float cs, float coarse_extent,
+    vec2 eye_cell, float subdivide)
+{
+    float raw = terrain_height(h, base, width,
+        (int(ex) - blockX0) / heightStep, (int(ez) - blockZ0) / heightStep);
+    float k = morph_weight(vertex_dist_cells(eye_cell, ex, ez), coarse_extent, subdivide);
+    float parent = sample_lattice_bilinear(
+        h, base, width, blockX0, blockZ0, heightStep, ex, ez, 2.0 * cs);
+    return mix(raw, parent, k);
+}
+
+// Morphed height on an edge that runs along Z at a fixed world X, sampled on the
+// coarser neighbour's lattice of size `cs` (world cells) and interpolated between
+// its two rendered vertices. Watertight against the coarse neighbour at any eye
+// distance because it repeats the coarse chunk's own morph.
+float weld_edge_x(
+    TerrainHeightBuffer h, int base, int width, int blockX0, int blockZ0,
+    int heightStep, float edgeX, float alongZ, float cs, float coarse_extent,
+    vec2 eye_cell, float subdivide)
+{
+    float z0 = floor(alongZ / cs) * cs;
+    float z1 = z0 + cs;
+    float h0 = coarse_vertex_y(h, base, width, blockX0, blockZ0, heightStep,
+        edgeX, z0, cs, coarse_extent, eye_cell, subdivide);
+    float h1 = coarse_vertex_y(h, base, width, blockX0, blockZ0, heightStep,
+        edgeX, z1, cs, coarse_extent, eye_cell, subdivide);
+    return mix(h0, h1, (alongZ - z0) / cs);
+}
+
+// Edge that runs along X at a fixed world Z (see weld_edge_x).
+float weld_edge_z(
+    TerrainHeightBuffer h, int base, int width, int blockX0, int blockZ0,
+    int heightStep, float alongX, float edgeZ, float cs, float coarse_extent,
+    vec2 eye_cell, float subdivide)
+{
+    float x0 = floor(alongX / cs) * cs;
+    float x1 = x0 + cs;
+    float h0 = coarse_vertex_y(h, base, width, blockX0, blockZ0, heightStep,
+        x0, edgeZ, cs, coarse_extent, eye_cell, subdivide);
+    float h1 = coarse_vertex_y(h, base, width, blockX0, blockZ0, heightStep,
+        x1, edgeZ, cs, coarse_extent, eye_cell, subdivide);
+    return mix(h0, h1, (alongX - x0) / cs);
+}
+
+// Central-difference normal from the height field. `stride` is the sample
+// spacing in block samples; the divisor scales with it so a coarser-scale normal
+// has the same slope. The morph uses stride 2 at k=1 so a level boundary's normal
+// matches the next level's own normal exactly (same world samples, same divisor),
+// which keeps a moving LOD seam invisible instead of showing a shading band.
+vec3 terrain_normal(TerrainHeightBuffer h, int base, int width, float cell, int lx, int lz, int stride) {
+    int s = max(stride, 1);
+    float hl = terrain_height(h, base, width, lx - s, lz);
+    float hr = terrain_height(h, base, width, lx + s, lz);
+    float hd = terrain_height(h, base, width, lx, lz - s);
+    float hu = terrain_height(h, base, width, lx, lz + s);
+    float inv = 1.0 / max(2.0 * cell * float(s), 1e-6);
     return normalize(vec3((hl - hr) * inv, 1.0, (hd - hu) * inv));
 }
 
@@ -92,14 +202,14 @@ void main() {
 
     TerrainNode node = pc.terrain.nodes.data[gl_InstanceIndex];
 
-    // Per-node height-pool view: pageBase is the absolute float index into the
-    // combined near+far pool, page.w the block width, morph.z the sample stride in
-    // cells (1 near, 16 far). This lets one shader serve both tiers.
+    // Per-level height-block view: pageBase is the block's absolute float index,
+    // page.w the block width, grid.x the sample stride in cells (equal to the level
+    // step). One shader serves every level.
     int width = int(node.page.w);
     int pageBase = int(node.page.x);
     int blockX0 = int(node.page.y);
     int blockZ0 = int(node.page.z);
-    int heightStep = max(int(node.morph.z), 1);
+    int heightStep = max(int(node.grid.x), 1);
     float hcell = cell * float(heightStep);
 
     uint cols = uint(max(node.grid.y, 1.0));
@@ -122,39 +232,82 @@ void main() {
         terrain_height(heights, pageBase, width, lx, lz),
         oz + gz * cell
     );
-    vec3 nrm_fine = terrain_normal(heights, pageBase, width, hcell, lx, lz);
+    vec3 nrm_fine = terrain_normal(heights, pageBase, width, hcell, lx, lz, 1);
 
-    // Distance morph toward the next coarser grid: at k = 1 every odd grid
-    // vertex snaps onto a coarse vertex, so the shared edge matches the
-    // neighbouring coarser node without a crack.
-    float dist = length(pos_fine - vec3(pc.eye_xy, pc.eye_z));
-    float span = max(node.morph.y - node.morph.x, LOD_MORPH_MIN_SPAN);
-    float k = clamp((dist - node.morph.x) / span, 0.0, 1.0);
+    // Height-only geomorph. The eye and the LOD subdivide ratio come from the root
+    // header; the vertex keeps its XZ (world-fixed) and eases its Y from its own
+    // lattice sample toward the parent lattice's bilinear value. `node.gp.z` is this
+    // chunk's extent in cells, so `subdist = subdivide * extent` matches the CPU's
+    // subdivide distance exactly. The world is Y-up, so the planar (XZ) eye is
+    // (eye_xy.x, eye_z): the push constant packs (eye.x, eye.y) + eye.z.
+    float subdivide = pc.terrain.lod.x;
+    vec2 eye_world = vec2(pc.eye_xy.x, pc.eye_z);
+    vec2 eye_cell = (eye_world - vec2(ox, oz)) / cell;
+    float sz = node.gp.z;
+    float k_own = morph_weight(vertex_dist_cells(eye_cell, gx, gz), sz, subdivide);
 
-    float coarse = step * 2.0;
-    float gxc = floor(gx / coarse) * coarse;
-    float gzc = floor(gz / coarse) * coarse;
-    int lxc = (int(gxc) - blockX0) / heightStep;
-    int lzc = (int(gzc) - blockZ0) / heightStep;
+    vec3 pos = pos_fine;
+    vec3 nrm = nrm_fine;
+    if (k_own > 0.0) {
+        float y_parent = sample_lattice_bilinear(
+            heights, pageBase, width, blockX0, blockZ0, heightStep, gx, gz, 2.0 * step);
+        pos.y = mix(pos_fine.y, y_parent, k_own);
+        // Ease the normal toward the parent spacing by the same weight so the shading
+        // tracks the morphed surface instead of creasing at the switch.
+        vec3 nrm_parent = terrain_normal(heights, pageBase, width, hcell, lx, lz, 2);
+        nrm = mix(nrm_fine, nrm_parent, k_own);
+    }
 
-    vec3 pos_coarse = vec3(
-        ox + gxc * cell,
-        terrain_height(heights, pageBase, width, lxc, lzc),
-        oz + gzc * cell
-    );
-    vec3 nrm_coarse = terrain_normal(heights, pageBase, width, hcell, lxc, lzc);
+    // Morph-aware seam weld. `node.morph` holds the coarser-neighbour step (world
+    // cells) per edge: -X, +X, -Z, +Z (0 = none). A chunk whose neighbour across an
+    // edge is coarser drops that edge onto the coarse neighbour's *rendered* (morphed)
+    // edge, so the shared edge stays watertight at every camera distance. The weight
+    // is a pure function of world position, so the fine edge never slides sideways.
+    float wnx = node.morph.x;
+    float wpx = node.morph.y;
+    float wnz = node.morph.z;
+    float wpz = node.morph.w;
+    if (wnx > 0.0 || wpx > 0.0 || wnz > 0.0 || wpz > 0.0) {
+        float q = max(float(cols) - 1.0, 1.0);
+        float dnx = gx - node.gp.x;
+        float dpx = (node.gp.x + node.gp.z) - gx;
+        float dnz = gz - node.gp.y;
+        float dpz = (node.gp.y + node.gp.w) - gz;
+        float best_w = 0.0;
+        float best_h = pos.y;
+        float best_cs = 0.0;
+        if (wnx > 0.0) {
+            float w = clamp(1.0 - dnx / wnx, 0.0, 1.0);
+            if (w > best_w) { best_w = w; best_h = weld_edge_x(heights, pageBase, width, blockX0, blockZ0, heightStep, node.gp.x, gz, wnx, wnx * q, eye_cell, subdivide); best_cs = wnx; }
+        }
+        if (wpx > 0.0) {
+            float w = clamp(1.0 - dpx / wpx, 0.0, 1.0);
+            if (w > best_w) { best_w = w; best_h = weld_edge_x(heights, pageBase, width, blockX0, blockZ0, heightStep, node.gp.x + node.gp.z, gz, wpx, wpx * q, eye_cell, subdivide); best_cs = wpx; }
+        }
+        if (wnz > 0.0) {
+            float w = clamp(1.0 - dnz / wnz, 0.0, 1.0);
+            if (w > best_w) { best_w = w; best_h = weld_edge_z(heights, pageBase, width, blockX0, blockZ0, heightStep, gx, node.gp.y, wnz, wnz * q, eye_cell, subdivide); best_cs = wnz; }
+        }
+        if (wpz > 0.0) {
+            float w = clamp(1.0 - dpz / wpz, 0.0, 1.0);
+            if (w > best_w) { best_w = w; best_h = weld_edge_z(heights, pageBase, width, blockX0, blockZ0, heightStep, gx, node.gp.y + node.gp.w, wpz, wpz * q, eye_cell, subdivide); best_cs = wpz; }
+        }
+        pos.y = mix(pos.y, best_h, best_w);
+        // Match the coarse neighbour's shading along the welded edge too: sample the
+        // normal at the same coarse spacing (stride = cs / fine step) and blend by
+        // the same weight. At the edge (w = 1) this is exactly the coarse chunk's
+        // normal, so the LOD seam doesn't show a lighting crease even though the
+        // height weld is correct.
+        if (best_w > 0.0 && best_cs > 0.0) {
+            int nstride = max(int(best_cs / step + 0.5), 1);
+            vec3 nrm_coarse = terrain_normal(heights, pageBase, width, hcell, lx, lz, nstride);
+            nrm = mix(nrm, nrm_coarse, best_w);
+        }
+    }
 
-    v_world = mix(pos_fine, pos_coarse, k);
+    v_world = pos;
     v_uv = v_world.xz;
-    vec3 n = mix(nrm_fine, nrm_coarse, k);
+    vec3 n = nrm;
     v_normal = dot(n, n) > 1e-8 ? normalize(n) : vec3(0.0, 1.0, 0.0);
     gl_Position = pc.viewProj * vec4(v_world, 1.0);
-    // Far chunks carry a positive normalized-depth bias (morph.w) so the coarse
-    // tier sits behind the detailed near tier where they overlap. Clamp in NDC so
-    // the bias can never push a vertex past the far plane.
-    if (node.morph.w != 0.0 && gl_Position.w > 0.0) {
-        float ndcZ = gl_Position.z / gl_Position.w;
-        ndcZ = min(ndcZ + node.morph.w, 0.999999);
-        gl_Position.z = ndcZ * gl_Position.w;
-    }
 }

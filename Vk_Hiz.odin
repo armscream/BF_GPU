@@ -232,7 +232,28 @@ vulkan_hiz_last_camera_cut :: proc() -> bool {
 // stored in the same slot, which is the one that produced that pyramid. No
 // snapshot / an uninitialised pyramid is treated as valid because the pyramid is
 // cleared to far depth.
+//
+// This is the coarse wheel-frame "camera cut" test: a teleport or a large turn
+// that makes the stored depth unsound for the whole geometry pass. It is
+// deliberately loose (far * 0.1, ~60 deg) so normal motion does not thrash the
+// occlusion flags off every frame.
 vulkan_hiz_camera_matches :: proc(camera: ^Gpu_Camera) -> bool {
+	return vulkan_hiz_camera_matches_with(camera, 0.1, 0.5)
+}
+
+// vulkan_hiz_camera_matches_temporal is the tight match for reusing a previous
+// frame's pyramid in the depth-prepass temporal overlap cull. That cull performs
+// a conservative occlude test against an N-1 pyramid, so a viewpoint that has
+// moved even slightly relative to the stored depth can reject newly disoccluded
+// geometry (one-frame pop-in). The tolerance here is deliberately small
+// (far * 0.02, ~11 deg) so the temporal cull only engages while the viewpoint is
+// effectively unchanged.
+vulkan_hiz_camera_matches_temporal :: proc(camera: ^Gpu_Camera) -> bool {
+	return vulkan_hiz_camera_matches_with(camera, 0.02, 0.98)
+}
+
+@(private)
+vulkan_hiz_camera_matches_with :: proc(camera: ^Gpu_Camera, pos_frac, min_dot: f32) -> bool {
 	state := &VULKAN_HIZ_STATE
 	if !state.initialized do return true
 	slot := vulkan_hiz_slot()
@@ -253,7 +274,7 @@ vulkan_hiz_camera_matches :: proc(camera: ^Gpu_Camera) -> bool {
 	dx := camera.eye[0] - slot.camera_eye[0]
 	dy := camera.eye[1] - slot.camera_eye[1]
 	dz := camera.eye[2] - slot.camera_eye[2]
-	if dx*dx + dy*dy + dz*dz > (far*0.1)*(far*0.1) {
+	if dx*dx + dy*dy + dz*dz > (far*pos_frac)*(far*pos_frac) {
 		return false
 	}
 
@@ -265,7 +286,7 @@ vulkan_hiz_camera_matches :: proc(camera: ^Gpu_Camera) -> bool {
 	new_len := fwd_new[0]*fwd_new[0] + fwd_new[1]*fwd_new[1] + fwd_new[2]*fwd_new[2]
 	if old_len > 1e-8 && new_len > 1e-8 {
 		dot := fwd_old[0]*fwd_new[0] + fwd_old[1]*fwd_new[1] + fwd_old[2]*fwd_new[2]
-		if dot / math.sqrt(old_len*new_len) < 0.5 {
+		if dot / math.sqrt(old_len*new_len) < min_dot {
 			return false
 		}
 	}

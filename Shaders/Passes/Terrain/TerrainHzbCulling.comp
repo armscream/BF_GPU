@@ -29,6 +29,8 @@ struct TerrainHzbCullingPC {
     // Candidate count published by TerrainCull.comp; the dispatch is bounded by
     // the chunk count on the host, so the shader reads the live value here.
     VkDrawCountBuffer candidateCountAddr;
+    // 0 = fresh pyramid (tight test), 2 = stale pyramid (conservative test).
+    uint occlusionMode;
 };
 
 layout(push_constant) uniform PushConstants {
@@ -52,11 +54,10 @@ void main() {
     vec4 boundsMin = pc.boundsAddr.data[i * 2u];
     vec4 boundsMax = pc.boundsAddr.data[i * 2u + 1u];
 
-    float screenSizePixels = 0.0;
-    // Conservative terrain test: only reject a chunk clearly behind the
-    // occluder; border-crossing and sub-pixel chunks are kept so distant
-    // terrain does not flicker or vanish at the screen edges.
-    bool occluded = IsAABBOccludedPerspectiveConservative(
+    // Tight test against this frame's depth prepass pyramid; conservative when
+    // the cull samples a MAX_FRAMES_IN_FLIGHT-old pyramid. Border-crossing and
+    // sub-pixel chunks are kept so terrain does not vanish at screen edges.
+    bool occluded = IsAABBOccludedByMode(
         boundsMin.xyz,
         boundsMax.xyz,
         camera.view,
@@ -65,7 +66,7 @@ void main() {
         camera.params.y,
         depthPyramid,
         vec2(ctx.data.screenWidth, ctx.data.screenHeight),
-        BF_HZB_CONSERVATIVE_DEPTH_MARGIN);
+        pc.occlusionMode);
 
     if (occluded) {
         // Candidates / visible / frustum come from TerrainCull.comp; this pass

@@ -57,6 +57,10 @@ Vulkan_Culling_State :: struct {
 	// from ctx.cullCameraEntity. Also uses the per-pass descriptor layout.
 	terrain_cull_pipeline: rawptr,
 	terrain_cull_shader:   rawptr,
+	// GPU CDLOD leaf builder. Emits Terrain_Cull_Chunk descriptors that the cull
+	// consumes; uses only push constants (no descriptor set access).
+	terrain_build_pipeline: rawptr,
+	terrain_build_shader:   rawptr,
 	initialized:    bool,
 }
 
@@ -101,6 +105,10 @@ TERRAIN_HZB_SHADER :: "Passes/Terrain/TerrainHzbCulling.comp"
 // Terrain chunk cull / LOD selection shader. Same descriptor layout; the cull
 // camera comes from ctx.cullCameraEntity.
 TERRAIN_CULL_SHADER :: "Passes/Terrain/TerrainCull.comp"
+
+// GPU CDLOD leaf builder. Writes the per-level distance-selected leaf set that the
+// cull then frustum-culls.
+TERRAIN_BUILD_SHADER :: "Passes/Terrain/TerrainBuild.comp"
 
 // vulkan_culling_init compiles the seven culling shaders, builds the matching
 // compute pipelines against the per-pass descriptor set, and creates the
@@ -179,6 +187,14 @@ vulkan_culling_shutdown :: proc() {
 	if VULKAN_CULLING_STATE.terrain_cull_shader != nil {
 		vulkan_backend_destroy_shader_impl(VULKAN_CULLING_STATE.terrain_cull_shader)
 		VULKAN_CULLING_STATE.terrain_cull_shader = nil
+	}
+	if VULKAN_CULLING_STATE.terrain_build_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(VULKAN_CULLING_STATE.terrain_build_pipeline)
+		VULKAN_CULLING_STATE.terrain_build_pipeline = nil
+	}
+	if VULKAN_CULLING_STATE.terrain_build_shader != nil {
+		vulkan_backend_destroy_shader_impl(VULKAN_CULLING_STATE.terrain_build_shader)
+		VULKAN_CULLING_STATE.terrain_build_shader = nil
 	}
 
 	VULKAN_CULLING_STATE.initialized = false
@@ -284,6 +300,44 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		}
 		VULKAN_CULLING_STATE.terrain_hzb_pipeline = terrain_results[0]
 		VULKAN_CULLING_STATE.terrain_hzb_shader = shader
+	}
+
+	// GPU CDLOD leaf builder: emits Terrain_Cull_Chunk descriptors. Uses only push
+	// constants, so the per-pass descriptor set is unused but kept for the shared layout.
+	{
+		cpath := strings.clone_to_cstring(TERRAIN_BUILD_SHADER, context.temp_allocator)
+		shader := vulkan_backend_compile_shader_impl(cpath, "compute")
+		if shader == nil {
+			log.errorf("[BF_GPU/Vulkan] culling: failed to compile %s", TERRAIN_BUILD_SHADER)
+			vulkan_culling_build_cleanup(shaders[:], results[:])
+			return false
+		}
+		build_desc := [1]Compute_Pipeline_Description {
+			{
+				name                   = TERRAIN_BUILD_SHADER,
+				compute_shader         = shader,
+				push_constant_size     = u32(size_of(PC_Terrain_Build)),
+				descriptor_set_layouts = set_layouts,
+				specialization_entries = workgroup_entry[:],
+				specialization_data    = rawptr(&workgroup),
+				specialization_size    = size_of(u32),
+			},
+		}
+		build_results := [1]rawptr{nil}
+		build_shared := Parallel_Build_Shared {
+			compute    = build_desc[:],
+			results    = build_results[:],
+			cache_data = cache_data,
+		}
+		parallel_build_run(&build_shared)
+		if build_results[0] == nil {
+			log.errorf("[BF_GPU/Vulkan] culling: failed to build %s", TERRAIN_BUILD_SHADER)
+			vulkan_backend_destroy_shader_impl(shader)
+			vulkan_culling_build_cleanup(shaders[:], results[:])
+			return false
+		}
+		VULKAN_CULLING_STATE.terrain_build_pipeline = build_results[0]
+		VULKAN_CULLING_STATE.terrain_build_shader = shader
 	}
 
 	// Terrain chunk cull / LOD selection: same per-pass descriptor set, its own
@@ -561,8 +615,9 @@ vulkan_record_culling_passes :: proc(
 	if gpu.cpu_visibility {
 		// The CPU bridge owns the geometry indirect buffers, so there is no reset /
 		// geometry pass here; still GPU-cull terrain so the heightfield draws. Its
-		// counters are not sampled in this mode.
-		_ = terrain_mesh_record_gpu_cull(cmd_buffer, frame, gpu, !disable_occlusion)
+		// counters are not sampled in this mode. A prepass pass fills the prepass
+		// output set; everything else fills the shade set.
+		_ = terrain_mesh_record_gpu_cull(cmd_buffer, frame, gpu, disable_occlusion)
 		return true
 	}
 
@@ -668,17 +723,16 @@ vulkan_record_culling_passes :: proc(
 	}
 
 	// 5. Terrain: build the candidate list on the GPU from ctx.cullCameraEntity
-	//    (after the reset so its counters survive this pass's zeroing), then
-	//    compact it against a Hi-Z pyramid. The builder runs every pass; only the
-	//    final pass commits the LOD hysteresis state. The depth prepass uses the
-	//    temporal (previous-frame) pyramid when available; the shade pass always
-	//    recompacts against this frame's fresh pyramid.
-	_ = terrain_mesh_record_gpu_cull(cmd_buffer, frame, gpu, !disable_occlusion)
-	if disable_occlusion {
-		if temporal && TERRAIN_HZB_ALLOWED {
-			_ = terrain_mesh_record_prepass_hzb_cull(cmd_buffer, frame)
-		}
-	} else {
+	//    (after the reset so its counters survive this pass's zeroing). The builder
+	//    is frustum-only, so every pass emits the same complete candidate set. The
+	//    depth prepass must draw that *whole* set: testing it against the previous
+	//    frame's pyramid (the temporal overlap cull) can reject a visible chunk, and
+	//    because the prepass is what fills the pyramid, the shade pass then sees no
+	//    depth for that chunk and confirms the false rejection - a one-frame hole
+	//    under camera motion. Terrain-as-occludee therefore only compacts the shade
+	//    pass, against this frame's pyramid, and only when the prepass is available.
+	_ = terrain_mesh_record_gpu_cull(cmd_buffer, frame, gpu, disable_occlusion)
+	if !disable_occlusion {
 		_ = terrain_mesh_record_hzb_cull(cmd_buffer, frame)
 	}
 
@@ -727,8 +781,26 @@ vulkan_culling_dispatch_terrain_hzb :: proc(
 	return true
 }
 
-// vulkan_culling_dispatch_terrain_cull runs the terrain chunk cull / LOD
-// selection dispatch against the per-pass descriptor set (set 2).
+// vulkan_culling_dispatch_terrain_build runs one TerrainBuild.comp level dispatch.
+// It needs no descriptor set (all inputs are push-constant buffer addresses), but the
+// pipeline was built with the per-pass layout so bind it for consistency.
+@(private)
+vulkan_culling_dispatch_terrain_build :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	pc: ^PC_Terrain_Build,
+	frame_index: int,
+	groups: u32,
+) -> bool {
+	pipeline_ptr := VULKAN_CULLING_STATE.terrain_build_pipeline
+	if pipeline_ptr == nil do return false
+	pipeline, layout := vulkan_pipeline_vk(pipeline_ptr)
+	if pipeline == {} || layout == {} do return false
+	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
+	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index)
+	vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, u32(size_of(PC_Terrain_Build)), transmute([^]u8)pc)
+	if groups > 0 do vk.CmdDispatch(cmd_buffer, groups, 1, 1)
+	return true
+}
 @(private)
 vulkan_culling_dispatch_terrain_cull :: proc(
 	cmd_buffer: vk.CommandBuffer,

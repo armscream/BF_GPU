@@ -320,8 +320,9 @@ render_pass_culling :: proc(ctx: ^Frame_Context_State, disable_occlusion: bool =
 	if disable_occlusion {
 		pass.name   = "BF_GPU.Culling.Prepass"
 		pass.record = render_record_culling_prepass
-		// The prepass cull feeds a graphics prepass, so its edge belongs to the
-		// prepass pass; a compute->indirect edge here would only add a wait.
+		// The prepass cull feeds the graphics depth prepass, so this pass keeps the
+		// Compute_To_Graphics edge (applied whenever the pass records on graphics).
+		// With async compute the cross-queue semaphore carries it instead.
 		pass.timer_valid = false
 	}
 

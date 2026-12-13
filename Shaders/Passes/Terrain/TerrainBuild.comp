@@ -1,0 +1,215 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+
+// GPU CDLOD leaf builder. One dispatch per quadtree level enumerates that level's
+// potential nodes and appends a Terrain_Cull_Chunk descriptor for every node that is
+// a *leaf* of the distance-driven quadtree. The existing TerrainCull.comp then
+// frustum-culls those leaves and emits the indirect/node/AABB draw data, so this pass
+// only has to reproduce the CPU's leaf selection and per-leaf AABB/weld metadata.
+//
+// Leaf selection is stateless: a node is subdivided purely by its own planar distance
+// (subdivided(n) = level > 0 && dist(n) < subdivide * side(n)), so a node is an emitted
+// leaf iff it is not subdivided and its parent *is* subdivided (a root, level ==
+// maxLevel, counts as having a subdivided parent). No occupancy pass or scratch buffer
+// is needed, and the same predicate drives the edge-neighbour probe.
+//
+// Heights come from a per-level full pyramid (one grid per level, uploaded once per
+// terrain revision). `heightBase`/`heightWidth` select this level's grid and `step` is
+// its sample spacing in cells, so grid lx = world cell / step.
+
+#define TERRAIN_CHUNK_CAP 2048u
+#define TERRAIN_QUADS 32u
+#define TERRAIN_SCAN_MARGIN 8
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// std430 mirror of BF_GPU/Terrain.odin Terrain_Cull_Chunk (64 bytes: the ivec4 page
+// gives the struct a 16-byte alignment but the members total 64, so the array stride
+// matches the host's).
+struct TerrainChunk {
+    ivec2 coord;
+    uvec2 size;
+    float minY;
+    float maxY;
+    uint firstIndex;
+    uint indexCount;
+    ivec4 page;
+    uint step;
+    uint segments;
+    uint edgesX;
+    uint edgesZ;
+};
+
+layout(buffer_reference, std430) readonly  buffer TerrainHeightBuffer { float data[]; };
+layout(buffer_reference, std430) writeonly buffer TerrainChunkBuffer  { TerrainChunk data[]; };
+layout(buffer_reference, std430) buffer            TerrainCountBuffer  { uint value; };
+
+struct TerrainBuildPC {
+    TerrainHeightBuffer heights;
+    TerrainChunkBuffer chunks;
+    TerrainCountBuffer count;
+    float originX;
+    float originZ;
+    float cellSize;
+    float eyeX;
+    float eyeZ;
+    float viewDistance;
+    float subdivide;
+    float worldMinX;
+    float worldMinZ;
+    float worldMaxX;
+    float worldMaxZ;
+    uint cells;
+    uint level;
+    uint nAxis;
+    uint maxLevel;
+    uint heightBase;
+    uint heightWidth;
+    uint step;
+    uint segments;
+    uint indexCount;
+    int node_x0;
+    int node_z0;
+    int height_block_x0;
+    int height_block_z0;
+};
+
+layout(push_constant) uniform PushConstants {
+    TerrainBuildPC pc;
+};
+
+// planar distance (cells) from the eye to the node square.
+float square_dist(vec2 eye_cell, float ox, float oz, float side) {
+    float gx = 0.0;
+    if (eye_cell.x < ox) gx = ox - eye_cell.x;
+    else if (eye_cell.x > ox + side) gx = eye_cell.x - (ox + side);
+    float gz = 0.0;
+    if (eye_cell.y < oz) gz = oz - eye_cell.y;
+    else if (eye_cell.y > oz + side) gz = eye_cell.y - (oz + side);
+    return sqrt(gx * gx + gz * gz);
+}
+
+// subdivided(level, ix, iz): the node's own distance decision. Level 0 never splits.
+bool subdivided(uint level, int ix, int iz, vec2 eye_cell) {
+    if (level == 0u) return false;
+    float side = float(TERRAIN_QUADS << level);
+    float ox = float(ix) * side;
+    float oz = float(iz) * side;
+    return square_dist(eye_cell, ox, oz, side) < pc.subdivide * side;
+}
+
+// node_is_leaf: not subdivided, and reached (parent subdivided, or a root).
+bool node_is_leaf(uint level, int ix, int iz, vec2 eye_cell) {
+    if (subdivided(level, ix, iz, eye_cell)) return false;
+    if (level >= pc.maxLevel) return true;
+    return subdivided(level + 1u, ix >> 1, iz >> 1, eye_cell);
+}
+
+// leaf_level_at: the level of the emitted leaf covering a world cell, or -1. Leaves
+// partition the square, so the first level whose node is a leaf answers.
+int leaf_level_at(int cx, int cz, vec2 eye_cell) {
+    if (cx < 0 || cz < 0 || cx >= int(pc.cells) || cz >= int(pc.cells)) return -1;
+    for (uint l = 0u; l <= pc.maxLevel; ++l) {
+        uint a = TERRAIN_QUADS << l;
+        if (node_is_leaf(l, cx / int(a), cz / int(a), eye_cell)) return int(l);
+    }
+    return -1;
+}
+
+// edge_neighbour_level: the coarsest leaf level found just outside an edge, sampled at
+// four interior points so a partially covered edge cannot hide a coarser neighbour.
+uint edge_neighbour_level(int x0, int z0, int x1, int z1, uint own_level, vec2 eye_cell) {
+    int best = 0;
+    for (int k = 0; k < 4; ++k) {
+        int t8 = 2 * k + 1;
+        int cx = x0 + (x1 - x0) * t8 / 8;
+        int cz = z0 + (z1 - z0) * t8 / 8;
+        int nl = leaf_level_at(cx, cz, eye_cell);
+        if (nl > int(own_level) && nl > best) best = nl;
+    }
+    return uint(best);
+}
+
+void emit_node(uint gid) {
+    uint total = pc.nAxis * pc.nAxis;
+    if (gid >= total) return;
+
+    int ix_i = pc.node_x0 + int(gid % pc.nAxis);
+    int iz_i = pc.node_z0 + int(gid / pc.nAxis);
+    uint level = pc.level;
+    uint side = TERRAIN_QUADS << level;
+    int ox = ix_i * int(side);
+    int oz = iz_i * int(side);
+    if (ix_i < 0 || iz_i < 0) return;
+    if (ox >= int(pc.cells) || oz >= int(pc.cells)) return;
+
+    vec2 eye_cell = (vec2(pc.eyeX, pc.eyeZ) - vec2(pc.originX, pc.originZ)) / pc.cellSize;
+
+    if (!node_is_leaf(level, ix_i, iz_i, eye_cell)) return;
+
+    // View-distance cutoff on the node square (cull adds the per-chunk frustum test).
+    float dist = square_dist(eye_cell, float(ox), float(oz), float(side));
+    if (pc.viewDistance > 0.0) {
+        float view_cells = pc.viewDistance / pc.cellSize;
+        float limit = view_cells * 1.1; // view + TERRAIN_VIEW_MARGIN
+        if (dist > limit) return;
+    }
+
+    // Per-edge coarser-neighbour level for the morph-aware weld.
+    int cx0 = ox, cz0 = oz, sx = int(side), szz = int(side);
+    uint enx = edge_neighbour_level(cx0 - 1, cz0, cx0 - 1, cz0 + szz, level, eye_cell);
+    uint epx = edge_neighbour_level(cx0 + sx, cz0, cx0 + sx, cz0 + szz, level, eye_cell);
+    uint enz = edge_neighbour_level(cx0, cz0 - 1, cx0 + sx, cz0 - 1, level, eye_cell);
+    uint epz = edge_neighbour_level(cx0, cz0 + szz, cx0 + sx, cz0 + szz, level, eye_cell);
+
+    // Tight AABB over the leaf's sample footprint plus the morph/weld scan margin (the
+    // vertex shader's geomorph + weld interpolate coarse-parent samples just outside it).
+    int step = int(pc.step);
+    int width = int(pc.heightWidth);
+    int qd = int(pc.segments);
+    // Block-local first-vertex index, clamped to keep the q+1 footprint inside the
+    // block, matching the CPU terrain_clip_make_leaf so both AABBs agree exactly.
+    int blx = clamp((ox - pc.height_block_x0) / step, 0, width - 1 - qd);
+    int blz = clamp((oz - pc.height_block_z0) / step, 0, width - 1 - qd);
+    float minY = 1e30;
+    float maxY = -1e30;
+    int lz0 = max(blz - TERRAIN_SCAN_MARGIN, 0);
+    int lz1 = min(blz + qd + TERRAIN_SCAN_MARGIN, width - 1);
+    int lx0 = max(blx - TERRAIN_SCAN_MARGIN, 0);
+    int lx1 = min(blx + qd + TERRAIN_SCAN_MARGIN, width - 1);
+    for (int lz = lz0; lz <= lz1; ++lz) {
+        int row = int(pc.heightBase) + lz * width;
+        for (int lx = lx0; lx <= lx1; ++lx) {
+            float h = pc.heights.data[row + lx];
+            minY = min(minY, h);
+            maxY = max(maxY, h);
+        }
+    }
+
+    uint slot = atomicAdd(pc.count.value, 1u);
+    if (slot >= TERRAIN_CHUNK_CAP) return;
+
+    TerrainChunk c;
+    c.coord = ivec2(ox, oz);
+    c.size = uvec2(side, side);
+    c.minY = minY;
+    c.maxY = maxY;
+    c.firstIndex = 0u;
+    c.indexCount = pc.indexCount;
+    c.page = ivec4(int(pc.heightBase), pc.height_block_x0, pc.height_block_z0, width);
+    c.step = pc.step;
+    c.segments = pc.segments;
+    c.edgesX = enx | (epx << 8);
+    c.edgesZ = enz | (epz << 8);
+    pc.chunks.data[slot] = c;
+}
+
+void main() {
+    // One workgroup strides the level's node grid; robust to the specialization
+    // workgroup size (matches TerrainCull.comp's single-group pattern).
+    uint wg = gl_WorkGroupSize.x;
+    uint total = pc.nAxis * pc.nAxis;
+    for (uint gid = gl_LocalInvocationID.x; gid < total; gid += wg) {
+        emit_node(gid);
+    }
+}

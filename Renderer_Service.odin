@@ -423,6 +423,7 @@ graphics_settings_from_runtime :: proc(
 		particle_quality   = rt.particle_quality,
 		terrain_quality    = Core.Terrain_Quality(rt.terrain_quality),
 		terrain_view_distance = rt.terrain_view_distance,
+		terrain_lod_subdivide = rt.terrain_lod_subdivide,
 		ao_mode            = rt.post.ao_mode,
 		ao_radius          = rt.post.ao_radius,
 		ao_intensity       = rt.post.ao_intensity,
@@ -483,6 +484,7 @@ graphics_settings_to_runtime :: proc(
 	rt.particle_quality    = gs.particle_quality
 	rt.terrain_quality       = u8(gs.terrain_quality)
 	rt.terrain_view_distance = gs.terrain_view_distance
+	rt.terrain_lod_subdivide = gs.terrain_lod_subdivide
 	rt.post = Post_Settings {
 		exposure_mode  = Exposure_Mode(gs.exposure_mode),
 		exposure_ev    = gs.exposure_ev,
@@ -749,6 +751,11 @@ renderer_service_set_terrain_shader_source :: proc(source: [^]u8, len: u32) -> b
 	return terrain_set_generated_source(string(source[:len]))
 }
 
+renderer_service_set_terrain_depth_shader_source :: proc(source: [^]u8, len: u32) -> bool {
+	if source == nil || len == 0 do return false
+	return terrain_set_generated_depth_source(string(source[:len]))
+}
+
 renderer_service_terrain_use_prototype :: proc() {
 	terrain_use_prototype()
 }
@@ -966,6 +973,7 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.set_viewport_visible = renderer_service_set_viewport_visible
 	svc.set_terrain_material = renderer_service_set_terrain_material
 	svc.set_terrain_shader_source = renderer_service_set_terrain_shader_source
+	svc.set_terrain_depth_shader_source = renderer_service_set_terrain_depth_shader_source
 	svc.terrain_use_prototype = renderer_service_terrain_use_prototype
 	svc.texture_bindless_index = renderer_service_texture_bindless_index
 	svc.set_asset_lod       = renderer_service_set_asset_lod

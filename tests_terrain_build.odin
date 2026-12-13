@@ -1,0 +1,254 @@
+// GPU CDLOD build predicate regression.
+//
+// TerrainBuild.comp selects leaves with a stateless predicate: a node is a leaf iff it
+// is not subdivided by its own planar distance and its parent is subdivided (a root
+// counts as having a subdivided parent). That predicate must partition the authored
+// square: every world cell is covered by exactly one emitted leaf. This ports the
+// shader's predicate to the CPU and checks the partition property over several eyes,
+// which the GLSL cannot be unit-tested for directly.
+
+package BF_GPU
+
+import "core:math"
+import "core:sync"
+import "core:testing"
+
+@(private)
+testbuild_square_dist :: proc(eye: [2]f32, ox, oz, side: f32) -> f32 {
+	gx: f32
+	if eye[0] < ox {
+		gx = ox - eye[0]
+	} else if eye[0] > ox + side {
+		gx = eye[0] - (ox + side)
+	}
+	gz: f32
+	if eye[1] < oz {
+		gz = oz - eye[1]
+	} else if eye[1] > oz + side {
+		gz = eye[1] - (oz + side)
+	}
+	return math.sqrt(gx * gx + gz * gz)
+}
+
+@(private)
+testbuild_subdivided :: proc(level, ix, iz: int, eye: [2]f32, subdivide: f32) -> bool {
+	if level == 0 do return false
+	side := f32(int(TERRAIN_CHUNK_QUADS) << uint(level))
+	ox := f32(ix) * side
+	oz := f32(iz) * side
+	return testbuild_square_dist(eye, ox, oz, side) < subdivide * side
+}
+
+@(private)
+testbuild_node_is_leaf :: proc(level, ix, iz: int, eye: [2]f32, subdivide: f32, max_level: int) -> bool {
+	if testbuild_subdivided(level, ix, iz, eye, subdivide) do return false
+	if level >= max_level do return true
+	return testbuild_subdivided(level + 1, ix >> 1, iz >> 1, eye, subdivide)
+}
+
+@(test)
+terrain_gpu_build_predicate_partitions_square :: proc(t: ^testing.T) {
+	subdivide := f32(0.35)
+	for cells in ([]int{256, 800, 1000}) {
+		max_level := terrain_clip_max_level_for_cells(cells)
+		eyes := [][2]f32 {
+			{0, 0},
+			{f32(cells) * 0.5, f32(cells) * 0.5},
+			{f32(cells) + 50, f32(cells) * 0.3},
+			{-20, -30},
+		}
+		for eye in eyes {
+			bad := 0
+			first_bad := [2]int{-1, -1}
+			for cz in 0 ..< cells {
+				for cx in 0 ..< cells {
+					count := 0
+					for l in 0 ..= max_level {
+						a := int(TERRAIN_CHUNK_QUADS) << uint(l)
+						if testbuild_node_is_leaf(l, cx / a, cz / a, eye, subdivide, max_level) {
+							count += 1
+						}
+					}
+					if count != 1 {
+						bad += 1
+						if first_bad[0] < 0 do first_bad = {cx, cz}
+					}
+				}
+			}
+			testing.expectf(
+				t, bad == 0,
+				"cells %d eye %v: %d cell(s) not covered exactly once (first at %v)",
+				cells, eye, bad, first_bad,
+			)
+		}
+	}
+}
+
+// testbuild_gpu_window_aabb ports TerrainBuild.comp's per-leaf AABB over a
+// windowed block: block-local first-vertex index (clamped like the CPU), plus the
+// morph scan margin.
+@(private)
+testbuild_gpu_window_aabb :: proc(clip: ^Terrain_Clip_State, level, ix, iz: int) -> (min_y, max_y: f32) {
+	step := 1 << uint(level)
+	side := int(TERRAIN_CHUNK_QUADS) << uint(level)
+	ox := ix * side
+	oz := iz * side
+	width := int(TERRAIN_CLIP_WIDTH)
+	q := int(TERRAIN_CHUNK_QUADS)
+	blx := clamp((ox - int(clip.gpu_block_x0[level])) / step, 0, width - 1 - q)
+	blz := clamp((oz - int(clip.gpu_block_z0[level])) / step, 0, width - 1 - q)
+	base := int(clip.gpu_offset[level])
+	min_y = f32(1e30)
+	max_y = f32(-1e30)
+	lz_lo := max(blz - TERRAIN_MORPH_SCAN_MARGIN, 0)
+	lz_hi := min(blz + q + 1 + TERRAIN_MORPH_SCAN_MARGIN, width)
+	for lz in lz_lo ..< lz_hi {
+		row := lz * width
+		lx_lo := max(blx - TERRAIN_MORPH_SCAN_MARGIN, 0)
+		lx_hi := min(blx + q + 1 + TERRAIN_MORPH_SCAN_MARGIN, width)
+		for lx in lx_lo ..< lx_hi {
+			h := clip.blocks[base + row + lx]
+			min_y = min(min_y, h)
+			max_y = max(max_y, h)
+		}
+	}
+	return
+}
+
+// The GPU build computes each leaf's AABB from the windowed height block. It must
+// equal the CPU terrain_clip_make_leaf AABB for the same leaf (same block-local
+// index and scan clamp), or the GPU cull could be tighter than the CPU reference and
+// drop a visible chunk. This pins the ported TerrainBuild.comp AABB over every node.
+@(test)
+terrain_gpu_window_aabb_matches_cpu_leaf :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := u32(1024)
+	desc, heights := testclip_desc(cells, 1, testclip_ramp)
+	defer delete(heights)
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+
+	state := &TERRAIN_MESHES[0]
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+	clip := &state.clip_build
+	eye_x, eye_z := f32(512), f32(512)
+	req := Terrain_Clip_Request {
+		heights       = state.heights,
+		cells         = int(state.cells),
+		cell_size     = state.cell_size,
+		origin        = state.origin,
+		revision      = state.revision,
+		eye_x         = eye_x,
+		eye_z         = eye_z,
+		view_distance = 0,
+		generation    = state.clip_generation + 1,
+		prev          = state.clip,
+	}
+	eye_cell_x := (eye_x - state.origin.x) / state.cell_size
+	eye_cell_z := (eye_z - state.origin.z) / state.cell_size
+	testing.expect(t, terrain_clip_build_windowed(clip, &req, int(state.cells), eye_cell_x, eye_cell_z), "windowed build")
+	testing.expect(t, clip.gpu_windowed, "windowed flag set")
+
+	ctx := Terrain_Clip_Build {
+		clip  = clip,
+		cells = int(state.cells),
+		q     = int(TERRAIN_CHUNK_QUADS),
+		width = int(TERRAIN_CLIP_WIDTH),
+	}
+	for l in 0 ..< int(clip.level_count) {
+		ctx.block_base[l] = int(clip.gpu_offset[l])
+		ctx.block_x0[l] = int(clip.gpu_block_x0[l])
+		ctx.block_z0[l] = int(clip.gpu_block_z0[l])
+	}
+
+	checked := 0
+	for l in 0 ..= int(clip.gpu_max_level) {
+		axis := int(TERRAIN_CHUNK_QUADS) << uint(l)
+		n := (int(state.cells) + axis - 1) / axis
+		for iz in 0 ..< n {
+			for ix in 0 ..< n {
+				cpu := terrain_clip_make_leaf(&ctx, l, ix, iz)
+				gmin, gmax := testbuild_gpu_window_aabb(clip, l, ix, iz)
+				testing.expectf(
+					t, cpu.min_y == gmin && cpu.max_y == gmax,
+					"level %d node (%d,%d): cpu [%v,%v] gpu [%v,%v]",
+					l, ix, iz, cpu.min_y, cpu.max_y, gmin, gmax,
+				)
+				checked += 1
+			}
+		}
+	}
+	testing.expectf(t, checked > 0, "expected nodes to check")
+}
+
+// testbuild_dispatch mirrors the host's per-level dispatch sub-grid (node_x0/z0 +
+// side `sub`) exactly, so the coverage test below pins the same math
+// terrain_mesh_record_gpu_build uses.
+@(private)
+testbuild_dispatch :: proc(
+	cells, level: int, subdivide, view_cells: f32, eye: [2]f32,
+) -> (node_x0, node_z0, sub, full_axis: int) {
+	axis := int(TERRAIN_CHUNK_QUADS) << uint(level)
+	full_axis = max((cells + axis - 1) / axis, 1)
+	reach := (2.0 * subdivide + 1.5) * f32(axis)
+	if view_cells > 0 {
+		if lim := view_cells * 1.1 + f32(axis); lim < reach do reach = lim
+	}
+	nx0 := clamp(int(math.floor(f64((eye[0] - reach) / f32(axis)))) - 1, 0, full_axis - 1)
+	nx1 := clamp(int(math.floor(f64((eye[0] + reach) / f32(axis)))) + 1, 0, full_axis - 1)
+	nz0 := clamp(int(math.floor(f64((eye[1] - reach) / f32(axis)))) - 1, 0, full_axis - 1)
+	nz1 := clamp(int(math.floor(f64((eye[1] + reach) / f32(axis)))) + 1, 0, full_axis - 1)
+	return nx0, nz0, max(max(nx1 - nx0, nz1 - nz0) + 1, 1), full_axis
+}
+
+// The bounded dispatch (a small sub-grid per level instead of every world node)
+// must still visit every emitted leaf; a missed leaf is a one-frame hole. This
+// pins the range against the stateless leaf predicate for several eyes and views.
+@(test)
+terrain_gpu_build_dispatch_covers_leaves :: proc(t: ^testing.T) {
+	subdivide := f32(0.35)
+	for cells in ([]int{1024, 4096}) {
+		max_level := terrain_clip_max_level_for_cells(cells)
+		views := ([]f32{0, 5120})
+		eyes := [][2]f32 {
+			{512, 512},
+			{0, 0},
+			{f32(cells) - 3, 17.3},
+			{1234.5, 987.6},
+		}
+		for view_cells in views {
+			for eye in eyes {
+				for l in 0 ..= max_level {
+					axis := int(TERRAIN_CHUNK_QUADS) << uint(l)
+					n := max((cells + axis - 1) / axis, 1)
+					node_x0, node_z0, sub, _ := testbuild_dispatch(cells, l, subdivide, view_cells, eye)
+					missed := 0
+					first := [2]int{-1, -1}
+					for iz in 0 ..< n {
+						for ix in 0 ..< n {
+							if !testbuild_node_is_leaf(l, ix, iz, eye, subdivide, max_level) do continue
+							if view_cells > 0 {
+								side := f32(axis)
+								d := testbuild_square_dist(eye, f32(ix) * side, f32(iz) * side, side)
+								if d > view_cells * 1.1 do continue
+							}
+							inside := ix >= node_x0 && ix < node_x0 + sub && iz >= node_z0 && iz < node_z0 + sub
+							if !inside {
+								missed += 1
+								if first[0] < 0 do first = {ix, iz}
+							}
+						}
+					}
+					testing.expectf(
+						t, missed == 0,
+						"cells %d view %v eye %v level %d: %d leaf(s) outside dispatch [%d..%d]x[%d..%d] (first %v)",
+						cells, view_cells, eye, l, missed, node_x0, node_x0 + sub - 1, node_z0, node_z0 + sub - 1, first,
+					)
+				}
+			}
+		}
+	}
+}

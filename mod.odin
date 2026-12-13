@@ -511,6 +511,15 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 		particles_enabled = settings.particles_enabled,
 		particle_budget   = settings.particle_budget,
 		particle_quality  = settings.particle_quality,
+		terrain_view_distance = settings.terrain_view_distance,
+		terrain_lod_subdivide = settings.terrain_lod_subdivide,
+	}
+	// Single view-distance authority: when terrain is drawn to a view distance the
+	// fog far plane must not stop short of it or the far terrain reads as a void.
+	if gpu_settings.terrain_view_distance > 0 &&
+	   gpu_settings.terrain_quality != u8(Core.Terrain_Quality.Off) &&
+	   gpu_settings.post.fog_max_distance < gpu_settings.terrain_view_distance {
+		gpu_settings.post.fog_max_distance = gpu_settings.terrain_view_distance
 	}
 	renderer_apply_settings(gpu_settings)
 

@@ -455,6 +455,10 @@ renderer_shutdown :: proc() {
 	s := &MODULE_STATE_VALUE
 	if !s.initialized do return
 
+	// The clipmap builders run on their own threads and execute module code; join
+	// them before the module (and its worker entry point) is unloaded.
+	terrain_mesh_stop_background_builds()
+
 	gpu_completion_teardown()
 	readback_shutdown()
 	s.scheduler = nil
@@ -1125,7 +1129,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 			// it) so the prepass can temporal-cull against a matched, if old, view.
 			// The shade pass rebuilds from this frame's depth, so shading occlusion
 			// stays valid regardless of the match.
-			temporal_cull_valid = camera != nil && vulkan_hiz_camera_matches(camera)
+			temporal_cull_valid = camera != nil && vulkan_hiz_camera_matches_temporal(camera)
 			if camera != nil do vulkan_hiz_snapshot_camera(camera)
 		} else if camera != nil {
 			// The pyramid is built from the active camera's render, so match it.
@@ -1217,28 +1221,18 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		vulkan_hiz_note_camera_cut()
 	}
 
-	// Terrain-as-occludee culling is only sound against a pyramid built from the
-	// camera the terrain is drawn with: require the active camera to be the main
-	// one and the viewpoint unchanged this frame. The candidate args are built
-	// here so the culling pass can compact them before the traditional pass.
-	terrain_camera: ^Gpu_Camera = nil
-	if s.gpu.frame_active_camera != INVALID_INDEX &&
-	   int(s.gpu.frame_active_camera) < len(s.gpu.cameras.data) {
-		terrain_camera = &s.gpu.cameras.data[s.gpu.frame_active_camera]
-	}
-	terrain_settled := terrain_hzb_track_camera(terrain_camera)
-	// The prepass path culls against this frame's pyramid, so it needs no settled
-	// camera; the fallback path still waits for the slot ring to catch up.
-	terrain_pyramid_fresh := vulkan_traditional_hzb_prepass_available()
+	// Terrain-as-occludee culling uses the same camera-match validity as the
+	// geometry cull (hiz_camera_valid is false on a camera cut), so the previous
+	// frame's pyramid is only sampled when the viewpoint still matches. It also
+	// requires the fresh depth-prepass pyramid, whose terrain pass is complete (see
+	// terrain_hzb_gate).
 	TERRAIN_HZB_ALLOWED = terrain_hzb_gate(
 		occlusion_enabled = s.settings.hiz_occlusion,
 		camera_valid      = hiz_camera_valid,
 		env_enabled       = terrain_hzb_env_enabled(),
 		terrain_active    = terrain_mesh_active(),
-		pyramid_fresh     = terrain_pyramid_fresh,
-		settled           = terrain_settled,
+		fresh_pyramid     = vulkan_traditional_hzb_prepass_available(),
 		cpu_visibility    = s.gpu.cpu_visibility,
-		async_active      = vulkan_async_compute_active(),
 		hiz_initialized   = vulkan_hiz_initialized(),
 		camera_present    = s.gpu.frame_active_camera != INVALID_INDEX,
 	)

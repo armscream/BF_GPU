@@ -1794,10 +1794,17 @@ HZB_PREPASS_ENV_READ: bool
 HZB_PREPASS_ENV: bool
 
 // hzb_prepass_env_enabled gates the current-frame Hi-Z depth prepass. It is
-// OFF by default: that pass renders the full frustum opaque set an extra time
-// purely to seed the pyramid, and measured ~3x slower on Bistro than the
-// temporal N-1 path (cull against the previous frame's pyramid, rebuilt at end
-// of frame). BF_GPU_HZB_PREPASS=1 opts back in for A/B.
+// OPT-IN (BF_GPU_HZB_PREPASS=1) and paired with `depth_prepass` in
+// vulkan_traditional_hzb_prepass_available.
+//
+// The prepass renders the whole opaque + terrain bucket a second time (depth
+// only) to seed the pyramid from *this* frame. That is only a win when the
+// fresh pyramid is actually consumed: terrain self-occlusion (opt-in via
+// BF_GPU_TERRAIN_HZB) or a scene with enough map geometry behind the
+// heightfield. In a terrain-only scene (frame_model_count == 0) the extra pass
+// has no occluder target, so it is pure cost - and it was measured several
+// times slower than the temporal N-1 path on map scenes. Default OFF; the
+// temporal N-1 cull is the default and the prepass is an explicit A/B opt-in.
 @(private)
 hzb_prepass_env_enabled :: proc() -> bool {
 	if !HZB_PREPASS_ENV_READ {
@@ -1823,6 +1830,11 @@ vulkan_traditional_hzb_prepass_available :: proc() -> bool {
 	if VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass == nil do return false
 	if vulkan_traditional_msaa_active() do return false
 	if vulkan_meshlet_initialized() do return false
+	// Async compute is fine here: the frame records a leading compute submission
+	// (upload + prepass cull + compaction) and a graphics submission (prepass ->
+	// Hi-Z -> shade cull -> draw). The recorder redirects any compute pass after
+	// the first graphics pass onto the graphics buffer, so the shade cull that
+	// samples this frame's pyramid runs on the graphics queue after Hi-Z.
 	if MODULE_STATE_VALUE.gpu.cpu_visibility do return false
 	if render_probe_skip_geometry() do return false
 	if !hzb_prepass_env_enabled() do return false
@@ -1857,6 +1869,10 @@ vulkan_traditional_record_hzb_prepass :: proc(
 
 	st := &POST_CHAIN_STATE
 	if st.hdr.image == {} do return true
+	// Apply a pending graph material (surface + depth sibling) before the prepass
+	// binds its pipeline, so the Hi-Z pass matches the mask this frame instead of
+	// one frame late.
+	terrain_consume_generated()
 	depth_image := VULKAN_TRADITIONAL_STATE.depth_image
 	depth_view := VULKAN_TRADITIONAL_STATE.depth_image_view
 	if depth_image == {} || depth_view == {} do return true

@@ -257,36 +257,40 @@ culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
 		snap.count += 1
 	}
 
-	// Terrain chunk AABBs, so the heightfield's cull shape is visible alongside
-	// the instance boxes. Sampled by stride when the tile set exceeds the cap.
+	// Terrain clipmap level AABBs, so the heightfield's cull shape is visible
+	// alongside the instance boxes. Sampled by stride when the level set exceeds
+	// the cap; summed across instances.
 	if terrain_mesh_active() && snap.count < CULLING_DEBUG_BOX_CAP {
 		terrain_cap := CULLING_DEBUG_MAX_TERRAIN_BOXES
-		sync.mutex_lock(&TERRAIN_MESH.lock)
-		nchunks := min(TERRAIN_MESH.chunk_count, TERRAIN_CHUNK_CAP)
-		cell := TERRAIN_MESH.cell_size
-		edge := TERRAIN_MESH.chunk_edge
-		origin := TERRAIN_MESH.origin
-		if cell > 0 && nchunks > 0 {
-			step := max(1, (nchunks + terrain_cap - 1) / terrain_cap)
-			for ci := 0; ci < nchunks; ci += step {
-				if snap.count >= CULLING_DEBUG_BOX_CAP do break
-				chunk := &TERRAIN_MESH.chunks[ci]
-				x0 := origin.x + f32(chunk.coord[0]) * edge
-				z0 := origin.z + f32(chunk.coord[1]) * edge
-				x1 := x0 + f32(chunk.size[0]) * cell
-				z1 := z0 + f32(chunk.size[1]) * cell
-				mn := mth.Vec3{x0, chunk.min_y, z0}
-				mx := mth.Vec3{x1, chunk.max_y, z1}
-				snap.boxes[snap.count] = Culling_Debug_Box {
-					min   = mn,
-					max   = mx,
-					state = aabb_frustum_state(mn, mx, camera.frustum),
-					kind  = 1,
+		for inst in 0 ..< TERRAIN_MAX_INSTANCES {
+			if snap.count >= CULLING_DEBUG_BOX_CAP do break
+			state := &TERRAIN_MESHES[inst]
+			sync.mutex_lock(&state.lock)
+			nchunks := min(state.clip.chunk_count, u32(TERRAIN_CHUNK_CAP))
+			cell := state.cell_size
+			origin := state.origin
+			if cell > 0 && nchunks > 0 {
+				step := max(1, (int(nchunks) + terrain_cap - 1) / terrain_cap)
+				for ci := 0; ci < int(nchunks); ci += step {
+					if snap.count >= CULLING_DEBUG_BOX_CAP do break
+					chunk := &state.clip.chunks[ci]
+					x0 := origin.x + f32(chunk.coord[0]) * cell
+					z0 := origin.z + f32(chunk.coord[1]) * cell
+					x1 := origin.x + f32(chunk.coord[0] + i32(chunk.size[0])) * cell
+					z1 := origin.z + f32(chunk.coord[1] + i32(chunk.size[1])) * cell
+					mn := mth.Vec3{x0, chunk.min_y, z0}
+					mx := mth.Vec3{x1, chunk.max_y, z1}
+					snap.boxes[snap.count] = Culling_Debug_Box {
+						min   = mn,
+						max   = mx,
+						state = aabb_frustum_state(mn, mx, camera.frustum),
+						kind  = 1,
+					}
+					snap.count += 1
 				}
-				snap.count += 1
 			}
+			sync.mutex_unlock(&state.lock)
 		}
-		sync.mutex_unlock(&TERRAIN_MESH.lock)
 	}
 }
 
@@ -527,6 +531,10 @@ Terrain_Generated :: struct {
 	reset_pending: bool,
 	length:        int,
 	buffer:        [TERRAIN_GENERATED_MAX]u8,
+	// depth_length/depth_buffer hold the depth-only sibling used by the Hi-Z
+	// prepass, so alpha-tested terrain discards the same texels there.
+	depth_length:  int,
+	depth_buffer:  [TERRAIN_GENERATED_MAX]u8,
 }
 
 @(private)
@@ -540,6 +548,19 @@ terrain_set_generated_source :: proc(source: string) -> bool {
 	TERRAIN_GENERATED.length = n
 	TERRAIN_GENERATED.pending = true
 	TERRAIN_GENERATED.reset_pending = false
+	sync.mutex_unlock(&TERRAIN_GENERATED.lock)
+	return true
+}
+
+// terrain_set_generated_depth_source queues the depth-only sibling. Call it
+// before terrain_set_generated_source so the surface setter flips `pending`
+// after both buffers are up to date.
+terrain_set_generated_depth_source :: proc(source: string) -> bool {
+	if len(source) == 0 do return false
+	n := min(len(source), TERRAIN_GENERATED_MAX)
+	sync.mutex_lock(&TERRAIN_GENERATED.lock)
+	for i in 0 ..< n do TERRAIN_GENERATED.depth_buffer[i] = source[i]
+	TERRAIN_GENERATED.depth_length = n
 	sync.mutex_unlock(&TERRAIN_GENERATED.lock)
 	return true
 }
@@ -579,12 +600,17 @@ compile_generated_glsl :: proc(source: string, stage: cstring, tag: string) -> r
 // generated one. It waits for the device before destroying the old pipeline so
 // in-flight frames cannot reference it.
 @(private)
-terrain_rebuild_generated :: proc(source: string) -> bool {
+terrain_rebuild_generated :: proc(source, depth_source: string) -> bool {
 	st := &DEBUG_STATE
 	if st.terrain_vertex_shader == nil do return false
 
 	frag := compile_generated_glsl(source, "fragment", "terrain")
 	if frag == nil do return false
+
+	depth_frag: rawptr
+	if len(depth_source) > 0 {
+		depth_frag = compile_generated_glsl(depth_source, "fragment", "terrain_depth")
+	}
 
 	formats := [1]vk.Format{POST_CHAIN_STATE.hdr.format}
 	desc := Graphics_Pipeline_Description {
@@ -615,14 +641,37 @@ terrain_rebuild_generated :: proc(source: string) -> bool {
 	pipeline := vulkan_create_graphics_pipeline(&desc)
 	if pipeline == nil {
 		vulkan_backend_destroy_shader_impl(frag)
+		if depth_frag != nil do vulkan_backend_destroy_shader_impl(depth_frag)
 		log.warn("[BF_GPU/Vulkan] terrain: generated pipeline build failed; keeping the current surface")
 		return false
 	}
 
+	// Depth-only sibling for the Hi-Z prepass. It matches the generated surface
+	// bias/compare so the prepass and the shading pass agree on every texel, and
+	// it shares the bindless layout for the opacity-mask texture fetch.
+	depth_pipeline: rawptr
+	if depth_frag != nil {
+		ddesc := desc
+		ddesc.name            = "BF_GPU.Terrain.GeneratedDepth"
+		ddesc.fragment_shader = depth_frag
+		ddesc.color_formats   = nil
+		ddesc.samples         = 1
+		depth_pipeline = vulkan_create_graphics_pipeline(&ddesc)
+		if depth_pipeline == nil {
+			vulkan_backend_destroy_shader_impl(depth_frag)
+			depth_frag = nil
+			log.warn("[BF_GPU/Vulkan] terrain: generated depth pipeline build failed; keeping the prototype prepass")
+		}
+	}
+
 	if st.terrain_generated_pipeline != nil do vulkan_backend_destroy_pipeline_impl(st.terrain_generated_pipeline)
 	if st.terrain_generated_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
+	if st.terrain_generated_depth_pipeline != nil do vulkan_backend_destroy_pipeline_impl(st.terrain_generated_depth_pipeline)
+	if st.terrain_generated_depth_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_depth_fragment)
 	st.terrain_generated_pipeline = pipeline
 	st.terrain_generated_fragment = frag
+	st.terrain_generated_depth_pipeline = depth_pipeline
+	st.terrain_generated_depth_fragment = depth_frag
 	st.terrain_generated = true
 	log.info("[BF_GPU/Vulkan] terrain: graph material applied")
 	return true
@@ -647,6 +696,14 @@ terrain_consume_generated :: proc() {
 				vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
 				st.terrain_generated_fragment = nil
 			}
+			if st.terrain_generated_depth_pipeline != nil {
+				vulkan_backend_destroy_pipeline_impl(st.terrain_generated_depth_pipeline)
+				st.terrain_generated_depth_pipeline = nil
+			}
+			if st.terrain_generated_depth_fragment != nil {
+				vulkan_backend_destroy_shader_impl(st.terrain_generated_depth_fragment)
+				st.terrain_generated_depth_fragment = nil
+			}
 			st.terrain_generated = false
 			log.info("[BF_GPU/Vulkan] terrain: prototype material restored")
 		}
@@ -655,7 +712,8 @@ terrain_consume_generated :: proc() {
 	if !TERRAIN_GENERATED.pending do return
 	TERRAIN_GENERATED.pending = false
 	source := string(TERRAIN_GENERATED.buffer[:TERRAIN_GENERATED.length])
-	_ = terrain_rebuild_generated(source)
+	depth := string(TERRAIN_GENERATED.depth_buffer[:TERRAIN_GENERATED.depth_length])
+	_ = terrain_rebuild_generated(source, depth)
 }
 
 @(private)
@@ -700,45 +758,41 @@ Debug_GPU_State :: struct {
 	terrain_bounds_mapped:        [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_compact_args_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_count_buffers:        [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	// Second compaction target for the temporal depth-prepass cull, so it can
-	// sample the previous-frame pyramid without overwriting the shade pass's
-	// fresh compact list (which is still built later in the same frame).
-	terrain_prepass_compact_args_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	terrain_prepass_count_buffers:        [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	// GPU terrain cull inputs/outputs: per-chunk descriptors, the persistent LOD
-	// hysteresis state, and the GPU-resident candidate count the prepass and
-	// candidate draw read. The cull itself is TerrainCull.comp.
+	// GPU terrain cull inputs/outputs: per-level clipmap descriptors (shared, the
+	// leaves are the same for both passes) and the shade cull's outputs. The cull
+	// itself is TerrainCull.comp. The depth prepass has its own output set below so
+	// an earlier prepass draw never aliases a later shade-cull write.
 	terrain_chunk_buffers:            [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_chunk_mapped:             [MAX_FRAMES_IN_FLIGHT]rawptr,
-	terrain_lod_buffers:              [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_candidate_count_buffers:  [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	// Per frame-slot streaming cache. The height pool stores one block per resident
-	// page; page_coord/page_hash record what content each residency slot currently
-	// holds so an unchanged page is not re-uploaded. chunk_generation/chunk_revision
-	// gate the chunk descriptor flush.
-	terrain_slot_page_coord:      [MAX_FRAMES_IN_FLIGHT][TERRAIN_RESIDENT_PAGE_CAP][2]i32,
-	terrain_slot_page_hash:       [MAX_FRAMES_IN_FLIGHT][TERRAIN_RESIDENT_PAGE_CAP]u64,
-	terrain_slot_far_coord:       [MAX_FRAMES_IN_FLIGHT][TERRAIN_FAR_PAGE_CAP][2]i32,
-	terrain_slot_far_hash:        [MAX_FRAMES_IN_FLIGHT][TERRAIN_FAR_PAGE_CAP]u64,
-	terrain_slot_far_generation:  [MAX_FRAMES_IN_FLIGHT]u64,
-	terrain_slot_far_revision:    [MAX_FRAMES_IN_FLIGHT]u64,
-	terrain_slot_far_count:       [MAX_FRAMES_IN_FLIGHT]u32,
-	terrain_slot_index_signature: [MAX_FRAMES_IN_FLIGHT]u64,
-	terrain_slot_chunk_generation: [MAX_FRAMES_IN_FLIGHT]u64,
-	terrain_slot_chunk_revision:   [MAX_FRAMES_IN_FLIGHT]u64,
-	terrain_slot_chunk_count:      [MAX_FRAMES_IN_FLIGHT]u32,
-	terrain_slot_draw_count:       [MAX_FRAMES_IN_FLIGHT]u32,
-	terrain_slot_hzb_compacted:    [MAX_FRAMES_IN_FLIGHT]bool,
-	// The depth-prepass temporal compaction is a separate product from the shade
-	// compaction; this gates which args list the prepass draws from.
-	terrain_slot_prepass_compacted: [MAX_FRAMES_IN_FLIGHT]bool,
-	terrain_slot_upload_ok:         [MAX_FRAMES_IN_FLIGHT]bool,
+	// GPU-driven build (TerrainBuild.comp). The build writes the leaf count per instance
+	// and rebuilds the chunk descriptors into terrain_chunk_buffers each frame.
+	terrain_build_count_buffers:      [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_slot_build_done:          [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]bool,
+	// Prepass cull outputs. The depth-prepass cull writes these and the prepass
+	// draw reads them, so the shade cull (recorded later on the same graphics
+	// command buffer) can overwrite its own set without a write-after-read hazard.
+	terrain_prepass_args_buffers:            [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_prepass_node_buffers:            [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_prepass_bounds_buffers:          [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_prepass_candidate_count_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	// The vertex shader reaches the node array through the per-instance root header,
+	// so the prepass needs its own root pointing at terrain_prepass_node_buffers.
+	terrain_prepass_root_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_prepass_root_mapped:  [MAX_FRAMES_IN_FLIGHT]rawptr,
+	// Per frame-slot clipmap cache. index_signature gates the one-time shared
+	// topology upload; clip_generation gates each instance's block and chunk flush
+	// so an unchanged clipmap is not re-uploaded each frame.
+	terrain_slot_index_signature:  [MAX_FRAMES_IN_FLIGHT]u64,
+	terrain_slot_clip_generation:  [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u64,
+	terrain_slot_level_generation: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES][TERRAIN_CLIP_LEVELS]u64,
+	terrain_slot_chunk_count:      [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u32,
+	terrain_slot_draw_count: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u32,
+	terrain_slot_hzb_compacted: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]bool,
+	terrain_slot_upload_ok: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]bool,
 	// The GPU cull runs once per frame (the first culling pass); later passes only
-	// compact. reset_lod asks the cull to zero the slot's hysteresis state when the
-	// resident chunk set changed.
-	terrain_slot_cull_built:    [MAX_FRAMES_IN_FLIGHT]bool,
-	terrain_slot_reset_lod:     [MAX_FRAMES_IN_FLIGHT]bool,
-	terrain_slot_residency_gen: [MAX_FRAMES_IN_FLIGHT]u64,
+	// compact.
+	terrain_slot_cull_built: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]bool,
 	// Generic preview meshes for overlay mesh layers 1..7.
 	preview_buffers:         [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	preview_mapped:          [MAX_FRAMES_IN_FLIGHT]rawptr,
@@ -758,6 +812,8 @@ Debug_GPU_State :: struct {
 	// material can switch back without recompiling the prototype shader.
 	terrain_generated_pipeline: rawptr,
 	terrain_generated_fragment: rawptr,
+	terrain_generated_depth_pipeline: rawptr,
+	terrain_generated_depth_fragment: rawptr,
 	// True when terrain_pipeline is the generated graph material, whose
 	// pipeline layout includes the bindless set (set 1).
 	terrain_generated:       bool,
@@ -1332,7 +1388,7 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 			args_buf, args_created := vulkan_create_buffer(
-				TERRAIN_ARGS_BYTES,
+				TERRAIN_ARGS_TOTAL_BYTES,
 				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1350,7 +1406,7 @@ vulkan_debug_init :: proc() -> bool {
 			// constants array and the root header the vertex shader reads through the
 			// push constant's buffer reference.
 			height_buf, height_created := vulkan_create_buffer(
-				TERRAIN_HEIGHT_BYTES,
+				TERRAIN_HEIGHT_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1364,7 +1420,7 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 			node_buf, node_created := vulkan_create_buffer(
-				TERRAIN_NODE_BYTES,
+				TERRAIN_NODE_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1378,7 +1434,7 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 			root_buf, root_created := vulkan_create_buffer(
-				TERRAIN_ROOT_BYTES,
+				TERRAIN_ROOT_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1412,7 +1468,7 @@ vulkan_debug_init :: proc() -> bool {
 			// Terrain-as-occludee buffers. Optional: without them the terrain keeps
 			// the plain indirect draw path.
 			bounds_buf, bounds_created := vulkan_create_buffer(
-				TERRAIN_BOUNDS_BYTES,
+				TERRAIN_BOUNDS_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1426,7 +1482,7 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 			compact_buf, compact_created := vulkan_create_buffer(
-				TERRAIN_ARGS_BYTES,
+				TERRAIN_ARGS_TOTAL_BYTES,
 				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.GPU_ONLY,
 			)
@@ -1434,38 +1490,19 @@ vulkan_debug_init :: proc() -> bool {
 				st.terrain_compact_args_buffers[slot] = compact_buf
 			}
 			count_buf, count_created := vulkan_create_buffer(
-				vk.DeviceSize(size_of(u32)),
+				TERRAIN_COUNT_TOTAL_BYTES,
 				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST},
 				.GPU_ONLY,
 			)
 			if count_created {
 				st.terrain_count_buffers[slot] = count_buf
 			}
-			// Temporal (previous-frame pyramid) prepass compaction target: a
-			// second args/count pair so the shade pass's fresh compaction stays
-			// independent.
-			prepass_compact_buf, prepass_compact_created := vulkan_create_buffer(
-				TERRAIN_ARGS_BYTES,
-				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
-				.GPU_ONLY,
-			)
-			if prepass_compact_created {
-				st.terrain_prepass_compact_args_buffers[slot] = prepass_compact_buf
-			}
-			prepass_count_buf, prepass_count_created := vulkan_create_buffer(
-				vk.DeviceSize(size_of(u32)),
-				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST},
-				.GPU_ONLY,
-			)
-			if prepass_count_created {
-				st.terrain_prepass_count_buffers[slot] = prepass_count_buf
-			}
 
 			// GPU terrain cull data. The chunk descriptor buffer is host-visible (it is
 			// re-uploaded on a terrain edit); the candidate count is GPU-resident
 			// (written by TerrainCull.comp).
 			chunk_buf, chunk_created := vulkan_create_buffer(
-				TERRAIN_CHUNK_DESC_BYTES,
+				TERRAIN_CHUNK_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1479,20 +1516,71 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 			candidate_count_buf, candidate_count_created := vulkan_create_buffer(
-				vk.DeviceSize(size_of(u32)),
+				TERRAIN_COUNT_TOTAL_BYTES,
 				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.GPU_ONLY,
 			)
 			if candidate_count_created {
 				st.terrain_candidate_count_buffers[slot] = candidate_count_buf
 			}
-			lod_buf, lod_created := vulkan_create_buffer(
-				vk.DeviceSize(size_of(i32) * TERRAIN_CHUNK_CAP),
+			// GPU build output count (TerrainBuild.comp leaf count per instance).
+			build_count_buf, build_count_created := vulkan_create_buffer(
+				TERRAIN_COUNT_TOTAL_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST},
+				.GPU_ONLY,
+			)
+			if build_count_created {
+				st.terrain_build_count_buffers[slot] = build_count_buf
+			}
+
+			// Prepass cull outputs: the depth-prepass cull writes these, keeping the
+			// shade cull's buffers private. All GPU-resident except the root header,
+			// which the host writes on each upload to point at the prepass node array.
+			prepass_args_buf, prepass_args_created := vulkan_create_buffer(
+				TERRAIN_ARGS_TOTAL_BYTES,
+				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.GPU_ONLY,
+			)
+			if prepass_args_created {
+				st.terrain_prepass_args_buffers[slot] = prepass_args_buf
+			}
+			prepass_node_buf, prepass_node_created := vulkan_create_buffer(
+				TERRAIN_NODE_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.GPU_ONLY,
 			)
-			if lod_created {
-				st.terrain_lod_buffers[slot] = lod_buf
+			if prepass_node_created {
+				st.terrain_prepass_node_buffers[slot] = prepass_node_buf
+			}
+			prepass_bounds_buf, prepass_bounds_created := vulkan_create_buffer(
+				TERRAIN_BOUNDS_TOTAL_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.GPU_ONLY,
+			)
+			if prepass_bounds_created {
+				st.terrain_prepass_bounds_buffers[slot] = prepass_bounds_buf
+			}
+			prepass_candidate_count_buf, prepass_candidate_count_created := vulkan_create_buffer(
+				TERRAIN_COUNT_TOTAL_BYTES,
+				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.GPU_ONLY,
+			)
+			if prepass_candidate_count_created {
+				st.terrain_prepass_candidate_count_buffers[slot] = prepass_candidate_count_buf
+			}
+			prepass_root_buf, prepass_root_created := vulkan_create_buffer(
+				TERRAIN_ROOT_TOTAL_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.CPU_TO_GPU,
+			)
+			if prepass_root_created {
+				prepass_root_mapped: rawptr
+				if vma.MapMemory(VULKAN_STATE.allocator, prepass_root_buf.allocation, &prepass_root_mapped) == .SUCCESS {
+					st.terrain_prepass_root_buffers[slot] = prepass_root_buf
+					st.terrain_prepass_root_mapped[slot] = prepass_root_mapped
+				} else {
+					vulkan_destroy_buffer_now(&prepass_root_buf)
+				}
 			}
 
 			// Preview-layer buffer: also optional, only the generic preview path
@@ -1511,12 +1599,6 @@ vulkan_debug_init :: proc() -> bool {
 					vulkan_destroy_buffer_now(&preview_buf)
 				}
 			}
-		}
-
-		// Force the first page upload for every slot: a real page hash will not
-		// match the sentinel, so the content-hash gate starts from "not uploaded".
-		for s in 0 ..< MAX_FRAMES_IN_FLIGHT {
-			for i in 0 ..< TERRAIN_RESIDENT_PAGE_CAP do st.terrain_slot_page_hash[s][i] = ~u64(0)
 		}
 
 		st.initialized = true
@@ -1593,12 +1675,6 @@ vulkan_debug_shutdown :: proc() {
 		if st.terrain_count_buffers[slot].allocation != nil {
 			vulkan_destroy_buffer_now(&st.terrain_count_buffers[slot])
 		}
-		if st.terrain_prepass_compact_args_buffers[slot].allocation != nil {
-			vulkan_destroy_buffer_now(&st.terrain_prepass_compact_args_buffers[slot])
-		}
-		if st.terrain_prepass_count_buffers[slot].allocation != nil {
-			vulkan_destroy_buffer_now(&st.terrain_prepass_count_buffers[slot])
-		}
 		if st.terrain_chunk_buffers[slot].allocation != nil {
 			if st.terrain_chunk_mapped[slot] != nil {
 				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_chunk_buffers[slot].allocation)
@@ -1608,8 +1684,26 @@ vulkan_debug_shutdown :: proc() {
 		if st.terrain_candidate_count_buffers[slot].allocation != nil {
 			vulkan_destroy_buffer_now(&st.terrain_candidate_count_buffers[slot])
 		}
-		if st.terrain_lod_buffers[slot].allocation != nil {
-			vulkan_destroy_buffer_now(&st.terrain_lod_buffers[slot])
+		if st.terrain_build_count_buffers[slot].allocation != nil {
+			vulkan_destroy_buffer_now(&st.terrain_build_count_buffers[slot])
+		}
+		if st.terrain_prepass_args_buffers[slot].allocation != nil {
+			vulkan_destroy_buffer_now(&st.terrain_prepass_args_buffers[slot])
+		}
+		if st.terrain_prepass_node_buffers[slot].allocation != nil {
+			vulkan_destroy_buffer_now(&st.terrain_prepass_node_buffers[slot])
+		}
+		if st.terrain_prepass_bounds_buffers[slot].allocation != nil {
+			vulkan_destroy_buffer_now(&st.terrain_prepass_bounds_buffers[slot])
+		}
+		if st.terrain_prepass_candidate_count_buffers[slot].allocation != nil {
+			vulkan_destroy_buffer_now(&st.terrain_prepass_candidate_count_buffers[slot])
+		}
+		if st.terrain_prepass_root_buffers[slot].allocation != nil {
+			if st.terrain_prepass_root_mapped[slot] != nil {
+				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_prepass_root_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.terrain_prepass_root_buffers[slot])
 		}
 	}
 	if st.terrain_pipeline != nil {
@@ -1635,6 +1729,12 @@ vulkan_debug_shutdown :: proc() {
 	}
 	if st.terrain_generated_fragment != nil {
 		vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
+	}
+	if st.terrain_generated_depth_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_depth_pipeline)
+	}
+	if st.terrain_generated_depth_fragment != nil {
+		vulkan_backend_destroy_shader_impl(st.terrain_generated_depth_fragment)
 	}
 	st.terrain_generated = false
 	if st.terrain_fragment_shader != nil {

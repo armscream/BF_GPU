@@ -43,7 +43,8 @@ layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {
     uint data[];
 };
 
-// Root header: heights, nodes, the mesh transform and the micro-decal layer.
+// Root header: heights, nodes, the mesh transform, the micro-decal layer and the
+// authored world rectangle the surface is clipped to.
 layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainHeightBuffer heights;
     TerrainNodeBuffer nodes;
@@ -51,6 +52,7 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainDecalBuffer decals;
     uvec2 pad;   // std430 alignment before the trailing vec4
     vec4 decal;  // origin.x, origin.z, resolution, span (metres)
+    vec4 bounds; // authored world extent: min x, min z, max x, max z
 };
 
 layout(push_constant) uniform PushConstants {
@@ -96,17 +98,28 @@ vec4 terrain_decal_sample(vec2 world_xz) {
 }
 
 void main() {
+    // The clipmap extends past the authored terrain and samples clamped edge
+    // heights. Discard those fragments so the surface only covers the authored
+    // chunk extent instead of continuing flat to the horizon.
+    vec4 bounds = pc.terrain.bounds;
+    if (v_world.x < bounds.x || v_world.z < bounds.y ||
+        v_world.x > bounds.z || v_world.z > bounds.w) discard;
+
     vec3 normal = normalize(v_normal);
 
     vec3 base = pc.material0.rgb;
 
-    // World-aligned prototype grid, antialiased with fwidth so it stays crisp at
-    // any distance and does not shimmer across LOD changes.
+    // World-aligned prototype grid. The fwidth term anti-aliases the line against
+    // the pixel footprint, but a single sample cannot resolve a grid whose period
+    // is near or below one pixel. Fade the line out as the footprint approaches a
+    // cell so the distance field stays clean instead of moireing into dashes.
     float spacing = max(pc.material0.a, 0.001);
     vec2 coord = v_uv / spacing;
-    vec2 grid_dist = abs(fract(coord - 0.5) - 0.5) / max(fwidth(coord), vec2(1e-5));
+    vec2 footprint = max(fwidth(coord), vec2(1e-6)); // cells per pixel
+    vec2 grid_dist = abs(fract(coord - 0.5) - 0.5) / footprint;
     float line = 1.0 - min(min(grid_dist.x, grid_dist.y), 1.0);
-    vec3 colour = mix(base, base * 0.55, clamp(line * pc.material1.x, 0.0, 1.0));
+    float fade = 1.0 - smoothstep(0.25, 1.0, max(footprint.x, footprint.y));
+    vec3 colour = mix(base, base * 0.55, clamp(line * fade * pc.material1.x, 0.0, 1.0));
 
     // Geometry debug views come from the viewport's view-mode picker. The
     // screen-space / complexity views are resolved by the composite and leave

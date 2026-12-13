@@ -1425,6 +1425,8 @@ GPU_Runtime_Settings :: struct {
 	// terrain_quality is a Core.Terrain_Quality value; .Off hides terrain.
 	terrain_quality:       u8,
 	terrain_view_distance: f32,
+	// Quadtree subdivide ratio (Core.Graphics_Settings.terrain_lod_subdivide).
+	terrain_lod_subdivide: f32,
 	post: Post_Settings,
 }
 
