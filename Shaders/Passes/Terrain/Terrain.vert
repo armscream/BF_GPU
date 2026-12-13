@@ -78,13 +78,23 @@ layout(push_constant) uniform PushConstants {
 layout(location = 0) out vec2 v_uv;
 layout(location = 1) out vec3 v_world;
 layout(location = 2) out vec3 v_normal;
+// Quadtree level (0 = finest) for the LOD debug view; constant per chunk.
+layout(location = 3) flat out float v_lod;
 
-// Height samples live in a per-level block: `base` selects the block and
-// `lx`/`lz` are block-local. The block carries a two-sample apron, so normals and
-// the seam weld sample the neighbouring block's real heights at a boundary.
-float terrain_height(TerrainHeightBuffer h, int base, int width, int lx, int lz) {
-    int x = clamp(lx, 0, width - 1);
-    int z = clamp(lz, 0, width - 1);
+// block_ring_index maps a block-local sample index to its physical slot in the
+// per-level ring buffer.
+int block_ring_index(int i, int width) {
+    int m = i % width;
+    return m < 0 ? m + width : m;
+}
+
+// Height samples live in a per-level ring block: `base` selects the block, `rx`/`rz`
+// are its physical ring offsets, and `lx`/`lz` are block-local (unwrapped) indices.
+// The block covers the whole LOD reach plus an apron, so a valid leaf never needs a
+// clamped edge.
+float terrain_height(TerrainHeightBuffer h, int base, int width, int rx, int rz, int lx, int lz) {
+    int x = block_ring_index(lx + rx, width);
+    int z = block_ring_index(lz + rz, width);
     return h.data[base + z * width + x];
 }
 
@@ -111,7 +121,7 @@ float morph_weight(float dist_cells, float extent_cells, float subdivide) {
 // multiple of the block stride). The parent (2*step) and grandparent (2*coarse)
 // lattices are both expressed in the current level's block, which samples finer.
 float sample_lattice_bilinear(
-    TerrainHeightBuffer h, int base, int width, int blockX0, int blockZ0,
+    TerrainHeightBuffer h, int base, int width, int rx, int rz, int blockX0, int blockZ0,
     int heightStep, float gx, float gz, float spacing)
 {
     float x0 = floor(gx / spacing) * spacing;
@@ -122,10 +132,10 @@ float sample_lattice_bilinear(
     int lz0 = (int(z0) - blockZ0) / heightStep;
     int lx1 = (int(x0 + spacing) - blockX0) / heightStep;
     int lz1 = (int(z0 + spacing) - blockZ0) / heightStep;
-    float h00 = terrain_height(h, base, width, lx0, lz0);
-    float h10 = terrain_height(h, base, width, lx1, lz0);
-    float h01 = terrain_height(h, base, width, lx0, lz1);
-    float h11 = terrain_height(h, base, width, lx1, lz1);
+    float h00 = terrain_height(h, base, width, rx, rz, lx0, lz0);
+    float h10 = terrain_height(h, base, width, rx, rz, lx1, lz0);
+    float h01 = terrain_height(h, base, width, rx, rz, lx0, lz1);
+    float h11 = terrain_height(h, base, width, rx, rz, lx1, lz1);
     return mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
 }
 
@@ -134,15 +144,15 @@ float sample_lattice_bilinear(
 // same per-vertex weight, so targeting this value makes a fine welded edge lie
 // exactly on the coarse neighbour's *rendered* (morphed) edge at every distance.
 float coarse_vertex_y(
-    TerrainHeightBuffer h, int base, int width, int blockX0, int blockZ0,
+    TerrainHeightBuffer h, int base, int width, int rx, int rz, int blockX0, int blockZ0,
     int heightStep, float ex, float ez, float cs, float coarse_extent,
     vec2 eye_cell, float subdivide)
 {
-    float raw = terrain_height(h, base, width,
+    float raw = terrain_height(h, base, width, rx, rz,
         (int(ex) - blockX0) / heightStep, (int(ez) - blockZ0) / heightStep);
     float k = morph_weight(vertex_dist_cells(eye_cell, ex, ez), coarse_extent, subdivide);
     float parent = sample_lattice_bilinear(
-        h, base, width, blockX0, blockZ0, heightStep, ex, ez, 2.0 * cs);
+        h, base, width, rx, rz, blockX0, blockZ0, heightStep, ex, ez, 2.0 * cs);
     return mix(raw, parent, k);
 }
 
@@ -151,30 +161,30 @@ float coarse_vertex_y(
 // its two rendered vertices. Watertight against the coarse neighbour at any eye
 // distance because it repeats the coarse chunk's own morph.
 float weld_edge_x(
-    TerrainHeightBuffer h, int base, int width, int blockX0, int blockZ0,
+    TerrainHeightBuffer h, int base, int width, int rx, int rz, int blockX0, int blockZ0,
     int heightStep, float edgeX, float alongZ, float cs, float coarse_extent,
     vec2 eye_cell, float subdivide)
 {
     float z0 = floor(alongZ / cs) * cs;
     float z1 = z0 + cs;
-    float h0 = coarse_vertex_y(h, base, width, blockX0, blockZ0, heightStep,
+    float h0 = coarse_vertex_y(h, base, width, rx, rz, blockX0, blockZ0, heightStep,
         edgeX, z0, cs, coarse_extent, eye_cell, subdivide);
-    float h1 = coarse_vertex_y(h, base, width, blockX0, blockZ0, heightStep,
+    float h1 = coarse_vertex_y(h, base, width, rx, rz, blockX0, blockZ0, heightStep,
         edgeX, z1, cs, coarse_extent, eye_cell, subdivide);
     return mix(h0, h1, (alongZ - z0) / cs);
 }
 
 // Edge that runs along X at a fixed world Z (see weld_edge_x).
 float weld_edge_z(
-    TerrainHeightBuffer h, int base, int width, int blockX0, int blockZ0,
+    TerrainHeightBuffer h, int base, int width, int rx, int rz, int blockX0, int blockZ0,
     int heightStep, float alongX, float edgeZ, float cs, float coarse_extent,
     vec2 eye_cell, float subdivide)
 {
     float x0 = floor(alongX / cs) * cs;
     float x1 = x0 + cs;
-    float h0 = coarse_vertex_y(h, base, width, blockX0, blockZ0, heightStep,
+    float h0 = coarse_vertex_y(h, base, width, rx, rz, blockX0, blockZ0, heightStep,
         x0, edgeZ, cs, coarse_extent, eye_cell, subdivide);
-    float h1 = coarse_vertex_y(h, base, width, blockX0, blockZ0, heightStep,
+    float h1 = coarse_vertex_y(h, base, width, rx, rz, blockX0, blockZ0, heightStep,
         x1, edgeZ, cs, coarse_extent, eye_cell, subdivide);
     return mix(h0, h1, (alongX - x0) / cs);
 }
@@ -184,12 +194,12 @@ float weld_edge_z(
 // has the same slope. The morph uses stride 2 at k=1 so a level boundary's normal
 // matches the next level's own normal exactly (same world samples, same divisor),
 // which keeps a moving LOD seam invisible instead of showing a shading band.
-vec3 terrain_normal(TerrainHeightBuffer h, int base, int width, float cell, int lx, int lz, int stride) {
+vec3 terrain_normal(TerrainHeightBuffer h, int base, int width, int rx, int rz, float cell, int lx, int lz, int stride) {
     int s = max(stride, 1);
-    float hl = terrain_height(h, base, width, lx - s, lz);
-    float hr = terrain_height(h, base, width, lx + s, lz);
-    float hd = terrain_height(h, base, width, lx, lz - s);
-    float hu = terrain_height(h, base, width, lx, lz + s);
+    float hl = terrain_height(h, base, width, rx, rz, lx - s, lz);
+    float hr = terrain_height(h, base, width, rx, rz, lx + s, lz);
+    float hd = terrain_height(h, base, width, rx, rz, lx, lz - s);
+    float hu = terrain_height(h, base, width, rx, rz, lx, lz + s);
     float inv = 1.0 / max(2.0 * cell * float(s), 1e-6);
     return normalize(vec3((hl - hr) * inv, 1.0, (hd - hu) * inv));
 }
@@ -209,6 +219,10 @@ void main() {
     int pageBase = int(node.page.x);
     int blockX0 = int(node.page.y);
     int blockZ0 = int(node.page.z);
+    // grid.w packs the block's physical ring offsets: ring_x + ring_z * width.
+    int ringPacked = int(node.grid.w);
+    int ringZ = ringPacked / max(width, 1);
+    int ringX = ringPacked - ringZ * max(width, 1);
     int heightStep = max(int(node.grid.x), 1);
     float hcell = cell * float(heightStep);
 
@@ -229,10 +243,10 @@ void main() {
 
     vec3 pos_fine = vec3(
         ox + gx * cell,
-        terrain_height(heights, pageBase, width, lx, lz),
+        terrain_height(heights, pageBase, width, ringX, ringZ, lx, lz),
         oz + gz * cell
     );
-    vec3 nrm_fine = terrain_normal(heights, pageBase, width, hcell, lx, lz, 1);
+    vec3 nrm_fine = terrain_normal(heights, pageBase, width, ringX, ringZ, hcell, lx, lz, 1);
 
     // Height-only geomorph. The eye and the LOD subdivide ratio come from the root
     // header; the vertex keeps its XZ (world-fixed) and eases its Y from its own
@@ -250,11 +264,11 @@ void main() {
     vec3 nrm = nrm_fine;
     if (k_own > 0.0) {
         float y_parent = sample_lattice_bilinear(
-            heights, pageBase, width, blockX0, blockZ0, heightStep, gx, gz, 2.0 * step);
+            heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, gx, gz, 2.0 * step);
         pos.y = mix(pos_fine.y, y_parent, k_own);
         // Ease the normal toward the parent spacing by the same weight so the shading
         // tracks the morphed surface instead of creasing at the switch.
-        vec3 nrm_parent = terrain_normal(heights, pageBase, width, hcell, lx, lz, 2);
+        vec3 nrm_parent = terrain_normal(heights, pageBase, width, ringX, ringZ, hcell, lx, lz, 2);
         nrm = mix(nrm_fine, nrm_parent, k_own);
     }
 
@@ -278,19 +292,19 @@ void main() {
         float best_cs = 0.0;
         if (wnx > 0.0) {
             float w = clamp(1.0 - dnx / wnx, 0.0, 1.0);
-            if (w > best_w) { best_w = w; best_h = weld_edge_x(heights, pageBase, width, blockX0, blockZ0, heightStep, node.gp.x, gz, wnx, wnx * q, eye_cell, subdivide); best_cs = wnx; }
+            if (w > best_w) { best_w = w; best_h = weld_edge_x(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, node.gp.x, gz, wnx, wnx * q, eye_cell, subdivide); best_cs = wnx; }
         }
         if (wpx > 0.0) {
             float w = clamp(1.0 - dpx / wpx, 0.0, 1.0);
-            if (w > best_w) { best_w = w; best_h = weld_edge_x(heights, pageBase, width, blockX0, blockZ0, heightStep, node.gp.x + node.gp.z, gz, wpx, wpx * q, eye_cell, subdivide); best_cs = wpx; }
+            if (w > best_w) { best_w = w; best_h = weld_edge_x(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, node.gp.x + node.gp.z, gz, wpx, wpx * q, eye_cell, subdivide); best_cs = wpx; }
         }
         if (wnz > 0.0) {
             float w = clamp(1.0 - dnz / wnz, 0.0, 1.0);
-            if (w > best_w) { best_w = w; best_h = weld_edge_z(heights, pageBase, width, blockX0, blockZ0, heightStep, gx, node.gp.y, wnz, wnz * q, eye_cell, subdivide); best_cs = wnz; }
+            if (w > best_w) { best_w = w; best_h = weld_edge_z(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, gx, node.gp.y, wnz, wnz * q, eye_cell, subdivide); best_cs = wnz; }
         }
         if (wpz > 0.0) {
             float w = clamp(1.0 - dpz / wpz, 0.0, 1.0);
-            if (w > best_w) { best_w = w; best_h = weld_edge_z(heights, pageBase, width, blockX0, blockZ0, heightStep, gx, node.gp.y + node.gp.w, wpz, wpz * q, eye_cell, subdivide); best_cs = wpz; }
+            if (w > best_w) { best_w = w; best_h = weld_edge_z(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, gx, node.gp.y + node.gp.w, wpz, wpz * q, eye_cell, subdivide); best_cs = wpz; }
         }
         pos.y = mix(pos.y, best_h, best_w);
         // Match the coarse neighbour's shading along the welded edge too: sample the
@@ -300,13 +314,14 @@ void main() {
         // height weld is correct.
         if (best_w > 0.0 && best_cs > 0.0) {
             int nstride = max(int(best_cs / step + 0.5), 1);
-            vec3 nrm_coarse = terrain_normal(heights, pageBase, width, hcell, lx, lz, nstride);
+            vec3 nrm_coarse = terrain_normal(heights, pageBase, width, ringX, ringZ, hcell, lx, lz, nstride);
             nrm = mix(nrm, nrm_coarse, best_w);
         }
     }
 
     v_world = pos;
     v_uv = v_world.xz;
+    v_lod = log2(max(node.grid.x, 1.0));
     vec3 n = nrm;
     v_normal = dot(n, n) > 1e-8 ? normalize(n) : vec3(0.0, 1.0, 0.0);
     gl_Position = pc.viewProj * vec4(v_world, 1.0);

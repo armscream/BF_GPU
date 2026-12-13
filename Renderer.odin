@@ -1227,16 +1227,15 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	}
 
 	// Terrain-as-occludee culling uses the same camera-match validity as the
-	// geometry cull (hiz_camera_valid is false on a camera cut), so the previous
-	// frame's pyramid is only sampled when the viewpoint still matches. It also
-	// requires the fresh depth-prepass pyramid, whose terrain pass is complete (see
-	// terrain_hzb_gate).
+	// geometry cull (hiz_camera_valid is false on a camera cut), so the pyramid is
+	// only sampled when the viewpoint still matches. It uses the fresh prepass
+	// pyramid (tight test) when available and the end-of-frame pyramid otherwise
+	// (conservative test, chosen in terrain_mesh_record_hzb_cull).
 	TERRAIN_HZB_ALLOWED = terrain_hzb_gate(
 		occlusion_enabled = s.settings.hiz_occlusion,
 		camera_valid      = hiz_camera_valid,
 		env_enabled       = terrain_hzb_env_enabled(),
 		terrain_active    = terrain_mesh_active(),
-		fresh_pyramid     = vulkan_traditional_hzb_prepass_available(),
 		cpu_visibility    = s.gpu.cpu_visibility,
 		hiz_initialized   = vulkan_hiz_initialized(),
 		camera_present    = s.gpu.frame_active_camera != INVALID_INDEX,

@@ -16,9 +16,9 @@ import "core:testing"
 TESTTERRAIN_NO_MORPH :: f32(1000)
 
 @(private)
-testterrain_height :: proc(h: []f32, base, width, lx, lz: int) -> f32 {
-	x := clamp(lx, 0, width - 1)
-	z := clamp(lz, 0, width - 1)
+testterrain_height :: proc(h: []f32, base, width, lx, lz: int, rx := 0, rz := 0) -> f32 {
+	x := terrain_ring_index(lx, rx, width)
+	z := terrain_ring_index(lz, rz, width)
 	return h[base + z * width + x]
 }
 
@@ -56,7 +56,7 @@ testterrain_morph_weight :: proc(dist_cells, extent_cells, subdivide: f32) -> f3
 // field on a lattice of `spacing` world cells.
 @(private)
 testterrain_lattice_bilinear :: proc(
-	h: []f32, base, width, bx, bz, hstep: int, gx, gz, spacing: f32,
+	h: []f32, base, width, bx, bz, hstep: int, gx, gz, spacing: f32, rx := 0, rz := 0,
 ) -> f32 {
 	x0 := math.floor(gx / spacing) * spacing
 	z0 := math.floor(gz / spacing) * spacing
@@ -66,10 +66,10 @@ testterrain_lattice_bilinear :: proc(
 	lz0 := (int(z0) - bz) / hstep
 	lx1 := (int(x0 + spacing) - bx) / hstep
 	lz1 := (int(z0 + spacing) - bz) / hstep
-	h00 := testterrain_height(h, base, width, lx0, lz0)
-	h10 := testterrain_height(h, base, width, lx1, lz0)
-	h01 := testterrain_height(h, base, width, lx0, lz1)
-	h11 := testterrain_height(h, base, width, lx1, lz1)
+	h00 := testterrain_height(h, base, width, lx0, lz0, rx, rz)
+	h10 := testterrain_height(h, base, width, lx1, lz0, rx, rz)
+	h01 := testterrain_height(h, base, width, lx0, lz1, rx, rz)
+	h11 := testterrain_height(h, base, width, lx1, lz1, rx, rz)
 	a := h00 + (h10 - h00) * tx
 	b := h01 + (h11 - h01) * tx
 	return a + (b - a) * tz
@@ -80,11 +80,11 @@ testterrain_lattice_bilinear :: proc(
 @(private)
 testterrain_coarse_vertex_y :: proc(
 	h: []f32, base, width, bx, bz, hstep: int,
-	ex, ez, cs, coarse_extent: f32, eye_cell: [2]f32, subdivide: f32,
+	ex, ez, cs, coarse_extent: f32, eye_cell: [2]f32, subdivide: f32, rx := 0, rz := 0,
 ) -> f32 {
-	raw := testterrain_height(h, base, width, (int(ex) - bx) / hstep, (int(ez) - bz) / hstep)
+	raw := testterrain_height(h, base, width, (int(ex) - bx) / hstep, (int(ez) - bz) / hstep, rx, rz)
 	k := testterrain_morph_weight(testterrain_vertex_dist(eye_cell, ex, ez), coarse_extent, subdivide)
-	parent := testterrain_lattice_bilinear(h, base, width, bx, bz, hstep, ex, ez, 2 * cs)
+	parent := testterrain_lattice_bilinear(h, base, width, bx, bz, hstep, ex, ez, 2 * cs, rx, rz)
 	return raw + (parent - raw) * k
 }
 
@@ -93,12 +93,12 @@ testterrain_coarse_vertex_y :: proc(
 @(private)
 testterrain_weld_x :: proc(
 	h: []f32, base, width, bx, bz, hstep: int,
-	edgeX, alongZ, cs, coarse_extent: f32, eye_cell: [2]f32, subdivide: f32,
+	edgeX, alongZ, cs, coarse_extent: f32, eye_cell: [2]f32, subdivide: f32, rx := 0, rz := 0,
 ) -> f32 {
 	z0 := math.floor(alongZ / cs) * cs
 	z1 := z0 + cs
-	h0 := testterrain_coarse_vertex_y(h, base, width, bx, bz, hstep, edgeX, z0, cs, coarse_extent, eye_cell, subdivide)
-	h1 := testterrain_coarse_vertex_y(h, base, width, bx, bz, hstep, edgeX, z1, cs, coarse_extent, eye_cell, subdivide)
+	h0 := testterrain_coarse_vertex_y(h, base, width, bx, bz, hstep, edgeX, z0, cs, coarse_extent, eye_cell, subdivide, rx, rz)
+	h1 := testterrain_coarse_vertex_y(h, base, width, bx, bz, hstep, edgeX, z1, cs, coarse_extent, eye_cell, subdivide, rx, rz)
 	return h0 + (h1 - h0) * ((alongZ - z0) / cs)
 }
 
@@ -106,12 +106,12 @@ testterrain_weld_x :: proc(
 @(private)
 testterrain_weld_z :: proc(
 	h: []f32, base, width, bx, bz, hstep: int,
-	alongX, edgeZ, cs, coarse_extent: f32, eye_cell: [2]f32, subdivide: f32,
+	alongX, edgeZ, cs, coarse_extent: f32, eye_cell: [2]f32, subdivide: f32, rx := 0, rz := 0,
 ) -> f32 {
 	x0 := math.floor(alongX / cs) * cs
 	x1 := x0 + cs
-	h0 := testterrain_coarse_vertex_y(h, base, width, bx, bz, hstep, x0, edgeZ, cs, coarse_extent, eye_cell, subdivide)
-	h1 := testterrain_coarse_vertex_y(h, base, width, bx, bz, hstep, x1, edgeZ, cs, coarse_extent, eye_cell, subdivide)
+	h0 := testterrain_coarse_vertex_y(h, base, width, bx, bz, hstep, x0, edgeZ, cs, coarse_extent, eye_cell, subdivide, rx, rz)
+	h1 := testterrain_coarse_vertex_y(h, base, width, bx, bz, hstep, x1, edgeZ, cs, coarse_extent, eye_cell, subdivide, rx, rz)
 	return h0 + (h1 - h0) * ((alongX - x0) / cs)
 }
 
@@ -137,18 +137,22 @@ testterrain_vertex :: proc(
 	bz := int(node.page[2])
 	hstep := max(int(node.grid[0]), 1)
 	step := max(node.grid[0], 1)
+	// grid[3] packs the block's physical ring offsets: ring_x + ring_z * width.
+	ring_packed := int(node.grid[3])
+	rz := ring_packed / max(width, 1)
+	rx := ring_packed - rz * max(width, 1)
 
 	eye_cell := [2]f32{(eye[0] - origin[0]) / cell, (eye[1] - origin[1]) / cell}
 
 	lx := (int(gx) - bx) / hstep
 	lz := (int(gz) - bz) / hstep
-	y_fine := testterrain_height(h, base, width, lx, lz)
+	y_fine := testterrain_height(h, base, width, lx, lz, rx, rz)
 
 	// Height-only geomorph: ease toward the parent lattice by the per-vertex weight.
 	y := y_fine
 	k_own := testterrain_morph_weight(testterrain_vertex_dist(eye_cell, gx, gz), node.gp[2], lod_subdivide)
 	if k_own > 0 {
-		y_parent := testterrain_lattice_bilinear(h, base, width, bx, bz, hstep, gx, gz, 2 * step)
+		y_parent := testterrain_lattice_bilinear(h, base, width, bx, bz, hstep, gx, gz, 2 * step, rx, rz)
 		y = y_fine + (y_parent - y_fine) * k_own
 	}
 
@@ -166,19 +170,19 @@ testterrain_vertex :: proc(
 		best_h := y
 		if wnx > 0 {
 			w := clamp(1 - dnx / wnx, 0, 1)
-			if w > best_w { best_w = w; best_h = testterrain_weld_x(h, base, width, bx, bz, hstep, node.gp[0], gz, wnx, wnx * q, eye_cell, lod_subdivide) }
+			if w > best_w { best_w = w; best_h = testterrain_weld_x(h, base, width, bx, bz, hstep, node.gp[0], gz, wnx, wnx * q, eye_cell, lod_subdivide, rx, rz) }
 		}
 		if wpx > 0 {
 			w := clamp(1 - dpx / wpx, 0, 1)
-			if w > best_w { best_w = w; best_h = testterrain_weld_x(h, base, width, bx, bz, hstep, node.gp[0] + node.gp[2], gz, wpx, wpx * q, eye_cell, lod_subdivide) }
+			if w > best_w { best_w = w; best_h = testterrain_weld_x(h, base, width, bx, bz, hstep, node.gp[0] + node.gp[2], gz, wpx, wpx * q, eye_cell, lod_subdivide, rx, rz) }
 		}
 		if wnz > 0 {
 			w := clamp(1 - dnz / wnz, 0, 1)
-			if w > best_w { best_w = w; best_h = testterrain_weld_z(h, base, width, bx, bz, hstep, gx, node.gp[1], wnz, wnz * q, eye_cell, lod_subdivide) }
+			if w > best_w { best_w = w; best_h = testterrain_weld_z(h, base, width, bx, bz, hstep, gx, node.gp[1], wnz, wnz * q, eye_cell, lod_subdivide, rx, rz) }
 		}
 		if wpz > 0 {
 			w := clamp(1 - dpz / wpz, 0, 1)
-			if w > best_w { best_w = w; best_h = testterrain_weld_z(h, base, width, bx, bz, hstep, gx, node.gp[1] + node.gp[3], wpz, wpz * q, eye_cell, lod_subdivide) }
+			if w > best_w { best_w = w; best_h = testterrain_weld_z(h, base, width, bx, bz, hstep, gx, node.gp[1] + node.gp[3], wpz, wpz * q, eye_cell, lod_subdivide, rx, rz) }
 		}
 		y = y + (best_h - y) * best_w
 	}
@@ -186,12 +190,12 @@ testterrain_vertex :: proc(
 }
 
 @(private)
-testterrain_normal :: proc(h: []f32, base, width: int, cell: f32, lx, lz, stride: int) -> [3]f32 {
+testterrain_normal :: proc(h: []f32, base, width: int, cell: f32, lx, lz, stride: int, rx := 0, rz := 0) -> [3]f32 {
 	s := max(stride, 1)
-	hl := testterrain_height(h, base, width, lx - s, lz)
-	hr := testterrain_height(h, base, width, lx + s, lz)
-	hd := testterrain_height(h, base, width, lx, lz - s)
-	hu := testterrain_height(h, base, width, lx, lz + s)
+	hl := testterrain_height(h, base, width, lx - s, lz, rx, rz)
+	hr := testterrain_height(h, base, width, lx + s, lz, rx, rz)
+	hd := testterrain_height(h, base, width, lx, lz - s, rx, rz)
+	hu := testterrain_height(h, base, width, lx, lz + s, rx, rz)
 	inv := 1.0 / max(2.0 * cell * f32(s), 1e-6)
 	n := [3]f32{(hl - hr) * inv, 1.0, (hd - hu) * inv}
 	l := math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])

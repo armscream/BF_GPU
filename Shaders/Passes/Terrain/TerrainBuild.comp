@@ -19,7 +19,16 @@
 
 #define TERRAIN_CHUNK_CAP 2048u
 #define TERRAIN_QUADS 32u
-#define TERRAIN_SCAN_MARGIN 8
+// AABB cache layout. Keep in sync with TERRAIN_AABB_* in BF_GPU/Terrain.odin:
+// TERRAIN_AABB_BASE is TERRAIN_HEIGHT_STORE_SAMPLES (3,300,000) and the cache
+// lives after the height store inside the same per-instance height buffer.
+#define TERRAIN_CLIP_CENTER_OFFSET 235
+#define TERRAIN_AABB_RADIUS 6
+#define TERRAIN_AABB_WIDTH 13
+#define TERRAIN_AABB_FLOATS (TERRAIN_AABB_WIDTH * TERRAIN_AABB_WIDTH * 2)
+#define TERRAIN_AABB_WIDE_FLOATS 2
+#define TERRAIN_AABB_LEVEL_STRIDE (TERRAIN_AABB_FLOATS + TERRAIN_AABB_WIDE_FLOATS)
+#define TERRAIN_AABB_BASE 3300000
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -55,8 +64,10 @@ struct TerrainBuildPC {
     float eyeZ;
     float viewDistance;
     float subdivide;
-    float worldMinX;
-    float worldMinZ;
+    // Physical ring offset of the level block (samples). The block is a ring, so a
+    // world sample at local index i lives at (i + ring) mod heightWidth.
+    int ring_x;
+    int ring_z;
     float worldMaxX;
     float worldMaxZ;
     uint cells;
@@ -72,6 +83,7 @@ struct TerrainBuildPC {
     int node_z0;
     int height_block_x0;
     int height_block_z0;
+    float dither;
 };
 
 layout(push_constant) uniform PushConstants {
@@ -80,22 +92,40 @@ layout(push_constant) uniform PushConstants {
 
 // planar distance (cells) from the eye to the node square.
 float square_dist(vec2 eye_cell, float ox, float oz, float side) {
-    float gx = 0.0;
-    if (eye_cell.x < ox) gx = ox - eye_cell.x;
-    else if (eye_cell.x > ox + side) gx = eye_cell.x - (ox + side);
-    float gz = 0.0;
-    if (eye_cell.y < oz) gz = oz - eye_cell.y;
-    else if (eye_cell.y > oz + side) gz = eye_cell.y - (oz + side);
-    return sqrt(gx * gx + gz * gz);
+	float gx = 0.0;
+	if (eye_cell.x < ox) gx = ox - eye_cell.x;
+	else if (eye_cell.x > ox + side) gx = eye_cell.x - (ox + side);
+	float gz = 0.0;
+	if (eye_cell.y < oz) gz = oz - eye_cell.y;
+	else if (eye_cell.y > oz + side) gz = eye_cell.y - (oz + side);
+	return sqrt(gx * gx + gz * gz);
 }
 
-// subdivided(level, ix, iz): the node's own distance decision. Level 0 never splits.
+// floor_div matches terrain_floor_div in BF_GPU/Terrain.odin (negative-safe).
+int floor_div(int a, int b) {
+	int q = a / b;
+	int r = a % b;
+	if (r != 0 && ((r < 0) != (b < 0))) q -= 1;
+	return q;
+}
+
+// lod_jitter is the deterministic per-node dither in [0,1). Mirrors
+// terrain_lod_jitter in BF_GPU/Terrain.odin so the GPU and CPU reference builds
+// select the same dithered LOD boundary.
+float lod_jitter(uint level, int ix, int iz) {
+    uint h = uint(ix) * 73856093u ^ uint(iz) * 19349663u ^ level * 83492791u;
+    return float(h & 1023u) / 1023.0;
+}
+
+// subdivided(level, ix, iz): the node's own distance decision, with the per-node
+// dither applied to the split distance so the LOD edge is stochastic.
 bool subdivided(uint level, int ix, int iz, vec2 eye_cell) {
     if (level == 0u) return false;
     float side = float(TERRAIN_QUADS << level);
     float ox = float(ix) * side;
     float oz = float(iz) * side;
-    return square_dist(eye_cell, ox, oz, side) < pc.subdivide * side;
+    float scale = 1.0 + pc.dither * (2.0 * lod_jitter(level, ix, iz) - 1.0);
+    return square_dist(eye_cell, ox, oz, side) < pc.subdivide * side * scale;
 }
 
 // node_is_leaf: not subdivided, and reached (parent subdivided, or a root).
@@ -116,18 +146,19 @@ int leaf_level_at(int cx, int cz, vec2 eye_cell) {
     return -1;
 }
 
-// edge_neighbour_level: the coarsest leaf level found just outside an edge, sampled at
-// four interior points so a partially covered edge cannot hide a coarser neighbour.
+// edge_neighbour_level: the coarsest leaf level found just outside an edge, sampled
+// at eight interior points so a partially covered (or split) edge cannot hide a
+// coarser neighbour.
 uint edge_neighbour_level(int x0, int z0, int x1, int z1, uint own_level, vec2 eye_cell) {
     int best = 0;
-    for (int k = 0; k < 4; ++k) {
-        int t8 = 2 * k + 1;
-        int cx = x0 + (x1 - x0) * t8 / 8;
-        int cz = z0 + (z1 - z0) * t8 / 8;
+    for (int k = 0; k < 8; ++k) {
+        int t16 = 2 * k + 1;
+        int cx = x0 + (x1 - x0) * t16 / 16;
+        int cz = z0 + (z1 - z0) * t16 / 16;
         int nl = leaf_level_at(cx, cz, eye_cell);
         if (nl > int(own_level) && nl > best) best = nl;
     }
-    return uint(best);
+    	return uint(best);
 }
 
 void emit_node(uint gid) {
@@ -162,28 +193,32 @@ void emit_node(uint gid) {
     uint enz = edge_neighbour_level(cx0, cz0 - 1, cx0 + sx, cz0 - 1, level, eye_cell);
     uint epz = edge_neighbour_level(cx0, cz0 + szz, cx0 + sx, cz0 + szz, level, eye_cell);
 
-    // Tight AABB over the leaf's sample footprint plus the morph/weld scan margin (the
-    // vertex shader's geomorph + weld interpolate coarse-parent samples just outside it).
-    int step = int(pc.step);
-    int width = int(pc.heightWidth);
-    int qd = int(pc.segments);
-    // Block-local first-vertex index, clamped to keep the q+1 footprint inside the
-    // block, matching the CPU terrain_clip_make_leaf so both AABBs agree exactly.
-    int blx = clamp((ox - pc.height_block_x0) / step, 0, width - 1 - qd);
-    int blz = clamp((oz - pc.height_block_z0) / step, 0, width - 1 - qd);
+    // Tight AABB from the CPU-built cache. The cache is rebuilt only when the level
+    // block is rebuilt; the per-frame neighbour probe above still runs. A node
+    // outside the 13x13 window, or one whose neighbour is more than one LOD coarser,
+    // uses the conservative whole-block AABB so the cull can never be too tight.
+    int level_i = int(pc.level);
+    int axis = int(TERRAIN_QUADS) << level_i;
+    int center_x = floor_div(pc.height_block_x0 + TERRAIN_CLIP_CENTER_OFFSET * int(pc.step), axis);
+    int center_z = floor_div(pc.height_block_z0 + TERRAIN_CLIP_CENTER_OFFSET * int(pc.step), axis);
+    int cache_x = ix_i - (center_x - TERRAIN_AABB_RADIUS);
+    int cache_z = iz_i - (center_z - TERRAIN_AABB_RADIUS);
+    int tight_base = TERRAIN_AABB_BASE + level_i * TERRAIN_AABB_LEVEL_STRIDE;
     float minY = 1e30;
     float maxY = -1e30;
-    int lz0 = max(blz - TERRAIN_SCAN_MARGIN, 0);
-    int lz1 = min(blz + qd + TERRAIN_SCAN_MARGIN, width - 1);
-    int lx0 = max(blx - TERRAIN_SCAN_MARGIN, 0);
-    int lx1 = min(blx + qd + TERRAIN_SCAN_MARGIN, width - 1);
-    for (int lz = lz0; lz <= lz1; ++lz) {
-        int row = int(pc.heightBase) + lz * width;
-        for (int lx = lx0; lx <= lx1; ++lx) {
-            float h = pc.heights.data[row + lx];
-            minY = min(minY, h);
-            maxY = max(maxY, h);
-        }
+    bool tight = cache_x >= 0 && cache_x < TERRAIN_AABB_WIDTH &&
+        cache_z >= 0 && cache_z < TERRAIN_AABB_WIDTH;
+    if (tight) {
+        int idx = tight_base + (cache_z * TERRAIN_AABB_WIDTH + cache_x) * 2;
+        minY = pc.heights.data[idx];
+        maxY = pc.heights.data[idx + 1];
+        tight = minY <= maxY;
+    }
+    uint max_coarse = max(level, max(max(enx, epx), max(enz, epz)));
+    if (!tight || max_coarse > level + 1u) {
+        int wide = tight_base + TERRAIN_AABB_FLOATS;
+        minY = pc.heights.data[wide];
+        maxY = pc.heights.data[wide + 1];
     }
 
     uint slot = atomicAdd(pc.count.value, 1u);
@@ -196,11 +231,11 @@ void emit_node(uint gid) {
     c.maxY = maxY;
     c.firstIndex = 0u;
     c.indexCount = pc.indexCount;
-    c.page = ivec4(int(pc.heightBase), pc.height_block_x0, pc.height_block_z0, width);
+    c.page = ivec4(int(pc.heightBase), pc.height_block_x0, pc.height_block_z0, int(pc.heightWidth));
     c.step = pc.step;
     c.segments = pc.segments;
-    c.edgesX = enx | (epx << 8);
-    c.edgesZ = enz | (epz << 8);
+    c.edgesX = enx | (epx << 8) | (uint(pc.ring_x) << 16);
+    c.edgesZ = enz | (epz << 8) | (uint(pc.ring_z) << 16);
     pc.chunks.data[slot] = c;
 }
 

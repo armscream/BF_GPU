@@ -36,7 +36,8 @@ testbuild_subdivided :: proc(level, ix, iz: int, eye: [2]f32, subdivide: f32) ->
 	side := f32(int(TERRAIN_CHUNK_QUADS) << uint(level))
 	ox := f32(ix) * side
 	oz := f32(iz) * side
-	return testbuild_square_dist(eye, ox, oz, side) < subdivide * side
+	// Mirror TerrainBuild.comp's dithered split distance (terrain_lod_jitter_scale).
+	return testbuild_square_dist(eye, ox, oz, side) < subdivide * side * terrain_lod_jitter_scale(level, ix, iz)
 }
 
 @(private)
@@ -48,7 +49,7 @@ testbuild_node_is_leaf :: proc(level, ix, iz: int, eye: [2]f32, subdivide: f32, 
 
 @(test)
 terrain_gpu_build_predicate_partitions_square :: proc(t: ^testing.T) {
-	subdivide := f32(0.35)
+	subdivide := f32(TERRAIN_LOD_SUBDIVIDE_MAX)
 	for cells in ([]int{256, 800, 1000}) {
 		max_level := terrain_clip_max_level_for_cells(cells)
 		eyes := [][2]f32 {
@@ -95,19 +96,17 @@ testbuild_gpu_window_aabb :: proc(clip: ^Terrain_Clip_State, level, ix, iz: int)
 	oz := iz * side
 	width := int(TERRAIN_CLIP_WIDTH)
 	q := int(TERRAIN_CHUNK_QUADS)
-	blx := clamp((ox - int(clip.gpu_block_x0[level])) / step, 0, width - 1 - q)
-	blz := clamp((oz - int(clip.gpu_block_z0[level])) / step, 0, width - 1 - q)
+	blx := (ox - int(clip.gpu_block_x0[level])) / step
+	blz := (oz - int(clip.gpu_block_z0[level])) / step
+	ring_x := int(clip.level_ring_x[level])
+	ring_z := int(clip.level_ring_z[level])
 	base := int(clip.gpu_offset[level])
 	min_y = f32(1e30)
 	max_y = f32(-1e30)
-	lz_lo := max(blz - TERRAIN_MORPH_SCAN_MARGIN, 0)
-	lz_hi := min(blz + q + 1 + TERRAIN_MORPH_SCAN_MARGIN, width)
-	for lz in lz_lo ..< lz_hi {
-		row := lz * width
-		lx_lo := max(blx - TERRAIN_MORPH_SCAN_MARGIN, 0)
-		lx_hi := min(blx + q + 1 + TERRAIN_MORPH_SCAN_MARGIN, width)
-		for lx in lx_lo ..< lx_hi {
-			h := clip.blocks[base + row + lx]
+	for dz in -TERRAIN_MORPH_SCAN_MARGIN ..= q + TERRAIN_MORPH_SCAN_MARGIN {
+		row := base + terrain_ring_index(blz + dz, ring_z, width) * width
+		for dx in -TERRAIN_MORPH_SCAN_MARGIN ..= q + TERRAIN_MORPH_SCAN_MARGIN {
+			h := clip.blocks[row + terrain_ring_index(blx + dx, ring_x, width)]
 			min_y = min(min_y, h)
 			max_y = max(max_y, h)
 		}
@@ -162,6 +161,8 @@ terrain_gpu_window_aabb_matches_cpu_leaf :: proc(t: ^testing.T) {
 		ctx.block_base[l] = int(clip.gpu_offset[l])
 		ctx.block_x0[l] = int(clip.gpu_block_x0[l])
 		ctx.block_z0[l] = int(clip.gpu_block_z0[l])
+		ctx.ring_x[l] = int(clip.level_ring_x[l])
+		ctx.ring_z[l] = int(clip.level_ring_z[l])
 	}
 
 	checked := 0
@@ -184,16 +185,134 @@ terrain_gpu_window_aabb_matches_cpu_leaf :: proc(t: ^testing.T) {
 	testing.expectf(t, checked > 0, "expected nodes to check")
 }
 
-// testbuild_dispatch mirrors the host's per-level dispatch sub-grid (node_x0/z0 +
-// side `sub`) exactly, so the coverage test below pins the same math
-// terrain_mesh_record_gpu_build uses.
+// The GPU build now reads the CPU-built AABB cache instead of scanning heights every
+// frame. Pin every cached node AABB to the old per-leaf scan and check the wide
+// per-level AABB encloses all of them.
+@(test)
+terrain_aabb_cache_matches_gpu_scan :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := u32(1024)
+	desc, heights := testclip_desc(cells, 1, testclip_ramp)
+	defer delete(heights)
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+
+	state := &TERRAIN_MESHES[0]
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+	clip := &state.clip_build
+	eye_x, eye_z := f32(512), f32(512)
+	req := Terrain_Clip_Request {
+		heights       = state.heights,
+		cells         = int(state.cells),
+		cell_size     = state.cell_size,
+		origin        = state.origin,
+		revision      = state.revision,
+		eye_x         = eye_x,
+		eye_z         = eye_z,
+		view_distance = 0,
+		generation    = state.clip_generation + 1,
+		prev          = state.clip,
+	}
+	eye_cell_x := (eye_x - state.origin.x) / state.cell_size
+	eye_cell_z := (eye_z - state.origin.z) / state.cell_size
+	testing.expect(t, terrain_clip_build_windowed(clip, &req, int(state.cells), eye_cell_x, eye_cell_z), "windowed build")
+	testing.expect(t, len(clip.aabb) >= TERRAIN_AABB_TOTAL_FLOATS, "AABB cache allocated")
+
+	q := int(TERRAIN_CHUNK_QUADS)
+	checked := 0
+	for l in 0 ..= int(clip.gpu_max_level) {
+		step := 1 << uint(l)
+		axis := q << uint(l)
+		bx := int(math.floor(f64(eye_cell_x) / f64(step) + 0.5)) * step
+		bz := int(math.floor(f64(eye_cell_z) / f64(step) + 0.5)) * step
+		origin_x := terrain_floor_div(bx, axis) - TERRAIN_AABB_CACHE_RADIUS
+		origin_z := terrain_floor_div(bz, axis) - TERRAIN_AABB_CACHE_RADIUS
+		level_base := l * TERRAIN_AABB_LEVEL_FLOATS
+		wide_min := clip.aabb[level_base + TERRAIN_AABB_CACHE_FLOATS]
+		wide_max := clip.aabb[level_base + TERRAIN_AABB_CACHE_FLOATS + 1]
+		testing.expectf(t, wide_min <= wide_max, "level %d wide AABB invalid [%v,%v]", l, wide_min, wide_max)
+		for cz in 0 ..< TERRAIN_AABB_CACHE_WIDTH {
+			for cx in 0 ..< TERRAIN_AABB_CACHE_WIDTH {
+				ix := origin_x + cx
+				iz := origin_z + cz
+				gmin, gmax := testbuild_gpu_window_aabb(clip, l, ix, iz)
+				idx := level_base + (cz * TERRAIN_AABB_CACHE_WIDTH + cx) * 2
+				cmin, cmax := clip.aabb[idx], clip.aabb[idx + 1]
+				testing.expectf(
+					t, cmin == gmin && cmax == gmax,
+					"level %d cache (%d,%d): cached [%v,%v] scan [%v,%v]",
+					l, cx, cz, cmin, cmax, gmin, gmax,
+				)
+				testing.expectf(
+					t, wide_min <= cmin && wide_max >= cmax,
+					"level %d wide [%v,%v] misses cache (%d,%d) [%v,%v]",
+					l, wide_min, wide_max, cx, cz, cmin, cmax,
+				)
+				checked += 1
+			}
+		}
+	}
+	testing.expectf(t, checked > 0, "expected cached nodes to check")
+}
+
+// The CullingBounds overlay used to read clip.chunk_count, which is zero on the
+// GPU build (TerrainBuild.comp emits the leaf set on the GPU). terrain_debug_collect_chunks
+// reconstructs the stateless leaf AABBs from the windowed height store so the
+// debug view shows terrain boxes for the GPU path too.
+@(test)
+terrain_debug_collect_chunks_reconstructs_gpu_leaves :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := u32(1024)
+	desc, heights := testclip_desc(cells, 1, testclip_ramp)
+	defer delete(heights)
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+
+	state := &TERRAIN_MESHES[0]
+	eye_x, eye_z := f32(512), f32(512)
+	sync.mutex_lock(&state.lock)
+	req := Terrain_Clip_Request {
+		heights       = state.heights,
+		cells         = int(state.cells),
+		cell_size     = state.cell_size,
+		origin        = state.origin,
+		revision      = state.revision,
+		eye_x         = eye_x,
+		eye_z         = eye_z,
+		view_distance = 0,
+		generation    = state.clip_generation + 1,
+		prev          = state.clip,
+	}
+	eye_cell_x := (eye_x - state.origin.x) / state.cell_size
+	eye_cell_z := (eye_z - state.origin.z) / state.cell_size
+	ok := terrain_clip_build_windowed(&state.clip, &req, int(state.cells), eye_cell_x, eye_cell_z)
+	origin := state.origin
+	cell := state.cell_size
+	sync.mutex_unlock(&state.lock)
+	testing.expect(t, ok, "windowed build")
+
+	boxes: [512]Terrain_Debug_Box
+	n := terrain_debug_collect_chunks(state, eye_x, eye_z, boxes[:])
+	testing.expectf(t, n > 0, "no terrain debug boxes for a GPU build")
+	for b in boxes[:n] {
+		testing.expect(t, b.max.x > b.min.x && b.max.z > b.min.z, "degenerate terrain box")
+		testing.expect(t, b.max.y >= b.min.y, "inverted terrain height bounds")
+		testing.expect(t, b.min.x >= origin.x - cell && b.max.x <= origin.x + f32(cells) * cell + cell, "box outside world x")
+		testing.expect(t, b.min.z >= origin.z - cell && b.max.z <= origin.z + f32(cells) * cell + cell, "box outside world z")
+	}
+}
 @(private)
 testbuild_dispatch :: proc(
 	cells, level: int, subdivide, view_cells: f32, eye: [2]f32,
 ) -> (node_x0, node_z0, sub, full_axis: int) {
 	axis := int(TERRAIN_CHUNK_QUADS) << uint(level)
 	full_axis = max((cells + axis - 1) / axis, 1)
-	reach := (2.0 * subdivide + 1.5) * f32(axis)
+	reach := (2.0 * subdivide * (1.0 + TERRAIN_LOD_DITHER) + 2.5) * f32(axis)
 	if view_cells > 0 {
 		if lim := view_cells * 1.1 + f32(axis); lim < reach do reach = lim
 	}
@@ -209,7 +328,7 @@ testbuild_dispatch :: proc(
 // pins the range against the stateless leaf predicate for several eyes and views.
 @(test)
 terrain_gpu_build_dispatch_covers_leaves :: proc(t: ^testing.T) {
-	subdivide := f32(0.35)
+	subdivide := f32(TERRAIN_LOD_SUBDIVIDE_MAX)
 	for cells in ([]int{1024, 4096}) {
 		max_level := terrain_clip_max_level_for_cells(cells)
 		views := ([]f32{0, 5120})

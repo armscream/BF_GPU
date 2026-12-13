@@ -257,39 +257,26 @@ culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
 		snap.count += 1
 	}
 
-	// Terrain clipmap level AABBs, so the heightfield's cull shape is visible
-	// alongside the instance boxes. Sampled by stride when the level set exceeds
-	// the cap; summed across instances.
+	// Terrain chunk AABBs, so the heightfield's cull shape is visible alongside
+	// the instance boxes. The collector handles both the CPU-built chunk
+	// descriptors and the GPU stateless build (which keeps no CPU descriptors).
 	if terrain_mesh_active() && snap.count < CULLING_DEBUG_BOX_CAP {
-		terrain_cap := CULLING_DEBUG_MAX_TERRAIN_BOXES
+		tmp: [CULLING_DEBUG_MAX_TERRAIN_BOXES]Terrain_Debug_Box
 		for inst in 0 ..< TERRAIN_MAX_INSTANCES {
 			if snap.count >= CULLING_DEBUG_BOX_CAP do break
-			state := &TERRAIN_MESHES[inst]
-			sync.mutex_lock(&state.lock)
-			nchunks := min(state.clip.chunk_count, u32(TERRAIN_CHUNK_CAP))
-			cell := state.cell_size
-			origin := state.origin
-			if cell > 0 && nchunks > 0 {
-				step := max(1, (int(nchunks) + terrain_cap - 1) / terrain_cap)
-				for ci := 0; ci < int(nchunks); ci += step {
-					if snap.count >= CULLING_DEBUG_BOX_CAP do break
-					chunk := &state.clip.chunks[ci]
-					x0 := origin.x + f32(chunk.coord[0]) * cell
-					z0 := origin.z + f32(chunk.coord[1]) * cell
-					x1 := origin.x + f32(chunk.coord[0] + i32(chunk.size[0])) * cell
-					z1 := origin.z + f32(chunk.coord[1] + i32(chunk.size[1])) * cell
-					mn := mth.Vec3{x0, chunk.min_y, z0}
-					mx := mth.Vec3{x1, chunk.max_y, z1}
-					snap.boxes[snap.count] = Culling_Debug_Box {
-						min   = mn,
-						max   = mx,
-						state = aabb_frustum_state(mn, mx, camera.frustum),
-						kind  = 1,
-					}
-					snap.count += 1
+			remaining := min(CULLING_DEBUG_BOX_CAP - snap.count, CULLING_DEBUG_MAX_TERRAIN_BOXES)
+			n := terrain_debug_collect_chunks(&TERRAIN_MESHES[inst], camera.eye.x, camera.eye.z, tmp[:remaining])
+			for bi in 0 ..< n {
+				if snap.count >= CULLING_DEBUG_BOX_CAP do break
+				b := tmp[bi]
+				snap.boxes[snap.count] = Culling_Debug_Box {
+					min   = b.min,
+					max   = b.max,
+					state = aabb_frustum_state(b.min, b.max, camera.frustum),
+					kind  = 1,
 				}
+				snap.count += 1
 			}
-			sync.mutex_unlock(&state.lock)
 		}
 	}
 }
@@ -397,7 +384,7 @@ terrain_debug_code :: proc() -> u32 {
 		#partial switch MODULE_STATE_VALUE.debug.view {
 		case .Wireframe:
 			return terrain_wireframe_available() ? 1 : 0
-		case .Normals, .Albedo, .Metallic, .Roughness, .Unlit:
+		case .Normals, .Albedo, .Metallic, .Roughness, .LOD, .Unlit:
 			return u32(MODULE_STATE_VALUE.debug.view)
 		case:
 			return 0
@@ -780,6 +767,11 @@ Debug_GPU_State :: struct {
 	// so the prepass needs its own root pointing at terrain_prepass_node_buffers.
 	terrain_prepass_root_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_prepass_root_mapped:  [MAX_FRAMES_IN_FLIGHT]rawptr,
+	// Single-instanced A/B path: the HZB pass writes a dense node array and a single
+	// command here; the root header points the vertex shader at the compact nodes.
+	terrain_compact_node_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_compact_root_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_compact_root_mapped:  [MAX_FRAMES_IN_FLIGHT]rawptr,
 	// Per frame-slot clipmap cache. index_signature gates the one-time shared
 	// topology upload; clip_generation gates each instance's block and chunk flush
 	// so an unchanged clipmap is not re-uploaded each frame.
@@ -1583,6 +1575,31 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 
+			// Single-instanced A/B path: dense compacted nodes (GPU-written by
+			// TerrainHzbCulling.comp) and the host-written root that points at them.
+			compact_node_buf, compact_node_created := vulkan_create_buffer(
+				TERRAIN_NODE_TOTAL_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.GPU_ONLY,
+			)
+			if compact_node_created {
+				st.terrain_compact_node_buffers[slot] = compact_node_buf
+			}
+			compact_root_buf, compact_root_created := vulkan_create_buffer(
+				TERRAIN_ROOT_TOTAL_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.CPU_TO_GPU,
+			)
+			if compact_root_created {
+				compact_root_mapped: rawptr
+				if vma.MapMemory(VULKAN_STATE.allocator, compact_root_buf.allocation, &compact_root_mapped) == .SUCCESS {
+					st.terrain_compact_root_buffers[slot] = compact_root_buf
+					st.terrain_compact_root_mapped[slot] = compact_root_mapped
+				} else {
+					vulkan_destroy_buffer_now(&compact_root_buf)
+				}
+			}
+
 			// Preview-layer buffer: also optional, only the generic preview path
 			// skips when it is unavailable.
 			preview_buf, preview_created := vulkan_create_buffer(
@@ -1704,6 +1721,15 @@ vulkan_debug_shutdown :: proc() {
 				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_prepass_root_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_prepass_root_buffers[slot])
+		}
+		if st.terrain_compact_node_buffers[slot].allocation != nil {
+			vulkan_destroy_buffer_now(&st.terrain_compact_node_buffers[slot])
+		}
+		if st.terrain_compact_root_buffers[slot].allocation != nil {
+			if st.terrain_compact_root_mapped[slot] != nil {
+				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_compact_root_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.terrain_compact_root_buffers[slot])
 		}
 	}
 	if st.terrain_pipeline != nil {

@@ -33,9 +33,14 @@ testseam_edge_step :: proc(packed: u32, shift: u32) -> f32 {
 @(private)
 testseam_node_of :: proc(c: ^Terrain_Cull_Chunk) -> Terrain_Node {
 	q := f32(TERRAIN_CHUNK_QUADS + 1)
+	// The chunk packs its level block's physical ring offsets into the high 16 bits
+	// of the edge words; mirror TerrainCull.comp's grid.w packing.
+	ring_x := f32((c.edges_x >> 16) & 0xFFFF)
+	ring_z := f32((c.edges_z >> 16) & 0xFFFF)
+	ring_packed := ring_x + ring_z * f32(c.page[3])
 	return Terrain_Node {
 		gp    = {f32(c.coord[0]), f32(c.coord[1]), f32(c.size[0]), f32(c.size[1])},
-		grid  = {f32(c.step), q, q, 0},
+		grid  = {f32(c.step), q, q, ring_packed},
 		morph = {
 			testseam_edge_step(c.edges_x, 0),
 			testseam_edge_step(c.edges_x, 8),

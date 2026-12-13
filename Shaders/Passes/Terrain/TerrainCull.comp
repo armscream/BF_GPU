@@ -150,10 +150,16 @@ void main() {
         float cpx = EdgeStep(chunk.edgesX, 8u);
         float cnz = EdgeStep(chunk.edgesZ, 0u);
         float cpz = EdgeStep(chunk.edgesZ, 8u);
+        // Physical ring offset of the level block, packed into the high 16 bits of
+        // the edge words by TerrainBuild.comp / the CPU build. The vertex shader
+        // packs both axes into grid.w and indexes (local + ring) % width.
+        uint ringX = (chunk.edgesX >> 16) & 0xFFFFu;
+        uint ringZ = (chunk.edgesZ >> 16) & 0xFFFFu;
+        float ringPacked = float(ringX + ringZ * uint(chunk.page.w));
 
         		uint nodeBase = slot * 4u;
         		pc.nodesAddr.data[nodeBase + 0u] = vec4(float(gx0), float(gz0), float(nx), float(nz));
-        		pc.nodesAddr.data[nodeBase + 1u] = vec4(step, cols, cols, 0.0);
+        		pc.nodesAddr.data[nodeBase + 1u] = vec4(step, cols, cols, ringPacked);
         		pc.nodesAddr.data[nodeBase + 2u] = vec4(cnx, cpx, cnz, cpz);
         		pc.nodesAddr.data[nodeBase + 3u] = vec4(chunk.page);
 

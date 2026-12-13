@@ -153,17 +153,17 @@ terrain_medium_world_uses_quadtree_lod :: proc(t: ^testing.T) {
 	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer terrain_mesh_clear()
 
-	cells := u32(256) // > TERRAIN_UNIFORM_MAX_CELLS
+	cells := u32(1024) // > TERRAIN_UNIFORM_MAX_CELLS (and large enough to coarsen)
 	desc, heights := testclip_desc(cells, 1, testclip_flat)
 	defer delete(heights)
 	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
-	terrain_clip_update_at(0, 128, 128, 0)
+	terrain_clip_update_at(0, 512, 512, 0)
 
 	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
 	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 	clip := &TERRAIN_MESHES[0].clip
-	testing.expect(t, !clip.uniform, "a 256-cell world must use the quadtree, not the static grid")
-	near := testclip_chunk_at(clip, 128, 128)
+	testing.expect(t, !clip.uniform, "a 1024-cell world must use the quadtree, not the static grid")
+	near := testclip_chunk_at(clip, 512, 512)
 	if near == nil {
 		testing.fail_now(t, "no chunk under the camera")
 	}
@@ -172,7 +172,7 @@ terrain_medium_world_uses_quadtree_lod :: proc(t: ^testing.T) {
 	for i in 0 ..< int(clip.chunk_count) {
 		if clip.chunks[i].step > max_step do max_step = clip.chunks[i].step
 	}
-	testing.expect(t, max_step > 1, "a 256-cell world must coarsen far chunks")
+	testing.expectf(t, max_step > 1, "a 1024-cell world must coarsen far chunks (chunks=%d max_step=%d levels=%d)", clip.chunk_count, max_step, clip.level_count)
 }
 
 	// The surface is world-fixed (static weld, no eye morph), so the quadtree leaf
@@ -245,8 +245,11 @@ terrain_blocks_match_source :: proc(t: ^testing.T) {
 		base := l * int(TERRAIN_CLIP_SAMPLES)
 		for lz in 0 ..< width {
 			for lx in 0 ..< width {
-				wx := clamp(block_x0 + lx*step, 0, int(cells))
-				wz := clamp(block_z0 + lz*step, 0, int(cells))
+				// Physical slots are ring-shifted; recover the local (unwrapped) index.
+				local_x := terrain_ring_index(lx, -int(clip.level_ring_x[l]), width)
+				local_z := terrain_ring_index(lz, -int(clip.level_ring_z[l]), width)
+				wx := clamp(block_x0 + local_x*step, 0, int(cells))
+				wz := clamp(block_z0 + local_z*step, 0, int(cells))
 				expect := testclip_ramp(0, wx, wz)
 				got := clip.blocks[base + lz*width + lx]
 				testing.expectf(
@@ -256,6 +259,112 @@ terrain_blocks_match_source :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+// The per-level height store is a ring: a camera-cell crossing advances the ring and
+// rewrites only the newly exposed strips. The frame-slot uploader relies on the
+// recorded dirty rects to patch a previously synced GPU block; if those rects miss a
+// changed slot the GPU block goes stale and the surface shears/shifts under motion.
+// This drives real builds across several crossings (small moves, a wrapped strip and
+// a jump larger than the window) and reconstructs each block by applying only the
+// accumulated dirty rects to the previous physical block, then compares it with the
+// freshly built block byte-for-byte.
+@(test)
+terrain_ring_dirty_strips_reconstruct_block :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := u32(1024)
+	desc, heights := testclip_desc(cells, 1, testclip_ramp)
+	defer delete(heights)
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+
+	state := &TERRAIN_MESHES[0]
+	width := int(TERRAIN_CLIP_WIDTH)
+	terrain_clip_update_at(0, 507, 509, 0)
+
+	prev := make([]f32, int(TERRAIN_CLIP_SAMPLES) * int(TERRAIN_CLIP_LEVELS))
+	defer delete(prev)
+	sim := make([]f32, int(TERRAIN_CLIP_SAMPLES))
+	defer delete(sim)
+	seen_count: [TERRAIN_CLIP_LEVELS]u64
+
+	sync.mutex_lock(&state.lock)
+	level_count := int(state.clip.level_count)
+	for l in 0 ..< level_count {
+		seen_count[l] = state.dirty_count[l]
+		copy(prev[l * int(TERRAIN_CLIP_SAMPLES):], state.clip.blocks[l * int(TERRAIN_CLIP_SAMPLES):])
+	}
+	sync.mutex_unlock(&state.lock)
+
+	// Register +10, +2 then a wrapped strip, then a jump wider than the window.
+	moves := [][2]f32 {
+		{508, 509}, {513, 511}, {513, 517}, {900, 900}, {120, 860},
+	}
+	partial_seen := false
+	full_seen := false
+	for move in moves {
+		terrain_clip_update_at(0, move[0], move[1], 0)
+
+		sync.mutex_lock(&state.lock)
+		clip := &state.clip
+		n := int(clip.level_count)
+		for l in 0 ..< n {
+			cur := state.dirty_count[l]
+			base := l * int(TERRAIN_CLIP_SAMPLES)
+			src := clip.blocks[base:base + int(TERRAIN_CLIP_SAMPLES)]
+			if cur == seen_count[l] {
+				// No rebuild touched this level: it must be byte-identical.
+				for i in 0 ..< int(TERRAIN_CLIP_SAMPLES) {
+					if prev[base + i] != src[i] {
+						testing.fail_now(t, "unchanged level changed")
+					}
+				}
+			} else {
+				// Replay the same catch-up the uploader does: start from the previous
+				// physical block and apply the recorded rects (or the whole block on full).
+				copy(sim, prev[base:base + int(TERRAIN_CLIP_SAMPLES)])
+				full := false
+				for s in seen_count[l] ..< cur {
+					e := &state.dirty_history[l][u32(s % u64(TERRAIN_DIRTY_HISTORY))]
+					if e.full do full = true
+				}
+				if full {
+					full_seen = true
+					copy(sim, src)
+				} else {
+					partial_seen = true
+					for s in seen_count[l] ..< cur {
+						e := &state.dirty_history[l][u32(s % u64(TERRAIN_DIRTY_HISTORY))]
+						for r in e.rects[:int(e.count)] {
+							for y in int(r.y0) ..< int(r.y1) {
+								row := y * width
+								copy(sim[row + int(r.x0):row + int(r.x1)], src[row + int(r.x0):row + int(r.x1)])
+							}
+						}
+					}
+				}
+				mismatch := -1
+				for i in 0 ..< int(TERRAIN_CLIP_SAMPLES) {
+					if sim[i] != src[i] {
+						mismatch = i
+						break
+					}
+				}
+				testing.expectf(t, mismatch < 0, "level %d slot %d: dirty replay %v != built %v",
+					l, mismatch, mismatch >= 0 ? sim[mismatch] : 0, mismatch >= 0 ? src[mismatch] : 0)
+			}
+			seen_count[l] = cur
+		}
+		for l in 0 ..< n {
+			copy(prev[l * int(TERRAIN_CLIP_SAMPLES):], clip.blocks[l * int(TERRAIN_CLIP_SAMPLES):])
+		}
+		sync.mutex_unlock(&state.lock)
+	}
+
+	testing.expect(t, partial_seen, "expected at least one strip-only rebuild")
+	testing.expect(t, full_seen, "expected a jump wider than the window to force a full rebuild")
 }
 
 // The nearest quadtree chunk is the finest and further chunks are coarser.
@@ -389,6 +498,63 @@ terrain_weld_edge_flags_correct :: proc(t: ^testing.T) {
 	testing.expectf(t, welded > 0, "expected at least one welded (fine-next-to-coarse) chunk")
 }
 
+// The camera-windowed height block is a fixed sample grid per level. Every leaf
+// the stateless distance quadtree can emit must fit inside its level's block (plus
+// the morph/weld scan margin) after the window centre is rounded to a sample. If
+// it does not, the vertex shader clamps to the block edge and the chunk shears and
+// pops as the camera recentres - the window must be sized from the live LOD reach.
+@(test)
+terrain_window_covers_lod_leaf_reach :: proc(t: ^testing.T) {
+	q := int(TERRAIN_CHUNK_QUADS)
+	cells := 1600 // the 2 m / 100-chunk map size (windowed store)
+	sub: f32 = TERRAIN_LOD_SUBDIVIDE_MAX
+	max_level := terrain_clip_max_level_for_cells(cells)
+	half := int(TERRAIN_CLIP_GRID) / 2
+	apron := int(TERRAIN_CLIP_APRON)
+	width := int(TERRAIN_CLIP_WIDTH)
+	eyes := [][2]f32 {
+		{0, 0}, {0.5, 0.5}, {17.3, 5.9}, {400.5, 399.5},
+		{800, 800}, {1234.6, 777.2}, {1599.5, 1599.5},
+	}
+	checked := 0
+	for eye in eyes {
+		for level in 0 ..= max_level {
+			step := 1 << uint(level)
+			side := q << uint(level)
+			// Mirror terrain_clip_fill_level_blocks' rounded window centre.
+			bx := int(math.floor(f64(eye[0] / f32(step)) + 0.5)) * step
+			bz := int(math.floor(f64(eye[1] / f32(step)) + 0.5)) * step
+			bx0 := bx - (half + apron) * step
+			bz0 := bz - (half + apron) * step
+			bx1 := bx0 + (width - 1) * step
+			bz1 := bz0 + (width - 1) * step
+			node_x0, node_z0, n, _ := terrain_gpu_node_range(cells, level, sub, 0, eye[0], eye[1])
+			for jz in 0 ..< n {
+				for jx in 0 ..< n {
+					ix := node_x0 + jx
+					iz := node_z0 + jz
+					ox := ix * side
+					oz := iz * side
+					if ox >= cells || oz >= cells do continue
+					if !terrain_gpu_node_is_leaf(level, ix, iz, eye[0], eye[1], sub, max_level) do continue
+					checked += 1
+					// The shader morph/weld may sample up to TERRAIN_MORPH_SCAN_MARGIN
+					// block samples beyond the leaf footprint.
+					lo_x := ox - TERRAIN_MORPH_SCAN_MARGIN * step
+					hi_x := ox + side + TERRAIN_MORPH_SCAN_MARGIN * step
+					lo_z := oz - TERRAIN_MORPH_SCAN_MARGIN * step
+					hi_z := oz + side + TERRAIN_MORPH_SCAN_MARGIN * step
+					testing.expectf(t,
+						lo_x >= bx0 && hi_x <= bx1 && lo_z >= bz0 && hi_z <= bz1,
+						"level %d leaf (%d,%d) reach [%d,%d]x[%d,%d] outside block [%d,%d]x[%d,%d] (eye %.2f,%.2f)",
+						level, ix, iz, lo_x, hi_x, lo_z, hi_z, bx0, bx1, bz0, bz1, eye[0], eye[1])
+				}
+			}
+		}
+	}
+	testing.expectf(t, checked > 0, "no leaves checked")
+}
+
 // testclip_expect_bounds checks every chunk's stored AABB encloses every height
 // sample it renders. Called after a fresh build and again after camera moves so a
 // stale/incorrectly reused bound is caught.
@@ -402,11 +568,17 @@ testclip_expect_bounds :: proc(t: ^testing.T, clip: ^Terrain_Clip_State, tag: st
 			t, chunk.min_y <= chunk.max_y, "%s: chunk %d bounds %v..%v", tag, i, chunk.min_y, chunk.max_y,
 		)
 		base := int(chunk.page[0])
+		// The block is a ring: physical slot = (local + ring) % width, ring packed in
+		// the high 16 bits of the chunk edge words.
+		ring_x := int((chunk.edges_x >> 16) & 0xFFFF)
+		ring_z := int((chunk.edges_z >> 16) & 0xFFFF)
 		blx := (int(chunk.coord[0]) - int(chunk.page[1])) / int(chunk.step)
 		blz := (int(chunk.coord[1]) - int(chunk.page[2])) / int(chunk.step)
 		for lz in blz ..< blz + q + 1 {
+			pz := terrain_ring_index(lz, ring_z, width)
 			for lx in blx ..< blx + q + 1 {
-				h := clip.blocks[base + lz * width + lx]
+				px := terrain_ring_index(lx, ring_x, width)
+				h := clip.blocks[base + pz * width + px]
 				testing.expectf(
 					t, h >= chunk.min_y && h <= chunk.max_y,
 					"%s: chunk %d height %v out of [%v,%v]", tag, i, h, chunk.min_y, chunk.max_y,
@@ -735,9 +907,14 @@ terrain_emitted_chunks_frustum_cull :: proc(t: ^testing.T) {
 		bx := int(c.page[1])
 		bz := int(c.page[2])
 		step := int(c.step)
-		lx := clamp((cx - bx) / step, 0, width - 1)
-		lz := clamp((cz - bz) / step, 0, width - 1)
-		return clip.blocks[base + lz*width + lx]
+		level := 0
+		for s := step; s > 1; s >>= 1 do level += 1
+		lx := (cx - bx) / step
+		lz := (cz - bz) / step
+		// The block is a ring: physical slot = (local + ring) % width.
+		px := terrain_ring_index(lx, int(clip.level_ring_x[level]), width)
+		pz := terrain_ring_index(lz, int(clip.level_ring_z[level]), width)
+		return clip.blocks[base + pz*width + px]
 	}
 
 	// At a fine/coarse LOD seam the fine chunk's welded edge must coincide with the
@@ -1215,29 +1392,30 @@ terrain_coarse_base_source_blocks_stay_bounded :: proc(t: ^testing.T) {
 	testing.expectf(t, bad_index < 0, "block sample %d = %v is not a field value", bad_index, bad_value)
 }
 
-// Terrain-as-occludee must never run against a stale pyramid: the depth prepass is
-// what supplies terrain depth, so a motion-induced false rejection there would be
-// confirmed by the shade pass and appear as a one-frame hole.
+// Terrain-as-occludee runs against either the fresh prepass pyramid (tight test)
+// or the end-of-frame pyramid from a matched viewpoint (conservative test). It must
+// still be off for a camera cut, the CPU-visibility bridge, an uninitialized Hi-Z
+// or occlusion disabled.
 @(test)
-terrain_hzb_gate_requires_fresh_pyramid :: proc(t: ^testing.T) {
+terrain_hzb_gate_requires_matched_pyramid :: proc(t: ^testing.T) {
 	base_ok := terrain_hzb_gate(
 		occlusion_enabled = true,
 		camera_valid      = true,
 		env_enabled       = true,
 		terrain_active    = true,
-		fresh_pyramid     = true,
 		cpu_visibility    = false,
 		hiz_initialized   = true,
 		camera_present    = true,
 	)
-	testing.expect(t, base_ok, "complete, fresh prepass pyramid must allow occlusion")
-	// Stale pyramid (no prepass) -> disabled.
-	testing.expect(t, !terrain_hzb_gate(true, true, true, true, false, false, true, true))
+	testing.expect(t, base_ok, "complete, matched pyramid must allow occlusion")
 	// CPU visibility bridge -> disabled.
-	testing.expect(t, !terrain_hzb_gate(true, true, true, true, true, true, true, true))
+	testing.expect(t, !terrain_hzb_gate(true, true, true, true, true, true, true))
+	// Hi-Z not initialized / no camera -> disabled.
+	testing.expect(t, !terrain_hzb_gate(true, true, true, true, false, false, true))
+	testing.expect(t, !terrain_hzb_gate(true, true, true, true, false, true, false))
 	// Occlusion off / camera cut / env off / no terrain -> disabled.
-	testing.expect(t, !terrain_hzb_gate(false, true, true, true, true, false, true, true))
-	testing.expect(t, !terrain_hzb_gate(true, false, true, true, true, false, true, true))
-	testing.expect(t, !terrain_hzb_gate(true, true, false, true, true, false, true, true))
-	testing.expect(t, !terrain_hzb_gate(true, true, true, false, true, false, true, true))
+	testing.expect(t, !terrain_hzb_gate(false, true, true, true, false, true, true))
+	testing.expect(t, !terrain_hzb_gate(true, false, true, true, false, true, true))
+	testing.expect(t, !terrain_hzb_gate(true, true, false, true, false, true, true))
+	testing.expect(t, !terrain_hzb_gate(true, true, true, false, false, true, true))
 }

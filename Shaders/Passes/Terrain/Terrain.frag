@@ -69,6 +69,7 @@ layout(push_constant) uniform PushConstants {
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec3 v_world;
 layout(location = 2) in vec3 v_normal;
+layout(location = 3) flat in float v_lod;
 layout(location = 0) out vec4 out_colour;
 
 uint terrain_decal_texel(int x, int z, int res) {
@@ -109,17 +110,19 @@ void main() {
 
     vec3 base = pc.material0.rgb;
 
-    // World-aligned prototype grid. The fwidth term anti-aliases the line against
-    // the pixel footprint, but a single sample cannot resolve a grid whose period
-    // is near or below one pixel. Fade the line out as the footprint approaches a
-    // cell so the distance field stays clean instead of moireing into dashes.
+    // World-aligned prototype grid. The fwidth term anti-aliases each line band
+    // against its own pixel footprint. A single sample cannot resolve a grid once
+    // its cells shrink to a few pixels: both line families then read as a dotted
+    // lattice over distant terrain. Band-limit each family by its on-screen
+    // period so it fades out while still resolvable; the per-axis fade keeps the
+    // still-resolvable family at grazing angles instead of hiding the whole grid.
     float spacing = max(pc.material0.a, 0.001);
     vec2 coord = v_uv / spacing;
     vec2 footprint = max(fwidth(coord), vec2(1e-6)); // cells per pixel
-    vec2 grid_dist = abs(fract(coord - 0.5) - 0.5) / footprint;
-    float line = 1.0 - min(min(grid_dist.x, grid_dist.y), 1.0);
-    float fade = 1.0 - smoothstep(0.25, 1.0, max(footprint.x, footprint.y));
-    vec3 colour = mix(base, base * 0.55, clamp(line * fade * pc.material1.x, 0.0, 1.0));
+    vec2 line = 1.0 - min(abs(fract(coord - 0.5) - 0.5) / footprint, vec2(1.0));
+    vec2 fade = smoothstep(vec2(8.0), vec2(24.0), 1.0 / footprint); // period, px
+    float grid = max(line.x * fade.x, line.y * fade.y);
+    vec3 colour = mix(base, base * 0.55, clamp(grid * pc.material1.x, 0.0, 1.0));
 
     // Geometry debug views come from the viewport's view-mode picker. The
     // screen-space / complexity views are resolved by the composite and leave
@@ -130,6 +133,11 @@ void main() {
         else if (dbg == 2u) colour = normal * 0.5 + 0.5; // Normals
         else if (dbg == 4u) colour = vec3(0.0);        // Metallic (terrain has none)
         else if (dbg == 5u) colour = vec3(1.0);        // Roughness (terrain is flat)
+        else if (dbg == 12u) {
+            // LOD: a distinct hue per quadtree level so the LOD rings and the
+            // dithered transition boundary are directly visible.
+            colour = 0.55 + 0.45 * cos(6.2831853 * (v_lod * 0.13 + vec3(0.0, 0.33, 0.67)));
+        }
         out_colour = vec4(colour, 1.0);
         return;
     }
