@@ -927,6 +927,294 @@ terrain_async_build_publishes_on_camera_move :: proc(t: ^testing.T) {
 	testing.expect(t, published, "async build never published the new camera cell")
 }
 
+// ---------------------------------------------------------------------------
+//* Tiled source page pool
+
+// A quadratic field: a seam between two source tiles cannot coincide by accident
+// with a linear field.
+@(private)
+testpaged_quad :: proc(width, x, z: int) -> f32 {
+	fx := f32(x)
+	fz := f32(z)
+	return fx*fx*0.011 + fz*fz*0.007 + fx*fz*0.003 - fz*0.4
+}
+
+@(private)
+Test_Tiled_Source :: struct {
+	field:    []f32,
+	cells:    int,
+	mips:     [Core.TERRAIN_SOURCE_MAX_MIPS]Core.Terrain_Source_Mip,
+	mip_count: u32,
+}
+
+@(private)
+test_tiled_read_tile :: proc(user: rawptr, mip, tile: u32, out: [^]f32) -> bool {
+	src := cast(^Test_Tiled_Source)user
+	m := src.mips[mip]
+	t := int(m.tile_cells)
+	axis := t + int(m.overlap)
+	step := int(m.step)
+	tiles_x := int(m.tiles_x)
+	tx := int(tile) % tiles_x
+	tz := int(tile) / tiles_x
+	span := t * step
+	for lz in 0 ..< axis {
+		wz := min(tz * span + lz * step, src.cells)
+		for lx in 0 ..< axis {
+			wx := min(tx * span + lx * step, src.cells)
+			out[lz * axis + lx] = src.field[wz * (src.cells + 1) + wx]
+		}
+	}
+	return true
+}
+
+@(private)
+test_tiled_desc :: proc(
+	src: ^Test_Tiled_Source,
+	steps: []u32,
+	tile_cells: u32,
+) -> Core.Terrain_Source_Desc {
+	src.mips = {}
+	src.mip_count = u32(len(steps))
+	for step, i in steps {
+		span := int(tile_cells) * int(step)
+		tiles := max((src.cells + span - 1) / span, 1)
+		src.mips[i] = Core.Terrain_Source_Mip {
+			step       = step,
+			tile_cells = tile_cells,
+			tiles_x    = u32(tiles),
+			tiles_z    = u32(tiles),
+			overlap    = 1,
+			format     = .F32,
+			tile_count = u32(tiles * tiles),
+		}
+	}
+	desc := Core.Terrain_Source_Desc {
+		version   = 1,
+		cells     = u32(src.cells),
+		cell_size = 1.0,
+		mip_count = src.mip_count,
+		read_tile = test_tiled_read_tile,
+		user      = rawptr(src),
+	}
+	for i in 0 ..< int(src.mip_count) do desc.mips[i] = src.mips[i]
+	return desc
+}
+
+// The paged source fill must be byte-identical to the full-field fill for the
+// same eye. The source uses tiny tiles (8 samples) so the 48-page pool evicts
+// constantly, exercising the miss/evict path as well as mip selection.
+@(test)
+terrain_paged_source_matches_full_field :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	// Above TERRAIN_UNIFORM_MAX_CELLS so both paths use the quadtree/windowed
+	// store (a uniform world has one absolute block, not per-level blocks).
+	cells := u32(256)
+	desc, heights := testclip_desc(cells, 1, testpaged_quad)
+	defer delete(heights)
+
+	// Full-field reference build (the CPU oracle).
+	testing.expect(t, terrain_mesh_set(&desc), "full field staged")
+	terrain_clip_update_at(0, 128, 128, 0)
+	full_blocks := make([]f32, int(TERRAIN_CLIP_SAMPLES) * int(TERRAIN_CLIP_LEVELS))
+	defer delete(full_blocks)
+	full_count := 0
+	{
+		sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+		full_count = int(TERRAIN_MESHES[0].clip.level_count) * int(TERRAIN_CLIP_SAMPLES)
+		copy(full_blocks, TERRAIN_MESHES[0].clip.blocks[:full_count])
+		sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	}
+
+	// Same field through a tiled source (several mips, tiny tiles).
+	terrain_mesh_clear_at(0)
+	src_state := Test_Tiled_Source{field = heights, cells = int(cells)}
+	src_desc := test_tiled_desc(&src_state, []u32{1, 2, 4, 8}, 8)
+	mdesc := Core.Terrain_Mesh_Desc{
+		cell_size = 1.0,
+		source    = &src_desc,
+	}
+	testing.expect(t, terrain_mesh_set(&mdesc), "tiled source staged")
+	terrain_clip_update_at(0, 128, 128, 0)
+
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	state := &TERRAIN_MESHES[0]
+	testing.expect(t, state.source_enabled, "source instance active")
+	testing.expect_value(t, len(state.heights), 0)
+	clip := &state.clip
+	testing.expect(t, clip.valid, "paged clip valid")
+	got_count := int(clip.level_count) * int(TERRAIN_CLIP_SAMPLES)
+	testing.expect_value(t, got_count, full_count)
+	mismatch := -1
+	for i in 0 ..< min(got_count, full_count) {
+		if clip.blocks[i] != full_blocks[i] {
+			mismatch = i
+			break
+		}
+	}
+	testing.expectf(t, mismatch < 0, "paged block sample %d = %v, full = %v", mismatch,
+		mismatch >= 0 ? clip.blocks[mismatch] : 0, mismatch >= 0 ? full_blocks[mismatch] : 0)
+}
+
+// A world far above the full-pyramid cap builds the windowed store from a
+// procedural source with no full-field allocation.
+@(private)
+Test_Proc_Source :: struct {
+	cells: int,
+	mip:   Core.Terrain_Source_Mip,
+}
+
+@(private)
+test_proc_read_tile :: proc(user: rawptr, mip, tile: u32, out: [^]f32) -> bool {
+	src := cast(^Test_Proc_Source)user
+	m := src.mip
+	t := int(m.tile_cells)
+	axis := t + int(m.overlap)
+	step := int(m.step)
+	tiles_x := int(m.tiles_x)
+	tx := int(tile) % tiles_x
+	tz := int(tile) / tiles_x
+	span := t * step
+	for lz in 0 ..< axis {
+		wz := min(tz * span + lz * step, src.cells)
+		for lx in 0 ..< axis {
+			wx := min(tx * span + lx * step, src.cells)
+			out[lz * axis + lx] = terrain_test_height(wx, wz)
+		}
+	}
+	return true
+}
+
+@(test)
+terrain_source_world_above_ram_cap_builds_windowed :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := 4096 // above TERRAIN_GPU_BUILD_MAX_CELLS (1536)
+	tile_cells := u32(256)
+	tiles := max((cells + int(tile_cells) - 1) / int(tile_cells), 1)
+	src_state := Test_Proc_Source{
+		cells = cells,
+		mip   = Core.Terrain_Source_Mip{
+			step       = 1,
+			tile_cells = tile_cells,
+			tiles_x    = u32(tiles),
+			tiles_z    = u32(tiles),
+			overlap    = 1,
+			format     = .F32,
+			tile_count = u32(tiles * tiles),
+		},
+	}
+	src_desc := Core.Terrain_Source_Desc{
+		version   = 1,
+		cells     = u32(cells),
+		cell_size = 1.0,
+		mip_count = 1,
+		read_tile = test_proc_read_tile,
+		user      = rawptr(&src_state),
+	}
+	src_desc.mips[0] = src_state.mip
+	mdesc := Core.Terrain_Mesh_Desc{cell_size = 1.0, source = &src_desc}
+	testing.expect(t, terrain_mesh_set(&mdesc), "procedural source staged")
+
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	state := &TERRAIN_MESHES[0]
+	testing.expect_value(t, len(state.heights), 0)
+	clip := &state.clip_build
+	req := Terrain_Clip_Request{
+		source        = &state.build_source,
+		cells         = int(state.cells),
+		cell_size     = state.cell_size,
+		origin        = state.origin,
+		revision      = state.revision,
+		eye_x         = 2048,
+		eye_z         = 2048,
+		view_distance = 0,
+		generation    = state.clip_generation + 1,
+		prev          = state.clip,
+	}
+	testing.expect(t, terrain_clip_build_windowed(clip, &req, int(state.cells), 2048, 2048), "windowed source build")
+	testing.expect(t, clip.gpu_windowed, "windowed flag")
+	testing.expect(t, clip.level_count > 0, "levels built")
+	nonzero := false
+	bad := -1
+	bad_value := f32(0)
+	for l in 0 ..< int(clip.level_count) {
+		base := l * int(TERRAIN_CLIP_SAMPLES)
+		for j in 0 ..< int(TERRAIN_CLIP_SAMPLES) {
+			h := clip.blocks[base + j]
+			if h != 0 do nonzero = true
+			// The procedural source is bounded to |h| < 100; catch an
+			// uninitialized/misdecoded block sample.
+			if !(h > -1000 && h < 1000) && bad < 0 {
+				bad = base + j
+				bad_value = h
+			}
+		}
+	}
+	testing.expect(t, nonzero, "source blocks carried generated heights")
+	testing.expectf(t, bad < 0, "block sample %d = %v is outside the source range", bad, bad_value)
+}
+
+// A source whose base mip is coarser than the render grid (base step > 1) must
+// still fill every level block with the field's values, never stale/uninitialized
+// memory. This mirrors the 2 m/16-bit default `.bmap` policy.
+@(test)
+terrain_coarse_base_source_blocks_stay_bounded :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := 1000
+	desc, heights := testclip_desc(u32(cells), 1, testpaged_quad)
+	defer delete(heights)
+
+	src_state := Test_Tiled_Source{field = heights, cells = cells}
+	src_desc := test_tiled_desc(&src_state, []u32{4, 8, 16, 32, 64}, 16)
+	mdesc := Core.Terrain_Mesh_Desc{cell_size = 1.0, source = &src_desc}
+	testing.expect(t, terrain_mesh_set(&mdesc), "coarse source staged")
+
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	state := &TERRAIN_MESHES[0]
+	clip := &state.clip_build
+	req := Terrain_Clip_Request{
+		source        = &state.build_source,
+		cells         = int(state.cells),
+		cell_size     = state.cell_size,
+		origin        = state.origin,
+		revision      = state.revision,
+		eye_x         = 500,
+		eye_z         = 500,
+		view_distance = 0,
+		generation    = state.clip_generation + 1,
+		prev          = state.clip,
+	}
+	testing.expect(t, terrain_clip_build_windowed(clip, &req, int(state.cells), 500, 500), "coarse windowed build")
+
+	bad_index := -1
+	bad_value := f32(0)
+	for l in 0 ..< int(clip.level_count) {
+		base := l * int(TERRAIN_CLIP_SAMPLES)
+		for j in 0 ..< int(TERRAIN_CLIP_SAMPLES) {
+			h := clip.blocks[base + j]
+			// The quadratic field peaks near 2e4 on this grid; anything far
+			// outside that is stale/uninitialized memory.
+			if !(h > -1e7 && h < 1e7) && bad_index < 0 {
+				bad_index = base + j
+				bad_value = h
+			}
+		}
+	}
+	testing.expectf(t, bad_index < 0, "block sample %d = %v is not a field value", bad_index, bad_value)
+}
+
 // Terrain-as-occludee must never run against a stale pyramid: the depth prepass is
 // what supplies terrain depth, so a motion-induced false rejection there would be
 // confirmed by the shade pass and appear as a one-frame hole.

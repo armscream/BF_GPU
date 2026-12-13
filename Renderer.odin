@@ -824,6 +824,11 @@ renderer_update_scene_bounds :: proc(s: ^Module_State) {
 		}
 		found = true
 	}
+
+	// A terrain has no render model of its own; include its world extent so the
+	// editor camera (and demo framing) can see a generated or paged terrain.
+	terrain_scene_bounds(&lo, &hi, &found)
+
 	s.scene_bounds_valid = found
 	if found {
 		s.scene_bounds_min = lo

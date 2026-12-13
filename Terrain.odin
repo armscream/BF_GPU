@@ -459,6 +459,9 @@ Terrain_Clip_State :: struct {
 @(private)
 Terrain_Clip_Request :: struct {
 	heights:       []f32,
+	// source is the tiled page pool when the instance was published from a
+	// Terrain_Source_Desc; it supersedes `heights` for block fills.
+	source:        ^Terrain_Source,
 	cells:         int,
 	cell_size:     f32,
 	origin:        [3]f32,
@@ -480,8 +483,13 @@ Terrain_Mesh_State :: struct {
 	origin:          [3]f32,
 	allocator:       mem.Allocator,
 	// heights is the authored whole-world source; the clipmap samples it by
-	// world cell. The editor owns the document, so this is the streaming source.
+	// world cell. Empty when the instance is published from a tiled source.
 	heights:         []f32,
+	// source_enabled selects the tiled page pool instead of `heights`; the
+	// build request points at `build_source`, which resolves through `source_pool`.
+	source_enabled:  bool,
+	source_pool:     Terrain_Source_Pool,
+	build_source:    Terrain_Source,
 	// clip_generation is a process-monotonic build counter. terrain_mesh_set and
 	// clear reset `clip` but not this, so the GPU slot's uploaded-generation gate
 	// can never coincide with a fresh clipmap built from a reallocated buffer.
@@ -651,6 +659,67 @@ terrain_test_cells :: proc() -> int {
 }
 
 @(private)
+terrain_test_height :: proc(x, z: int) -> f32 {
+	fx := f64(x)
+	fz := f64(z)
+	h := 40.0 * math.sin(fx*0.0121) * math.cos(fz*0.0098)
+	h += 14.0 * math.sin((fx+fz)*0.031)
+	h += 5.0 * math.sin(fx*0.19) * math.cos(fz*0.23)
+	return f32(h)
+}
+
+// BF_GPU_TERRAIN_TEST_SOURCE=1 publishes the scaffold as a tiled source instead
+// of a full RAM field, so a >TERRAIN_GPU_BUILD_MAX_CELLS world builds without
+// allocating the whole grid. It exercises the same page pool the .bmap reader
+// feeds.
+@(private)
+TERRAIN_TEST_SOURCE_ENV_READ: bool
+@(private)
+TERRAIN_TEST_SOURCE_ENV: bool
+
+@(private)
+terrain_test_source_enabled :: proc() -> bool {
+	if !TERRAIN_TEST_SOURCE_ENV_READ {
+		TERRAIN_TEST_SOURCE_ENV_READ = true
+		value := os.get_env("BF_GPU_TERRAIN_TEST_SOURCE", context.allocator)
+		defer delete(value)
+		TERRAIN_TEST_SOURCE_ENV = value == "1" || value == "on" || value == "true"
+	}
+	return TERRAIN_TEST_SOURCE_ENV
+}
+
+@(private)
+Terrain_Test_Source :: struct {
+	cells:     int,
+	mip_count: u32,
+	mips:      [Core.TERRAIN_SOURCE_MAX_MIPS]Core.Terrain_Source_Mip,
+}
+
+@(private)
+TERRAIN_TEST_SOURCE_STATE: Terrain_Test_Source
+
+@(private)
+terrain_test_read_tile :: proc(user: rawptr, mip, tile: u32, out: [^]f32) -> bool {
+	src := cast(^Terrain_Test_Source)user
+	m := src.mips[mip]
+	t := int(m.tile_cells)
+	axis := t + int(m.overlap)
+	step := int(m.step)
+	tiles_x := int(m.tiles_x)
+	tx := int(tile) % tiles_x
+	tz := int(tile) / tiles_x
+	tile_span := t * step
+	for lz in 0 ..< axis {
+		wz := min(tz * tile_span + lz * step, src.cells)
+		for lx in 0 ..< axis {
+			wx := min(tx * tile_span + lx * step, src.cells)
+			out[lz * axis + lx] = terrain_test_height(wx, wz)
+		}
+	}
+	return true
+}
+
+@(private)
 terrain_test_publish :: proc(cells: int) -> bool {
 	// Reuse the current instance 0 origin so the editor's framed camera (on the map
 	// region) still sees the larger procedural terrain.
@@ -661,19 +730,55 @@ terrain_test_publish :: proc(cells: int) -> bool {
 		if int(state.cells) > 0 do origin = state.origin
 		sync.mutex_unlock(&state.lock)
 	}
+
+	if terrain_test_source_enabled() {
+		// Mirror a real .bmap: one mip per power-of-two step so a coarse level
+		// block pages a handful of tiles instead of the whole 1 m grid.
+		tile_cells := 256
+		TERRAIN_TEST_SOURCE_STATE = Terrain_Test_Source{cells = cells}
+		mi := 0
+		step := u32(1)
+		for step <= u32(cells) && mi < Core.TERRAIN_SOURCE_MAX_MIPS {
+			span := tile_cells * int(step)
+			tiles := max((cells + span - 1) / span, 1)
+			TERRAIN_TEST_SOURCE_STATE.mips[mi] = Core.Terrain_Source_Mip {
+				step       = step,
+				tile_cells = u32(tile_cells),
+				tiles_x    = u32(tiles),
+				tiles_z    = u32(tiles),
+				overlap    = 1,
+				format     = .F32,
+				tile_count = u32(tiles * tiles),
+			}
+			mi += 1
+			if step > u32(cells) / 2 do break
+			step *= 2
+		}
+		TERRAIN_TEST_SOURCE_STATE.mip_count = u32(mi)
+		src := Core.Terrain_Source_Desc {
+			version   = 1,
+			cells     = u32(cells),
+			cell_size = 1.0,
+			origin    = origin,
+			mip_count = u32(mi),
+			read_tile = terrain_test_read_tile,
+			user      = rawptr(&TERRAIN_TEST_SOURCE_STATE),
+		}
+		for i in 0 ..< mi do src.mips[i] = TERRAIN_TEST_SOURCE_STATE.mips[i]
+		desc := Core.Terrain_Mesh_Desc {
+			cell_size = 1.0,
+			origin    = origin,
+			source    = &src,
+		}
+		return terrain_mesh_set(&desc)
+	}
+
 	width := cells + 1
 	heights := make([]f32, width * width, context.allocator)
 	defer delete(heights, context.allocator)
 	for z in 0 ..< width {
-		fz := f64(z)
 		row := z * width
-		for x in 0 ..< width {
-			fx := f64(x)
-			h := 40.0 * math.sin(fx*0.0121) * math.cos(fz*0.0098)
-			h += 14.0 * math.sin((fx+fz)*0.031)
-			h += 5.0 * math.sin(fx*0.19) * math.cos(fz*0.23)
-			heights[row + x] = f32(h)
-		}
+		for x in 0 ..< width do heights[row + x] = terrain_test_height(x, z)
 	}
 	desc := Core.Terrain_Mesh_Desc {
 		heights      = raw_data(heights),
@@ -691,7 +796,7 @@ terrain_test_scaffold :: proc() {
 	TERRAIN_TEST_FRAMES += 1
 	state := &TERRAIN_MESHES[0]
 	sync.mutex_lock(&state.lock)
-	active := int(state.cells) == target && len(state.heights) > 0
+	active := int(state.cells) == target && (len(state.heights) > 0 || state.source_enabled)
 	sync.mutex_unlock(&state.lock)
 	if active do return
 	_ = terrain_test_publish(target)
@@ -732,12 +837,23 @@ terrain_probe_enabled :: proc() -> bool {
 terrain_mesh_set_at :: proc(index: int, desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	state := terrain_mesh_state_at(index)
 	if state == nil || desc == nil do return false
-	if !(desc.cell_size > 0) {
+	using_source := desc.source != nil
+	cell_size := using_source ? desc.source.cell_size : desc.cell_size
+	origin := using_source ? desc.source.origin : desc.origin
+	if !(cell_size > 0) {
 		log.warn("[BF_GPU] terrain rejected: non-positive cell size")
 		return false
 	}
-	height_samples := int(desc.height_width) * int(desc.height_width)
-	if height_samples <= 0 || desc.heights == nil do return false
+	height_samples := 0
+	if using_source {
+		if desc.source.read_tile == nil || desc.source.mip_count == 0 || desc.source.cells == 0 {
+			log.warn("[BF_GPU] terrain rejected: incomplete tiled source")
+			return false
+		}
+	} else {
+		height_samples = int(desc.height_width) * int(desc.height_width)
+		if height_samples <= 0 || desc.heights == nil do return false
+	}
 
 	allocator := state.allocator
 	if allocator.procedure == nil do allocator = context.allocator
@@ -747,23 +863,38 @@ terrain_mesh_set_at :: proc(index: int, desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	// publish replaces (and frees) them.
 	terrain_clip_stop_worker_locked(state)
 
-	heights := make([]f32, height_samples, allocator)
-	copy(heights, desc.heights[:height_samples])
+	// Build a fresh pool before touching the published state so a failure leaves
+	// the current terrain intact.
+	new_pool: Terrain_Source_Pool
+	if using_source {
+		if !terrain_source_pool_init(&new_pool, desc.source, allocator) {
+			log.warn("[BF_GPU] terrain rejected: source page pool init failed")
+			sync.mutex_unlock(&state.lock)
+			return false
+		}
+	}
+
+	heights: []f32
+	if !using_source {
+		heights = make([]f32, height_samples, allocator)
+		copy(heights, desc.heights[:height_samples])
+	}
 	// Two independent clip buffers: the published one and the worker's target. The
 	// topology is identical, so allocate the shared index template twice rather
 	// than share one slice across the swap.
 	indices, index_count := terrain_clip_build_indices(allocator)
 	indices_b, index_count_b := terrain_clip_build_indices(allocator)
 	if indices == nil || indices_b == nil {
-		delete(heights, allocator)
+		if heights != nil do delete(heights, allocator)
 		if indices != nil do delete(indices, allocator)
 		if indices_b != nil do delete(indices_b, allocator)
+		terrain_source_pool_destroy(&new_pool)
 		sync.mutex_unlock(&state.lock)
 		return false
 	}
 	blocks_samples := int(TERRAIN_CLIP_SAMPLES) * int(TERRAIN_CLIP_LEVELS)
-	pyramid_cells := int(desc.height_width) - 1
-	if terrain_gpu_build_enabled() && pyramid_cells > int(TERRAIN_UNIFORM_MAX_CELLS) &&
+	pyramid_cells := using_source ? int(desc.source.cells) : int(desc.height_width) - 1
+	if !using_source && terrain_gpu_build_enabled() && pyramid_cells > int(TERRAIN_UNIFORM_MAX_CELLS) &&
 		pyramid_cells <= int(TERRAIN_GPU_BUILD_MAX_CELLS) {
 		if ps := terrain_pyramid_samples(pyramid_cells); ps > 0 && ps <= int(TERRAIN_PYRAMID_SAMPLES_MAX) {
 			blocks_samples = max(blocks_samples, ps)
@@ -781,6 +912,7 @@ terrain_mesh_set_at :: proc(index: int, desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	leaf_slots_b := make([]u32, TERRAIN_LEAF_SLOTS, allocator)
 
 	delete(state.heights, state.allocator)
+	terrain_source_pool_destroy(&state.source_pool)
 	delete(state.clip.indices, state.allocator)
 	delete(state.clip.blocks, state.allocator)
 	delete(state.clip.chunks, state.allocator)
@@ -795,10 +927,22 @@ terrain_mesh_set_at :: proc(index: int, desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	delete(state.clip_build.leaf_slots, state.allocator)
 	state.allocator = allocator
 	state.heights = heights
-	state.cells = desc.height_width - 1
-	state.height_width = desc.height_width
-	state.cell_size = desc.cell_size
-	state.origin = desc.origin
+	state.source_enabled = using_source
+	if using_source {
+		state.source_pool = new_pool
+		state.cells = desc.source.cells
+		state.height_width = desc.source.cells + 1
+	} else {
+		state.cells = desc.height_width - 1
+		state.height_width = desc.height_width
+	}
+	state.cell_size = cell_size
+	state.origin = origin
+	state.build_source = Terrain_Source {
+		heights = state.heights,
+		cells   = int(state.cells),
+		pool    = using_source ? &state.source_pool : nil,
+	}
 	state.clip = Terrain_Clip_State {
 		blocks         = blocks,
 		chunks         = chunks,
@@ -824,9 +968,9 @@ terrain_mesh_set_at :: proc(index: int, desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	sync.mutex_unlock(&state.lock)
 
 	if index == 0 && cells > 0 {
-		span := f32(cells) * desc.cell_size
+		span := f32(cells) * cell_size
 		res := u32(clamp(int(cells) * 2, int(TERRAIN_DECAL_MIN_RES), int(TERRAIN_DECAL_MAX_RES)))
-		_ = terrain_decals_configure(desc.origin.x, desc.origin.z, span, res)
+		_ = terrain_decals_configure(origin.x, origin.z, span, res)
 	}
 	return true
 }
@@ -862,6 +1006,7 @@ terrain_mesh_clear_at :: proc(index: int) {
 	sync.mutex_lock(&state.lock)
 	terrain_clip_stop_worker_locked(state)
 	delete(state.heights, state.allocator)
+	terrain_source_pool_destroy(&state.source_pool)
 	delete(state.clip.indices, state.allocator)
 	delete(state.clip.blocks, state.allocator)
 	delete(state.clip.chunks, state.allocator)
@@ -875,6 +1020,8 @@ terrain_mesh_clear_at :: proc(index: int) {
 	delete(state.clip_build.leaf_keys, state.allocator)
 	delete(state.clip_build.leaf_slots, state.allocator)
 	state.heights = nil
+	state.source_enabled = false
+	state.build_source = {}
 	state.clip = {}
 	state.clip_build = {}
 	state.cells = 0
@@ -906,7 +1053,7 @@ terrain_mesh_active_at :: proc(index: int) -> bool {
 	state := terrain_mesh_state_at(index)
 	if state == nil do return false
 	sync.mutex_lock(&state.lock)
-	active := state.cells > 0 && len(state.heights) > 0
+	active := state.cells > 0 && (len(state.heights) > 0 || state.source_enabled)
 	sync.mutex_unlock(&state.lock)
 	return active
 }
@@ -949,6 +1096,209 @@ terrain_clip_build_indices :: proc(allocator: mem.Allocator) -> (indices: []u32,
 	return indices[:n], u32(n)
 }
 
+// ---------------------------------------------------------------------------
+//* Tiled source page pool
+
+// A bounded cache of decoded source tiles. A block fill reads a source tile
+// through it; a miss streams the tile with the source's read callback (the
+// .bmap reader) and evicts the least-recently-used page. This keeps runtime
+// source RAM O(page cap) instead of O(world).
+TERRAIN_SOURCE_PAGE_CAP      :: 48
+TERRAIN_SOURCE_TILE_MAX_CELLS :: 4096
+TERRAIN_SOURCE_TILES_MAX      :: 1 << 20
+
+@(private)
+Terrain_Source_Page :: struct {
+	mip:       u32,
+	tile:      u32,
+	last_used: u64,
+	valid:     bool,
+	samples:   []f32,
+}
+
+@(private)
+Terrain_Source_Pool :: struct {
+	enabled:          bool,
+	desc:             Core.Terrain_Source_Desc,
+	samples_per_page: int,
+	pages:            [TERRAIN_SOURCE_PAGE_CAP]Terrain_Source_Page,
+	table:            map[[2]u32]int,
+	clock:            u64,
+	allocator:        mem.Allocator,
+}
+
+// Terrain_Source is the sample resolver a level block fill reads. `pool` is nil
+// for the authored full-field source (the exact oracle) and set for tiled
+// paging.
+@(private)
+Terrain_Source :: struct {
+	heights: []f32,
+	cells:   int,
+	pool:    ^Terrain_Source_Pool,
+}
+
+@(private)
+terrain_source_pool_destroy :: proc(pool: ^Terrain_Source_Pool) {
+	if pool == nil do return
+	for i in 0 ..< TERRAIN_SOURCE_PAGE_CAP {
+		if pool.pages[i].samples != nil do delete(pool.pages[i].samples, pool.allocator)
+	}
+	if pool.table != nil do delete(pool.table)
+	pool^ = {}
+}
+
+@(private)
+terrain_source_pool_init :: proc(
+	pool: ^Terrain_Source_Pool,
+	desc: ^Core.Terrain_Source_Desc,
+	allocator: mem.Allocator,
+) -> bool {
+	if pool == nil || desc == nil || desc.read_tile == nil do return false
+	if desc.cells == 0 || desc.mip_count == 0 do return false
+	if int(desc.mip_count) > int(Core.TERRAIN_SOURCE_MAX_MIPS) do return false
+	axis_max := 0
+	for i in 0 ..< int(desc.mip_count) {
+		m := desc.mips[i]
+		if m.tile_cells == 0 || m.tile_cells > TERRAIN_SOURCE_TILE_MAX_CELLS do return false
+		if m.tiles_x == 0 || m.tiles_z == 0 do return false
+		if u64(m.tiles_x) * u64(m.tiles_z) > u64(TERRAIN_SOURCE_TILES_MAX) do return false
+		// The page layout assumes the one-sample apron the builder writes.
+		if m.overlap != 1 do return false
+		axis := int(m.tile_cells) + int(m.overlap)
+		if axis > axis_max do axis_max = axis
+	}
+	if axis_max <= 0 do return false
+
+	pool^ = Terrain_Source_Pool {
+		enabled          = true,
+		desc             = desc^,
+		samples_per_page = axis_max * axis_max,
+		table            = make(map[[2]u32]int, TERRAIN_SOURCE_PAGE_CAP * 2, allocator),
+		allocator        = allocator,
+	}
+	for i in 0 ..< TERRAIN_SOURCE_PAGE_CAP {
+		pool.pages[i].samples = make([]f32, pool.samples_per_page, allocator)
+		if pool.pages[i].samples == nil {
+			terrain_source_pool_destroy(pool)
+			return false
+		}
+	}
+	return true
+}
+
+// terrain_source_mip_for_step picks the finest available mip that does not
+// exceed a level block's sample stride. Because both are powers of two the
+// block's world cells land exactly on that mip's lattice.
+@(private)
+terrain_source_mip_for_step :: proc(pool: ^Terrain_Source_Pool, level_step: int) -> int {
+	n := int(pool.desc.mip_count)
+	if n <= 0 do return -1
+	best := -1
+	for i in 0 ..< n {
+		s := int(pool.desc.mips[i].step)
+		if s > 0 && s <= level_step && (best < 0 || s > int(pool.desc.mips[best].step)) {
+			best = i
+		}
+	}
+	if best < 0 {
+		best = 0
+		for i in 1 ..< n {
+			if pool.desc.mips[i].step < pool.desc.mips[best].step do best = i
+		}
+	}
+	return best
+}
+
+@(private)
+terrain_source_pool_page :: proc(
+	pool: ^Terrain_Source_Pool,
+	mip, tile: u32,
+) -> ^Terrain_Source_Page {
+	key := [2]u32{mip, tile}
+	if idx, ok := pool.table[key]; ok {
+		p := &pool.pages[idx]
+		if p.valid && p.mip == mip && p.tile == tile {
+			pool.clock += 1
+			p.last_used = pool.clock
+			return p
+		}
+		delete_key(&pool.table, key)
+	}
+
+	slot := -1
+	for i in 0 ..< TERRAIN_SOURCE_PAGE_CAP {
+		if !pool.pages[i].valid {
+			slot = i
+			break
+		}
+	}
+	if slot < 0 {
+		oldest := ~u64(0)
+		for i in 0 ..< TERRAIN_SOURCE_PAGE_CAP {
+			p := &pool.pages[i]
+			if p.last_used < oldest {
+				oldest = p.last_used
+				slot = i
+			}
+		}
+	}
+	if slot < 0 do return nil
+
+	p := &pool.pages[slot]
+	if p.valid {
+		delete_key(&pool.table, [2]u32{p.mip, p.tile})
+		p.valid = false
+	}
+	if !pool.desc.read_tile(pool.desc.user, mip, tile, raw_data(p.samples)) do return nil
+	pool.clock += 1
+	p.mip = mip
+	p.tile = tile
+	p.last_used = pool.clock
+	p.valid = true
+	pool.table[key] = slot
+	return p
+}
+
+@(private)
+terrain_source_pool_sample :: proc(
+	pool: ^Terrain_Source_Pool,
+	level_step, wx, wz: int,
+) -> f32 {
+	mi := terrain_source_mip_for_step(pool, level_step)
+	if mi < 0 do return 0
+	m := pool.desc.mips[mi]
+	step := int(m.step)
+	if step <= 0 do return 0
+
+	// Floor-divide then clamp to the mip's sampled lattice. Cells outside the
+	// world map to the edge samples the builder stored (heights[0] / heights[cells]).
+	ix := wx >= 0 ? wx / step : -((-wx + step - 1) / step)
+	iz := wz >= 0 ? wz / step : -((-wz + step - 1) / step)
+	t := int(m.tile_cells)
+	last_x := int(m.tiles_x) * t
+	last_z := int(m.tiles_z) * t
+	ix = clamp(ix, 0, last_x)
+	iz = clamp(iz, 0, last_z)
+	tx := min(ix / t, int(m.tiles_x) - 1)
+	tz := min(iz / t, int(m.tiles_z) - 1)
+	tile := u32(tz * int(m.tiles_x) + tx)
+	page := terrain_source_pool_page(pool, u32(mi), tile)
+	if page == nil do return 0
+
+	axis := t + int(m.overlap)
+	lx := clamp(ix - tx * t, 0, axis - 1)
+	lz := clamp(iz - tz * t, 0, axis - 1)
+	return page.samples[lz * axis + lx]
+}
+
+// terrain_source_sample resolves one world cell through the active source.
+@(private)
+terrain_source_sample :: proc(src: ^Terrain_Source, step, wx, wz: int) -> f32 {
+	if src == nil do return 0
+	if src.pool != nil do return terrain_source_pool_sample(src.pool, step, wx, wz)
+	return terrain_clip_height_cell(src.heights, src.cells, wx, wz)
+}
+
 // terrain_clip_height_cell samples the authored height field at a world cell,
 // clamping outside the grid so the clipmap's outer levels extend the edge
 // height instead of exposing a hole.
@@ -968,8 +1318,8 @@ terrain_clip_height_cell :: proc(heights: []f32, cells, cx, cz: int) -> f32 {
 @(private)
 terrain_clip_block_fill :: proc(
 	block: []f32,
-	heights: []f32,
-	cells, width, step: int,
+	src: ^Terrain_Source,
+	width, step: int,
 	block_x0, block_z0: int,
 	shift_x, shift_z: int,
 ) {
@@ -980,7 +1330,7 @@ terrain_clip_block_fill :: proc(
 			wz := block_z0 + lz * step
 			row := lz * width
 			for lx in 0 ..< width {
-				block[row + lx] = terrain_clip_height_cell(heights, cells, block_x0 + lx * step, wz)
+				block[row + lx] = terrain_source_sample(src, step, block_x0 + lx * step, wz)
 			}
 		}
 		return
@@ -1008,20 +1358,20 @@ terrain_clip_block_fill :: proc(
 		}
 	}
 
-	// Sample the newly exposed strips from the authored field (clamped at edges).
+	// Sample the newly exposed strips from the source (clamped at edges).
 	for lz in 0 ..< width {
 		wz := block_z0 + lz * step
 		row := lz * width
 		if lz < zlo || lz >= zhi {
 			for lx in 0 ..< width {
-				block[row + lx] = terrain_clip_height_cell(heights, cells, block_x0 + lx * step, wz)
+				block[row + lx] = terrain_source_sample(src, step, block_x0 + lx * step, wz)
 			}
 		} else {
 			for lx in 0 ..< xlo {
-				block[row + lx] = terrain_clip_height_cell(heights, cells, block_x0 + lx * step, wz)
+				block[row + lx] = terrain_source_sample(src, step, block_x0 + lx * step, wz)
 			}
 			for lx in xhi ..< width {
-				block[row + lx] = terrain_clip_height_cell(heights, cells, block_x0 + lx * step, wz)
+				block[row + lx] = terrain_source_sample(src, step, block_x0 + lx * step, wz)
 			}
 		}
 	}
@@ -1046,6 +1396,15 @@ terrain_clip_fill_level_blocks :: proc(
 	prev := &req.prev
 	width := int(TERRAIN_CLIP_WIDTH)
 	apron := int(TERRAIN_CLIP_APRON)
+
+	// A request without a tiled source reads the authored full field directly
+	// (the exact test oracle).
+	local_src: Terrain_Source
+	src := req.source
+	if src == nil {
+		local_src = Terrain_Source{heights = req.heights, cells = cells}
+		src = &local_src
+	}
 
 	// The rolling fill shifts the target's existing samples, so a two-buffer build
 	// must start from the published blocks. An in-place rebuild already owns them.
@@ -1078,7 +1437,7 @@ terrain_clip_fill_level_blocks :: proc(
 				shift_z = (bz - int(prev.level_center[l].y)) / step
 			}
 			block := clip.blocks[block_base_l:block_base_l + int(TERRAIN_CLIP_SAMPLES)]
-			terrain_clip_block_fill(block, req.heights, cells, width, step, block_x0_l, block_z0_l, shift_x, shift_z)
+			terrain_clip_block_fill(block, src, width, step, block_x0_l, block_z0_l, shift_x, shift_z)
 			// Key the per-level upload generation to the monotonic build generation so
 			// it never collides with a stale slot after a terrain re-publish.
 			clip.level_generation[l] = clip.build_generation
@@ -1498,7 +1857,8 @@ terrain_clip_up_to_date :: proc(
 // buffers are allocated.
 @(private)
 terrain_clip_state_ready :: proc(state: ^Terrain_Mesh_State) -> bool {
-	if int(state.cells) <= 0 || !(state.cell_size > 0) || len(state.heights) == 0 do return false
+	if int(state.cells) <= 0 || !(state.cell_size > 0) do return false
+	if len(state.heights) == 0 && !state.source_enabled do return false
 	clip := &state.clip
 	if len(clip.blocks) == 0 || len(clip.chunks) == 0 || len(clip.chunks_alt) == 0 ||
 	   len(clip.leaf_keys) == 0 || len(clip.leaf_slots) == 0 {
@@ -1608,7 +1968,8 @@ terrain_clip_build_into :: proc(req: ^Terrain_Clip_Request, dst: ^Terrain_Clip_S
 	origin := req.origin
 	revision := req.revision
 	prev := &req.prev
-	if cells <= 0 || !(cell > 0) || len(req.heights) == 0 do return false
+	has_source := req.source != nil
+	if cells <= 0 || !(cell > 0) || (len(req.heights) == 0 && !has_source) do return false
 	if len(clip.blocks) == 0 || len(clip.chunks) == 0 || len(clip.chunks_alt) == 0 ||
 	   len(clip.leaf_keys) == 0 || len(clip.leaf_slots) == 0 {
 		return false
@@ -1620,7 +1981,9 @@ terrain_clip_build_into :: proc(req: ^Terrain_Clip_Request, dst: ^Terrain_Clip_S
 	q := int(TERRAIN_CHUNK_QUADS)
 	field_samples := (cells + 1) * (cells + 1)
 	chunks_axis := (cells + q - 1) / q
-	uniform := terrain_clip_is_uniform(cells)
+	// A tiled source always uses the quadtree/windowed path: the static uniform
+	// grid would need the whole field resident.
+	uniform := terrain_clip_is_uniform(cells) && !has_source
 
 	// Rolling a level block is only valid when the previous build was the same
 	// quadtree over the same revision (its level_center still matches the block
@@ -1649,7 +2012,7 @@ terrain_clip_build_into :: proc(req: ^Terrain_Clip_Request, dst: ^Terrain_Clip_S
 	// per-crossing work). Worlds above the pyramid cap use the windowed store, which is
 	// O(1) memory at any size, instead of falling back to the CPU traversal.
 	if allow_gpu && !uniform && terrain_gpu_build_enabled() {
-		if !terrain_gpu_window_enabled() && cells <= TERRAIN_GPU_BUILD_MAX_CELLS &&
+		if !has_source && !terrain_gpu_window_enabled() && cells <= TERRAIN_GPU_BUILD_MAX_CELLS &&
 		   terrain_pyramid_samples(cells) <= TERRAIN_PYRAMID_SAMPLES_MAX {
 			return terrain_clip_build_pyramid(clip, req, cells)
 		}
@@ -1855,6 +2218,7 @@ terrain_clip_request_locked :: proc(
 	state.clip_generation += 1
 	state.build_request = Terrain_Clip_Request {
 		heights       = state.heights,
+		source        = state.source_enabled ? &state.build_source : nil,
 		cells         = int(state.cells),
 		cell_size     = state.cell_size,
 		origin        = state.origin,
@@ -1945,6 +2309,39 @@ terrain_clip_update_at :: proc(index: int, eye_x, eye_z, view_distance: f32) {
 	_ = terrain_clip_build_into(&state.build_request, clip, false)
 }
 
+// terrain_scene_bounds unions the active terrain instances' world extents into
+// lo/hi. The editor camera frames scene bounds, and a terrain has no backing
+// render model, so without this a new level (or a paged .bmap source) would not
+// be framed. Y comes from the published height blocks when available.
+terrain_scene_bounds :: proc(lo, hi: ^mth.Vec3, found: ^bool) {
+	if lo == nil || hi == nil || found == nil do return
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		state := &TERRAIN_MESHES[i]
+		sync.mutex_lock(&state.lock)
+		if state.cells > 0 && state.cell_size > 0 {
+			span := f32(state.cells) * state.cell_size
+			lo.x = min(lo.x, state.origin.x)
+			lo.z = min(lo.z, state.origin.z)
+			hi.x = max(hi.x, state.origin.x + span)
+			hi.z = max(hi.z, state.origin.z + span)
+			min_y := state.origin.y
+			max_y := state.origin.y
+			if clip := &state.clip; clip.valid {
+				n := min(len(clip.blocks), int(TERRAIN_CLIP_SAMPLES))
+				for j in 0 ..< n {
+					h := clip.blocks[j]
+					min_y = min(min_y, h)
+					max_y = max(max_y, h)
+				}
+			}
+			lo.y = min(lo.y, min_y)
+			hi.y = max(hi.y, max_y)
+			found^ = true
+		}
+		sync.mutex_unlock(&state.lock)
+	}
+}
+
 // terrain_mesh_stats aggregates the clipmap instances as the page inspector's
 // resident set: one "page" is a level's height block, one "chunk" is a cull leaf.
 terrain_mesh_stats :: proc(out: ^Core.Terrain_Stats) {
@@ -1963,6 +2360,9 @@ terrain_mesh_stats :: proc(out: ^Core.Terrain_Stats) {
 			total_bytes += u64(state.clip.uniform_samples) * u64(size_of(f32))
 		} else {
 			total_bytes += page_bytes * u64(state.clip.level_count)
+		}
+		if state.source_enabled {
+			total_bytes += u64(state.source_pool.samples_per_page) * u64(size_of(f32)) * u64(TERRAIN_SOURCE_PAGE_CAP)
 		}
 		sync.mutex_unlock(&state.lock)
 	}
@@ -2234,7 +2634,7 @@ terrain_mesh_prepare_frame :: proc() {
 	for i in 0 ..< TERRAIN_MAX_INSTANCES {
 		state := &TERRAIN_MESHES[i]
 		sync.mutex_lock(&state.lock)
-		active := state.cells > 0 && len(state.heights) > 0
+		active := state.cells > 0 && (len(state.heights) > 0 || state.source_enabled)
 		origin := state.origin
 		span := f32(state.cells) * state.cell_size * 0.5
 		sync.mutex_unlock(&state.lock)
