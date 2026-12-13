@@ -170,6 +170,35 @@ gpu_entity_state_machine_authors_and_lowers :: proc(t: ^testing.T) {
 }
 
 @(test)
+gpu_state_machine_cpu_mirror_tracks_transitions :: proc(t: ^testing.T) {
+	gpu := GPU_Scene{}
+	scene := Render_Scene{}
+	test_skin_scene(&gpu, &scene, 2)
+	defer test_skin_scene_destroy(&gpu, &scene)
+	entity := Entity{ix = 5, gen = 1}
+
+	gpu_skin_update(&gpu, &scene)
+	// Instant transition so the mirror resolves the new state in one frame.
+	graph := test_anim_state_graph()
+	graph.transitions[0].duration = 0
+	testing.expect(t, gpu_entity_set_state_machine(&gpu, entity, graph))
+	gpu_skin_update(&gpu, &scene)
+
+	cached, ok := gpu.anim_state_cpu[u32(entity.ix)]
+	testing.expect(t, ok, "CPU mirror is populated")
+	testing.expect_value(t, cached.runtime.current, u32(0))
+	testing.expect_value(t, cached.slots[0].clip, u32(0))
+	testing.expect_value(t, cached.slots[0].weight, f32(1))
+
+	testing.expect(t, gpu_entity_set_state_input(&gpu, entity, 1.0, 0.0))
+	gpu_skin_update(&gpu, &scene)
+	cached = gpu.anim_state_cpu[u32(entity.ix)]
+	testing.expect_value(t, cached.runtime.current, u32(1))
+	testing.expect_value(t, cached.slots[0].clip, u32(1))
+	testing.expect_value(t, cached.slots[0].weight, f32(1))
+}
+
+@(test)
 gpu_state_machine_accepts_layer_node :: proc(t: ^testing.T) {
 	gpu := GPU_Scene{}
 	scene := Render_Scene{}

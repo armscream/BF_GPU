@@ -33,6 +33,9 @@ gpu_store_init :: proc(store: ^GPU_Resource_Store, allocator := context.allocato
 
 gpu_store_destroy :: proc(store: ^GPU_Resource_Store) {
 	if store == nil || !store.initialized do return
+	for &model in store.models {
+		socket_nodes_destroy(model.socket_nodes, store.allocator)
+	}
 	delete(store.models)
 	delete(store.meshes)
 	delete(store.materials)
@@ -67,6 +70,7 @@ gpu_model_register :: proc(
 ) -> GPU_Model_ID {
 	if !gpu_store_is_valid(store) || asset == Asset_ID(0) do return GPU_MODEL_INVALID
 	if existing, ok := store.model_by_asset[asset]; ok {
+		socket_nodes_destroy(store.models[u32(existing)].socket_nodes, store.allocator)
 		store.models[u32(existing)] = model
 		store.revision += 1
 		return existing
@@ -82,6 +86,7 @@ gpu_model_unregister :: proc(store: ^GPU_Resource_Store, asset: Asset_ID) -> boo
 	if !gpu_store_is_valid(store) do return false
 	id, ok := store.model_by_asset[asset]
 	if !ok do return false
+	socket_nodes_destroy(store.models[u32(id)].socket_nodes, store.allocator)
 	store.models[u32(id)] = {}
 	delete_key(&store.model_by_asset, asset)
 	store.revision += 1

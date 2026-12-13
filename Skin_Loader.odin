@@ -280,6 +280,32 @@ loader_load_skin :: proc(
 		is_skinned            = 1,
 	})
 	append(&gpu.skin_model_clips, Skin_Model_Clips{clips = clips})
+
+	// CPU-side skeleton for socket evaluation. Parallel to skin_models.
+	source := Skin_Model_Source {
+		joint_parent = make([]u32, joint_count, gpu.allocator),
+		rest         = make([]Gpu_Clip_Frame, joint_count, gpu.allocator),
+		joint_names  = make([]string, joint_count, gpu.allocator),
+	}
+	for i in 0 ..< joint_count {
+		source.joint_parent[i] = formats.BSK_JOINT_ROOT
+		if i < len(skel.joints) do source.joint_parent[i] = skel.joints[i].parent
+		if i < len(skel.local) {
+			local := skel.local[i]
+			source.rest[i] = Gpu_Clip_Frame {
+				position = {local.position[0], local.position[1], local.position[2], 0},
+				rotation = local.rotation,
+				scale    = {local.scale[0], local.scale[1], local.scale[2], 0},
+			}
+		} else {
+			source.rest[i] = Gpu_Clip_Frame{rotation = {0, 0, 0, 1}, scale = {1, 1, 1, 0}}
+		}
+		if name := formats.bsk_joint_name(&skel, i); len(name) > 0 {
+			source.joint_names[i] = strings.clone(name, gpu.allocator)
+		}
+	}
+	append(&gpu.skin_sources, source)
+
 	gpu_scene_mark_asset_dirty(gpu, .Skin_Model)
 	ok = true
 	return

@@ -460,6 +460,9 @@ GPU_Scene :: struct {
 	skin_models:                 [dynamic]Gpu_Skin_Model,
 	// Per-asset clip metadata, parallel to skin_models.
 	skin_model_clips:            [dynamic]Skin_Model_Clips,
+	// CPU-side skeleton (parents, rest locals, joint names) the socket evaluator
+	// reads. Parallel to skin_models.
+	skin_sources:                [dynamic]Skin_Model_Source,
 	// Global Gpu_Skin_Clip table; a model's clip_base indexes into it. Entries
 	// like `frames` move as clips enter / leave residency.
 	skin_clip_table:             [dynamic]Gpu_Skin_Clip,
@@ -477,6 +480,10 @@ GPU_Scene :: struct {
 	// entity -> skin model index, for the playback APIs.
 	entity_skin_model:           [dynamic]u32,
 	skin_playbacks:              map[u32]Skin_Playback,
+	// CPU mirror of a state machine's persisted runtime, advanced once per frame
+	// in gpu_skin_update so socket resolution can read the resolved clips without
+	// a GPU readback. Keyed by entity index.
+	anim_state_cpu:              map[u32]Anim_State_CPU,
 	retiring_skin_clip_buffers:  [dynamic]Retiring_Skin_Buffer,
 	skin_epoch:                  time.Tick,
 	skin_epoch_ready:            bool,
@@ -676,6 +683,7 @@ gpu_scene_init :: proc(
 	gpu.model_addresses.data = make([dynamic]Gpu_Model_Addresses, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.skin_models = make([dynamic]Gpu_Skin_Model, 0, 16, allocator)
 	gpu.skin_model_clips = make([dynamic]Skin_Model_Clips, 0, 16, allocator)
+	gpu.skin_sources = make([dynamic]Skin_Model_Source, 0, 16, allocator)
 	gpu.skin_clip_table = make([dynamic]Gpu_Skin_Clip, 0, 32, allocator)
 	gpu.skin_instances = make([dynamic]Gpu_Skin_Instance, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.anim_params = make([dynamic]Gpu_Anim_Params, 0, DEFAULT_POOL_CAPACITY, allocator)
@@ -684,6 +692,7 @@ gpu_scene_init :: proc(
 	gpu.skin_instance_sparse = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.entity_skin_model = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.skin_playbacks = make(map[u32]Skin_Playback, allocator)
+	gpu.anim_state_cpu = make(map[u32]Anim_State_CPU, allocator)
 	gpu.retiring_skin_clip_buffers = make([dynamic]Retiring_Skin_Buffer, 0, 16, allocator)
 	gpu.skin_epoch = time.tick_now()
 	gpu.skin_epoch_ready = true
@@ -747,6 +756,15 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 		delete(mc.clips)
 	}
 	delete(gpu.skin_model_clips)
+	for &source in gpu.skin_sources {
+		if source.joint_parent != nil do delete(source.joint_parent, gpu.allocator)
+		if source.rest != nil do delete(source.rest, gpu.allocator)
+		for name in source.joint_names {
+			if len(name) > 0 do delete(name, gpu.allocator)
+		}
+		if source.joint_names != nil do delete(source.joint_names, gpu.allocator)
+	}
+	delete(gpu.skin_sources)
 	delete(gpu.skin_models)
 	delete(gpu.skin_clip_table)
 	delete(gpu.skin_instances)
@@ -756,6 +774,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.skin_instance_sparse)
 	delete(gpu.entity_skin_model)
 	delete(gpu.skin_playbacks)
+	delete(gpu.anim_state_cpu)
 	delete(gpu.retiring_skin_clip_buffers)
 	delete(gpu.transform_model_links)
 	delete(gpu.indirect_commands)
@@ -1834,6 +1853,7 @@ gpu_scene_clear_slot :: proc(gpu: ^GPU_Scene, removal: Render_Removal) {
 		gpu.entity_skin_model[entity_index] = Gpu_SKIN_MODEL_ROOT
 	}
 	if gpu.skin_playbacks != nil do delete_key(&gpu.skin_playbacks, entity_index)
+	if gpu.anim_state_cpu != nil do delete_key(&gpu.anim_state_cpu, entity_index)
 }
 
 // The chunk set the renderer received this frame, mirrored into the GPU

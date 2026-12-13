@@ -980,6 +980,8 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.set_asset_lod_texture = renderer_service_set_asset_lod_texture
 	svc.reload_asset       = renderer_service_reload_asset
 	svc.model_lod_levels   = renderer_service_model_lod_levels
+	svc.socket_world_transform     = renderer_service_socket_world_transform
+	svc.set_entity_world_transform = renderer_service_set_entity_world_transform
 	svc.instance           = cast(rawptr)svc
 	return svc
 }

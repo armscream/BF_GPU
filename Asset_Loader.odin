@@ -2046,6 +2046,9 @@ Decoded_Model :: struct {
 	slots:        [dynamic]Model_Slot,
 	legacy_bytes: []u8,   // owned; backs the legacy direct-.bmesh view
 	skel_source:  string, // owned clone
+	// socket_nodes is the .bmodel named-node table, owned. Transferred to the
+	// GPU_Model on commit; freed otherwise.
+	socket_nodes: []Socket_Node,
 
 	model_flags:    u32,
 	model_min:      mth.Vec3,
@@ -2089,6 +2092,7 @@ decoded_model_destroy :: proc(loader: ^Asset_Loader, d: ^Decoded_Model) {
 	if len(d.source) > 0 do delete(d.source, loader.allocator)
 	if len(d.error) > 0 do delete(d.error, loader.allocator)
 	if len(d.skel_source) > 0 do delete(d.skel_source, loader.allocator)
+	socket_nodes_destroy(d.socket_nodes, loader.allocator)
 	if d.pos_blob != nil do delete(d.pos_blob, loader.allocator)
 	if d.attr_blob != nil do delete(d.attr_blob, loader.allocator)
 	if d.index_blob != nil do delete(d.index_blob, loader.allocator)
@@ -2170,6 +2174,22 @@ loader_decode_model :: proc(
 	if shared do view, bmodel_parsed = loader_get_bmodel_view(loader, file_source, model_bytes)
 	if bmodel_parsed {
 		decoded.skel_source = strings.clone(formats.bmodel_skeleton_source(&view, int(cell_index)), loader.allocator)
+		// Retain the named node table for static sockets. Node locals are already
+		// relative to the model root (the cook re-roots at the mesh node).
+		if len(view.nodes) > 0 {
+			nodes := make([]Socket_Node, len(view.nodes), loader.allocator)
+			for n, i in view.nodes {
+				if name := formats.bmodel_node_name(&view, i); len(name) > 0 {
+					nodes[i].name = strings.clone(name, loader.allocator)
+				}
+				nodes[i].local = mth.mat4_from_trs(
+					{n.position[0], n.position[1], n.position[2]},
+					quaternion(w = n.rotation[3], x = n.rotation[0], y = n.rotation[1], z = n.rotation[2]),
+					{n.scale[0], n.scale[1], n.scale[2]},
+				)
+			}
+			decoded.socket_nodes = nodes
+		}
 		if len(view.models) == 0 {
 			decoded.status = .Failed
 			decoded.error = strings.clone("empty .bmodel", loader.allocator)
@@ -2903,6 +2923,8 @@ loader_commit_model :: proc(
 		meshlet_tri_buffer, meshlet_draw_buffer,
 	}
 	model.payload_count   = 9
+	model.socket_nodes    = d.socket_nodes
+	d.socket_nodes        = nil
 	model_id := gpu_model_register(store, record_id, model)
 	if model_id == GPU_MODEL_INVALID {
 		loader_fail(loader, record_id, record_source, "model registration failed")

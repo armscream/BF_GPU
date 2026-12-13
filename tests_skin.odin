@@ -36,6 +36,7 @@ test_skin_scene :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene, clip_count: int) 
 	gpu.model_addresses.data = make([dynamic]Gpu_Model_Addresses, 1)
 	gpu.model_addresses.data[0].skin_model_index = 0
 	gpu.skin_playbacks = make(map[u32]Skin_Playback)
+	gpu.anim_state_cpu = make(map[u32]Anim_State_CPU)
 	gpu.skin_epoch = time.tick_now()
 	gpu.skin_epoch_ready = true
 
@@ -60,6 +61,7 @@ test_skin_scene_destroy :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	delete(gpu.skin_instance_sparse)
 	delete(gpu.entity_skin_model)
 	delete(gpu.skin_playbacks)
+	delete(gpu.anim_state_cpu)
 	delete(gpu.model_addresses.data)
 	delete(scene.instances)
 }

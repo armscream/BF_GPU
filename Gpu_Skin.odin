@@ -115,6 +115,16 @@ Skin_Model_Clips :: struct {
 	clips: [dynamic]Skin_Clip,
 }
 
+// Skin_Model_Source is the CPU-side skeleton the socket evaluator reads: joint
+// parents, rest-pose locals and joint names. Parallel to GPU_Scene.skin_models.
+// The GPU pose is evaluated in SkinPalette.comp; a socket needs the same pose on
+// the CPU, so this keeps the inputs resident.
+Skin_Model_Source :: struct {
+	joint_parent: []u32,
+	rest:         []Gpu_Clip_Frame,
+	joint_names:  []string,
+}
+
 // Skin_Playback is the authored per-entity state. The graph runtime writes
 // these fields; the renderer copies them into the instance table each frame.
 Skin_Playback :: struct {
@@ -505,6 +515,9 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		// The GPU blend pass overwrites the packed slots for blend modes; the
 		// direct slots above remain the fallback when the pass is unavailable.
 		if pb.mode == ANIM_MODE_STATE {
+			// Advance the CPU mirror so a socket resolves the same pose the
+			// state pass writes. Reading it needs no GPU sync.
+			gpu_anim_state_cpu_update(gpu, entity_index, pb, now)
 			// State slots resolve in the state pass. Keep a direct fallback in
 			// the blend program so a skipped state pass still draws clip 0.
 			fallback := pb
