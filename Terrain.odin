@@ -229,29 +229,6 @@ terrain_gpu_window_enabled :: proc() -> bool {
 	return TERRAIN_GPU_WINDOW_ENV
 }
 
-// terrain_instanced_draw_enabled selects the temporary single-instanced draw path
-// for A/B testing: the HZB pass compacts the visible node array and emits one
-// indirect command with instanceCount = survivor count. The default keeps the
-// per-leaf indirect command path so Hi-Z culling stays per chunk.
-TERRAIN_INSTANCED_DRAW_ENV_READ: bool
-TERRAIN_INSTANCED_DRAW_ENV: bool
-TERRAIN_INSTANCED_DRAW_LOGGED: bool
-
-@(private)
-terrain_instanced_draw_enabled :: proc() -> bool {
-	if !TERRAIN_INSTANCED_DRAW_ENV_READ {
-		TERRAIN_INSTANCED_DRAW_ENV_READ = true
-		value := os.get_env("BF_GPU_TERRAIN_INSTANCED_DRAW", context.allocator)
-		defer delete(value)
-		TERRAIN_INSTANCED_DRAW_ENV = value == "1" || value == "on" || value == "true"
-	}
-	if TERRAIN_INSTANCED_DRAW_ENV && !TERRAIN_INSTANCED_DRAW_LOGGED {
-		TERRAIN_INSTANCED_DRAW_LOGGED = true
-		fmt.printfln("[BF_GPU/TERRAIN] single-instanced draw path ON (BF_GPU_TERRAIN_INSTANCED_DRAW)")
-	}
-	return TERRAIN_INSTANCED_DRAW_ENV
-}
-
 // terrain_pyramid_samples is the exact sample count of a world's per-level pyramid.
 @(private)
 terrain_pyramid_samples :: proc(cells: int) -> int {
@@ -465,15 +442,9 @@ PC_Terrain_HZB :: struct {
 	candidate_count_addr:             u64,
 	// 0 = fresh pyramid (tight test), 2 = stale pyramid (conservative test).
 	occlusion_mode:                   u32,
-	// Single-instanced A/B path: copy survivor nodes densely and, when the pass
-	// runs in one workgroup, write one command with the survivor count.
-	source_nodes_addr: u64,
-	dest_nodes_addr:   u64,
-	index_count:       u32,
-	instanced:         u32,
 }
 
-#assert(size_of(PC_Terrain_HZB) == 80)
+#assert(size_of(PC_Terrain_HZB) == 56)
 
 // Terrain_Leaf_Key identifies a quadtree leaf between rebuilds so a leaf that
 // survives a rebuild can reuse its AABB instead of rescanning its height samples,
@@ -3067,24 +3038,6 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 		root_offset,
 		TERRAIN_ROOT_BYTES,
 	)
-	// A/B path: the compacted node array needs its own root header. The HZB pass
-	// rewrites the compact nodes each frame; only the `nodes` pointer differs.
-	if terrain_instanced_draw_enabled() &&
-	   st.terrain_compact_root_mapped[slot] != nil &&
-	   st.terrain_compact_node_buffers[slot].buffer != {} {
-		compact_root := cast(^Terrain_Root)rawptr(
-			uintptr(st.terrain_compact_root_mapped[slot]) + uintptr(root_offset),
-		)
-		compact_root^ = root^
-		compact_root.nodes = u64(st.terrain_compact_node_buffers[slot].device_address) +
-			u64(terrain_instance_offset(TERRAIN_NODE_BYTES, index))
-		_ = vma.FlushAllocation(
-			VULKAN_STATE.allocator,
-			st.terrain_compact_root_buffers[slot].allocation,
-			root_offset,
-			TERRAIN_ROOT_BYTES,
-		)
-	}
 	// The depth prepass draws the same surface but reads the prepass cull's own node
 	// array, so it needs a root header whose `nodes` points at that set.
 	if st.terrain_prepass_root_mapped[slot] != nil &&
@@ -3586,16 +3539,6 @@ terrain_mesh_compact_against_hzb :: proc(
 	vk.CmdFillBuffer(cmd, dest_count.buffer, count_offset, 4, 0)
 	indirect_count_barrier(cmd, {.TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
 
-	instanced := terrain_instanced_draw_enabled() &&
-		st.terrain_compact_node_buffers[slot].buffer != {} &&
-		st.terrain_compact_root_buffers[slot].buffer != {}
-	index_count: u32
-	if state := terrain_mesh_state_at(index); state != nil {
-		sync.mutex_lock(&state.lock)
-		index_count = state.clip.index_count
-		sync.mutex_unlock(&state.lock)
-	}
-
 	pc := PC_Terrain_HZB {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		source_args_addr                 = u64(source_args.device_address) + u64(args_offset),
@@ -3604,33 +3547,22 @@ terrain_mesh_compact_against_hzb :: proc(
 		draw_count_addr                  = u64(dest_count.device_address) + u64(count_offset),
 		candidate_count_addr             = u64(source_candidates.device_address) + u64(count_offset),
 		occlusion_mode                   = occlusion_mode,
-		source_nodes_addr                = u64(st.terrain_node_buffers[slot].device_address) + u64(terrain_instance_offset(TERRAIN_NODE_BYTES, index)),
-		dest_nodes_addr                  = instanced ? u64(st.terrain_compact_node_buffers[slot].device_address) + u64(terrain_instance_offset(TERRAIN_NODE_BYTES, index)) : 0,
-		index_count                      = index_count,
-		instanced                        = instanced ? 1 : 0,
 	}
 	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
 	groups := (count + workgroup - 1) / workgroup
-	if instanced do groups = 1
 	if !vulkan_culling_dispatch_terrain_hzb(cmd, &pc, slot, groups) {
 		return false
 	}
 
-	// Publish the compacted args/count (and, for the instanced path, the compacted
-	// node array) to the draw.
-	indirect_count_barrier(
-		cmd,
-		{.COMPUTE_SHADER}, {.SHADER_WRITE},
-		{.DRAW_INDIRECT, .VERTEX_SHADER}, {.INDIRECT_COMMAND_READ, .SHADER_READ},
-	)
+	// Publish the compacted args and count to the indirect draw.
+	indirect_count_barrier(cmd, {.COMPUTE_SHADER}, {.SHADER_WRITE}, {.DRAW_INDIRECT}, {.INDIRECT_COMMAND_READ})
 	return true
 }
 
 // terrain_mesh_record_hzb_cull compacts each active instance's GPU-built terrain
 // candidates against the freshly built Hi-Z pyramid for the shading draw. Runs
 // inside the shade culling compute chain before the traditional pass; on success
-// the draw uses vkCmdDrawIndexedIndirectCount (or a single vkCmdDrawIndexedIndirect
-// in the A/B instanced mode).
+// the draw uses vkCmdDrawIndexedIndirectCount.
 @(private)
 terrain_mesh_record_hzb_cull :: proc(cmd: vk.CommandBuffer, frame: ^Frame_Context_State) -> bool {
 	if cmd == {} || frame == nil do return false
@@ -3753,37 +3685,18 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
 			st.terrain_candidate_count_buffers[slot],
 		)
 		if !ok do continue
-		instanced := terrain_instanced_draw_enabled() &&
-			st.terrain_slot_hzb_compacted[slot][i] &&
-			st.terrain_compact_args_buffers[slot].buffer != {} &&
-			st.terrain_compact_node_buffers[slot].buffer != {} &&
-			st.terrain_compact_root_buffers[slot].buffer != {}
-		root := root_base
-		if instanced do root = u64(st.terrain_compact_root_buffers[slot].device_address)
 		pc := base
-		pc.terrain_buffer_addr = root + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
+		pc.terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
 		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
-		if instanced {
-			// One command with instanceCount = surviving chunk count; the vertex shader
-			// indexes the compacted node array by gl_InstanceIndex.
-			vk.CmdDrawIndexedIndirect(
-				cmd,
-				src.args_buffer,
-				src.args_offset,
-				1,
-				u32(size_of(GPU_Indirect_Command)),
-			)
-		} else {
-			vk.CmdDrawIndexedIndirectCount(
-				cmd,
-				src.args_buffer,
-				src.args_offset,
-				src.count_buffer,
-				src.count_offset,
-				src.count,
-				u32(size_of(GPU_Indirect_Command)),
-			)
-		}
+		vk.CmdDrawIndexedIndirectCount(
+			cmd,
+			src.args_buffer,
+			src.args_offset,
+			src.count_buffer,
+			src.count_offset,
+			src.count,
+			u32(size_of(GPU_Indirect_Command)),
+		)
 	}
 	return true
 }
@@ -3913,12 +3826,9 @@ terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 	root_base := u64(st.terrain_root_buffers[slot].device_address)
 	for i in 0 ..< TERRAIN_MAX_INSTANCES {
 		if !st.terrain_slot_upload_ok[slot][i] || !st.terrain_slot_cull_built[slot][i] do continue
-		// The instanced A/B path replaces the compacted args list with one command;
-		// this debug pass keeps its per-chunk list and uses the raw candidate args.
-		instanced := terrain_instanced_draw_enabled()
 		src, ok := terrain_draw_source(
 			slot, i,
-			!instanced && st.terrain_slot_hzb_compacted[slot][i],
+			st.terrain_slot_hzb_compacted[slot][i],
 			st.terrain_compact_args_buffers[slot],
 			st.terrain_count_buffers[slot],
 			st.terrain_args_buffers[slot],

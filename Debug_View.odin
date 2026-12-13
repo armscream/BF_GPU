@@ -767,11 +767,6 @@ Debug_GPU_State :: struct {
 	// so the prepass needs its own root pointing at terrain_prepass_node_buffers.
 	terrain_prepass_root_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_prepass_root_mapped:  [MAX_FRAMES_IN_FLIGHT]rawptr,
-	// Single-instanced A/B path: the HZB pass writes a dense node array and a single
-	// command here; the root header points the vertex shader at the compact nodes.
-	terrain_compact_node_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	terrain_compact_root_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	terrain_compact_root_mapped:  [MAX_FRAMES_IN_FLIGHT]rawptr,
 	// Per frame-slot clipmap cache. index_signature gates the one-time shared
 	// topology upload; clip_generation gates each instance's block and chunk flush
 	// so an unchanged clipmap is not re-uploaded each frame.
@@ -1575,31 +1570,6 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 
-			// Single-instanced A/B path: dense compacted nodes (GPU-written by
-			// TerrainHzbCulling.comp) and the host-written root that points at them.
-			compact_node_buf, compact_node_created := vulkan_create_buffer(
-				TERRAIN_NODE_TOTAL_BYTES,
-				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
-				.GPU_ONLY,
-			)
-			if compact_node_created {
-				st.terrain_compact_node_buffers[slot] = compact_node_buf
-			}
-			compact_root_buf, compact_root_created := vulkan_create_buffer(
-				TERRAIN_ROOT_TOTAL_BYTES,
-				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
-				.CPU_TO_GPU,
-			)
-			if compact_root_created {
-				compact_root_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, compact_root_buf.allocation, &compact_root_mapped) == .SUCCESS {
-					st.terrain_compact_root_buffers[slot] = compact_root_buf
-					st.terrain_compact_root_mapped[slot] = compact_root_mapped
-				} else {
-					vulkan_destroy_buffer_now(&compact_root_buf)
-				}
-			}
-
 			// Preview-layer buffer: also optional, only the generic preview path
 			// skips when it is unavailable.
 			preview_buf, preview_created := vulkan_create_buffer(
@@ -1721,15 +1691,6 @@ vulkan_debug_shutdown :: proc() {
 				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_prepass_root_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_prepass_root_buffers[slot])
-		}
-		if st.terrain_compact_node_buffers[slot].allocation != nil {
-			vulkan_destroy_buffer_now(&st.terrain_compact_node_buffers[slot])
-		}
-		if st.terrain_compact_root_buffers[slot].allocation != nil {
-			if st.terrain_compact_root_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_compact_root_buffers[slot].allocation)
-			}
-			vulkan_destroy_buffer_now(&st.terrain_compact_root_buffers[slot])
 		}
 	}
 	if st.terrain_pipeline != nil {

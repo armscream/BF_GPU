@@ -20,11 +20,6 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainBoundsBuffer {
     vec4 data[];
 };
 
-// One Terrain_Node is four vec4s (see TerrainCull.comp). The instanced A/B path
-// copies survivors into the dense dest array so gl_InstanceIndex indexes it.
-layout(buffer_reference, std430) readonly  buffer TerrainNodeSourceBuffer { vec4 data[]; };
-layout(buffer_reference, std430) writeonly buffer TerrainNodeDestBuffer   { vec4 data[]; };
-
 struct TerrainHzbCullingPC {
     FrameContextBuffer frameGlobalContextBufferAddr;
     VkDrawIndexedIndirectBuffer sourceArgsAddr;
@@ -36,10 +31,6 @@ struct TerrainHzbCullingPC {
     VkDrawCountBuffer candidateCountAddr;
     // 0 = fresh pyramid (tight test), 2 = stale pyramid (conservative test).
     uint occlusionMode;
-    TerrainNodeSourceBuffer sourceNodesAddr;
-    TerrainNodeDestBuffer   destNodesAddr;
-    uint indexCount;
-    uint instanced;
 };
 
 layout(push_constant) uniform PushConstants {
@@ -50,75 +41,42 @@ layout(push_constant) uniform PushConstants {
 layout(set = 2, binding = 0) uniform sampler2D depthPyramid;
 
 void main() {
+    uint i = gl_GlobalInvocationID.x;
+
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint candidateCount = pc.candidateCountAddr.count;
-    uint tid = gl_LocalInvocationID.x;
+    if (i >= candidateCount) return;
 
     // The pyramid is built from the camera the traditional pass renders with.
-    uint cameraIdx = INVALID_INDEX;
-    if (ctx.data.cullCameraEntity != INVALID_INDEX) {
-        cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
-    }
-    if (cameraIdx == INVALID_INDEX) {
-        // cameraIdx is uniform across the workgroup, so this early-out is uniform.
-        		if (tid == 0u) {
-            			pc.candidateCountAddr.count = 0u;
-            if (pc.instanced != 0u) {
-                pc.destArgsAddr.data[0] = VkDrawIndexedIndirectCommand(pc.indexCount, 0u, 0u, 0, 0u);
-            }
+    uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
+    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
+
+    vec4 boundsMin = pc.boundsAddr.data[i * 2u];
+    vec4 boundsMax = pc.boundsAddr.data[i * 2u + 1u];
+
+    // Tight test against this frame's depth prepass pyramid; conservative when
+    // the cull samples a MAX_FRAMES_IN_FLIGHT-old pyramid. Border-crossing and
+    // sub-pixel chunks are kept so terrain does not vanish at screen edges.
+    bool occluded = IsAABBOccludedByMode(
+        boundsMin.xyz,
+        boundsMax.xyz,
+        camera.view,
+        camera.projVulkan,
+        camera.params.x,
+        camera.params.y,
+        depthPyramid,
+        vec2(ctx.data.screenWidth, ctx.data.screenHeight),
+        pc.occlusionMode);
+
+    if (occluded) {
+        // Candidates / visible / frustum come from TerrainCull.comp; this pass
+        // only adds the occlusion rejections on top.
+        if (BF_BUFFER_PRESENT(ctx.data.cullingStatsBufferAddr)) {
+            atomicAdd((ctx.data.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_OCCLUSION_CULLED], 1u);
         }
         return;
     }
-    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
 
-    // The instanced path dispatches one workgroup and strides over the candidates;
-    // the default path dispatches enough groups that every thread handles one.
-    uint stride = pc.instanced != 0u ? gl_WorkGroupSize.x : uint(gl_NumWorkGroups.x * gl_WorkGroupSize.x);
-    for (uint i = gl_GlobalInvocationID.x; i < candidateCount; i += stride) {
-        vec4 boundsMin = pc.boundsAddr.data[i * 2u];
-        vec4 boundsMax = pc.boundsAddr.data[i * 2u + 1u];
-
-        // Tight test against this frame's depth prepass pyramid; conservative when
-        // the cull samples a MAX_FRAMES_IN_FLIGHT-old pyramid. Border-crossing and
-        // sub-pixel chunks are kept so terrain does not vanish at screen edges.
-        bool occluded = IsAABBOccludedByMode(
-            boundsMin.xyz,
-            boundsMax.xyz,
-            camera.view,
-            camera.projVulkan,
-            camera.params.x,
-            camera.params.y,
-            depthPyramid,
-            vec2(ctx.data.screenWidth, ctx.data.screenHeight),
-            pc.occlusionMode);
-
-        if (occluded) {
-            // Candidates / visible / frustum come from TerrainCull.comp; this pass
-            // only adds the occlusion rejections on top.
-            if (BF_BUFFER_PRESENT(ctx.data.cullingStatsBufferAddr)) {
-                atomicAdd((ctx.data.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_OCCLUSION_CULLED], 1u);
-            }
-            continue;
-        }
-
-        uint slot = atomicAdd(pc.drawCountAddr.count, 1u);
-        if (pc.instanced != 0u) {
-            uint src = i * 4u;
-            uint dst = slot * 4u;
-            pc.destNodesAddr.data[dst + 0u] = pc.sourceNodesAddr.data[src + 0u];
-            pc.destNodesAddr.data[dst + 1u] = pc.sourceNodesAddr.data[src + 1u];
-            pc.destNodesAddr.data[dst + 2u] = pc.sourceNodesAddr.data[src + 2u];
-            pc.destNodesAddr.data[dst + 3u] = pc.sourceNodesAddr.data[src + 3u];
-        } else {
-            pc.destArgsAddr.data[slot] = pc.sourceArgsAddr.data[i];
-        }
-    }
-
-    if (pc.instanced != 0u) {
-        barrier();
-        if (tid == 0u) {
-            pc.destArgsAddr.data[0] = VkDrawIndexedIndirectCommand(
-                pc.indexCount, pc.drawCountAddr.count, 0u, 0, 0u);
-        }
-    }
+    uint slot = atomicAdd(pc.drawCountAddr.count, 1u);
+    pc.destArgsAddr.data[slot] = pc.sourceArgsAddr.data[i];
 }
