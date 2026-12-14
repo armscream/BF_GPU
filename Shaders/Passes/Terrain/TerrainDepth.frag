@@ -20,6 +20,7 @@ struct TerrainNode {
     vec4 grid;
     vec4 morph;
     vec4 page;
+    vec4 weld;
 };
 
 layout(buffer_reference, std430) readonly buffer TerrainNodeBuffer {
@@ -43,7 +44,7 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     vec4 decal;  // origin.x, origin.z, resolution, span (metres)
     vec4 bounds; // authored world extent: min x, min z, max x, max z
     vec4 lod;
-    uvec2 splat_pad;
+    vec2 lod2;
     TerrainSplatBuffer splat;
     vec4 splat_info;
     vec4 splat_params;

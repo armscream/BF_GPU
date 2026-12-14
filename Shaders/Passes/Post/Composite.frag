@@ -334,5 +334,24 @@ void main() {
         scene = bf_height_fog(scene, outUV, texture(compositeDepth, outUV).r, fogCtx);
     }
     vec3 color = (scene + bloom * pc.param) * exposure;
-    outColor = vec4(bf_tonemap(color, pc.tonemap), 1.0);
+    color = bf_tonemap(color, pc.tonemap);
+
+    // Display-referred colour grading. The neutral values take the same path as
+    // the pre-grading composite so default output stays byte-identical.
+    if (pc.colorSaturation != 1.0 || pc.colorContrast != 1.0 ||
+        pc.colorBrightness != 0.0 || pc.colorGamma != 1.0 ||
+        pc.vignetteIntensity > 0.0 ||
+        pc.colorTintR != 1.0 || pc.colorTintG != 1.0 || pc.colorTintB != 1.0) {
+        color *= vec3(pc.colorTintR, pc.colorTintG, pc.colorTintB);
+        color += vec3(pc.colorBrightness);
+        color = (color - vec3(0.5)) * pc.colorContrast + vec3(0.5);
+        float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+        color = mix(vec3(luma), color, pc.colorSaturation);
+        color = pow(max(color, vec3(0.0)), vec3(1.0 / max(pc.colorGamma, 0.01)));
+        float d = length(outUV * 2.0 - vec2(1.0)) * 0.70710678;
+        float vig = smoothstep(clamp(pc.vignetteRadius, 0.0, 0.99), 1.0, d);
+        color *= 1.0 - clamp(pc.vignetteIntensity, 0.0, 1.0) * vig;
+        color = clamp(color, 0.0, 1.0);
+    }
+    outColor = vec4(color, 1.0);
 }

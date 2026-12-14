@@ -91,6 +91,11 @@ Vulkan_Hiz_State :: struct {
 
 	camera_cut_count:      u64,
 	last_camera_cut:       bool,
+
+	// True once the CullingBounds freeze transition has copied the current
+	// camera's pyramid into every frame slot. Frozen frames then leave the
+	// pyramids alone so culling keeps using the pinned occlusion result.
+	frozen_ready: bool,
 }
 
 @(private)
@@ -122,6 +127,15 @@ vulkan_hiz_active_image :: proc() -> vk.Image {
 vulkan_hiz_active_sampled_view :: proc() -> vk.ImageView {
 	slot := vulkan_hiz_slot()
 	return slot != nil ? slot.sampled_view : vk.ImageView{}
+}
+
+// vulkan_hiz_frozen_build_pending reports the frame that builds the pinned
+// CullingBounds pyramid into every slot. Used by the pass declaration so every
+// written pyramid is declared.
+vulkan_hiz_frozen_build_pending :: proc() -> bool {
+	state := &VULKAN_HIZ_STATE
+	if !state.initialized do return false
+	return renderer_get_culling_debug_frozen() && !state.frozen_ready
 }
 
 	vulkan_hiz_initialized :: proc() -> bool {
@@ -650,6 +664,7 @@ vulkan_hiz_destroy_resources :: proc() {
 	vulkan_descriptor_buffer_release_hiz()
 	state.extent = {}
 	state.mip_count = 0
+	state.frozen_ready = false
 
 	if state.command_pool != {} {
 		vk.DestroyCommandPool(VULKAN_STATE.device, state.command_pool, nil)
@@ -982,15 +997,12 @@ vulkan_hiz_record :: proc(
 	if VULKAN_TRADITIONAL_STATE.depth_image == {} do return true
 	if VULKAN_TRADITIONAL_STATE.pipeline_opaque == nil do return true
 	if state.lin_pipeline == nil || state.down_pipeline == nil do return true
-	slot := vulkan_hiz_slot()
-	if slot == nil do return false
-	if len(slot.mip_views) == 0 do return true
-	switch vulkan_descriptor_backend() {
-	case .Set:
-		if len(slot.down_sets) != len(slot.mip_views) - 1 do return true
-	case .Buffer:
-		if len(slot.down_offsets) != len(slot.mip_views) - 1 do return true
-	}
+
+	frozen := renderer_get_culling_debug_frozen()
+	if !frozen do state.frozen_ready = false
+	// Frozen with a pinned pyramid: keep the occlusion result fixed.
+	if frozen && state.frozen_ready do return true
+	build_frozen := frozen && !state.frozen_ready
 
 	// The traditional pass already left the depth attachment in
 	// DEPTH_READ_ONLY_OPTIMAL with a COMPUTE_SHADER / SHADER_READ
@@ -1013,58 +1025,80 @@ vulkan_hiz_record :: proc(
 	}
 	vk.CmdPipelineBarrier2(cmd_buffer, &hiz_read_dep)
 
-	// 1. Depth -> mip 0 (max/min linearized depth).
 	lin_pipeline, lin_layout := vulkan_pipeline_vk(state.lin_pipeline)
 	if lin_pipeline == {} || lin_layout == {} {
 		log.error("[BF_GPU/Vulkan] hiz: linearize pipeline handle is nil")
 		return false
 	}
-	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, lin_pipeline)
-	if vulkan_descriptor_backend() == .Buffer {
-		vulkan_descriptor_buffer_bind_hiz(cmd_buffer, .COMPUTE, lin_layout, 2, slot.lin_offset)
-	} else {
-		vk.CmdBindDescriptorSets(cmd_buffer, .COMPUTE, lin_layout, 2, 1, &slot.lin_set, 0, nil)
-	}
-	lin_pc := PC_Hiz_Linearize_Depth {
-		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
-		out_image_size                   = {f32(state.extent.width), f32(state.extent.height)},
-	}
-	vulkan_hiz_push_constants(cmd_buffer, lin_layout, &lin_pc)
-	vulkan_hiz_dispatch_for_extent(cmd_buffer, state.extent)
-
-	// 2. mip m-1 -> mip m.
 	down_pipeline, down_layout := vulkan_pipeline_vk(state.down_pipeline)
 	if down_pipeline == {} || down_layout == {} {
 		log.error("[BF_GPU/Vulkan] hiz: downsample pipeline handle is nil")
 		return false
 	}
-	for m in 1 ..< state.mip_count {
-		vulkan_hiz_compute_barrier(cmd_buffer)
-		vk.CmdBindPipeline(cmd_buffer, .COMPUTE, down_pipeline)
-		if vulkan_descriptor_backend() == .Buffer {
-			vulkan_descriptor_buffer_bind_hiz(cmd_buffer, .COMPUTE, down_layout, 2, slot.down_offsets[m - 1])
+
+	slot_count := 1
+	if build_frozen do slot_count = MAX_FRAMES_IN_FLIGHT
+	descriptor_backend := vulkan_descriptor_backend()
+	for si in 0 ..< slot_count {
+		slot: ^Vulkan_Hiz_Slot
+		if build_frozen {
+			slot = &state.slots[si]
 		} else {
-			vk.CmdBindDescriptorSets(
-				cmd_buffer,
-				.COMPUTE,
-				down_layout,
-				2,
-				1,
-				&slot.down_sets[m - 1],
-				0,
-				nil,
-			)
+			slot = vulkan_hiz_slot()
+			if slot == nil do return false
 		}
-		in_extent := vulkan_hiz_mip_extent(state.extent, m - 1)
-		out_extent := vulkan_hiz_mip_extent(state.extent, m)
-		down_pc := PC_Hiz_Down_Sample {
-			in_image_size  = {f32(in_extent.width), f32(in_extent.height)},
-			out_image_size = {f32(out_extent.width), f32(out_extent.height)},
+		if len(slot.mip_views) == 0 do return true
+		switch descriptor_backend {
+		case .Set:
+			if len(slot.down_sets) != len(slot.mip_views) - 1 do return true
+		case .Buffer:
+			if len(slot.down_offsets) != len(slot.mip_views) - 1 do return true
 		}
-		vulkan_hiz_push_constants(cmd_buffer, down_layout, &down_pc)
-		vulkan_hiz_dispatch_for_extent(cmd_buffer, out_extent)
+
+		// 1. Depth -> mip 0 (max/min linearized depth).
+		vk.CmdBindPipeline(cmd_buffer, .COMPUTE, lin_pipeline)
+		if descriptor_backend == .Buffer {
+			vulkan_descriptor_buffer_bind_hiz(cmd_buffer, .COMPUTE, lin_layout, 2, slot.lin_offset)
+		} else {
+			vk.CmdBindDescriptorSets(cmd_buffer, .COMPUTE, lin_layout, 2, 1, &slot.lin_set, 0, nil)
+		}
+		lin_pc := PC_Hiz_Linearize_Depth {
+			frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+			out_image_size                   = {f32(state.extent.width), f32(state.extent.height)},
+		}
+		vulkan_hiz_push_constants(cmd_buffer, lin_layout, &lin_pc)
+		vulkan_hiz_dispatch_for_extent(cmd_buffer, state.extent)
+
+		// 2. mip m-1 -> mip m.
+		for m in 1 ..< state.mip_count {
+			vulkan_hiz_compute_barrier(cmd_buffer)
+			vk.CmdBindPipeline(cmd_buffer, .COMPUTE, down_pipeline)
+			if descriptor_backend == .Buffer {
+				vulkan_descriptor_buffer_bind_hiz(cmd_buffer, .COMPUTE, down_layout, 2, slot.down_offsets[m - 1])
+			} else {
+				vk.CmdBindDescriptorSets(
+					cmd_buffer,
+					.COMPUTE,
+					down_layout,
+					2,
+					1,
+					&slot.down_sets[m - 1],
+					0,
+					nil,
+				)
+			}
+			in_extent := vulkan_hiz_mip_extent(state.extent, m - 1)
+			out_extent := vulkan_hiz_mip_extent(state.extent, m)
+			down_pc := PC_Hiz_Down_Sample {
+				in_image_size  = {f32(in_extent.width), f32(in_extent.height)},
+				out_image_size = {f32(out_extent.width), f32(out_extent.height)},
+			}
+			vulkan_hiz_push_constants(cmd_buffer, down_layout, &down_pc)
+			vulkan_hiz_dispatch_for_extent(cmd_buffer, out_extent)
+		}
 	}
 
+	if build_frozen do state.frozen_ready = true
 	// 3. Make the writes available to the next frame's culling dispatches.
 	vulkan_hiz_compute_barrier(cmd_buffer)
 	return true

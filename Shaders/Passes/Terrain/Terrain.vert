@@ -29,6 +29,16 @@
 // declares a same-size buffer reference there and never reads it, so the layout
 // stays byte-compatible.
 
+// Quads per quadtree leaf along one axis (mirrors TERRAIN_CHUNK_QUADS in
+// BF_GPU/Terrain.odin). A split render sub-chunk has fewer vertices but keeps its
+// leaf's LOD step and morph extent.
+const float TERRAIN_LEAF_QUADS = 32.0;
+
+// Fixed world-cell spacing for the LOD-invariant macro normal. A power of two
+// wider than the coarsest typical LOD step so every level samples the same
+// world positions.
+const float TERRAIN_MACRO_CELLS = 64.0;
+
 layout(buffer_reference, std430) readonly buffer TerrainHeightBuffer {
     float data[];
 };
@@ -38,6 +48,9 @@ struct TerrainNode {
     vec4 grid;  // step (cells), vertex cols (segments + 1), vertex rows (segments + 1), unused
     vec4 morph; // per-edge coarser-neighbour step (cells): -X, +X, -Z, +Z; 0 = none
     vec4 page;  // block base (float index), block grid x0, block grid z0, block width
+    // Coarse-neighbour perpendicular context per edge (-X, +X, -Z, +Z): low byte =
+    // negative perpendicular coarser-neighbour level, high byte = positive.
+    vec4 weld;
 };
 
 layout(buffer_reference, std430) readonly buffer TerrainNodeBuffer {
@@ -66,8 +79,8 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     uvec2 pad; // std430 alignment before the trailing vec4
     vec4 decal; // origin.x, origin.z, resolution, span (metres)
     vec4 bounds; // authored world extent: min x, min z, max x, max z
-    vec4 lod; // x = LOD subdivide ratio (matches the CPU distance selection)
-    uvec2 splat_pad;
+    vec4 lod; // x = LOD subdivide ratio, y = base level, z = max level, w = cells
+    vec2 lod2; // x = LOD dither, y = GPU-predicate leaf set active
     TerrainSplatBuffer splat;
     vec4 splat_info;   // origin.x, origin.z, width, height
     vec4 splat_params; // span, active_layer, layer_count, unused
@@ -89,6 +102,8 @@ layout(location = 1) out vec3 v_world;
 layout(location = 2) out vec3 v_normal;
 // Quadtree level (0 = finest) for the LOD debug view; constant per chunk.
 layout(location = 3) flat out float v_lod;
+// LOD-invariant large-scale terrain normal derived from the height field.
+layout(location = 4) out vec3 v_macro_normal;
 
 // block_ring_index maps a block-local sample index to its physical slot in the
 // per-level ring buffer.
@@ -198,6 +213,90 @@ float weld_edge_z(
     return mix(h0, h1, (alongX - x0) / cs);
 }
 
+// Coarse-neighbour perpendicular context for edge `e` (0 -X, 1 +X, 2 -Z, 3 +Z)
+// packed into node.weld: low byte = negative perpendicular level, high byte =
+// positive perpendicular level.
+uint terrain_edge_meta(vec4 weld, int e) {
+    float v = e == 0 ? weld.x : (e == 1 ? weld.y : (e == 2 ? weld.z : weld.w));
+    return uint(v + 0.5);
+}
+
+// coarse_rendered_edge returns the height the coarse neighbour across a welded
+// edge actually renders at (edge_coord, along). Boundary vertices only take welds
+// from the edge they lie on, so the neighbour's perpendicular weld only reaches its
+// boundary at the exact leaf corner; `meta` packs, per endpoint, the perpendicular
+// weld level (low nibble) and the terminal corner chain level (high nibble), and is
+// applied only at that corner endpoint. At a multi-level corner the weld chain
+// converges to the terminal leaf's morphed lattice vertex.
+float coarse_rendered_edge(
+    TerrainHeightBuffer h, int base, int width, int rx, int rz, int blockX0, int blockZ0,
+    int hstep, float edge_coord, float along, float midpoint_along, float cs, uint meta,
+    bool vertical, vec2 eye_cell, float subdivide
+) {
+    float base_y = vertical
+        ? weld_edge_x(h, base, width, rx, rz, blockX0, blockZ0, hstep, edge_coord, along, cs, cs * TERRAIN_LEAF_QUADS, eye_cell, subdivide)
+        : weld_edge_z(h, base, width, rx, rz, blockX0, blockZ0, hstep, along, edge_coord, cs, cs * TERRAIN_LEAF_QUADS, eye_cell, subdivide);
+    float side_c = cs * TERRAIN_LEAF_QUADS;
+    float origin_c = floor(midpoint_along / side_c) * side_c;
+    uint neg_b = meta & 0xFFu;
+    uint pos_b = (meta >> 8u) & 0xFFu;
+    uint neg_lvl = neg_b & 0xFu;
+    uint neg_term = (neg_b >> 4u) & 0xFu;
+    uint pos_lvl = pos_b & 0xFu;
+    uint pos_term = (pos_b >> 4u) & 0xFu;
+    float cw[2];
+    float ccs[2];
+    float chh[2];
+    int nc = 0;
+    if (neg_lvl > 0u) {
+        float d = float(1u << neg_lvl);
+        // The coarse neighbour's own perpendicular weld only reaches its boundary
+        // edge at the exact leaf corner (boundary vertices ignore cross-edge bands),
+        // so don't smear it along the edge.
+        float w = abs(along - origin_c) <= 1e-3 ? 1.0 : 0.0;
+        if (w > 0.0) {
+            uint tl = max(neg_term, neg_lvl);
+            float ts = float(1u << tl);
+            float cx = vertical ? edge_coord : origin_c;
+            float cz = vertical ? origin_c : edge_coord;
+            cw[nc] = w; ccs[nc] = d;
+            chh[nc] = coarse_vertex_y(h, base, width, rx, rz, blockX0, blockZ0, hstep,
+                cx, cz, ts, ts * TERRAIN_LEAF_QUADS, eye_cell, subdivide);
+            nc++;
+        }
+    }
+    if (pos_lvl > 0u) {
+        float d = float(1u << pos_lvl);
+        float w = abs(along - (origin_c + side_c)) <= 1e-3 ? 1.0 : 0.0;
+        if (w > 0.0) {
+            uint tl = max(pos_term, pos_lvl);
+            float ts = float(1u << tl);
+            float corner_along = origin_c + side_c;
+            float cx = vertical ? edge_coord : corner_along;
+            float cz = vertical ? corner_along : edge_coord;
+            cw[nc] = w; ccs[nc] = d;
+            chh[nc] = coarse_vertex_y(h, base, width, rx, rz, blockX0, blockZ0, hstep,
+                cx, cz, ts, ts * TERRAIN_LEAF_QUADS, eye_cell, subdivide);
+            nc++;
+        }
+    }
+    if (nc > 0) {
+        int pi = 0;
+        for (int i = 1; i < nc; ++i) {
+            if (cw[i] > cw[pi] + 1e-6 || (abs(cw[i] - cw[pi]) <= 1e-6 && ccs[i] < ccs[pi])) pi = i;
+        }
+        int si = -1;
+        for (int i = 0; i < nc; ++i) {
+            if (i == pi || ccs[i] <= ccs[pi]) continue;
+            if (si < 0 || ccs[i] > ccs[si] || (ccs[i] == ccs[si] && cw[i] > cw[si])) si = i;
+        }
+        float target = chh[pi];
+        if (si >= 0) target = mix(chh[pi], chh[si], cw[si]);
+        base_y = mix(base_y, target, cw[pi]);
+    }
+    return base_y;
+}
+
 // Central-difference normal from the height field. `stride` is the sample
 // spacing in block samples; the divisor scales with it so a coarser-scale normal
 // has the same slope. The morph uses stride 2 at k=1 so a level boundary's normal
@@ -211,6 +310,29 @@ vec3 terrain_normal(TerrainHeightBuffer h, int base, int width, int rx, int rz, 
     float hu = terrain_height(h, base, width, rx, rz, lx, lz + s);
     float inv = 1.0 / max(2.0 * cell * float(s), 1e-6);
     return normalize(vec3((hl - hr) * inv, 1.0, (hd - hu) * inv));
+}
+
+// LOD-invariant macro normal: a central difference of the height field at a
+// fixed world-cell spacing. Local indices clamp to the level block so the ring
+// window never wraps; every LOD samples the same world positions.
+vec3 terrain_macro_normal(
+    TerrainHeightBuffer h, int base, int width, int rx, int rz,
+    float hcell, int lx, int lz, float level_step_cells
+) {
+    int s = max(int(floor(TERRAIN_MACRO_CELLS / max(level_step_cells, 1.0) + 0.5)), 1);
+    int cx = clamp(lx, 0, width - 1);
+    int cz = clamp(lz, 0, width - 1);
+    int xl = max(cx - s, 0);
+    int xr = min(cx + s, width - 1);
+    int zd = max(cz - s, 0);
+    int zu = min(cz + s, width - 1);
+    float hl = terrain_height(h, base, width, rx, rz, xl, cz);
+    float hr = terrain_height(h, base, width, rx, rz, xr, cz);
+    float hd = terrain_height(h, base, width, rx, rz, cx, zd);
+    float hu = terrain_height(h, base, width, rx, rz, cx, zu);
+    float dx = max(float(xr - xl) * hcell, 1e-6);
+    float dz = max(float(zu - zd) * hcell, 1e-6);
+    return normalize(vec3((hl - hr) / dx, 1.0, (hd - hu) / dz));
 }
 
 void main() {
@@ -275,17 +397,19 @@ void main() {
         oz + gz * cell
     );
     vec3 nrm_fine = terrain_normal(heights, pageBase, width, ringX, ringZ, hcell, lx, lz, 1);
+    vec3 nrm_macro = terrain_macro_normal(heights, pageBase, width, ringX, ringZ, hcell, lx, lz, heightStep);
 
     // Height-only geomorph. The eye and the LOD subdivide ratio come from the root
     // header; the vertex keeps its XZ (world-fixed) and eases its Y from its own
-    // lattice sample toward the parent lattice's bilinear value. `node.gp.z` is this
-    // chunk's extent in cells, so `subdist = subdivide * extent` matches the CPU's
-    // subdivide distance exactly. The world is Y-up, so the planar (XZ) eye is
+    // lattice sample toward the parent lattice's bilinear value. The leaf extent is
+    // TERRAIN_LEAF_QUADS * step cells even when this render chunk is a split sub-chunk
+    // of that leaf, so `subdist = subdivide * extent` matches the CPU's leaf-based LOD
+    // distance exactly. The world is Y-up, so the planar (XZ) eye is
     // (eye_xy.x, eye_z): the push constant packs (eye.x, eye.y) + eye.z.
     float subdivide = pc.terrain.lod.x;
     vec2 eye_world = vec2(pc.eye_xy.x, pc.eye_z);
     vec2 eye_cell = (eye_world - vec2(ox, oz)) / cell;
-    float sz = node.gp.z;
+    float sz = max(step, 1.0) * TERRAIN_LEAF_QUADS;
     float k_own = morph_weight(vertex_dist_cells(eye_cell, gx, gz), sz, subdivide);
 
     vec3 pos = pos_fine;
@@ -306,56 +430,74 @@ void main() {
     // pre-snap coordinates so a vertex snapped toward a perpendicular edge cannot
     // pick up a spurious full weld on that other edge.
     if (wnx > 0.0 || wpx > 0.0 || wnz > 0.0 || wpz > 0.0) {
-        float q = max(float(cols) - 1.0, 1.0);
+        float q = TERRAIN_LEAF_QUADS;
         float dnx = gx_raw - node.gp.x;
         float dpx = (node.gp.x + node.gp.z) - gx_raw;
         float dnz = gz_raw - node.gp.y;
         float dpz = (node.gp.y + node.gp.w) - gz_raw;
+        // A vertex on a chunk boundary edge is shared with the neighbour across that
+        // edge (or with a sibling sub-chunk), which does not know about welds on the
+        // other edges. Only let the edge a boundary vertex actually lies on deform it;
+        // private interior vertices keep the full band blend.
+        bool on_xn = i == 0u;
+        bool on_xp = i == cols - 1u;
+        bool on_zn = j == 0u;
+        bool on_zp = j == rows - 1u;
+        bool on_boundary = on_xn || on_xp || on_zn || on_zp;
 
         // Gather every weld edge this vertex falls in the band of: its weight toward
         // that edge, the coarse neighbour's step (world cells), and the coarse
         // neighbour's rendered edge height here.
         float cw[4], ccs[4], chh[4];
         int nc = 0;
-        if (wnx > 0.0) {
+        if (wnx > 0.0 && (on_xn || !on_boundary)) {
             float w = clamp(1.0 - dnx / wnx, 0.0, 1.0);
-            if (w > 0.0) { cw[nc] = w; ccs[nc] = wnx; chh[nc] = weld_edge_x(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, node.gp.x, gz, wnx, wnx * q, eye_cell, subdivide); nc++; }
+            if (w > 0.0) {
+                cw[nc] = w; ccs[nc] = wnx;
+                chh[nc] = coarse_rendered_edge(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep,
+                    node.gp.x, gz, node.gp.y + node.gp.w * 0.5, wnx, terrain_edge_meta(node.weld, 0), true, eye_cell, subdivide);
+                nc++;
+            }
         }
-        if (wpx > 0.0) {
+        if (wpx > 0.0 && (on_xp || !on_boundary)) {
             float w = clamp(1.0 - dpx / wpx, 0.0, 1.0);
-            if (w > 0.0) { cw[nc] = w; ccs[nc] = wpx; chh[nc] = weld_edge_x(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, node.gp.x + node.gp.z, gz, wpx, wpx * q, eye_cell, subdivide); nc++; }
+            if (w > 0.0) {
+                cw[nc] = w; ccs[nc] = wpx;
+                chh[nc] = coarse_rendered_edge(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep,
+                    node.gp.x + node.gp.z, gz, node.gp.y + node.gp.w * 0.5, wpx, terrain_edge_meta(node.weld, 1), true, eye_cell, subdivide);
+                nc++;
+            }
         }
-        if (wnz > 0.0) {
+        if (wnz > 0.0 && (on_zn || !on_boundary)) {
             float w = clamp(1.0 - dnz / wnz, 0.0, 1.0);
-            if (w > 0.0) { cw[nc] = w; ccs[nc] = wnz; chh[nc] = weld_edge_z(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, gx, node.gp.y, wnz, wnz * q, eye_cell, subdivide); nc++; }
+            if (w > 0.0) {
+                cw[nc] = w; ccs[nc] = wnz;
+                chh[nc] = coarse_rendered_edge(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep,
+                    node.gp.y, gx, node.gp.x + node.gp.z * 0.5, wnz, terrain_edge_meta(node.weld, 2), false, eye_cell, subdivide);
+                nc++;
+            }
         }
-        if (wpz > 0.0) {
+        if (wpz > 0.0 && (on_zp || !on_boundary)) {
             float w = clamp(1.0 - dpz / wpz, 0.0, 1.0);
-            if (w > 0.0) { cw[nc] = w; ccs[nc] = wpz; chh[nc] = weld_edge_z(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, gx, node.gp.y + node.gp.w, wpz, wpz * q, eye_cell, subdivide); nc++; }
+            if (w > 0.0) {
+                cw[nc] = w; ccs[nc] = wpz;
+                chh[nc] = coarse_rendered_edge(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep,
+                    node.gp.y + node.gp.w, gx, node.gp.x + node.gp.z * 0.5, wpz, terrain_edge_meta(node.weld, 3), false, eye_cell, subdivide);
+                nc++;
+            }
         }
 
         if (nc > 0) {
             // Primary weld = the strongest-weighted edge (the edge this vertex sits
-            // on). On a tie prefer the finer coarse step so a coarser perpendicular
-            // edge becomes the blend target below.
+            // on). On a tie prefer the finer coarse step. The target already includes
+            // the coarse neighbour's own perpendicular corner weld (coarse_rendered_edge), so
+            // no secondary blend is needed here.
             int pi = 0;
             for (int i = 1; i < nc; ++i) {
                 if (cw[i] > cw[pi] + 1e-6 || (abs(cw[i] - cw[pi]) <= 1e-6 && ccs[i] < ccs[pi])) pi = i;
             }
-            // A fine chunk next to a one-level-coarser neighbour sits at a corner
-            // where that neighbour itself welds toward an even coarser perpendicular
-            // chunk. Its rendered edge there is the finer neighbour's height blended
-            // toward the coarser one by the *same* distance weight we have, so we
-            // reproduce it: blend the primary target toward the coarser edge by its
-            // weight. Without this a three-level corner opens a single-pixel crack.
-            int si = -1;
-            for (int i = 0; i < nc; ++i) {
-                if (i == pi || ccs[i] <= ccs[pi]) continue;
-                if (si < 0 || ccs[i] > ccs[si] || (ccs[i] == ccs[si] && cw[i] > cw[si])) si = i;
-            }
             float pw = cw[pi];
             float target = chh[pi];
-            if (si >= 0) target = mix(chh[pi], chh[si], cw[si]);
             pos.y = mix(pos.y, target, pw);
             // Match the coarse neighbour's shading along the welded edge too: sample
             // the normal at the primary edge's coarse spacing (stride = cs / step)
@@ -372,6 +514,7 @@ void main() {
     v_world = pos;
     v_uv = v_world.xz;
     v_lod = log2(max(node.grid.x, 1.0));
+    v_macro_normal = nrm_macro;
     vec3 n = nrm;
     v_normal = dot(n, n) > 1e-8 ? normalize(n) : vec3(0.0, 1.0, 0.0);
     gl_Position = pc.viewProj * vec4(v_world, 1.0);

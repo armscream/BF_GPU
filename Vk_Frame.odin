@@ -399,23 +399,25 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	}
 
 	// CullingBounds freeze: freeze the culling camera so the culled set stays put
-	// while the view camera flies around it. Occlusion (and its depth prepass) are
-	// disabled in this mode because the prepass renders from the live shading
-	// camera and would mismatch the frozen cull frustum.
+	// while the view camera flies around it. The first frozen frame still runs the
+	// depth prepass because the active camera is the frozen cull camera then; that
+	// pyramid is copied into every frame slot and kept untouched while frozen, so
+	// later frozen frames cull with occlusion against the pinned pyramid.
 	frozen_cull := !SCENE_HIDDEN && gpu != nil && ctx != nil && renderer_get_culling_debug_frozen()
+	frozen_build := frozen_cull && vulkan_hiz_frozen_build_pending()
 
 	// Hi-Z depth prepass (roadmap #1): render opaque depth with occlusion off,
 	// rebuild the pyramid from that current-frame depth, then cull again with
 	// occlusion on. Every occlusion decision then uses this frame's geometry
 	// instead of a MAX_FRAMES_IN_FLIGHT-old pyramid.
-	hzb_prepass := !frozen_cull && !SCENE_HIDDEN && gpu != nil && ctx != nil &&
+	hzb_prepass := (!frozen_cull || frozen_build) && !SCENE_HIDDEN && gpu != nil && ctx != nil &&
 		vulkan_traditional_hzb_prepass_available()
 
 	// First culling pass: with the prepass it disables occlusion to produce the
 	// full frustum-visible list the prepass renders; otherwise it is the final
-	// cull. While frozen it is frustum-only against the frozen cull camera.
+	// cull. Frozen frames after the transition cull against the pinned pyramid.
 	if !SCENE_HIDDEN && gpu != nil && ctx != nil && vulkan_culling_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx, hzb_prepass || frozen_cull)) do return false
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx, hzb_prepass)) do return false
 	}
 
 	// Draw compaction: turn the sparse candidate commands into the dense list the
@@ -467,8 +469,8 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 
 	// Hi-Z end-of-frame rebuild: only the fallback path (MSAA / mesh shaders /
 	// prepass disabled) still builds next frame's pyramid here. The prepass path
-	// built this frame's pyramid above.
-	if !hzb_prepass && !SCENE_HIDDEN && gpu != nil && !gpu.cpu_visibility && vulkan_hiz_initialized() {
+	// built this frame's pyramid above, and frozen frames keep the pinned copy.
+	if !hzb_prepass && !frozen_cull && !SCENE_HIDDEN && gpu != nil && !gpu.cpu_visibility && vulkan_hiz_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_hiz(ctx)) do return false
 	}
 

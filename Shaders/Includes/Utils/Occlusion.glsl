@@ -229,6 +229,48 @@ bool IsAABBOccludedPerspectiveConservative(vec3 worldMin, vec3 worldMax, mat4 vi
 // and the margin stays tight.
 #define BF_HZB_FRESH_DEPTH_MARGIN 0.0001
 
+// MaxDepthOverScreenRect returns a conservative upper bound on the linear depth
+// over the screen-space rect [uvMin, uvMax] (y-up projected UVs). It picks a mip
+// whose texels cover the rect with at most ~128 blocks and samples every block
+// overlapping the rect. Taking four corners at the coarsest mip that fits the
+// rect in 2x2 texels lets each sample bleed up to half the rect's size into
+// outside pixels (far terrain or sky beside an occluder silhouette), which
+// defeats occlusion for surfaces just inside that silhouette; this query keeps
+// the outside-rect bleed to at most one block of the finer mip.
+float MaxDepthOverScreenRect(sampler2D pyramid, vec2 uvMin, vec2 uvMax, vec2 screenRes) {
+    // Convert y-up projected UVs to the pyramid's top-down texel grid.
+    vec2 pxMin = clamp(vec2(uvMin.x, 1.0 - uvMax.y) * screenRes, vec2(0.0), screenRes);
+    vec2 pxMax = clamp(vec2(uvMax.x, 1.0 - uvMin.y) * screenRes, vec2(0.0), screenRes);
+    vec2 span = max(pxMax - pxMin, vec2(1.0));
+
+    float targetBlock = max(sqrt((span.x * span.y) / 64.0), 1.0);
+    int lod = int(clamp(floor(log2(targetBlock)), 0.0, 20.0));
+    int baseW = max(int(screenRes.x), 1);
+    int baseH = max(int(screenRes.y), 1);
+    ivec2 i0 = ivec2(0), i1 = ivec2(0), dim = ivec2(1);
+    for (int iter = 0; iter < 8; ++iter) {
+        int blockSize = 1 << lod;
+        dim = ivec2(max(baseW >> lod, 1), max(baseH >> lod, 1));
+        i0 = clamp(ivec2(floor(pxMin / float(blockSize))), ivec2(0), dim - 1);
+        i1 = clamp(ivec2(floor((pxMax - vec2(1e-3)) / float(blockSize))), ivec2(0), dim - 1);
+        i1 = max(i1, i0);
+        ivec2 count = i1 - i0 + 1;
+        if (count.x * count.y <= 128 || lod >= 20) break;
+        lod += 1;
+    }
+
+    float maxDepth = 0.0;
+    for (int y = i0.y; y <= i1.y; ++y) {
+        for (int x = i0.x; x <= i1.x; ++x) {
+            // Top-down texel center: sample the stored image directly (the
+            // luminance channel is the max depth of the block).
+            vec2 uv = (vec2(x, y) + 0.5) / vec2(dim);
+            maxDepth = max(maxDepth, textureLod(pyramid, uv, float(lod)).r);
+        }
+    }
+    return maxDepth;
+}
+
 // AABB vs the *current-frame* Hi-Z pyramid. Same corner projection and border
 // handling as the conservative test, but the tight fresh margin and a sub-pixel
 // reject (an occludee smaller than a pixel cannot visibly pop) let it reject
@@ -260,10 +302,9 @@ bool IsAABBOccludedPerspectiveFresh(vec3 worldMin, vec3 worldMax, mat4 view, mat
         nearest = min(nearest, (-v.z - zNear) / (zFar - zNear));
     }
 
-    // Border-crossing boxes are kept: clamping under-samples the screen edge and
-    // was dropping visible edge geometry.
-    if (uvMin.x < 0.0 || uvMin.y < 0.0 || uvMax.x > 1.0 || uvMax.y > 1.0) return false;
-
+    // Border-crossing boxes are tested on their clamped on-screen footprint:
+    // off-screen pixels cannot pop, and the rect query below still bounds every
+    // visible pixel's depth.
     vec2 uvMinC = clamp(uvMin, vec2(0.0), vec2(1.0));
     vec2 uvMaxC = clamp(uvMax, vec2(0.0), vec2(1.0));
     vec2 sizePx = (uvMaxC - uvMinC) * screenRes;
@@ -271,12 +312,7 @@ bool IsAABBOccludedPerspectiveFresh(vec3 worldMin, vec3 worldMax, mat4 view, mat
     // Sub-pixel occludee: nothing to pop, so treat it as culled.
     if (footprint < 1.0) return true;
 
-    float lod = max(0.0, ceil(log2(footprint * 0.5)));
-    float d0 = SampleDepthPyramidTopDown(depthPyramid, uvMinC, lod);
-    float d1 = SampleDepthPyramidTopDown(depthPyramid, vec2(uvMaxC.x, uvMinC.y), lod);
-    float d2 = SampleDepthPyramidTopDown(depthPyramid, vec2(uvMinC.x, uvMaxC.y), lod);
-    float d3 = SampleDepthPyramidTopDown(depthPyramid, uvMaxC, lod);
-    float maxDepth = max(max(d0, d1), max(d2, d3));
+    float maxDepth = MaxDepthOverScreenRect(depthPyramid, uvMinC, uvMaxC, screenRes);
 
     return nearest > maxDepth + BF_HZB_FRESH_DEPTH_MARGIN;
 }

@@ -127,6 +127,13 @@ post_settings_round_trip_through_core_mirror :: proc(t: ^testing.T) {
 	settings.fog_color = {0.5, 0.6, 0.9}
 	settings.fog_sun_scatter = 2.0
 	settings.fog_anisotropy = 0.4
+	settings.color_saturation = 1.35
+	settings.color_contrast = 1.2
+	settings.color_brightness = 0.05
+	settings.color_gamma = 1.1
+	settings.color_tint = {1.1, 0.95, 0.85}
+	settings.vignette_intensity = 0.4
+	settings.vignette_radius = 0.6
 
 	restored := post_settings_from_core(post_settings_to_core(settings))
 	testing.expect_value(t, restored.exposure_mode, settings.exposure_mode)
@@ -149,6 +156,13 @@ post_settings_round_trip_through_core_mirror :: proc(t: ^testing.T) {
 	testing.expect_value(t, restored.fog_color, settings.fog_color)
 	testing.expect_value(t, restored.fog_sun_scatter, settings.fog_sun_scatter)
 	testing.expect_value(t, restored.fog_anisotropy, settings.fog_anisotropy)
+	testing.expect_value(t, restored.color_saturation, settings.color_saturation)
+	testing.expect_value(t, restored.color_contrast, settings.color_contrast)
+	testing.expect_value(t, restored.color_brightness, settings.color_brightness)
+	testing.expect_value(t, restored.color_gamma, settings.color_gamma)
+	testing.expect_value(t, restored.color_tint, settings.color_tint)
+	testing.expect_value(t, restored.vignette_intensity, settings.vignette_intensity)
+	testing.expect_value(t, restored.vignette_radius, settings.vignette_radius)
 }
 
 @(test)
@@ -222,6 +236,57 @@ post_settings_fog_sanitize_and_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, out.fog_color[2], f32(0.5))
 	testing.expect_value(t, out.fog_sun_scatter, FOG_SUN_SCATTER_DEFAULT)
 	testing.expect_value(t, out.fog_anisotropy, FOG_ANISOTROPY_DEFAULT)
+}
+
+@(test)
+post_settings_color_grade_sanitize_and_defaults :: proc(t: ^testing.T) {
+	def := post_settings_default()
+	testing.expect_value(t, def.color_saturation, COLOR_SATURATION_DEFAULT)
+	testing.expect_value(t, def.color_contrast, COLOR_CONTRAST_DEFAULT)
+	testing.expect_value(t, def.color_brightness, COLOR_BRIGHTNESS_DEFAULT)
+	testing.expect_value(t, def.color_gamma, COLOR_GAMMA_DEFAULT)
+	testing.expect_value(t, def.color_tint, COLOR_TINT_DEFAULT)
+	testing.expect_value(t, def.vignette_intensity, VIGNETTE_INTENSITY_DEFAULT)
+	testing.expect_value(t, def.vignette_radius, VIGNETTE_RADIUS_DEFAULT)
+
+	out := post_settings_sanitize(Post_Settings {
+		color_saturation   = -1.0,
+		color_contrast     = 100.0,
+		color_brightness   = 5.0,
+		color_gamma        = 0.0,
+		color_tint         = {-1.0, 1.0e9, 2.0},
+		vignette_intensity = 2.0,
+		vignette_radius    = 2.0,
+	})
+	testing.expect_value(t, out.color_saturation, COLOR_SATURATION_DEFAULT)
+	testing.expect_value(t, out.color_contrast, f32(4.0))
+	testing.expect_value(t, out.color_brightness, f32(1.0))
+	testing.expect_value(t, out.color_gamma, COLOR_GAMMA_DEFAULT)
+	testing.expect_value(t, out.color_tint[0], f32(1.0))
+	testing.expect_value(t, out.color_tint[1], f32(4.0))
+	testing.expect_value(t, out.color_tint[2], f32(2.0))
+	testing.expect_value(t, out.vignette_intensity, f32(1.0))
+	testing.expect_value(t, out.vignette_radius, f32(0.99))
+}
+
+@(test)
+graphics_settings_preserves_unexposed_post_fields :: proc(t: ^testing.T) {
+	base := GPU_Runtime_Settings{}
+	base.post.color_saturation = 1.4
+	base.post.color_contrast = 1.15
+	base.post.color_tint = {1.05, 0.9, 0.8}
+	base.post.vignette_intensity = 0.35
+	base.post.vignette_radius = 0.55
+
+	gs := graphics_settings_from_runtime(base, true)
+	gs.lod_bias = 0.5
+	restored := graphics_settings_to_runtime(gs, base)
+	testing.expect_value(t, restored.post.color_saturation, base.post.color_saturation)
+	testing.expect_value(t, restored.post.color_contrast, base.post.color_contrast)
+	testing.expect_value(t, restored.post.color_tint, base.post.color_tint)
+	testing.expect_value(t, restored.post.vignette_intensity, base.post.vignette_intensity)
+	testing.expect_value(t, restored.post.vignette_radius, base.post.vignette_radius)
+	testing.expect_value(t, restored.lod_bias, f32(0.5))
 }
 
 @(test)

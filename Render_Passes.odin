@@ -688,15 +688,31 @@ render_pass_hiz :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		{.SHADER_READ},
 		false,
 	)
-	render_declare_image(
-		&pass,
-		vulkan_hiz_active_image(),
-		{.COLOR},
-		.GENERAL,
-		{.COMPUTE_SHADER},
-		{.SHADER_WRITE},
-		true,
-	)
+	if vulkan_hiz_frozen_build_pending() {
+		for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
+			if slot := vulkan_hiz_slot_at(i); slot != nil {
+				render_declare_image(
+					&pass,
+					slot.image,
+					{.COLOR},
+					.GENERAL,
+					{.COMPUTE_SHADER},
+					{.SHADER_WRITE},
+					true,
+				)
+			}
+		}
+	} else {
+		render_declare_image(
+			&pass,
+			vulkan_hiz_active_image(),
+			{.COLOR},
+			.GENERAL,
+			{.COMPUTE_SHADER},
+			{.SHADER_WRITE},
+			true,
+		)
+	}
 	return pass
 }
 

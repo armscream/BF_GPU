@@ -424,6 +424,8 @@ graphics_settings_from_runtime :: proc(
 		terrain_quality    = Core.Terrain_Quality(rt.terrain_quality),
 		terrain_view_distance = rt.terrain_view_distance,
 		terrain_lod_subdivide = rt.terrain_lod_subdivide,
+		terrain_lod_bias      = rt.terrain_lod_bias,
+		terrain_chunk_cells   = f32(rt.terrain_chunk_cells),
 		ao_mode            = rt.post.ao_mode,
 		ao_radius          = rt.post.ao_radius,
 		ao_intensity       = rt.post.ao_intensity,
@@ -485,32 +487,35 @@ graphics_settings_to_runtime :: proc(
 	rt.terrain_quality       = u8(gs.terrain_quality)
 	rt.terrain_view_distance = gs.terrain_view_distance
 	rt.terrain_lod_subdivide = gs.terrain_lod_subdivide
-	rt.post = Post_Settings {
-		exposure_mode  = Exposure_Mode(gs.exposure_mode),
-		exposure_ev    = gs.exposure_ev,
-		tonemap        = Tonemap_Mode(gs.tonemap),
-		bloom          = gs.bloom,
-		bloom_strength = gs.bloom_strength,
-		ao_mode        = Ambient_Occlusion_Mode(gs.ao_mode),
-		ao_radius      = gs.ao_radius,
-		ao_intensity   = gs.ao_intensity,
-		ao_power       = gs.ao_power,
-		gtao_slices    = gs.gtao_slices,
-		gtao_steps     = gs.gtao_steps,
-		aa             = Anti_Aliasing_Mode(gs.aa),
-		cmaa2_extra_sharpness = gs.cmaa2_extra_sharpness,
-		cmaa2_geometry_edges = gs.cmaa2_geometry_edges,
-		cmaa2_geometry_threshold = gs.cmaa2_geometry_threshold,
-		cmaa2_edge_threshold = gs.cmaa2_edge_threshold,
-		fog_density      = gs.fog_density,
-		fog_falloff      = gs.fog_falloff,
-		fog_base_height  = gs.fog_base_height,
-		fog_start        = gs.fog_start,
-		fog_max_distance = gs.fog_max_distance,
-		fog_color        = gs.fog_color,
-		fog_sun_scatter  = gs.fog_sun_scatter,
-		fog_anisotropy   = gs.fog_anisotropy,
-	}
+	rt.terrain_chunk_cells   = u32(max(gs.terrain_chunk_cells, 0))
+	rt.terrain_lod_bias      = gs.terrain_lod_bias
+	// Preserve post fields the graphics surface does not expose (colour grading
+	// is a per-level effect, not a user graphics option).
+	rt.post = base.post
+	rt.post.exposure_mode  = Exposure_Mode(gs.exposure_mode)
+	rt.post.exposure_ev    = gs.exposure_ev
+	rt.post.tonemap        = Tonemap_Mode(gs.tonemap)
+	rt.post.bloom          = gs.bloom
+	rt.post.bloom_strength = gs.bloom_strength
+	rt.post.ao_mode        = Ambient_Occlusion_Mode(gs.ao_mode)
+	rt.post.ao_radius      = gs.ao_radius
+	rt.post.ao_intensity   = gs.ao_intensity
+	rt.post.ao_power       = gs.ao_power
+	rt.post.gtao_slices    = gs.gtao_slices
+	rt.post.gtao_steps     = gs.gtao_steps
+	rt.post.aa             = Anti_Aliasing_Mode(gs.aa)
+	rt.post.cmaa2_extra_sharpness = gs.cmaa2_extra_sharpness
+	rt.post.cmaa2_geometry_edges = gs.cmaa2_geometry_edges
+	rt.post.cmaa2_geometry_threshold = gs.cmaa2_geometry_threshold
+	rt.post.cmaa2_edge_threshold = gs.cmaa2_edge_threshold
+	rt.post.fog_density      = gs.fog_density
+	rt.post.fog_falloff      = gs.fog_falloff
+	rt.post.fog_base_height  = gs.fog_base_height
+	rt.post.fog_start        = gs.fog_start
+	rt.post.fog_max_distance = gs.fog_max_distance
+	rt.post.fog_color        = gs.fog_color
+	rt.post.fog_sun_scatter  = gs.fog_sun_scatter
+	rt.post.fog_anisotropy   = gs.fog_anisotropy
 	return rt
 }
 

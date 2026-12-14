@@ -10,6 +10,7 @@ package BF_GPU
 import "core:fmt"
 import "core:log"
 import "core:math"
+import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -130,8 +131,9 @@ renderer_set_debug_view :: proc(view: Debug_View) {
 }
 
 // CullingBounds debug capture. The snapshot holds the culling frustum corners
-// and each instance's / terrain chunk's world AABB with its frustum state, so it
-// can be frozen while the editor camera flies around it.
+// and each instance's / terrain chunk's world AABB with its frustum state (and,
+// for terrain, whether the Hi-Z pass rejected it), so it can be frozen while the
+// editor camera flies around it.
 @(private)
 CULLING_DEBUG_MAX_BOXES :: 1024
 // Terrain is a regular tile grid (up to 4096 chunks); sample every Nth chunk
@@ -149,6 +151,13 @@ Culling_Debug_Box :: struct {
 	state:    u8,
 	// 0 = instance, 1 = terrain chunk (drawn with a distinct palette).
 	kind:     u8,
+	// Terrain only: the chunk was rejected by the Hi-Z occlusion test, so it is
+	// not drawn even though it is inside the frustum.
+	occluded: bool,
+	// Terrain only: the GPU cull did not submit this chunk at all (frustum or
+	// view-distance culled), so it is not drawn. When the candidate readback is
+	// unavailable this falls back to the CPU frustum test (wholly outside).
+	culled:   bool,
 }
 
 @(private)
@@ -183,6 +192,7 @@ renderer_get_culling_debug_frozen :: proc() -> bool {
 	}
 	return false
 }
+
 
 // frustum_corners_from_planes returns the eight frustum corners (near 0..3,
 // far 4..7) by intersecting the plane triples. `inside` for each plane is
@@ -230,6 +240,74 @@ aabb_frustum_state :: proc(min, max: mth.Vec3, planes: [6]mth.Vec4) -> u8 {
 	return intersecting ? 1 : 2
 }
 
+// culling_debug_capture proc follows. Small coord -> visible map used to join the
+// GPU candidate records (written during the cull) back to the CPU leaf boxes.
+@(private)
+CULL_DEBUG_VIS_MAP_SIZE :: 4096 // power of two > 2 * TERRAIN_CHUNK_CAP
+
+@(private)
+Cull_Debug_Vis_Map :: struct {
+	keys: [CULL_DEBUG_VIS_MAP_SIZE]u64,
+	vals: [CULL_DEBUG_VIS_MAP_SIZE]u8,
+	used: [CULL_DEBUG_VIS_MAP_SIZE]bool,
+}
+
+@(private)
+CULLING_DEBUG_VIS_MAP: Cull_Debug_Vis_Map
+
+@(private)
+cull_debug_key :: #force_inline proc(coord: [2]i32) -> u64 {
+	return u64(transmute(u32)coord[0]) | (u64(transmute(u32)coord[1]) << 32)
+}
+
+@(private)
+cull_debug_map_reset :: proc(m: ^Cull_Debug_Vis_Map) {
+	for i in 0 ..< CULL_DEBUG_VIS_MAP_SIZE do m.used[i] = false
+}
+
+@(private)
+cull_debug_map_put :: proc(m: ^Cull_Debug_Vis_Map, key: u64, value: u8) {
+	h := int((key * u64(0x9E3779B97F4A7C15)) >> 52) & (CULL_DEBUG_VIS_MAP_SIZE - 1)
+	for _ in 0 ..< CULL_DEBUG_VIS_MAP_SIZE {
+		if !m.used[h] {
+			m.used[h] = true
+			m.keys[h] = key
+			m.vals[h] = value
+			return
+		}
+		if m.keys[h] == key {
+			m.vals[h] = value
+			return
+		}
+		h = (h + 1) & (CULL_DEBUG_VIS_MAP_SIZE - 1)
+	}
+}
+
+@(private)
+cull_debug_map_get :: proc(m: ^Cull_Debug_Vis_Map, key: u64) -> (value: u8, ok: bool) {
+	h := int((key * u64(0x9E3779B97F4A7C15)) >> 52) & (CULL_DEBUG_VIS_MAP_SIZE - 1)
+	for _ in 0 ..< CULL_DEBUG_VIS_MAP_SIZE {
+		if !m.used[h] do return 0, false
+		if m.keys[h] == key do return m.vals[h], true
+		h = (h + 1) & (CULL_DEBUG_VIS_MAP_SIZE - 1)
+	}
+	return 0, false
+}
+
+// culling_debug_vis_map_fill loads one terrain instance's candidate records into
+// the coord -> visible map. Record [TERRAIN_CHUNK_CAP] carries the live count, so
+// stale records past it are ignored. Returns the number of candidate records.
+@(private)
+culling_debug_vis_map_fill :: proc(records: [^]Terrain_Cull_Debug_Record) -> (count: int) {
+	cull_debug_map_reset(&CULLING_DEBUG_VIS_MAP)
+	count = clamp(int(records[TERRAIN_CULL_DEBUG_COUNT_SLOT].coord[0]), 0, TERRAIN_CHUNK_CAP)
+	for ci in 0 ..< count {
+		rec := records[ci]
+		cull_debug_map_put(&CULLING_DEBUG_VIS_MAP, cull_debug_key(rec.coord), u8(rec.visible))
+	}
+	return
+}
+
 @(private)
 culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
 	gpu := &MODULE_STATE_VALUE.gpu
@@ -262,21 +340,86 @@ culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
 	// the instance boxes. The collector handles both the CPU-built chunk
 	// descriptors and the GPU stateless build (which keeps no CPU descriptors).
 	if terrain_mesh_active() && snap.count < CULLING_DEBUG_BOX_CAP {
+		st := &DEBUG_STATE
+		frame_slot := int(VULKAN_STATE.frame_index)
+		debug_mapped: rawptr
+		if frame_slot >= 0 && frame_slot < MAX_FRAMES_IN_FLIGHT {
+			debug_mapped = st.terrain_cull_debug_mapped[frame_slot]
+			if debug_mapped != nil {
+				// GPU wrote this slot's records; make them visible to the CPU read.
+				_ = vma.InvalidateAllocation(
+					VULKAN_STATE.allocator,
+					st.terrain_cull_debug_buffers[frame_slot].allocation,
+					0,
+					vk.DeviceSize(vk.WHOLE_SIZE),
+				)
+			}
+		}
 		tmp: [CULLING_DEBUG_MAX_TERRAIN_BOXES]Terrain_Debug_Box
 		for inst in 0 ..< TERRAIN_MAX_INSTANCES {
 			if snap.count >= CULLING_DEBUG_BOX_CAP do break
 			remaining := min(CULLING_DEBUG_BOX_CAP - snap.count, CULLING_DEBUG_MAX_TERRAIN_BOXES)
 			n := terrain_debug_collect_chunks(&TERRAIN_MESHES[inst], camera.eye.x, camera.eye.z, tmp[:remaining])
+
+			// Join this instance's GPU candidate records (chunk coord + Hi-Z survivor
+			// flag) to the CPU leaf boxes by coord. The record buffer was written by
+			// the cull passes; if it is unavailable the boxes stay frustum-only.
+			have_vis := false
+			readback_count := 0
+			if debug_mapped != nil {
+				records := cast([^]Terrain_Cull_Debug_Record)rawptr(
+					uintptr(debug_mapped) + uintptr(terrain_instance_offset(TERRAIN_CULL_DEBUG_BYTES, inst)),
+				)
+				readback_count = culling_debug_vis_map_fill(records)
+				have_vis = readback_count > 0
+			}
+
+			matched := 0
+			outside := 0
 			for bi in 0 ..< n {
 				if snap.count >= CULLING_DEBUG_BOX_CAP do break
 				b := tmp[bi]
+				state := aabb_frustum_state(b.min, b.max, camera.frustum)
+				if state == 0 do outside += 1
+				occluded := false
+				culled := false
+				if have_vis {
+					if vis, ok := cull_debug_map_get(&CULLING_DEBUG_VIS_MAP, cull_debug_key(b.coord)); ok {
+						matched += 1
+						occluded = vis == 0
+					} else {
+						// The GPU cull never emitted this leaf: it failed the frustum or
+						// view-distance test, so it is not drawn.
+						culled = true
+					}
+				} else {
+					// No candidate readback: report what the CPU frustum test already
+					// knows. A leaf wholly outside cannot have been submitted, so mark it
+					// culled instead of painting every box as drawn (which made the overlay
+					// lie about the frustum result and looked like the whole terrain drew).
+					culled = state == 0
+				}
 				snap.boxes[snap.count] = Culling_Debug_Box {
-					min   = b.min,
-					max   = b.max,
-					state = aabb_frustum_state(b.min, b.max, camera.frustum),
-					kind  = 1,
+					min      = b.min,
+					max      = b.max,
+					state    = state,
+					kind     = 1,
+					occluded = occluded,
+					culled   = culled,
 				}
 				snap.count += 1
+			}
+
+			// BF_GPU_TERRAIN_PROBE: show whether the readback is live and whether
+			// the GPU keeps leaves the CPU frustum test rejects (a frustum data/flag
+			// bug) versus dropping them (working cull, overlay-only symptom).
+			if terrain_probe_enabled() && inst == 0 &&
+			   (MODULE_STATE_VALUE.frame_ctx.frame_idx % 60) == 0 {
+				fmt.printfln(
+					"[BF_GPU/CULLDBG] frame=%d mapped=%v readback=%d boxes=%d matched=%d outside=%d",
+					MODULE_STATE_VALUE.frame_ctx.frame_idx, debug_mapped != nil,
+					readback_count, n, matched, outside,
+				)
 			}
 		}
 	}
@@ -741,7 +884,7 @@ Debug_GPU_State :: struct {
 	terrain_decal_mapped:       [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_slot_decal_revision: [MAX_FRAMES_IN_FLIGHT]u64,
 	// Terrain splat layer. One greyscale storage buffer per slot, uploaded when
-	// the layer-id map revision moves.
+	// the editor's layer-id map revision moves.
 	terrain_splat_buffers:       [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_splat_mapped:        [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_slot_splat_revision: [MAX_FRAMES_IN_FLIGHT]u64,
@@ -749,6 +892,10 @@ Debug_GPU_State :: struct {
 	// args + GPU draw count the indirect-count draw consumes.
 	terrain_bounds_buffers:       [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_bounds_mapped:        [MAX_FRAMES_IN_FLIGHT]rawptr,
+	// Debug-only readback of the terrain cull candidates (coord + Hi-Z survivor
+	// flag) so the CullingBounds overlay can color chunks the Hi-Z pass rejected.
+	terrain_cull_debug_buffers:   [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_cull_debug_mapped:    [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_compact_args_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_count_buffers:        [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	// GPU terrain cull inputs/outputs: per-level clipmap descriptors (shared, the
@@ -1490,6 +1637,24 @@ vulkan_debug_init :: proc() -> bool {
 					vulkan_destroy_buffer_now(&bounds_buf)
 				}
 			}
+			// CullingBounds overlay readback: host-visible, written by the cull and
+			// Hi-Z passes. Optional; the overlay simply omits occlusion state without it.
+			cull_debug_buf, cull_debug_created := vulkan_create_buffer(
+				TERRAIN_CULL_DEBUG_TOTAL_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_SRC},
+				.GPU_TO_CPU,
+			)
+			if cull_debug_created {
+				cull_debug_mapped: rawptr
+				if vma.MapMemory(VULKAN_STATE.allocator, cull_debug_buf.allocation, &cull_debug_mapped) == .SUCCESS {
+					// Zero so the count slot reads 0 before the first cull frame.
+					mem.zero(cull_debug_mapped, int(TERRAIN_CULL_DEBUG_TOTAL_BYTES))
+					st.terrain_cull_debug_buffers[slot] = cull_debug_buf
+					st.terrain_cull_debug_mapped[slot] = cull_debug_mapped
+				} else {
+					vulkan_destroy_buffer_now(&cull_debug_buf)
+				}
+			}
 			compact_buf, compact_created := vulkan_create_buffer(
 				TERRAIN_ARGS_TOTAL_BYTES,
 				{.INDIRECT_BUFFER, .STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
@@ -1684,6 +1849,12 @@ vulkan_debug_shutdown :: proc() {
 			}
 			vulkan_destroy_buffer_now(&st.terrain_bounds_buffers[slot])
 		}
+		if st.terrain_cull_debug_buffers[slot].allocation != nil {
+			if st.terrain_cull_debug_mapped[slot] != nil {
+				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_cull_debug_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.terrain_cull_debug_buffers[slot])
+		}
 		if st.terrain_compact_args_buffers[slot].allocation != nil {
 			vulkan_destroy_buffer_now(&st.terrain_compact_args_buffers[slot])
 		}
@@ -1821,6 +1992,17 @@ debug_lines_ensure :: proc(slot: int) -> bool {
 	return true
 }
 
+// culling_debug_terrain_color maps a terrain chunk's draw decision to its
+// CullingBounds colour: grey = not submitted, red = Hi-Z rejected, blue = drawn.
+// A frozen snapshot keeps the occlusion flag captured at freeze time, so red is
+// not gated on the live/frozen state.
+@(private)
+culling_debug_terrain_color :: proc(box: Culling_Debug_Box) -> [4]f32 {
+	if box.culled do return {0.5, 0.5, 0.5, 1.0}
+	if box.occluded do return {1.8, 0.2, 0.2, 1.0}
+	return {0.6, 2.4, 3.6, 1.0}
+}
+
 @(private)
 debug_lines_build :: proc(slot: int, view: Debug_View) -> (addr: u64, vertex_count: u32) {
 	st := &DEBUG_STATE
@@ -1904,13 +2086,7 @@ debug_lines_build :: proc(slot: int, view: Debug_View) -> (addr: u64, vertex_cou
 					box := snap.boxes[bi]
 					color := [4]f32{0.6, 3.0, 0.8, 1.0} // instance inside
 					if box.kind == 1 {
-						// Terrain palette: blue/violet so the heightfield boxes are
-						// separable from the instance boxes at a glance.
-						switch box.state {
-						case 0: color = {1.2, 0.5, 2.6, 1.0} // outside
-						case 1: color = {2.6, 1.4, 2.6, 1.0} // straddling
-						case:   color = {0.6, 2.4, 3.6, 1.0} // inside
-						}
+						color = culling_debug_terrain_color(box)
 					} else {
 						switch box.state {
 						case 0: color = {4.0, 0.6, 0.6, 1.0} // outside

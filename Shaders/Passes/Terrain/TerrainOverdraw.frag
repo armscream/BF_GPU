@@ -33,7 +33,7 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     vec4 decal;
     vec4 bounds;
     vec4 lod;
-    uvec2 splat_pad;
+    vec2 lod2;
     TerrainSplatBuffer splat;
     vec4 splat_info;
     vec4 splat_params;

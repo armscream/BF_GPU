@@ -507,12 +507,21 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 			fog_color        = settings.fog_color,
 			fog_sun_scatter  = settings.fog_sun_scatter,
 			fog_anisotropy   = settings.fog_anisotropy,
+			color_saturation = settings.color_saturation,
+			color_contrast   = settings.color_contrast,
+			color_brightness = settings.color_brightness,
+			color_gamma      = settings.color_gamma,
+			color_tint       = settings.color_tint,
+			vignette_intensity = settings.vignette_intensity,
+			vignette_radius    = settings.vignette_radius,
 		}),
 		particles_enabled = settings.particles_enabled,
 		particle_budget   = settings.particle_budget,
 		particle_quality  = settings.particle_quality,
 		terrain_view_distance = settings.terrain_view_distance,
 		terrain_lod_subdivide = settings.terrain_lod_subdivide,
+		terrain_lod_bias      = 0,
+		terrain_chunk_cells   = u32(max(settings.terrain_chunk_cells, 0)),
 	}
 	// Single view-distance authority: when terrain is drawn to a view distance the
 	// fog far plane must not stop short of it or the far terrain reads as a void.

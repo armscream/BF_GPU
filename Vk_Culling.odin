@@ -641,9 +641,10 @@ vulkan_record_culling_passes :: proc(
 	// Occlusion mode for the whole chain. Off during the prepass cull; otherwise
 	// aggressive when the depth prepass rebuilt this frame's pyramid (so the box
 	// test can be tight), conservative when the fallback reads an
-	// MAX_FRAMES_IN_FLIGHT-old pyramid.
+	// MAX_FRAMES_IN_FLIGHT-old pyramid. While frozen the pyramid was pinned on the
+	// freeze frame for the same camera, so the tight test still applies.
 	frozen := renderer_get_culling_debug_frozen()
-	fresh_pyramid := vulkan_traditional_hzb_prepass_available() && !frozen
+	fresh_pyramid := vulkan_traditional_hzb_prepass_available()
 	temporal := disable_occlusion && !frozen && renderer_temporal_cull_valid()
 	occlusion_mode := culling_occlusion_mode(disable_occlusion, temporal, fresh_pyramid)
 

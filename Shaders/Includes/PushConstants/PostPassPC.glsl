@@ -25,6 +25,15 @@ struct PostPassPC {
     uint tonemap;
     uint flags;
     uint debugView;
+    float colorSaturation;
+    float colorContrast;
+    float colorBrightness;
+    float colorGamma;
+    float vignetteIntensity;
+    float vignetteRadius;
+    float colorTintR;
+    float colorTintG;
+    float colorTintB;
 };
 
 #endif

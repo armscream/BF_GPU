@@ -85,6 +85,36 @@ terrain_gpu_build_predicate_partitions_square :: proc(t: ^testing.T) {
 	}
 }
 
+// testbuild_near_leaf_level returns the level of the leaf covering the cell under
+// the eye, mirroring the GPU build's leaf predicate.
+@(private)
+testbuild_near_leaf_level :: proc(sub: f32, max_level: int, eye: [2]f32, base: int) -> int {
+	for l in base ..= max_level {
+		axis := int(TERRAIN_CHUNK_QUADS) << uint(l)
+		ix := int(eye[0]) / axis
+		iz := int(eye[1]) / axis
+		if terrain_gpu_node_is_leaf(l, ix, iz, eye[0], eye[1], sub, max_level, base) {
+			return l
+		}
+	}
+	return -1
+}
+
+// Regression: a positive base level must coarsen the near field. Lowering the old
+// subdivide-only slider never changed the finest emitted level, so the cell under
+// the eye stayed at LOD 0 regardless of mesh detail. Each base level doubles that
+// near sample spacing and quarters the near triangle count uniformly.
+@(test)
+terrain_base_level_coarsens_near_leaves :: proc(t: ^testing.T) {
+	sub := f32(TERRAIN_LOD_SUBDIVIDE)
+	max_level := terrain_clip_max_level_for_cells(1024)
+	eye := [2]f32{512, 512}
+
+	testing.expect_value(t, testbuild_near_leaf_level(sub, max_level, eye, 0), 0)
+	testing.expect_value(t, testbuild_near_leaf_level(sub, max_level, eye, 1), 1)
+	testing.expect_value(t, testbuild_near_leaf_level(sub, max_level, eye, 2), 2)
+}
+
 // testbuild_gpu_window_aabb ports TerrainBuild.comp's per-leaf AABB over a
 // windowed block: block-local first-vertex index (clamped like the CPU), plus the
 // morph scan margin.
@@ -256,6 +286,121 @@ terrain_aabb_cache_matches_gpu_scan :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expectf(t, checked > 0, "expected cached nodes to check")
+}
+
+// The full-pyramid GPU path has no camera-windowed AABB cache to read (the pyramid is
+// static), so it precomputes a dense AABB per node. Pin each dense entry to the
+// per-leaf scan and check the whole-level wide AABB still encloses it. Without the
+// dense store TerrainBuild.comp falls back to the wide AABB for every node, which
+// makes terrain self-occlusion impossible (the range spans the whole world).
+@(test)
+terrain_aabb_dense_matches_scan :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := u32(1280)
+	desc, heights := testclip_desc(cells, 1, testclip_ramp)
+	defer delete(heights)
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+
+	state := &TERRAIN_MESHES[0]
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+	clip := &state.clip_build
+	req := Terrain_Clip_Request {
+		heights       = state.heights,
+		cells         = int(state.cells),
+		cell_size     = state.cell_size,
+		origin        = state.origin,
+		revision      = state.revision,
+		eye_x         = 512,
+		eye_z         = 512,
+		view_distance = 0,
+		generation    = state.clip_generation + 1,
+		prev          = state.clip,
+	}
+	testing.expect(t, terrain_clip_build_pyramid(clip, &req, int(state.cells)), "pyramid build")
+	testing.expect(t, clip.gpu_build && !clip.gpu_windowed, "pyramid flags")
+	testing.expect(
+		t, len(clip.aabb) >= TERRAIN_AABB_TOTAL_FLOATS + TERRAIN_AABB_DENSE_TOTAL_FLOATS,
+		"dense AABB store allocated",
+	)
+
+	q := int(TERRAIN_CHUNK_QUADS)
+	checked := 0
+	for l in 0 ..= int(clip.gpu_max_level) {
+		step := 1 << uint(l)
+		axis := q << uint(l)
+		width := int(clip.gpu_width[l])
+		base := int(clip.gpu_offset[l])
+		if width <= 0 do continue
+		node_axis := max((int(state.cells) + axis - 1) / axis, 1)
+		dense_base := TERRAIN_AABB_TOTAL_FLOATS + l * TERRAIN_AABB_DENSE_LEVEL_STRIDE
+		wide := l * TERRAIN_AABB_LEVEL_FLOATS + TERRAIN_AABB_CACHE_FLOATS
+		for iz in 0 ..< node_axis {
+			for ix in 0 ..< node_axis {
+				want_min, want_max := terrain_aabb_scan_block(
+					clip.blocks, width, step, base, 0, 0, 0, 0, ix * axis, iz * axis, q,
+				)
+				idx := dense_base + (iz * node_axis + ix) * 2
+				got_min, got_max := clip.aabb[idx], clip.aabb[idx + 1]
+				testing.expectf(
+					t, got_min == want_min && got_max == want_max,
+					"level %d node (%d,%d): dense [%v,%v] scan [%v,%v]",
+					l, ix, iz, got_min, got_max, want_min, want_max,
+				)
+				testing.expectf(
+					t, clip.aabb[wide] <= got_min && clip.aabb[wide + 1] >= got_max,
+					"level %d wide [%v,%v] misses dense (%d,%d) [%v,%v]",
+					l, clip.aabb[wide], clip.aabb[wide + 1], ix, iz, got_min, got_max,
+				)
+				checked += 1
+			}
+		}
+	}
+	testing.expectf(t, checked > 0, "expected dense nodes to check")
+}
+
+// The CullingBounds overlay joins GPU candidate records to CPU leaf boxes by
+// chunk coord. Pin the coord key/hash map (including negative clipmap origins).
+@(test)
+cull_debug_vis_map_matches_coords :: proc(t: ^testing.T) {
+	m: Cull_Debug_Vis_Map
+	cull_debug_map_reset(&m)
+	cull_debug_map_put(&m, cull_debug_key({32, 64}), 1)
+	cull_debug_map_put(&m, cull_debug_key({-32, 128}), 0)
+
+	v, ok := cull_debug_map_get(&m, cull_debug_key({32, 64}))
+	testing.expect(t, ok)
+	testing.expect_value(t, v, u8(1))
+	v, ok = cull_debug_map_get(&m, cull_debug_key({-32, 128}))
+	testing.expect(t, ok)
+	testing.expect_value(t, v, u8(0))
+	_, ok = cull_debug_map_get(&m, cull_debug_key({99, 99}))
+	testing.expect(t, !ok)
+}
+
+// The readback buffer stores the live candidate count in the record at
+// TERRAIN_CHUNK_CAP; records past it are stale and must be ignored.
+@(test)
+cull_debug_vis_map_reads_count_slot :: proc(t: ^testing.T) {
+	recs: [TERRAIN_CULL_DEBUG_RECORDS]Terrain_Cull_Debug_Record
+	recs[0] = {coord = {64, 96}, visible = 1}
+	recs[1] = {coord = {-32, 128}, visible = 0}
+	recs[2] = {coord = {9999, 9999}, visible = 1}
+	recs[TERRAIN_CULL_DEBUG_COUNT_SLOT] = {coord = {2, 0}}
+
+	n := culling_debug_vis_map_fill(raw_data(recs[:]))
+	testing.expect_value(t, n, 2)
+	v, ok := cull_debug_map_get(&CULLING_DEBUG_VIS_MAP, cull_debug_key({64, 96}))
+	testing.expect(t, ok)
+	testing.expect_value(t, v, u8(1))
+	v, ok = cull_debug_map_get(&CULLING_DEBUG_VIS_MAP, cull_debug_key({-32, 128}))
+	testing.expect(t, ok)
+	testing.expect_value(t, v, u8(0))
+	_, ok = cull_debug_map_get(&CULLING_DEBUG_VIS_MAP, cull_debug_key({9999, 9999}))
+	testing.expect(t, !ok)
 }
 
 // The CullingBounds overlay used to read clip.chunk_count, which is zero on the

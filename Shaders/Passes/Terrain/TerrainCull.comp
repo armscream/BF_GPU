@@ -32,6 +32,10 @@ struct TerrainChunk {
     uint segments;                  // quads per axis
     uint edgesX;                    // coarser neighbour level: byte0 = -X edge, byte1 = +X edge (0 = none)
     uint edgesZ;                    // coarser neighbour level: byte0 = -Z edge, byte1 = +Z edge (0 = none)
+    uint metaX;                     // coarse-neighbour perpendicular context: low16 -X, high16 +X
+    uint metaZ;                     // coarse-neighbour perpendicular context: low16 -Z, high16 +Z
+    uint pad0;
+    uint pad1;
 };
 
 layout(buffer_reference, std430) readonly  buffer TerrainChunkBuffer  { TerrainChunk data[]; };
@@ -40,6 +44,10 @@ layout(buffer_reference, std430) writeonly buffer TerrainBoundsBuffer { vec4 dat
 layout(buffer_reference, std430) writeonly buffer TerrainCountBuffer  { uint value; };
 // Readable view of the GPU-built leaf count (TerrainBuild.comp output).
 layout(buffer_reference, std430) readonly  buffer TerrainBuildCountBuffer { uint value; };
+// Debug-only CullingBounds readback: one record per candidate. x/z = chunk world
+// cell origin, z = 1 while the chunk is drawn and 0 once Hi-Z rejects it. The
+// record at TERRAIN_CHUNK_CAP carries the live candidate count in x.
+layout(buffer_reference, std430) writeonly buffer TerrainDebugBuffer { uvec4 data[]; };
 
 struct TerrainCullPC {
     FrameContextBuffer frameGlobalContextBufferAddr;
@@ -65,6 +73,10 @@ struct TerrainCullPC {
     // TerrainBuild.comp) instead of the host-provided chunkCount.
     TerrainBuildCountBuffer buildCountAddr;
     uint useBuildCount;
+    // CullingBounds overlay readback (debug builds). debugEnabled is 0 when the
+    // buffer is unavailable.
+    TerrainDebugBuffer debugAddr;
+    uint debugEnabled;
 };
 
 layout(push_constant) uniform PushConstants {
@@ -96,7 +108,12 @@ void main() {
         cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
     }
     if (cameraIdx == INVALID_INDEX) {
-        if (tid == 0u) pc.candidateCountAddr.value = 0u;
+        if (tid == 0u) {
+            pc.candidateCountAddr.value = 0u;
+            if (pc.debugEnabled != 0u) {
+                pc.debugAddr.data[TERRAIN_CHUNK_CAP].x = 0u;
+            }
+        }
         return;
     }
     CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
@@ -157,21 +174,32 @@ void main() {
         uint ringZ = (chunk.edgesZ >> 16) & 0xFFFFu;
         float ringPacked = float(ringX + ringZ * uint(chunk.page.w));
 
-        		uint nodeBase = slot * 4u;
+        		uint metaEnx = chunk.metaX & 0xFFFFu;
+        		uint metaEpx = (chunk.metaX >> 16u) & 0xFFFFu;
+        		uint metaEnz = chunk.metaZ & 0xFFFFu;
+        		uint metaEpz = (chunk.metaZ >> 16u) & 0xFFFFu;
+        		uint nodeBase = slot * 5u;
         		pc.nodesAddr.data[nodeBase + 0u] = vec4(float(gx0), float(gz0), float(nx), float(nz));
         		pc.nodesAddr.data[nodeBase + 1u] = vec4(step, cols, cols, ringPacked);
         		pc.nodesAddr.data[nodeBase + 2u] = vec4(cnx, cpx, cnz, cpz);
         		pc.nodesAddr.data[nodeBase + 3u] = vec4(chunk.page);
+        		pc.nodesAddr.data[nodeBase + 4u] = vec4(float(metaEnx), float(metaEpx), float(metaEnz), float(metaEpz));
 
         		pc.argsAddr.data[slot] = VkDrawIndexedIndirectCommand(indexCount, 1u, chunk.firstIndex, 0, slot);
 
         pc.boundsAddr.data[slot * 2u] = vec4(bmin, 0.0);
         pc.boundsAddr.data[slot * 2u + 1u] = vec4(bmax, 0.0);
+        if (pc.debugEnabled != 0u) {
+            pc.debugAddr.data[slot] = uvec4(uint(gx0), uint(gz0), 1u, 0u);
+        }
     }
     barrier();
 
     if (tid == 0u) {
         pc.candidateCountAddr.value = sCount;
+        if (pc.debugEnabled != 0u) {
+            pc.debugAddr.data[TERRAIN_CHUNK_CAP].x = sCount;
+        }
         if (BF_BUFFER_PRESENT(ctx.data.cullingStatsBufferAddr)) {
             atomicAdd((ctx.data.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_CANDIDATES], n);
             atomicAdd((ctx.data.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_VISIBLE], sCount);

@@ -29,6 +29,7 @@ struct TerrainNode {
     vec4 grid;
     vec4 morph;
     vec4 page;
+    vec4 weld;
 };
 
 layout(buffer_reference, std430) readonly buffer TerrainHeightBuffer {
@@ -57,8 +58,8 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     uvec2 pad;   // std430 alignment before the trailing vec4
     vec4 decal;  // origin.x, origin.z, resolution, span (metres)
     vec4 bounds; // authored world extent: min x, min z, max x, max z
-    vec4 lod;
-    uvec2 splat_pad;
+    vec4 lod;    // x = LOD subdivide ratio, y = base level, z = max level, w = cells
+    vec2 lod2;   // x = LOD dither, y = GPU-predicate leaf set active
     TerrainSplatBuffer splat;
     vec4 splat_info;   // origin.x, origin.z, width, height
     vec4 splat_params; // span, active_layer, layer_count, unused
@@ -79,6 +80,7 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec3 v_world;
 layout(location = 2) in vec3 v_normal;
 layout(location = 3) flat in float v_lod;
+layout(location = 4) in vec3 v_macro_normal;
 layout(location = 0) out vec4 out_colour;
 
 uint terrain_decal_texel(int x, int z, int res) {
@@ -107,6 +109,13 @@ vec4 terrain_decal_sample(vec2 world_xz) {
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
+// Automatic LOD-invariant macro normal blend for the terrain surface shading.
+vec3 terrain_macro_normal(vec3 fine, vec3 macro) {
+    vec3 f = dot(fine, fine) > 1e-8 ? normalize(fine) : vec3(0.0, 1.0, 0.0);
+    vec3 m = dot(macro, macro) > 1e-8 ? normalize(macro) : f;
+    return normalize(mix(f, m, 0.5));
+}
+
 uint terrain_splat_texel(ivec2 p) {
     int w = max(int(pc.terrain.splat_info.z), 1);
     int h = max(int(pc.terrain.splat_info.w), 1);
@@ -131,7 +140,7 @@ void main() {
     if (v_world.x < bounds.x || v_world.z < bounds.y ||
         v_world.x > bounds.z || v_world.z > bounds.w) discard;
 
-    vec3 normal = normalize(v_normal);
+    vec3 normal = terrain_macro_normal(v_normal, v_macro_normal);
 
     vec3 base = pc.material0.rgb;
 

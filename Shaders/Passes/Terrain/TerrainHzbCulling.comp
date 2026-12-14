@@ -19,6 +19,11 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 layout(buffer_reference, std430) readonly restrict buffer TerrainBoundsBuffer {
     vec4 data[];
 };
+// Debug-only CullingBounds readback written by TerrainCull.comp. Clearing `z`
+// marks this candidate as rejected by the Hi-Z test.
+layout(buffer_reference, std430) writeonly buffer TerrainDebugBuffer {
+    uvec4 data[];
+};
 
 struct TerrainHzbCullingPC {
     FrameContextBuffer frameGlobalContextBufferAddr;
@@ -31,6 +36,10 @@ struct TerrainHzbCullingPC {
     VkDrawCountBuffer candidateCountAddr;
     // 0 = fresh pyramid (tight test), 2 = stale pyramid (conservative test).
     uint occlusionMode;
+    // CullingBounds overlay readback (debug builds). debugEnabled is 0 when the
+    // buffer is unavailable.
+    TerrainDebugBuffer debugAddr;
+    uint debugEnabled;
 };
 
 layout(push_constant) uniform PushConstants {
@@ -73,6 +82,10 @@ void main() {
         // only adds the occlusion rejections on top.
         if (BF_BUFFER_PRESENT(ctx.data.cullingStatsBufferAddr)) {
             atomicAdd((ctx.data.cullingStatsBufferAddr).data[CULLING_STAT_TERRAIN_OCCLUSION_CULLED], 1u);
+        }
+        if (pc.debugEnabled != 0u) {
+            // Mark the chunk as not drawn for the CullingBounds overlay.
+            pc.debugAddr.data[i].z = 0u;
         }
         return;
     }

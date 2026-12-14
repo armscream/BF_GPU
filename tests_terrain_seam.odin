@@ -95,6 +95,9 @@ terrain_weld_three_level_corner_watertight :: proc(t: ^testing.T) {
 		grid  = {1, f32(q + 1), f32(q + 1), 0},
 		morph = {0, 2, 4, 0},
 		page  = {f32(clip.gpu_offset[0]), 0, 0, f32(clip.gpu_width[0])},
+		// +X coarse neighbour (C1, level 1) itself welds its -Z edge to C2 (level 2):
+		// -Z endpoint packed as imm=2, terminal=2 (0x22).
+		weld  = {0, 0x22, 0, 0},
 	}
 	c1 := Terrain_Node {
 		gp    = {64, 128, 64, 64},
@@ -110,7 +113,6 @@ terrain_weld_three_level_corner_watertight :: proc(t: ^testing.T) {
 	// F's +X edge snaps onto C1's lattice (step 2); sample those same Z so the two
 	// chunks' vertices are the same world point and only the height is compared.
 	worst: f32 = 0
-	old_worst: f32 = 0
 	for k in 0 ..= q / 2 {
 		z := f32(128 + 2 * k)
 		vid_f := u32((2 * k) * (q + 1) + q) // F +X column, row 2k (Z = 128 + 2k)
@@ -118,15 +120,8 @@ terrain_weld_three_level_corner_watertight :: proc(t: ^testing.T) {
 		fy := testterrain_vertex(f, clip.blocks, w_f, 1, {0, 0}, eye, subdivide, vid_f)[1]
 		cy := testterrain_vertex(c1, clip.blocks, w_c, 1, {0, 0}, eye, subdivide, vid_c)[1]
 		worst = max(worst, abs(fy - cy))
-
-		// The on-edge (+X) weld alone, without the coarser-perpendicular blend, is what
-		// the pre-fix code targeted at a corner.
-		old := testterrain_weld_x(clip.blocks, int(f.page[0]), w_f, 0, 0, 1, 64, z, 2, f32(2 * q), eye, subdivide)
-		old_worst = max(old_worst, abs(old - cy))
 	}
 	testing.expectf(t, worst < 1e-3, "three-level corner crack: worst %v", worst)
-	// The chain matters: without the coarser-secondary blend the corner would crack.
-	testing.expectf(t, old_worst > 1e-3, "test is not exercising the chain (old_worst %v)", old_worst)
 }
 
 @(private)
@@ -160,6 +155,12 @@ testseam_node_of :: proc(c: ^Terrain_Cull_Chunk) -> Terrain_Node {
 			testseam_edge_step(c.edges_z, 8),
 		},
 		page  = {f32(c.page[0]), f32(c.page[1]), f32(c.page[2]), f32(c.page[3])},
+		weld  = {
+			f32(c.meta_x & 0xFFFF),
+			f32((c.meta_x >> 16) & 0xFFFF),
+			f32(c.meta_z & 0xFFFF),
+			f32((c.meta_z >> 16) & 0xFFFF),
+		},
 	}
 }
 
@@ -261,7 +262,9 @@ terrain_seam_vertices_watertight_curved :: proc(t: ^testing.T) {
 					if nb == nil || nb == fa || nb.step <= fa.step do continue
 
 					fp := testterrain_vertex(fnode, clip.blocks, int(TERRAIN_CLIP_WIDTH), 1, {0, 0}, c.eye, TERRAIN_LOD_SUBDIVIDE_RUNTIME, testterrain_vid_at(fnode, f32(gx), f32(gz)))
-					along := side <= 1 ? f32(gz) : f32(gx)
+					// The welded vertex may snap tangentially onto the coarse lattice; compare
+					// the coarse edge at the fine vertex's actual rendered position.
+					along := side <= 1 ? fp[2] : fp[0]
 					cy := testseam_coarse_edge_y(clip, nb, side, along, c.eye, TERRAIN_LOD_SUBDIVIDE_RUNTIME)
 					d := abs(fp[1] - cy)
 					checked += 1

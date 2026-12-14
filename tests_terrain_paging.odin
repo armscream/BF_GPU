@@ -79,8 +79,9 @@ testclip_chunk_index :: proc(clip: ^Terrain_Clip_State, cx, cz, step: int) -> in
 
 
 
-// The shared chunk index template: one TERRAIN_CHUNK_QUADS x TERRAIN_CHUNK_QUADS
-// quad grid reused by every chunk of every level.
+// The shared chunk index template packs every sub-chunk topology largest-first:
+// TERRAIN_CHUNK_QUADS, /2 ... 1 quads per axis. Each section must index only its
+// own (segments+1)^2 vertex grid; the full grid sits at offset 0.
 @(test)
 terrain_chunk_index_template :: proc(t: ^testing.T) {
 	indices, count := terrain_clip_build_indices(context.allocator)
@@ -89,13 +90,18 @@ terrain_chunk_index_template :: proc(t: ^testing.T) {
 	q := int(TERRAIN_CHUNK_QUADS)
 	testing.expect_value(t, len(indices), int(TERRAIN_INDEX_CAP))
 	testing.expect_value(t, count, u32(q * q * 6))
-	testing.expect_value(t, int(count), len(indices))
 
-	cols := q + 1
-	max_vertex := u32(cols * cols)
-	for idx, i in indices {
-		testing.expectf(t, idx < max_vertex, "index %d -> %d >= %d", i, idx, max_vertex)
+	offset := 0
+	for seg := q; seg >= 1; seg >>= 1 {
+		n := seg * seg * 6
+		cols := seg + 1
+		max_vertex := u32(cols * cols)
+		for idx, i in indices[offset:offset + n] {
+			testing.expectf(t, idx < max_vertex, "seg %d index %d -> %d >= %d", seg, offset + i, idx, max_vertex)
+		}
+		offset += n
 	}
+	testing.expect_value(t, offset, len(indices))
 }
 
 // The coarsest level must let one root chunk cover the authored square.

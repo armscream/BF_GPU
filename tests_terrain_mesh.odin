@@ -115,6 +115,76 @@ testterrain_weld_z :: proc(
 	return h0 + (h1 - h0) * ((alongX - x0) / cs)
 }
 
+// Mirrors Terrain.vert's coarse_rendered_edge: the coarse neighbour's rendered
+// latch height including its own perpendicular corner weld near its ends.
+@(private)
+testterrain_coarse_rendered_edge :: proc(
+	h: []f32, base, width, bx, bz, hstep: int,
+	edge_coord, along, midpoint_along, cs: f32, meta: u32, vertical: bool,
+	eye_cell: [2]f32, subdivide: f32, rx := 0, rz := 0,
+) -> f32 {
+	base_y: f32
+	if vertical {
+		base_y = testterrain_weld_x(h, base, width, bx, bz, hstep, edge_coord, along, cs, cs * f32(TERRAIN_CHUNK_QUADS), eye_cell, subdivide, rx, rz)
+	} else {
+		base_y = testterrain_weld_z(h, base, width, bx, bz, hstep, along, edge_coord, cs, cs * f32(TERRAIN_CHUNK_QUADS), eye_cell, subdivide, rx, rz)
+	}
+	side_c := cs * f32(TERRAIN_CHUNK_QUADS)
+	origin_c := math.floor(midpoint_along / side_c) * side_c
+	neg_b := meta & 0xFF
+	pos_b := (meta >> 8) & 0xFF
+	neg_lvl := neg_b & 0xF
+	neg_term := (neg_b >> 4) & 0xF
+	pos_lvl := pos_b & 0xF
+	pos_term := (pos_b >> 4) & 0xF
+	cw: [2]f32
+	ccs: [2]f32
+	chh: [2]f32
+	nc := 0
+	if neg_lvl > 0 {
+		d := f32(u32(1) << neg_lvl)
+		w := abs(along - origin_c) <= 1e-3 ? f32(1) : f32(0)
+		if w > 0 {
+			tl := max(neg_term, neg_lvl)
+			ts := f32(u32(1) << tl)
+			ex := vertical ? edge_coord : origin_c
+			ez := vertical ? origin_c : edge_coord
+			cw[nc] = w; ccs[nc] = d
+			chh[nc] = testterrain_coarse_vertex_y(h, base, width, bx, bz, hstep, ex, ez, ts, ts * f32(TERRAIN_CHUNK_QUADS), eye_cell, subdivide, rx, rz)
+			nc += 1
+		}
+	}
+	if pos_lvl > 0 {
+		d := f32(u32(1) << pos_lvl)
+		w := abs(along - (origin_c + side_c)) <= 1e-3 ? f32(1) : f32(0)
+		if w > 0 {
+			tl := max(pos_term, pos_lvl)
+			ts := f32(u32(1) << tl)
+			corner_along := origin_c + side_c
+			ex := vertical ? edge_coord : corner_along
+			ez := vertical ? corner_along : edge_coord
+			cw[nc] = w; ccs[nc] = d
+			chh[nc] = testterrain_coarse_vertex_y(h, base, width, bx, bz, hstep, ex, ez, ts, ts * f32(TERRAIN_CHUNK_QUADS), eye_cell, subdivide, rx, rz)
+			nc += 1
+		}
+	}
+	if nc > 0 {
+		pi := 0
+		for i in 1 ..< nc {
+			if cw[i] > cw[pi] + 1e-6 || (abs(cw[i] - cw[pi]) <= 1e-6 && ccs[i] < ccs[pi]) { pi = i }
+		}
+		si := -1
+		for i in 0 ..< nc {
+			if i == pi || ccs[i] <= ccs[pi] do continue
+			if si < 0 || ccs[i] > ccs[si] || (ccs[i] == ccs[si] && cw[i] > cw[si]) { si = i }
+		}
+		target := chh[pi]
+		if si >= 0 { target = chh[pi] + (chh[si] - chh[pi]) * cw[si] }
+		base_y = base_y + (target - base_y) * cw[pi]
+	}
+	return base_y
+}
+
 // testterrain_vertex mirrors Terrain.vert's grid decode + height-only geomorph +
 // morph-aware seam weld. `eye` is the world-space (metres) planar camera, `origin`
 // the world-space mesh origin and `cell` the cell size; `lod_subdivide` is the
@@ -131,7 +201,7 @@ testterrain_vertex :: proc(
 	lod_subdivide: f32,
 	vid: u32,
 ) -> [3]f32 {
-	gx, gz := testterrain_grid(node, vid)
+	gx_raw, gz_raw := testterrain_grid(node, vid)
 	base := int(node.page[0])
 	bx := int(node.page[1])
 	bz := int(node.page[2])
@@ -144,65 +214,97 @@ testterrain_vertex :: proc(
 
 	eye_cell := [2]f32{(eye[0] - origin[0]) / cell, (eye[1] - origin[1]) / cell}
 
+	// Morph-aware seam weld. node.morph holds the coarser-neighbour step (world
+	// cells) per edge: -X, +X, -Z, +Z; 0 = none. A welded boundary vertex snaps
+	// tangentially onto the coarse neighbour's lattice so both sides rasterize the
+	// same edge segments.
+	wnx, wpx, wnz, wpz := node.morph[0], node.morph[1], node.morph[2], node.morph[3]
+	gx, gz := gx_raw, gz_raw
+	cols := max(int(node.grid[1]), 1)
+	rows := max(int(node.grid[2]), 1)
+	i := int(vid) % cols
+	j := min(int(vid) / cols, rows - 1)
+	if wnx > 0 && i == 0 { gz = math.floor(gz / wnx + 0.5) * wnx }
+	if wpx > 0 && i == cols - 1 { gz = math.floor(gz / wpx + 0.5) * wpx }
+	if wnz > 0 && j == 0 { gx = math.floor(gx / wnz + 0.5) * wnz }
+	if wpz > 0 && j == rows - 1 { gx = math.floor(gx / wpz + 0.5) * wpz }
+
 	lx := (int(gx) - bx) / hstep
 	lz := (int(gz) - bz) / hstep
 	y_fine := testterrain_height(h, base, width, lx, lz, rx, rz)
 
 	// Height-only geomorph: ease toward the parent lattice by the per-vertex weight.
+	// The leaf extent is always TERRAIN_CHUNK_QUADS * step, even for a split
+	// sub-chunk whose own extent is smaller.
 	y := y_fine
-	k_own := testterrain_morph_weight(testterrain_vertex_dist(eye_cell, gx, gz), node.gp[2], lod_subdivide)
+	k_own := testterrain_morph_weight(testterrain_vertex_dist(eye_cell, gx, gz), step * f32(TERRAIN_CHUNK_QUADS), lod_subdivide)
 	if k_own > 0 {
 		y_parent := testterrain_lattice_bilinear(h, base, width, bx, bz, hstep, gx, gz, 2 * step, rx, rz)
 		y = y_fine + (y_parent - y_fine) * k_own
 	}
 
-	// Morph-aware seam weld. node.morph holds the coarser-neighbour step (world
-	// cells) per edge: -X, +X, -Z, +Z; 0 = none. The target is the coarse neighbour's
-	// rendered edge, which includes that chunk's own morph. At a corner the on-edge
-	// (primary) neighbour may itself weld toward a coarser perpendicular one, so the
-	// primary target is blended toward that coarser edge by its weight (mirrors
-	// Terrain.vert).
-	wnx, wpx, wnz, wpz := node.morph[0], node.morph[1], node.morph[2], node.morph[3]
 	if wnx > 0 || wpx > 0 || wnz > 0 || wpz > 0 {
-		q := max(node.grid[1] - 1, 1)
-		dnx := gx - node.gp[0]
-		dpx := (node.gp[0] + node.gp[2]) - gx
-		dnz := gz - node.gp[1]
-		dpz := (node.gp[1] + node.gp[3]) - gz
+		q := f32(TERRAIN_CHUNK_QUADS)
+		dnx := gx_raw - node.gp[0]
+		dpx := (node.gp[0] + node.gp[2]) - gx_raw
+		dnz := gz_raw - node.gp[1]
+		dpz := (node.gp[1] + node.gp[3]) - gz_raw
+		on_xn := i == 0
+		on_xp := i == cols - 1
+		on_zn := j == 0
+		on_zp := j == rows - 1
+		on_boundary := on_xn || on_xp || on_zn || on_zp
 
 		cw: [4]f32
 		ccs: [4]f32
 		chh: [4]f32
 		nc := 0
-		if wnx > 0 {
+		meta: [4]u32
+		for k in 0 ..< 4 { meta[k] = u32(node.weld[k] + 0.5) }
+		if wnx > 0 && (on_xn || !on_boundary) {
 			w := clamp(1 - dnx / wnx, 0, 1)
-			if w > 0 { cw[nc] = w; ccs[nc] = wnx; chh[nc] = testterrain_weld_x(h, base, width, bx, bz, hstep, node.gp[0], gz, wnx, wnx * q, eye_cell, lod_subdivide, rx, rz); nc += 1 }
+			if w > 0 {
+				cw[nc] = w; ccs[nc] = wnx
+				chh[nc] = testterrain_coarse_rendered_edge(h, base, width, bx, bz, hstep,
+				    node.gp[0], gz, node.gp[1] + node.gp[3] * 0.5, wnx, meta[0], true, eye_cell, lod_subdivide, rx, rz)
+				nc += 1
+			}
 		}
-		if wpx > 0 {
+		if wpx > 0 && (on_xp || !on_boundary) {
 			w := clamp(1 - dpx / wpx, 0, 1)
-			if w > 0 { cw[nc] = w; ccs[nc] = wpx; chh[nc] = testterrain_weld_x(h, base, width, bx, bz, hstep, node.gp[0] + node.gp[2], gz, wpx, wpx * q, eye_cell, lod_subdivide, rx, rz); nc += 1 }
+			if w > 0 {
+				cw[nc] = w; ccs[nc] = wpx
+				chh[nc] = testterrain_coarse_rendered_edge(h, base, width, bx, bz, hstep,
+				    node.gp[0] + node.gp[2], gz, node.gp[1] + node.gp[3] * 0.5, wpx, meta[1], true, eye_cell, lod_subdivide, rx, rz)
+				nc += 1
+			}
 		}
-		if wnz > 0 {
+		if wnz > 0 && (on_zn || !on_boundary) {
 			w := clamp(1 - dnz / wnz, 0, 1)
-			if w > 0 { cw[nc] = w; ccs[nc] = wnz; chh[nc] = testterrain_weld_z(h, base, width, bx, bz, hstep, gx, node.gp[1], wnz, wnz * q, eye_cell, lod_subdivide, rx, rz); nc += 1 }
+			if w > 0 {
+				cw[nc] = w; ccs[nc] = wnz
+				chh[nc] = testterrain_coarse_rendered_edge(h, base, width, bx, bz, hstep,
+				    node.gp[1], gx, node.gp[0] + node.gp[2] * 0.5, wnz, meta[2], false, eye_cell, lod_subdivide, rx, rz)
+				nc += 1
+			}
 		}
-		if wpz > 0 {
+		if wpz > 0 && (on_zp || !on_boundary) {
 			w := clamp(1 - dpz / wpz, 0, 1)
-			if w > 0 { cw[nc] = w; ccs[nc] = wpz; chh[nc] = testterrain_weld_z(h, base, width, bx, bz, hstep, gx, node.gp[1] + node.gp[3], wpz, wpz * q, eye_cell, lod_subdivide, rx, rz); nc += 1 }
+			if w > 0 {
+				cw[nc] = w; ccs[nc] = wpz
+				chh[nc] = testterrain_coarse_rendered_edge(h, base, width, bx, bz, hstep,
+				    node.gp[1] + node.gp[3], gx, node.gp[0] + node.gp[2] * 0.5, wpz, meta[3], false, eye_cell, lod_subdivide, rx, rz)
+				nc += 1
+			}
 		}
+
 		if nc > 0 {
 			pi := 0
 			for i in 1 ..< nc {
 				if cw[i] > cw[pi] + 1e-6 || (abs(cw[i] - cw[pi]) <= 1e-6 && ccs[i] < ccs[pi]) { pi = i }
 			}
-			si := -1
-			for i in 0 ..< nc {
-				if i == pi || ccs[i] <= ccs[pi] do continue
-				if si < 0 || ccs[i] > ccs[si] || (ccs[i] == ccs[si] && cw[i] > cw[si]) { si = i }
-			}
 			pw := cw[pi]
 			target := chh[pi]
-			if si >= 0 { target = chh[pi] + (chh[si] - chh[pi]) * cw[si] }
 			y = y + (target - y) * pw
 		}
 	}
@@ -254,9 +356,9 @@ terrain_node_grid_coordinate_decodes_index :: proc(t: ^testing.T) {
 }
 
 // A chunk whose +X neighbour is coarser (step 2) welds its +X edge onto the coarse
-// lattice: an odd boundary vertex takes the coarse edge's linear-interpolated
-// height while its XZ stays fixed. Interior and even-lattice vertices are
-// unaffected. Nothing here depends on the camera.
+// lattice: an odd boundary vertex snaps tangentially onto the neighbouring coarse
+// vertex and takes its height. Interior and even-lattice vertices are unaffected.
+// Nothing here depends on the camera.
 @(test)
 terrain_edge_weld_snaps_to_coarse_lattice :: proc(t: ^testing.T) {
 	width := 17
@@ -274,10 +376,9 @@ terrain_edge_weld_snaps_to_coarse_lattice :: proc(t: ^testing.T) {
 		morph = {0, 2, 0, 0}, // +X welded to a step-2 (coarser) neighbour
 	}
 
-	// +X edge, odd z = 15: welded to the coarse lattice (z0=14, z1=16).
-	// h(16,14)=276, h(16,16)=336 -> interp at t=0.5 = 306 (fine height would be 305).
+	// +X edge, odd z = 15 snaps to the coarse lattice point z = 16 (h=336).
 	odd := testterrain_vertex(node, h, width, 1.0, origin, {0, 0}, TESTTERRAIN_NO_MORPH, u32(15 * 17 + 16))
-	testing.expect_value(t, odd, ([3]f32{16, 306, 15}))
+	testing.expect_value(t, odd, ([3]f32{16, 336, 16}))
 
 	// +X edge, even z = 14 is already a coarse vertex: unchanged (h=276).
 	even := testterrain_vertex(node, h, width, 1.0, origin, {0, 0}, TESTTERRAIN_NO_MORPH, u32(14 * 17 + 16))
@@ -334,9 +435,10 @@ terrain_same_level_seam_shared :: proc(t: ^testing.T) {
 
 // A fine chunk welded to a coarser (+X) neighbour: every +X boundary vertex lands
 // on the coarse neighbour's *rendered* (morphed) edge, so the shared edge is
-// watertight at any camera distance. The fine XZ never moves. The camera is placed
-// so the coarse chunk's morph is active (intermediate k), exercising the
-// morph-aware weld rather than only its k=0 reduction.
+// watertight at any camera distance. The vertex snaps tangentially onto the coarse
+// lattice (X stays on the chunk edge). The camera is placed so the coarse chunk's
+// morph is active (intermediate k), exercising the morph-aware weld rather than
+// only its k=0 reduction.
 @(test)
 terrain_cross_level_seam_welded :: proc(t: ^testing.T) {
 	width := 17
@@ -372,19 +474,20 @@ terrain_cross_level_seam_welded :: proc(t: ^testing.T) {
 	}
 	for row in 0 ..< 17 {
 		fine_p := testterrain_vertex(fine, h, width, cell, origin, eye, subdivide, u32(row * 17 + 16))
-		// XZ must be fixed at the fine lattice.
+			snap_z := math.floor(f32(row) / 2 + 0.5) * 2
+		// X stays on the chunk edge; Z snaps onto the coarse lattice.
 		testing.expectf(
 			t,
 			math.abs(fine_p[0] - (origin[0] + 16 * cell)) < 1e-4 &&
-			math.abs(fine_p[2] - (origin[1] + f32(row) * cell)) < 1e-4,
-			"row %d: fine XZ moved: %v", row, fine_p,
+			math.abs(fine_p[2] - (origin[1] + snap_z * cell)) < 1e-4,
+			"row %d: fine XZ %v off snapped lattice", row, fine_p,
 		)
 		// Coarse edge at column 16 interpolates its rendered step-2 vertices.
-		e0 := f32((row / 2) * 2)
+		e0 := snap_z
 		e1 := min(e0 + 2, 16)
 		c0 := testterrain_vertex(coarse, hc, cw, cell, origin, eye, subdivide, testterrain_vid_at(coarse, 16, e0))
 		c1 := testterrain_vertex(coarse, hc, cw, cell, origin, eye, subdivide, testterrain_vid_at(coarse, 16, e1))
-		tp := e1 > e0 ? (f32(row) - e0) / (e1 - e0) : f32(0)
+		tp := e1 > e0 ? (snap_z - e0) / (e1 - e0) : f32(0)
 		cy := c0[1] * (1 - tp) + c1[1] * tp
 		testing.expectf(
 			t, math.abs(fine_p[1] - cy) < 1e-4,
@@ -419,9 +522,43 @@ terrain_vertex_morph_completes_at_parent :: proc(t: ^testing.T) {
 	near := testterrain_vertex(node, h, width, cell, origin, {9, 9}, subdivide, vid)
 	testing.expectf(t, math.abs(near[1] - h[9 * 17 + 9]) < 1e-4, "near vertex morphed early: %v", near[1])
 
-	subdist := subdivide * 16
+	subdist := subdivide * f32(TERRAIN_CHUNK_QUADS)
 	eye := [2]f32{9, 9 - 2 * subdist}
 	far := testterrain_vertex(node, h, width, cell, origin, eye, subdivide, vid)
 	parent := testterrain_lattice_bilinear(h, 0, width, 0, 0, 1, 9, 9, 2)
 	testing.expectf(t, math.abs(far[1] - parent) < 1e-4, "far vertex Y %v != parent bilinear %v", far[1], parent)
+}
+
+// Multi-level corner chain: the packed corner metadata carries the perpendicular
+// weld band level (low nibble) and the terminal corner chain level (high nibble).
+// At the corner the target is the terminal leaf's own morphed lattice vertex, not
+// the first perpendicular neighbour's welded edge (which may itself weld on).
+@(test)
+terrain_weld_corner_terminal_level_target :: proc(t: ^testing.T) {
+	width := 257
+	h := make([]f32, width * width)
+	defer delete(h)
+	for z in 0 ..< width {
+		for x in 0 ..< width do h[z * width + x] = f32(x*x + z*z)
+	}
+	eye := [2]f32{1000, 1000}
+	subdivide := f32(0.01)
+	// Coarse neighbour step 4 (chunk side 128, corner at 128). The perpendicular
+	// weld band level is 3 (step 8), while the corner chain terminal is level 7
+	// (step 128, parent spacing 256) so the corner morph differs from the raw/one-
+	// level target: meta byte 0x73 at the -X edge's negative endpoint.
+	y := testterrain_coarse_rendered_edge(
+		h, 0, width, 0, 0, 1,
+		128, 128, 128, 4, 0x73, true, eye, subdivide,
+	)
+	want := testterrain_coarse_vertex_y(
+		h, 0, width, 0, 0, 1,
+		128, 128, 128, 128 * f32(TERRAIN_CHUNK_QUADS), eye, subdivide,
+	)
+	one_level := testterrain_coarse_vertex_y(
+		h, 0, width, 0, 0, 1,
+		128, 128, 8, 8 * f32(TERRAIN_CHUNK_QUADS), eye, subdivide,
+	)
+	testing.expectf(t, math.abs(y - want) < 1e-4, "terminal target %v != %v", y, want)
+	testing.expectf(t, math.abs(one_level - want) > 1e-2, "test does not distinguish chain terminal (%v vs %v)", one_level, want)
 }

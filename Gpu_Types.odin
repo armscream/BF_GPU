@@ -1427,6 +1427,12 @@ GPU_Runtime_Settings :: struct {
 	terrain_view_distance: f32,
 	// Quadtree subdivide ratio (Core.Graphics_Settings.terrain_lod_subdivide).
 	terrain_lod_subdivide: f32,
+	// LOD level bias derived from the terrain quality preset (High 0, Medium -1,
+	// Low -2). The effective subdivide ratio is scaled by 2^terrain_lod_bias.
+	terrain_lod_bias:      f32,
+	// Max render-chunk world size in cells (0 = auto). Bounds coarse far leaves so
+	// they straddle the frustum less. See Core.Graphics_Settings.terrain_chunk_cells.
+	terrain_chunk_cells:   u32,
 	post: Post_Settings,
 }
 

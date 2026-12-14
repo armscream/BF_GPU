@@ -1789,30 +1789,38 @@ vulkan_traditional_base_pc :: proc(frame_ctx: ^Frame_Context_State) -> PC_Tradit
 }
 
 @(private)
-HZB_PREPASS_ENV_READ: bool
+HZB_PREPASS_OVERRIDE_READ: bool
+// -1 = unset (auto), 0 = forced off, 1 = forced on.
 @(private)
-HZB_PREPASS_ENV: bool
+HZB_PREPASS_OVERRIDE: i8 = -1
 
-// hzb_prepass_env_enabled gates the current-frame Hi-Z depth prepass. It is
-// OPT-IN (BF_GPU_HZB_PREPASS=1) and paired with `depth_prepass` in
-// vulkan_traditional_hzb_prepass_available.
+// hzb_prepass_env_enabled gates the current-frame Hi-Z depth prepass.
 //
-// The prepass renders the whole opaque + terrain bucket a second time (depth
-// only) to seed the pyramid from *this* frame. That is only a win when the
-// fresh pyramid is actually consumed: terrain self-occlusion (opt-in via
-// BF_GPU_TERRAIN_HZB) or a scene with enough map geometry behind the
-// heightfield. In a terrain-only scene (frame_model_count == 0) the extra pass
-// has no occluder target, so it is pure cost - and it was measured several
-// times slower than the temporal N-1 path on map scenes. Default OFF; the
-// temporal N-1 cull is the default and the prepass is an explicit A/B opt-in.
+// The prepass renders the opaque + terrain bucket a second time (depth only) to
+// seed the pyramid from *this* frame. Its fresh pyramid is what makes terrain
+// self-occlusion sound under camera motion: the temporal N-1 fallback projects
+// with this frame's camera but samples last frame's depth, so a quick look up
+// falsely rejects chunks that just became visible (they pop in a frame late) and
+// a static hill is under-rejected. So it defaults ON whenever terrain occlusion
+// is active; BF_GPU_HZB_PREPASS=0/off forces the temporal path, =1/on forces it.
 @(private)
 hzb_prepass_env_enabled :: proc() -> bool {
-	if !HZB_PREPASS_ENV_READ {
-		HZB_PREPASS_ENV_READ = true
+	if !HZB_PREPASS_OVERRIDE_READ {
+		HZB_PREPASS_OVERRIDE_READ = true
 		env := os.get_env_alloc("BF_GPU_HZB_PREPASS", context.temp_allocator)
-		HZB_PREPASS_ENV = env == "1" || env == "on" || env == "true"
+		switch {
+		case env == "0" || env == "off" || env == "false":
+			HZB_PREPASS_OVERRIDE = 0
+		case env == "1" || env == "on" || env == "true":
+			HZB_PREPASS_OVERRIDE = 1
+		}
 	}
-	return HZB_PREPASS_ENV
+	switch HZB_PREPASS_OVERRIDE {
+	case 0: return false
+	case 1: return true
+	}
+	// Auto: only needed when terrain self-occlusion is enabled and terrain is live.
+	return terrain_hzb_env_enabled() && terrain_mesh_active()
 }
 
 // vulkan_traditional_hzb_prepass_available reports whether this frame should

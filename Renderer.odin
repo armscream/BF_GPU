@@ -1125,8 +1125,17 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	vulkan_hiz_clear_camera_cut_flag()
 	if s.settings.hiz_occlusion && !s.gpu.cpu_visibility && vulkan_hiz_initialized() {
 		camera: ^Gpu_Camera = nil
-		if int(s.gpu.frame_active_camera) < len(s.gpu.cameras.data) {
-			camera = &s.gpu.cameras.data[s.gpu.frame_active_camera]
+		cam_index := int(s.gpu.frame_active_camera)
+		// While frozen, the Hi-Z pyramid is pinned to the culling camera, so the
+		// camera snapshot must track that same frozen view; on unfreeze the live
+		// camera then mismatches and triggers the normal camera-cut invalidation.
+		if renderer_get_culling_debug_frozen() {
+			if dense := sparse_map_dense(&s.gpu.sparse.cameras, s.gpu.frame_cull_camera_entity); dense != INVALID_INDEX {
+				cam_index = int(dense)
+			}
+		}
+		if cam_index >= 0 && cam_index < len(s.gpu.cameras.data) {
+			camera = &s.gpu.cameras.data[cam_index]
 		}
 		if vulkan_traditional_hzb_prepass_available() {
 			// The resident pyramid in this slot was built the last time the slot was

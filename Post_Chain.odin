@@ -80,6 +80,14 @@ Post_Settings :: struct {
 	fog_color:        [3]f32,
 	fog_sun_scatter:  f32,
 	fog_anisotropy:   f32,
+
+	color_saturation:  f32,
+	color_contrast:    f32,
+	color_brightness:  f32,
+	color_gamma:       f32,
+	color_tint:        [3]f32,
+	vignette_intensity: f32,
+	vignette_radius:    f32,
 }
 
 // EV100 reference used by manual exposure; it only sets the default.
@@ -110,6 +118,15 @@ FOG_MAX_DISTANCE_DEFAULT :: f32(500.0)
 FOG_COLOR_DEFAULT :: [3]f32{0.55, 0.65, 0.82}
 FOG_SUN_SCATTER_DEFAULT :: f32(1.0)
 FOG_ANISOTROPY_DEFAULT :: f32(0.6)
+
+// Colour grading defaults. Every neutral value leaves the composite unchanged.
+COLOR_SATURATION_DEFAULT :: f32(1.0)
+COLOR_CONTRAST_DEFAULT :: f32(1.0)
+COLOR_BRIGHTNESS_DEFAULT :: f32(0.0)
+COLOR_GAMMA_DEFAULT :: f32(1.0)
+COLOR_TINT_DEFAULT :: [3]f32{1.0, 1.0, 1.0}
+VIGNETTE_INTENSITY_DEFAULT :: f32(0.0)
+VIGNETTE_RADIUS_DEFAULT :: f32(0.75)
 
 // CMAA2 depth-edge threshold: a relative depth jump (fraction of the nearer
 // depth) above which neighbouring pixels count as a silhouette. Lower values
@@ -152,6 +169,13 @@ post_settings_default :: #force_inline proc() -> Post_Settings {
 		fog_color        = FOG_COLOR_DEFAULT,
 		fog_sun_scatter  = FOG_SUN_SCATTER_DEFAULT,
 		fog_anisotropy   = FOG_ANISOTROPY_DEFAULT,
+		color_saturation = COLOR_SATURATION_DEFAULT,
+		color_contrast   = COLOR_CONTRAST_DEFAULT,
+		color_brightness = COLOR_BRIGHTNESS_DEFAULT,
+		color_gamma      = COLOR_GAMMA_DEFAULT,
+		color_tint       = COLOR_TINT_DEFAULT,
+		vignette_intensity = VIGNETTE_INTENSITY_DEFAULT,
+		vignette_radius    = VIGNETTE_RADIUS_DEFAULT,
 	}
 }
 
@@ -225,6 +249,23 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 	out.fog_sun_scatter = clamp(out.fog_sun_scatter, 0.0, 100.0)
 	if !(out.fog_anisotropy >= -0.95 && out.fog_anisotropy <= 0.95) do out.fog_anisotropy = FOG_ANISOTROPY_DEFAULT
 	out.fog_anisotropy = clamp(out.fog_anisotropy, -0.95, 0.95)
+	if !(out.color_saturation >= 0.0) do out.color_saturation = COLOR_SATURATION_DEFAULT
+	out.color_saturation = clamp(out.color_saturation, 0.0, 4.0)
+	if !(out.color_contrast >= 0.0) do out.color_contrast = COLOR_CONTRAST_DEFAULT
+	out.color_contrast = clamp(out.color_contrast, 0.0, 4.0)
+	if !(out.color_brightness >= -1.0) do out.color_brightness = COLOR_BRIGHTNESS_DEFAULT
+	out.color_brightness = clamp(out.color_brightness, -1.0, 1.0)
+	if !(out.color_gamma > 0.0) do out.color_gamma = COLOR_GAMMA_DEFAULT
+	out.color_gamma = clamp(out.color_gamma, 0.1, 4.0)
+	for i in 0 ..< len(out.color_tint) {
+		c := out.color_tint[i]
+		if !(c >= 0.0) do c = 1.0
+		out.color_tint[i] = clamp(c, 0.0, 4.0)
+	}
+	if !(out.vignette_intensity >= 0.0) do out.vignette_intensity = VIGNETTE_INTENSITY_DEFAULT
+	out.vignette_intensity = clamp(out.vignette_intensity, 0.0, 1.0)
+	if !(out.vignette_radius >= 0.0) do out.vignette_radius = VIGNETTE_RADIUS_DEFAULT
+	out.vignette_radius = clamp(out.vignette_radius, 0.0, 0.99)
 	return out
 }
 
@@ -263,6 +304,13 @@ post_settings_from_core :: proc(settings: Core.Renderer_Post_Settings) -> Post_S
 		fog_color        = settings.fog_color,
 		fog_sun_scatter  = settings.fog_sun_scatter,
 		fog_anisotropy   = settings.fog_anisotropy,
+		color_saturation = settings.color_saturation,
+		color_contrast   = settings.color_contrast,
+		color_brightness = settings.color_brightness,
+		color_gamma      = settings.color_gamma,
+		color_tint       = settings.color_tint,
+		vignette_intensity = settings.vignette_intensity,
+		vignette_radius    = settings.vignette_radius,
 	})
 }
 
@@ -292,6 +340,13 @@ post_settings_to_core :: proc(settings: Post_Settings) -> Core.Renderer_Post_Set
 		fog_color        = settings.fog_color,
 		fog_sun_scatter  = settings.fog_sun_scatter,
 		fog_anisotropy   = settings.fog_anisotropy,
+		color_saturation = settings.color_saturation,
+		color_contrast   = settings.color_contrast,
+		color_brightness = settings.color_brightness,
+		color_gamma      = settings.color_gamma,
+		color_tint       = settings.color_tint,
+		vignette_intensity = settings.vignette_intensity,
+		vignette_radius    = settings.vignette_radius,
 	}
 }
 
@@ -387,9 +442,18 @@ PC_Post_Pass :: struct {
 	flags:                            u32,
 	// Core.Debug_View ordinal the composite branches on (0 = Off).
 	debug_view:                       u32,
+	color_saturation:                 f32,
+	color_contrast:                   f32,
+	color_brightness:                 f32,
+	color_gamma:                      f32,
+	vignette_intensity:               f32,
+	vignette_radius:                  f32,
+	color_tint_r:                     f32,
+	color_tint_g:                     f32,
+	color_tint_b:                     f32,
 }
 
-#assert(size_of(PC_Post_Pass) == 48)
+#assert(size_of(PC_Post_Pass) == 88)
 
 // PC_Exposure is the push-constant block for the histogram / adaptation
 // compute shaders; both dispatches share it.
@@ -1458,6 +1522,15 @@ post_chain_record :: proc(
 		tonemap                          = u32(settings.tonemap),
 		flags                            = flags,
 		debug_view                       = debug_view_ordinal(),
+		color_saturation                 = settings.color_saturation,
+		color_contrast                   = settings.color_contrast,
+		color_brightness                 = settings.color_brightness,
+		color_gamma                      = settings.color_gamma,
+		vignette_intensity               = settings.vignette_intensity,
+		vignette_radius                  = settings.vignette_radius,
+		color_tint_r                     = settings.color_tint[0],
+		color_tint_g                     = settings.color_tint[1],
+		color_tint_b                     = settings.color_tint[2],
 	})
 	vk.CmdEndRendering(cmd)
 
