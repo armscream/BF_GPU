@@ -179,5 +179,25 @@ void main() {
     float ndl = max(dot(normal, normalize(pc.material1.yzw)), 0.0);
     colour *= 0.35 + 0.65 * ndl;
 
+    // Splatmap view: composite the layer-id map over the lit terrain. Layer 0 is
+    // the reserved base (no splat) in dark grey. The active material layer is
+    // highlighted; other material layers read as greyscale shades.
+    if (dbg == 19u && pc.terrain.splat_info.z > 0.0) {
+        float sid = terrain_splat_id(v_world.xz);
+        uint sid_id = uint(sid + 0.5);
+        uint active_layer = uint(pc.terrain.splat_params.y + 0.5);
+        float layers = max(pc.terrain.splat_params.z, 1.0);
+        vec3 overlay;
+        if (active_layer > 0u && sid_id == active_layer) {
+            overlay = vec3(0.25, 0.85, 0.35);
+        } else if (sid_id == 0u) {
+            overlay = vec3(0.12);
+        } else {
+            float shade = clamp(float(sid_id - 1u) / max(layers - 2.0, 1.0), 0.0, 1.0);
+            overlay = vec3(0.24 + 0.62 * shade);
+        }
+        colour = mix(colour, overlay, 0.60);
+    }
+
     out_colour = vec4(colour, 1.0);
 }

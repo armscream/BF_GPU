@@ -12,7 +12,7 @@ import "core:sync"
 import vma "../../dependencies/odin-vma"
 import vk "vendor:vulkan"
 
-TERRAIN_SPLAT_MAX_RES :: u32(512)
+TERRAIN_SPLAT_MAX_RES :: u32(1024)
 TERRAIN_SPLAT_MAX_TEXELS :: TERRAIN_SPLAT_MAX_RES * TERRAIN_SPLAT_MAX_RES
 TERRAIN_SPLAT_BUFFER_BYTES :: vk.DeviceSize(size_of(u8) * TERRAIN_SPLAT_MAX_TEXELS)
 
