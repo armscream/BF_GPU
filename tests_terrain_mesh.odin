@@ -158,7 +158,10 @@ testterrain_vertex :: proc(
 
 	// Morph-aware seam weld. node.morph holds the coarser-neighbour step (world
 	// cells) per edge: -X, +X, -Z, +Z; 0 = none. The target is the coarse neighbour's
-	// rendered edge, which includes that chunk's own morph.
+	// rendered edge, which includes that chunk's own morph. At a corner the on-edge
+	// (primary) neighbour may itself weld toward a coarser perpendicular one, so the
+	// primary target is blended toward that coarser edge by its weight (mirrors
+	// Terrain.vert).
 	wnx, wpx, wnz, wpz := node.morph[0], node.morph[1], node.morph[2], node.morph[3]
 	if wnx > 0 || wpx > 0 || wnz > 0 || wpz > 0 {
 		q := max(node.grid[1] - 1, 1)
@@ -166,25 +169,42 @@ testterrain_vertex :: proc(
 		dpx := (node.gp[0] + node.gp[2]) - gx
 		dnz := gz - node.gp[1]
 		dpz := (node.gp[1] + node.gp[3]) - gz
-		best_w := f32(0)
-		best_h := y
+
+		cw: [4]f32
+		ccs: [4]f32
+		chh: [4]f32
+		nc := 0
 		if wnx > 0 {
 			w := clamp(1 - dnx / wnx, 0, 1)
-			if w > best_w { best_w = w; best_h = testterrain_weld_x(h, base, width, bx, bz, hstep, node.gp[0], gz, wnx, wnx * q, eye_cell, lod_subdivide, rx, rz) }
+			if w > 0 { cw[nc] = w; ccs[nc] = wnx; chh[nc] = testterrain_weld_x(h, base, width, bx, bz, hstep, node.gp[0], gz, wnx, wnx * q, eye_cell, lod_subdivide, rx, rz); nc += 1 }
 		}
 		if wpx > 0 {
 			w := clamp(1 - dpx / wpx, 0, 1)
-			if w > best_w { best_w = w; best_h = testterrain_weld_x(h, base, width, bx, bz, hstep, node.gp[0] + node.gp[2], gz, wpx, wpx * q, eye_cell, lod_subdivide, rx, rz) }
+			if w > 0 { cw[nc] = w; ccs[nc] = wpx; chh[nc] = testterrain_weld_x(h, base, width, bx, bz, hstep, node.gp[0] + node.gp[2], gz, wpx, wpx * q, eye_cell, lod_subdivide, rx, rz); nc += 1 }
 		}
 		if wnz > 0 {
 			w := clamp(1 - dnz / wnz, 0, 1)
-			if w > best_w { best_w = w; best_h = testterrain_weld_z(h, base, width, bx, bz, hstep, gx, node.gp[1], wnz, wnz * q, eye_cell, lod_subdivide, rx, rz) }
+			if w > 0 { cw[nc] = w; ccs[nc] = wnz; chh[nc] = testterrain_weld_z(h, base, width, bx, bz, hstep, gx, node.gp[1], wnz, wnz * q, eye_cell, lod_subdivide, rx, rz); nc += 1 }
 		}
 		if wpz > 0 {
 			w := clamp(1 - dpz / wpz, 0, 1)
-			if w > best_w { best_w = w; best_h = testterrain_weld_z(h, base, width, bx, bz, hstep, gx, node.gp[1] + node.gp[3], wpz, wpz * q, eye_cell, lod_subdivide, rx, rz) }
+			if w > 0 { cw[nc] = w; ccs[nc] = wpz; chh[nc] = testterrain_weld_z(h, base, width, bx, bz, hstep, gx, node.gp[1] + node.gp[3], wpz, wpz * q, eye_cell, lod_subdivide, rx, rz); nc += 1 }
 		}
-		y = y + (best_h - y) * best_w
+		if nc > 0 {
+			pi := 0
+			for i in 1 ..< nc {
+				if cw[i] > cw[pi] + 1e-6 || (abs(cw[i] - cw[pi]) <= 1e-6 && ccs[i] < ccs[pi]) { pi = i }
+			}
+			si := -1
+			for i in 0 ..< nc {
+				if i == pi || ccs[i] <= ccs[pi] do continue
+				if si < 0 || ccs[i] > ccs[si] || (ccs[i] == ccs[si] && cw[i] > cw[si]) { si = i }
+			}
+			pw := cw[pi]
+			target := chh[pi]
+			if si >= 0 { target = chh[pi] + (chh[si] - chh[pi]) * cw[si] }
+			y = y + (target - y) * pw
+		}
 	}
 	return [3]f32{origin[0] + gx * cell, y, origin[1] + gz * cell}
 }

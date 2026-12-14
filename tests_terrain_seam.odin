@@ -17,6 +17,118 @@ import "core:math"
 import "core:sync"
 import "core:testing"
 
+// The vertex shader snaps a welded boundary vertex onto the coarser neighbour's
+// lattice along the edge (Terrain.vert). That makes every fine edge segment share
+// endpoints with a coarse segment, so both sides rasterize the exact same line and
+// the FP T-junction hairline cannot open. This pins the property the snap relies on:
+// the snapped coordinate is on the coarse lattice, stays monotonic, and consecutive
+// fine vertices differ by either 0 or exactly one coarse step (never more, so a fine
+// segment never spans two coarse segments and cuts a corner).
+@(private)
+testseam_snap :: proc(along, coarse_step: f32) -> f32 {
+	return math.floor(along / coarse_step + 0.5) * coarse_step
+}
+
+@(test)
+terrain_weld_snap_collapses_to_coarse_lattice :: proc(t: ^testing.T) {
+	q := f32(TERRAIN_CHUNK_QUADS)
+	for coarse_step in ([]f32{2, 4, 8}) {
+		prev := f32(0)
+		for k in 0 ..= int(q) {
+			s := testseam_snap(f32(k), coarse_step)
+			// On the coarse lattice.
+			r := math.round(s / coarse_step)
+			testing.expectf(t, abs(s - r * coarse_step) < 1e-4, "step %v k %d: %v off lattice", coarse_step, k, s)
+			// Ends stay put (chunk corners are already coarse-lattice points).
+			if k == 0 || k == int(q) {
+				testing.expectf(t, abs(s - f32(k)) < 1e-4, "step %v: endpoint %d moved to %v", coarse_step, k, s)
+			}
+			// Monotonic and never more than one coarse step between neighbours.
+			if k > 0 {
+				d := s - prev
+				testing.expectf(t, d >= -1e-4, "step %v k %d: not monotonic (%v -> %v)", coarse_step, k, prev, s)
+				testing.expectf(t, d <= coarse_step + 1e-4, "step %v k %d: jumped %v cells (> %v)", coarse_step, k, d, coarse_step)
+			}
+			prev = s
+		}
+	}
+}
+
+// A fine chunk at a corner where three LOD levels meet: its +X edge abuts a
+// one-level-coarser chunk, and that chunk's -Z corner welds further onto a
+// two-level-coarser chunk. The on-edge weld must follow that chain, or the corner
+// opens a single-pixel crack (Terrain.vert primary + coarser-secondary blend).
+@(test)
+terrain_weld_three_level_corner_watertight :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := u32(256)
+	desc, heights := testclip_desc(cells, 1, testseam_curve)
+	defer delete(heights)
+	testing.expect(t, terrain_mesh_set(&desc), "terrain staged")
+
+	state := &TERRAIN_MESHES[0]
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+	clip := &state.clip_build
+	req := Terrain_Clip_Request {
+		heights       = state.heights,
+		cells         = int(state.cells),
+		cell_size     = state.cell_size,
+		origin        = state.origin,
+		revision      = state.revision,
+		eye_x         = state.origin.x + 96,
+		eye_z         = state.origin.z + 96,
+		view_distance = 0,
+		generation    = state.clip_generation + 1,
+		prev          = state.clip,
+	}
+	testing.expect(t, terrain_clip_build_pyramid(clip, &req, int(state.cells)), "pyramid")
+
+	q := TERRAIN_CHUNK_QUADS
+	// F: level 0 on [32,64]x[128,160] (step 1). +X neighbour C1: level 1 (step 2).
+	// -Z neighbour C2: level 2 (step 4). C1's -Z corner welds onto C2.
+	f := Terrain_Node {
+		gp    = {32, 128, 32, 32},
+		grid  = {1, f32(q + 1), f32(q + 1), 0},
+		morph = {0, 2, 4, 0},
+		page  = {f32(clip.gpu_offset[0]), 0, 0, f32(clip.gpu_width[0])},
+	}
+	c1 := Terrain_Node {
+		gp    = {64, 128, 64, 64},
+		grid  = {2, f32(q + 1), f32(q + 1), 0},
+		morph = {0, 0, 4, 0},
+		page  = {f32(clip.gpu_offset[1]), 0, 0, f32(clip.gpu_width[1])},
+	}
+	eye := [2]f32{96, 96}
+	subdivide := f32(TERRAIN_LOD_SUBDIVIDE)
+	w_f := int(clip.gpu_width[0])
+	w_c := int(clip.gpu_width[1])
+
+	// F's +X edge snaps onto C1's lattice (step 2); sample those same Z so the two
+	// chunks' vertices are the same world point and only the height is compared.
+	worst: f32 = 0
+	old_worst: f32 = 0
+	for k in 0 ..= q / 2 {
+		z := f32(128 + 2 * k)
+		vid_f := u32((2 * k) * (q + 1) + q) // F +X column, row 2k (Z = 128 + 2k)
+		vid_c := u32(k * (q + 1))            // C1 -X column, row k (Z = 128 + 2k)
+		fy := testterrain_vertex(f, clip.blocks, w_f, 1, {0, 0}, eye, subdivide, vid_f)[1]
+		cy := testterrain_vertex(c1, clip.blocks, w_c, 1, {0, 0}, eye, subdivide, vid_c)[1]
+		worst = max(worst, abs(fy - cy))
+
+		// The on-edge (+X) weld alone, without the coarser-perpendicular blend, is what
+		// the pre-fix code targeted at a corner.
+		old := testterrain_weld_x(clip.blocks, int(f.page[0]), w_f, 0, 0, 1, 64, z, 2, f32(2 * q), eye, subdivide)
+		old_worst = max(old_worst, abs(old - cy))
+	}
+	testing.expectf(t, worst < 1e-3, "three-level corner crack: worst %v", worst)
+	// The chain matters: without the coarser-secondary blend the corner would crack.
+	testing.expectf(t, old_worst > 1e-3, "test is not exercising the chain (old_worst %v)", old_worst)
+}
+
 @(private)
 testseam_curve :: proc(width, x, z: int) -> f32 {
 	fx := f32(x)
@@ -325,5 +437,83 @@ terrain_neighbour_levels_differ_by_at_most_one :: proc(t: ^testing.T) {
 		}
 		sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
 		testing.expectf(t, worst <= 1, "eye %v: neighbour differs by %d levels", eye, worst)
+	}
+}
+
+// The stateless GPU leaf predicate is not restricted/balanced like the CPU build
+// (terrain_clip_balance), so a leaf can border a neighbour a few levels coarser.
+// TerrainBuild.comp keeps the tight AABB (and only falls back to the whole-level
+// range) up to TERRAIN_AABB_MAX_IMBALANCE levels of that difference, because the
+// per-node scan's TERRAIN_MORPH_SCAN_MARGIN covers one coarse step per level of
+// imbalance. This pins that bound so a predicate or constant change cannot quietly
+// push a node onto the unoccludable whole-level range.
+@(test)
+terrain_gpu_predicate_imbalance_bounded :: proc(t: ^testing.T) {
+	leaf_level_at :: proc(cells, max_level, base_level: int, eye_x, eye_z, subdivide: f32, cx, cz: int) -> int {
+		if cx < 0 || cz < 0 || cx >= cells || cz >= cells do return -1
+		for l in 0 ..= max_level {
+			a := int(TERRAIN_CHUNK_QUADS) << uint(l)
+			if terrain_gpu_node_is_leaf(l, cx / a, cz / a, eye_x, eye_z, subdivide, max_level, base_level) do return l
+		}
+		return -1
+	}
+
+	Case :: struct {
+		subdivide:  f32,
+		base_level: int,
+		cells:      int,
+	}
+	// subdivide/base_level pairs include the project's rendered settings
+	// (lod_bias -2 => subdivide 0.125, base level 2) plus the slider extremes.
+	cases := []Case {
+		{0.5, 0, 1280},
+		{0.125, 2, 1280},
+		{0.25, 1, 1280},
+		{2.0, 0, 1280},
+		{0.125, 2, 4096},
+		{2.0, 0, 4096},
+	}
+	for c in cases {
+		max_level := terrain_clip_max_level_for_cells(c.cells)
+		span := f32(c.cells)
+		worst_coarse := 0
+		grid_n := 12
+		for gi in 0 ..= grid_n {
+			for gj in 0 ..= grid_n {
+				eye := [2]f32 {
+					-0.3 * span + f32(gi) * (1.6 * span / f32(grid_n)),
+					-0.3 * span + f32(gj) * (1.6 * span / f32(grid_n)),
+				}
+				for l in 0 ..= max_level {
+					side := int(TERRAIN_CHUNK_QUADS) << uint(l)
+					n_axis := (c.cells + side - 1) / side
+					for iz in 0 ..< n_axis {
+						for ix in 0 ..< n_axis {
+							if !terrain_gpu_node_is_leaf(l, ix, iz, eye[0], eye[1], c.subdivide, max_level, c.base_level) do continue
+							ox := ix * side
+							oz := iz * side
+							if ox >= c.cells || oz >= c.cells do continue
+							for k in 0 ..< 4 {
+								tt := 2 * k + 1
+								px, pz: int
+								switch k {
+								case 0: px, pz = ox + side, oz + side*tt/8
+								case 1: px, pz = ox - 1, oz + side*tt/8
+								case 2: px, pz = ox + side*tt/8, oz + side
+								case: px, pz = ox + side*tt/8, oz - 1
+								}
+								nl := leaf_level_at(c.cells, max_level, c.base_level, eye[0], eye[1], c.subdivide, px, pz)
+								if nl - l > worst_coarse do worst_coarse = nl - l
+							}
+						}
+					}
+				}
+			}
+		}
+		testing.expectf(
+			t, worst_coarse <= TERRAIN_AABB_MAX_IMBALANCE,
+			"sub %.3f base %d cells %d: GPU predicate left a neighbour %d levels coarser than the tight AABB scan covers",
+			c.subdivide, c.base_level, c.cells, worst_coarse,
+		)
 	}
 }

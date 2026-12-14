@@ -235,8 +235,27 @@ void main() {
     float step = max(node.grid.x, 1.0);
     float nx = node.gp.z;
     float nz = node.gp.w;
-    float gx = node.gp.x + min(float(i) * step, nx);
-    float gz = node.gp.y + min(float(j) * step, nz);
+    float gx_raw = node.gp.x + min(float(i) * step, nx);
+    float gz_raw = node.gp.y + min(float(j) * step, nz);
+
+    // Morph-aware weld steps (world cells) per edge: -X, +X, -Z, +Z (0 = none).
+    float wnx = node.morph.x;
+    float wpx = node.morph.y;
+    float wnz = node.morph.z;
+    float wpz = node.morph.w;
+
+    // Snap a welded boundary vertex onto the coarser neighbour's lattice *along*
+    // the edge. The fine and coarse edges then share segment endpoints, so the
+    // rasterizer derives identical edge equations on both sides and the FP
+    // T-junction hairline cannot open. Snapping is only tangential (across-edge
+    // X/Z stays put) and only for vertices exactly on a welded edge; corners are
+    // already on the coarse lattice so they do not move.
+    float gx = gx_raw;
+    float gz = gz_raw;
+    if (wnx > 0.0 && i == 0u)        gz = floor(gz / wnx + 0.5) * wnx;
+    if (wpx > 0.0 && i == cols - 1u) gz = floor(gz / wpx + 0.5) * wpx;
+    if (wnz > 0.0 && j == 0u)        gx = floor(gx / wnz + 0.5) * wnz;
+    if (wpz > 0.0 && j == rows - 1u) gx = floor(gx / wpz + 0.5) * wpz;
 
     int lx = (int(gx) - blockX0) / heightStep;
     int lz = (int(gz) - blockZ0) / heightStep;
@@ -272,50 +291,72 @@ void main() {
         nrm = mix(nrm_fine, nrm_parent, k_own);
     }
 
-    // Morph-aware seam weld. `node.morph` holds the coarser-neighbour step (world
-    // cells) per edge: -X, +X, -Z, +Z (0 = none). A chunk whose neighbour across an
-    // edge is coarser drops that edge onto the coarse neighbour's *rendered* (morphed)
-    // edge, so the shared edge stays watertight at every camera distance. The weight
-    // is a pure function of world position, so the fine edge never slides sideways.
-    float wnx = node.morph.x;
-    float wpx = node.morph.y;
-    float wnz = node.morph.z;
-    float wpz = node.morph.w;
+    // Morph-aware seam weld. A chunk whose neighbour across an edge is coarser
+    // drops that edge onto the coarse neighbour's *rendered* (morphed) edge, so the
+    // shared edge stays watertight at every camera distance. Distances use the
+    // pre-snap coordinates so a vertex snapped toward a perpendicular edge cannot
+    // pick up a spurious full weld on that other edge.
     if (wnx > 0.0 || wpx > 0.0 || wnz > 0.0 || wpz > 0.0) {
         float q = max(float(cols) - 1.0, 1.0);
-        float dnx = gx - node.gp.x;
-        float dpx = (node.gp.x + node.gp.z) - gx;
-        float dnz = gz - node.gp.y;
-        float dpz = (node.gp.y + node.gp.w) - gz;
-        float best_w = 0.0;
-        float best_h = pos.y;
-        float best_cs = 0.0;
+        float dnx = gx_raw - node.gp.x;
+        float dpx = (node.gp.x + node.gp.z) - gx_raw;
+        float dnz = gz_raw - node.gp.y;
+        float dpz = (node.gp.y + node.gp.w) - gz_raw;
+
+        // Gather every weld edge this vertex falls in the band of: its weight toward
+        // that edge, the coarse neighbour's step (world cells), and the coarse
+        // neighbour's rendered edge height here.
+        float cw[4], ccs[4], chh[4];
+        int nc = 0;
         if (wnx > 0.0) {
             float w = clamp(1.0 - dnx / wnx, 0.0, 1.0);
-            if (w > best_w) { best_w = w; best_h = weld_edge_x(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, node.gp.x, gz, wnx, wnx * q, eye_cell, subdivide); best_cs = wnx; }
+            if (w > 0.0) { cw[nc] = w; ccs[nc] = wnx; chh[nc] = weld_edge_x(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, node.gp.x, gz, wnx, wnx * q, eye_cell, subdivide); nc++; }
         }
         if (wpx > 0.0) {
             float w = clamp(1.0 - dpx / wpx, 0.0, 1.0);
-            if (w > best_w) { best_w = w; best_h = weld_edge_x(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, node.gp.x + node.gp.z, gz, wpx, wpx * q, eye_cell, subdivide); best_cs = wpx; }
+            if (w > 0.0) { cw[nc] = w; ccs[nc] = wpx; chh[nc] = weld_edge_x(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, node.gp.x + node.gp.z, gz, wpx, wpx * q, eye_cell, subdivide); nc++; }
         }
         if (wnz > 0.0) {
             float w = clamp(1.0 - dnz / wnz, 0.0, 1.0);
-            if (w > best_w) { best_w = w; best_h = weld_edge_z(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, gx, node.gp.y, wnz, wnz * q, eye_cell, subdivide); best_cs = wnz; }
+            if (w > 0.0) { cw[nc] = w; ccs[nc] = wnz; chh[nc] = weld_edge_z(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, gx, node.gp.y, wnz, wnz * q, eye_cell, subdivide); nc++; }
         }
         if (wpz > 0.0) {
             float w = clamp(1.0 - dpz / wpz, 0.0, 1.0);
-            if (w > best_w) { best_w = w; best_h = weld_edge_z(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, gx, node.gp.y + node.gp.w, wpz, wpz * q, eye_cell, subdivide); best_cs = wpz; }
+            if (w > 0.0) { cw[nc] = w; ccs[nc] = wpz; chh[nc] = weld_edge_z(heights, pageBase, width, ringX, ringZ, blockX0, blockZ0, heightStep, gx, node.gp.y + node.gp.w, wpz, wpz * q, eye_cell, subdivide); nc++; }
         }
-        pos.y = mix(pos.y, best_h, best_w);
-        // Match the coarse neighbour's shading along the welded edge too: sample the
-        // normal at the same coarse spacing (stride = cs / fine step) and blend by
-        // the same weight. At the edge (w = 1) this is exactly the coarse chunk's
-        // normal, so the LOD seam doesn't show a lighting crease even though the
-        // height weld is correct.
-        if (best_w > 0.0 && best_cs > 0.0) {
-            int nstride = max(int(best_cs / step + 0.5), 1);
-            vec3 nrm_coarse = terrain_normal(heights, pageBase, width, ringX, ringZ, hcell, lx, lz, nstride);
-            nrm = mix(nrm, nrm_coarse, best_w);
+
+        if (nc > 0) {
+            // Primary weld = the strongest-weighted edge (the edge this vertex sits
+            // on). On a tie prefer the finer coarse step so a coarser perpendicular
+            // edge becomes the blend target below.
+            int pi = 0;
+            for (int i = 1; i < nc; ++i) {
+                if (cw[i] > cw[pi] + 1e-6 || (abs(cw[i] - cw[pi]) <= 1e-6 && ccs[i] < ccs[pi])) pi = i;
+            }
+            // A fine chunk next to a one-level-coarser neighbour sits at a corner
+            // where that neighbour itself welds toward an even coarser perpendicular
+            // chunk. Its rendered edge there is the finer neighbour's height blended
+            // toward the coarser one by the *same* distance weight we have, so we
+            // reproduce it: blend the primary target toward the coarser edge by its
+            // weight. Without this a three-level corner opens a single-pixel crack.
+            int si = -1;
+            for (int i = 0; i < nc; ++i) {
+                if (i == pi || ccs[i] <= ccs[pi]) continue;
+                if (si < 0 || ccs[i] > ccs[si] || (ccs[i] == ccs[si] && cw[i] > cw[si])) si = i;
+            }
+            float pw = cw[pi];
+            float target = chh[pi];
+            if (si >= 0) target = mix(chh[pi], chh[si], cw[si]);
+            pos.y = mix(pos.y, target, pw);
+            // Match the coarse neighbour's shading along the welded edge too: sample
+            // the normal at the primary edge's coarse spacing (stride = cs / step)
+            // and blend by the same weight. At the edge (w = 1) this is exactly the
+            // coarse chunk's normal, so the LOD seam shows no lighting crease.
+            if (pw > 0.0 && ccs[pi] > 0.0) {
+                int nstride = max(int(ccs[pi] / step + 0.5), 1);
+                vec3 nrm_coarse = terrain_normal(heights, pageBase, width, ringX, ringZ, hcell, lx, lz, nstride);
+                nrm = mix(nrm, nrm_coarse, pw);
+            }
         }
     }
 
