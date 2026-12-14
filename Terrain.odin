@@ -426,9 +426,16 @@ Terrain_Root :: struct {
 	// lod.x is the quadtree subdivide ratio the build used, published to the vertex
 	// shader so its height-only geomorph completes exactly at the LOD switch.
 	lod:     [4]f32,
+	// splat_pad fills the std430 alignment slot before the splat buffer pointer.
+	splat_pad:    u64,
+	// splat is the greyscale layer-id buffer. splat_info is origin.x, origin.z,
+	// width, height; splat_params is span, active_layer, layer_count, unused.
+	splat:        u64,
+	splat_info:   [4]f32,
+	splat_params: [4]f32,
 }
 
-#assert(size_of(Terrain_Root) == 96)
+#assert(size_of(Terrain_Root) == 144)
 
 // TerrainHzbCulling.comp push constant. The candidate count is published by
 // TerrainCull.comp and read from its buffer; the host dispatch is bounded by the
@@ -3025,12 +3032,16 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 		state.origin.x + span,
 		state.origin.z + span,
 	}
-	// The micro-decal layer is one world-space layer for the active region.
+	// The micro-decal and splat layers are per active-region world-space data.
 	if index == 0 {
 		terrain_decals_upload_slot(slot, root)
+		terrain_splat_upload_slot(slot, root)
 	} else {
 		root.decals = 0
 		root.decal = {0, 0, 0, 0}
+		root.splat = 0
+		root.splat_info = {0, 0, 0, 0}
+		root.splat_params = {0, 0, 0, 0}
 	}
 	_ = vma.FlushAllocation(
 		VULKAN_STATE.allocator,

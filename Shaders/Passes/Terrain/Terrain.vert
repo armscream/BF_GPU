@@ -49,6 +49,11 @@ layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {
     uint data[];
 };
 
+// Terrain splat layer: one greyscale layer id byte per texel.
+layout(buffer_reference, std430) readonly buffer TerrainSplatBuffer {
+    uint data[];
+};
+
 // Root header: the buffer references plus the mesh transform constants. The
 // decal fields describe the world-space normal-depth layer and `bounds` the
 // authored world rectangle (min x, min z, max x, max z) that the fragments clip
@@ -62,6 +67,10 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     vec4 decal; // origin.x, origin.z, resolution, span (metres)
     vec4 bounds; // authored world extent: min x, min z, max x, max z
     vec4 lod; // x = LOD subdivide ratio (matches the CPU distance selection)
+    uvec2 splat_pad;
+    TerrainSplatBuffer splat;
+    vec4 splat_info;   // origin.x, origin.z, width, height
+    vec4 splat_params; // span, active_layer, layer_count, unused
 };
 
 layout(push_constant) uniform PushConstants {

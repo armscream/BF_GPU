@@ -45,6 +45,7 @@ DEBUG_VIEW_NAMES := [Debug_View]string {
 	.Custom           = "Custom",
 	.Unlit            = "Unlit",
 	.CullingBounds    = "CullingBounds",
+	.Splatmap         = "Splatmap",
 }
 
 debug_view_name :: proc(view: Debug_View) -> string {
@@ -384,7 +385,7 @@ terrain_debug_code :: proc() -> u32 {
 		#partial switch MODULE_STATE_VALUE.debug.view {
 		case .Wireframe:
 			return terrain_wireframe_available() ? 1 : 0
-		case .Normals, .Albedo, .Metallic, .Roughness, .LOD, .Unlit:
+		case .Normals, .Albedo, .Metallic, .Roughness, .LOD, .Unlit, .Splatmap:
 			return u32(MODULE_STATE_VALUE.debug.view)
 		case:
 			return 0
@@ -739,6 +740,11 @@ Debug_GPU_State :: struct {
 	terrain_decal_buffers:      [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_decal_mapped:       [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_slot_decal_revision: [MAX_FRAMES_IN_FLIGHT]u64,
+	// Terrain splat layer. One greyscale storage buffer per slot, uploaded when
+	// the layer-id map revision moves.
+	terrain_splat_buffers:       [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_splat_mapped:        [MAX_FRAMES_IN_FLIGHT]rawptr,
+	terrain_slot_splat_revision: [MAX_FRAMES_IN_FLIGHT]u64,
 	// Terrain-as-occludee: per-candidate AABBs (host-visible) and the compacted
 	// args + GPU draw count the indirect-count draw consumes.
 	terrain_bounds_buffers:       [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
@@ -1452,6 +1458,22 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 
+			// Terrain splat layer: greyscale layer ids, read through the root header.
+			splat_buf, splat_created := vulkan_create_buffer(
+				TERRAIN_SPLAT_BUFFER_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.CPU_TO_GPU,
+			)
+			if splat_created {
+				splat_mapped: rawptr
+				if vma.MapMemory(VULKAN_STATE.allocator, splat_buf.allocation, &splat_mapped) == .SUCCESS {
+					st.terrain_splat_buffers[slot] = splat_buf
+					st.terrain_splat_mapped[slot] = splat_mapped
+				} else {
+					vulkan_destroy_buffer_now(&splat_buf)
+				}
+			}
+
 			// Terrain-as-occludee buffers. Optional: without them the terrain keeps
 			// the plain indirect draw path.
 			bounds_buf, bounds_created := vulkan_create_buffer(
@@ -1631,6 +1653,12 @@ vulkan_debug_shutdown :: proc() {
 				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_decal_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_decal_buffers[slot])
+		}
+		if st.terrain_splat_buffers[slot].allocation != nil {
+			if st.terrain_splat_mapped[slot] != nil {
+				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_splat_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.terrain_splat_buffers[slot])
 		}
 		if st.preview_buffers[slot].allocation != nil {
 			if st.preview_mapped[slot] != nil {

@@ -43,8 +43,12 @@ layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {
     uint data[];
 };
 
-// Root header: heights, nodes, the mesh transform, the micro-decal layer and the
-// authored world rectangle the surface is clipped to.
+layout(buffer_reference, std430) readonly buffer TerrainSplatBuffer {
+    uint data[];
+};
+
+// Root header: heights, nodes, the mesh transform, the micro-decal and splat
+// layers and the authored world rectangle the surface is clipped to.
 layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainHeightBuffer heights;
     TerrainNodeBuffer nodes;
@@ -53,6 +57,11 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     uvec2 pad;   // std430 alignment before the trailing vec4
     vec4 decal;  // origin.x, origin.z, resolution, span (metres)
     vec4 bounds; // authored world extent: min x, min z, max x, max z
+    vec4 lod;
+    uvec2 splat_pad;
+    TerrainSplatBuffer splat;
+    vec4 splat_info;   // origin.x, origin.z, width, height
+    vec4 splat_params; // span, active_layer, layer_count, unused
 };
 
 layout(push_constant) uniform PushConstants {
@@ -98,6 +107,22 @@ vec4 terrain_decal_sample(vec2 world_xz) {
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
+uint terrain_splat_texel(ivec2 p) {
+    int w = max(int(pc.terrain.splat_info.z), 1);
+    int h = max(int(pc.terrain.splat_info.w), 1);
+    ivec2 c = clamp(p, ivec2(0), ivec2(w - 1, h - 1));
+    int idx = c.y * w + c.x;
+    uint word = pc.terrain.splat.data[idx >> 2];
+    return (word >> uint((idx & 3) * 8)) & 0xFFu;
+}
+
+float terrain_splat_id(vec2 world_xz) {
+    if (pc.terrain.splat_info.z <= 0.0) return 0.0;
+    vec2 uv = (world_xz - pc.terrain.splat_info.xy) / max(pc.terrain.splat_params.x, 1e-6);
+    if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) return 0.0;
+    return float(terrain_splat_texel(ivec2(uv * pc.terrain.splat_info.zw)));
+}
+
 void main() {
     // The clipmap extends past the authored terrain and samples clamped edge
     // heights. Discard those fragments so the surface only covers the authored
@@ -128,7 +153,7 @@ void main() {
     // screen-space / complexity views are resolved by the composite and leave
     // the surface lit. Albedo (3) and Unlit (17) keep the gridded base colour.
     uint dbg = pc.pad2.x;
-    if (dbg != 0u) {
+    if (dbg != 0u && dbg != 19u) {
         if (dbg == 1u)      colour = vec3(1.0);        // Wireframe
         else if (dbg == 2u) colour = normal * 0.5 + 0.5; // Normals
         else if (dbg == 4u) colour = vec3(0.0);        // Metallic (terrain has none)

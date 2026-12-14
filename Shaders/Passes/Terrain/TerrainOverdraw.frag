@@ -20,6 +20,10 @@ layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {
     uint data[];
 };
 
+layout(buffer_reference, std430) readonly buffer TerrainSplatBuffer {
+    uint data[];
+};
+
 layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainHeightBuffer heights;
     TerrainNodeBuffer nodes;
@@ -28,6 +32,11 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     uvec2 pad;
     vec4 decal;
     vec4 bounds;
+    vec4 lod;
+    uvec2 splat_pad;
+    TerrainSplatBuffer splat;
+    vec4 splat_info;
+    vec4 splat_params;
 };
 
 // Only the root reference is needed; the block covers the pushed range's prefix.
