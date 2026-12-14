@@ -15,7 +15,6 @@ graphics_settings_terrain_quality_maps_presets :: proc(t: ^testing.T) {
 	Core.graphics_settings_set_terrain_quality(&settings, .Low, 1.0)
 	testing.expect_value(t, settings.terrain_quality, Core.Terrain_Quality.Low)
 	testing.expect_value(t, settings.terrain_view_distance, f32(4))
-	testing.expect_value(t, settings.fog_max_distance, f32(4))
 	testing.expect_value(t, settings.terrain_lod_bias, f32(-2))
 
 	Core.graphics_settings_set_terrain_quality(&settings, .Medium, 1.0)

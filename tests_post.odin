@@ -270,22 +270,29 @@ post_settings_color_grade_sanitize_and_defaults :: proc(t: ^testing.T) {
 }
 
 @(test)
-graphics_settings_preserves_unexposed_post_fields :: proc(t: ^testing.T) {
+graphics_settings_preserves_level_post_fields :: proc(t: ^testing.T) {
 	base := GPU_Runtime_Settings{}
+	base.post = post_settings_default()
 	base.post.color_saturation = 1.4
 	base.post.color_contrast = 1.15
 	base.post.color_tint = {1.05, 0.9, 0.8}
+	base.post.fog_density = 0.02
 	base.post.vignette_intensity = 0.35
 	base.post.vignette_radius = 0.55
+	base.post.aa = .Cmaa2
+	base.post.gtao_slices = 6
 
 	gs := graphics_settings_from_runtime(base, true)
+	testing.expect_value(t, gs.aa, Core.Anti_Aliasing_Mode.Cmaa2)
+	gs.aa = .Fxaa
+	gs.gtao_slices = 3
 	gs.lod_bias = 0.5
 	restored := graphics_settings_to_runtime(gs, base)
-	testing.expect_value(t, restored.post.color_saturation, base.post.color_saturation)
-	testing.expect_value(t, restored.post.color_contrast, base.post.color_contrast)
-	testing.expect_value(t, restored.post.color_tint, base.post.color_tint)
-	testing.expect_value(t, restored.post.vignette_intensity, base.post.vignette_intensity)
-	testing.expect_value(t, restored.post.vignette_radius, base.post.vignette_radius)
+
+	expected := base.post
+	expected.aa = .Fxaa
+	expected.gtao_slices = 3
+	testing.expect_value(t, restored.post, expected)
 	testing.expect_value(t, restored.lod_bias, f32(0.5))
 }
 
@@ -298,6 +305,9 @@ graphics_settings_round_trip_preserves_runtime_fields :: proc(t: ^testing.T) {
 		asset_upload_budget_bytes = 1234,
 		asset_upload_budget_ms    = 2.5,
 	}
+	base.post.exposure_ev = 1.5
+	base.post.color_saturation = 1.25
+	base.post.fog_density = 0.01
 	rt := base
 	rt.render_scale         = 0.75
 	rt.vsync                = .Fifo
@@ -317,32 +327,18 @@ graphics_settings_round_trip_preserves_runtime_fields :: proc(t: ^testing.T) {
 	rt.cone_culling         = true
 	rt.morton_clustering    = false
 	rt.async_compute_cull   = true
-	rt.post = Post_Settings {
-		exposure_mode  = .Manual,
-		exposure_ev    = 3.0,
-		tonemap        = .Neutral,
-		bloom          = false,
-		bloom_strength = 0.7,
-		ao_mode        = .GTAO,
-		ao_radius      = 3.0,
-		ao_intensity   = 1.4,
-		ao_power       = 1.1,
-		gtao_slices    = 6,
-		gtao_steps     = 9,
-		aa             = .Fxaa,
-		cmaa2_extra_sharpness = true,
-		cmaa2_geometry_edges = true,
-		cmaa2_geometry_threshold = 0.05,
-		cmaa2_edge_threshold = 0.07,
-		fog_density      = 0.004,
-		fog_falloff      = 0.03,
-		fog_base_height  = -2.0,
-		fog_start        = 12.0,
-		fog_max_distance = 800.0,
-		fog_color        = {0.5, 0.6, 0.9},
-		fog_sun_scatter  = 2.0,
-		fog_anisotropy   = 0.4,
-	}
+	rt.post.gtao_slices    = 6
+	rt.post.gtao_steps     = 9
+	rt.post.aa             = .Fxaa
+	rt.post.cmaa2_extra_sharpness = true
+	rt.post.cmaa2_geometry_edges = true
+	rt.post.cmaa2_geometry_threshold = 0.05
+	rt.post.cmaa2_edge_threshold = 0.07
+	// Level-owned look values differ from base to prove the graphics path
+	// preserves the runtime level post instead of overwriting it.
+	rt.post.exposure_ev = 3.0
+	rt.post.color_saturation = 2.0
+	rt.post.fog_density = 0.5
 
 	gs := graphics_settings_from_runtime(rt, true)
 	testing.expect_value(t, gs.light_tiles, true)
@@ -366,15 +362,6 @@ graphics_settings_round_trip_preserves_runtime_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, restored.cone_culling, rt.cone_culling)
 	testing.expect_value(t, restored.morton_clustering, rt.morton_clustering)
 	testing.expect_value(t, restored.async_compute_cull, rt.async_compute_cull)
-	testing.expect_value(t, restored.post.exposure_mode, rt.post.exposure_mode)
-	testing.expect_value(t, restored.post.exposure_ev, rt.post.exposure_ev)
-	testing.expect_value(t, restored.post.tonemap, rt.post.tonemap)
-	testing.expect_value(t, restored.post.bloom, rt.post.bloom)
-	testing.expect_value(t, restored.post.bloom_strength, rt.post.bloom_strength)
-	testing.expect_value(t, restored.post.ao_mode, rt.post.ao_mode)
-	testing.expect_value(t, restored.post.ao_radius, rt.post.ao_radius)
-	testing.expect_value(t, restored.post.ao_intensity, rt.post.ao_intensity)
-	testing.expect_value(t, restored.post.ao_power, rt.post.ao_power)
 	testing.expect_value(t, restored.post.gtao_slices, rt.post.gtao_slices)
 	testing.expect_value(t, restored.post.gtao_steps, rt.post.gtao_steps)
 	testing.expect_value(t, restored.post.aa, rt.post.aa)
@@ -382,19 +369,108 @@ graphics_settings_round_trip_preserves_runtime_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, restored.post.cmaa2_geometry_edges, rt.post.cmaa2_geometry_edges)
 	testing.expect_value(t, restored.post.cmaa2_geometry_threshold, rt.post.cmaa2_geometry_threshold)
 	testing.expect_value(t, restored.post.cmaa2_edge_threshold, rt.post.cmaa2_edge_threshold)
-	testing.expect_value(t, restored.post.fog_density, rt.post.fog_density)
-	testing.expect_value(t, restored.post.fog_falloff, rt.post.fog_falloff)
-	testing.expect_value(t, restored.post.fog_base_height, rt.post.fog_base_height)
-	testing.expect_value(t, restored.post.fog_start, rt.post.fog_start)
-	testing.expect_value(t, restored.post.fog_max_distance, rt.post.fog_max_distance)
-	testing.expect_value(t, restored.post.fog_color, rt.post.fog_color)
-	testing.expect_value(t, restored.post.fog_sun_scatter, rt.post.fog_sun_scatter)
-	testing.expect_value(t, restored.post.fog_anisotropy, rt.post.fog_anisotropy)
+
+	// Level post comes from base, not from the graphics-backed runtime copy.
+	testing.expect_value(t, restored.post.exposure_ev, base.post.exposure_ev)
+	testing.expect_value(t, restored.post.color_saturation, base.post.color_saturation)
+	testing.expect_value(t, restored.post.fog_density, base.post.fog_density)
 
 	testing.expect_value(t, restored.mesh_shaders, base.mesh_shaders)
 	testing.expect_value(t, restored.gpu_sort_extension, base.gpu_sort_extension)
 	testing.expect_value(t, restored.asset_upload_budget_bytes, base.asset_upload_budget_bytes)
 	testing.expect_value(t, restored.asset_upload_budget_ms, base.asset_upload_budget_ms)
+}
+
+@(test)
+level_post_settings_apply_preserves_graphics_fields :: proc(t: ^testing.T) {
+	base := post_settings_default()
+	base.aa = .Cmaa2
+	base.cmaa2_extra_sharpness = true
+	base.cmaa2_geometry_edges = true
+	base.cmaa2_geometry_threshold = 0.08
+	base.cmaa2_edge_threshold = 0.07
+	base.gtao_slices = 7
+	base.gtao_steps = 11
+
+	level := Core.Level_Post_Settings {
+		exposure_mode      = .Manual,
+		exposure_ev        = 5.5,
+		tonemap            = .Reinhard,
+		bloom              = false,
+		bloom_strength     = 1.1,
+		ao_mode            = .SSAO,
+		ao_radius          = 2.5,
+		ao_intensity       = 1.3,
+		ao_power           = 1.2,
+		fog_density        = 0.04,
+		fog_falloff        = 0.03,
+		fog_base_height    = -4.0,
+		fog_start          = 25.0,
+		fog_max_distance   = 1200.0,
+		fog_color          = {0.45, 0.55, 0.75},
+		fog_sun_scatter    = 2.5,
+		fog_anisotropy     = 0.5,
+		color_saturation   = 1.4,
+		color_contrast     = 1.2,
+		color_brightness   = -0.1,
+		color_gamma        = 0.9,
+		color_tint         = {1.1, 0.9, 0.8},
+		vignette_intensity = 0.5,
+		vignette_radius    = 0.6,
+	}
+
+	merged := Core.renderer_post_settings_apply_level(post_settings_to_core(base), level)
+	testing.expect_value(t, Core.level_post_settings_from_renderer(merged), level)
+	testing.expect_value(t, merged.aa, Core.Anti_Aliasing_Mode.Cmaa2)
+	testing.expect_value(t, merged.cmaa2_extra_sharpness, true)
+	testing.expect_value(t, merged.cmaa2_geometry_edges, true)
+	testing.expect_value(t, merged.cmaa2_geometry_threshold, f32(0.08))
+	testing.expect_value(t, merged.cmaa2_edge_threshold, f32(0.07))
+	testing.expect_value(t, merged.gtao_slices, u32(7))
+	testing.expect_value(t, merged.gtao_steps, u32(11))
+}
+
+@(test)
+level_post_settings_codec_round_trips_and_reads_legacy :: proc(t: ^testing.T) {
+	level := Core.Level_Post_Settings {
+		exposure_mode      = .Manual,
+		exposure_ev        = 4.25,
+		tonemap            = .Neutral,
+		bloom              = false,
+		bloom_strength     = 0.9,
+		ao_mode            = .SSAO,
+		ao_radius          = 2.0,
+		ao_intensity       = 1.5,
+		ao_power           = 1.25,
+		fog_density        = 0.04,
+		fog_falloff        = 0.03,
+		fog_base_height    = -4.0,
+		fog_start          = 25.0,
+		fog_max_distance   = 1200.0,
+		fog_color          = {0.45, 0.55, 0.75},
+		fog_sun_scatter    = 2.5,
+		fog_anisotropy     = 0.5,
+		color_saturation   = 1.4,
+		color_contrast     = 1.2,
+		color_brightness   = -0.1,
+		color_gamma        = 0.9,
+		color_tint         = {1.1, 0.9, 0.8},
+		vignette_intensity = 0.5,
+		vignette_radius    = 0.6,
+	}
+	encoded := Core.level_post_settings_encode(level)
+	decoded, ok := Core.level_post_settings_decode(encoded[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, decoded, level)
+
+	// Old records interleaved 19 bytes of graphics fields after ao_power.
+	legacy: [Core.LEVEL_POST_SETTINGS_LEGACY_SIZE]u8
+	copy(legacy[:24], encoded[:24])
+	for i in 24 ..< 43 do legacy[i] = 0xAB
+	copy(legacy[43:], encoded[24:])
+	legacy_decoded, legacy_ok := Core.level_post_settings_decode(legacy[:])
+	testing.expect(t, legacy_ok)
+	testing.expect_value(t, legacy_decoded, level)
 }
 
 @(test)
