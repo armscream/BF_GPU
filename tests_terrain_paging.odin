@@ -1248,13 +1248,13 @@ terrain_paged_source_matches_full_field :: proc(t: ^testing.T) {
 @(private)
 Test_Proc_Source :: struct {
 	cells: int,
-	mip:   Core.Terrain_Source_Mip,
+	mips:  [Core.TERRAIN_SOURCE_MAX_MIPS]Core.Terrain_Source_Mip,
 }
 
 @(private)
 test_proc_read_tile :: proc(user: rawptr, mip, tile: u32, out: [^]f32) -> bool {
 	src := cast(^Test_Proc_Source)user
-	m := src.mip
+	m := src.mips[mip]
 	t := int(m.tile_cells)
 	axis := t + int(m.overlap)
 	step := int(m.step)
@@ -1281,17 +1281,15 @@ terrain_source_world_above_ram_cap_builds_windowed :: proc(t: ^testing.T) {
 	cells := 4096 // above TERRAIN_GPU_BUILD_MAX_CELLS (1536)
 	tile_cells := u32(256)
 	tiles := max((cells + int(tile_cells) - 1) / int(tile_cells), 1)
-	src_state := Test_Proc_Source{
-		cells = cells,
-		mip   = Core.Terrain_Source_Mip{
-			step       = 1,
-			tile_cells = tile_cells,
-			tiles_x    = u32(tiles),
-			tiles_z    = u32(tiles),
-			overlap    = 1,
-			format     = .F32,
-			tile_count = u32(tiles * tiles),
-		},
+	src_state := Test_Proc_Source{cells = cells}
+	src_state.mips[0] = Core.Terrain_Source_Mip{
+		step       = 1,
+		tile_cells = tile_cells,
+		tiles_x    = u32(tiles),
+		tiles_z    = u32(tiles),
+		overlap    = 1,
+		format     = .F32,
+		tile_count = u32(tiles * tiles),
 	}
 	src_desc := Core.Terrain_Source_Desc{
 		version   = 1,
@@ -1301,7 +1299,7 @@ terrain_source_world_above_ram_cap_builds_windowed :: proc(t: ^testing.T) {
 		read_tile = test_proc_read_tile,
 		user      = rawptr(&src_state),
 	}
-	src_desc.mips[0] = src_state.mip
+	src_desc.mips[0] = src_state.mips[0]
 	mdesc := Core.Terrain_Mesh_Desc{cell_size = 1.0, source = &src_desc}
 	testing.expect(t, terrain_mesh_set(&mdesc), "procedural source staged")
 
@@ -1343,6 +1341,94 @@ terrain_source_world_above_ram_cap_builds_windowed :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, nonzero, "source blocks carried generated heights")
 	testing.expectf(t, bad < 0, "block sample %d = %v is outside the source range", bad, bad_value)
+}
+
+// A 40 km world streams a 12 km camera walk: each windowed rebuild rolls the
+// paged blocks from the tiled source (no full-field allocation), keeps every
+// level bounded, and matches the procedural field at the far end of the walk.
+@(test)
+terrain_large_world_streams_across_ten_km_walk :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_mesh_clear()
+
+	cells := 40000
+	tile_cells := u32(256)
+	src_state := Test_Proc_Source{cells = cells}
+	src_desc := Core.Terrain_Source_Desc{
+		version   = 1,
+		cells     = u32(cells),
+		cell_size = 1.0,
+		read_tile = test_proc_read_tile,
+		user      = rawptr(&src_state),
+	}
+	mi := 0
+	step := u32(1)
+	for step <= u32(cells) && mi < Core.TERRAIN_SOURCE_MAX_MIPS {
+		span := int(tile_cells) * int(step)
+		tiles := max((cells + span - 1) / span, 1)
+		src_state.mips[mi] = Core.Terrain_Source_Mip{
+			step       = step,
+			tile_cells = tile_cells,
+			tiles_x    = u32(tiles),
+			tiles_z    = u32(tiles),
+			overlap    = 1,
+			format     = .F32,
+			tile_count = u32(tiles * tiles),
+		}
+		src_desc.mips[mi] = src_state.mips[mi]
+		mi += 1
+		if step > u32(cells) / 2 do break
+		step *= 2
+	}
+	src_desc.mip_count = u32(mi)
+	mdesc := Core.Terrain_Mesh_Desc{cell_size = 1.0, source = &src_desc}
+	testing.expect(t, terrain_mesh_set(&mdesc), "40 km source staged")
+
+	sync.mutex_lock(&TERRAIN_MESHES[0].lock)
+	defer sync.mutex_unlock(&TERRAIN_MESHES[0].lock)
+	state := &TERRAIN_MESHES[0]
+	testing.expect_value(t, len(state.heights), 0)
+	width := int(TERRAIN_CLIP_WIDTH)
+
+	for eye_x := 0; eye_x <= 12000; eye_x += 1000 {
+		prev := state.clip
+		state.clip, state.clip_build = state.clip_build, state.clip
+		clip := &state.clip
+		req := Terrain_Clip_Request{
+			source        = &state.build_source,
+			cells         = int(state.cells),
+			cell_size     = state.cell_size,
+			origin        = state.origin,
+			revision      = state.revision,
+			eye_x         = f32(eye_x),
+			eye_z         = 5000,
+			view_distance = 0,
+			generation    = state.clip_generation + 1,
+			prev          = prev,
+		}
+		testing.expectf(t, terrain_clip_build_windowed(clip, &req, int(state.cells), f32(eye_x), 5000), "walk build at %d", eye_x)
+		testing.expect(t, clip.gpu_windowed, "windowed flag")
+		testing.expect(t, clip.level_count > 0, "levels built")
+		clip.build_revision = state.revision
+		clip.build_view_distance = req.view_distance
+		for l in 0 ..< int(clip.level_count) {
+			base := l * int(TERRAIN_CLIP_SAMPLES)
+			level_step := 1 << uint(l)
+			for j in 0 ..< int(TERRAIN_CLIP_SAMPLES) {
+				h := clip.blocks[base + j]
+				testing.expectf(t, h > -1000 && h < 1000, "eye %d level %d sample %d = %v", eye_x, l, j, h)
+			}
+			points := [3][2]int{{0, 0}, {width / 2, width / 2}, {width - 1, width - 1}}
+			for p in points {
+				px := terrain_ring_index(p.x, int(clip.level_ring_x[l]), width)
+				pz := terrain_ring_index(p.y, int(clip.level_ring_z[l]), width)
+				wx := clamp(int(clip.gpu_block_x0[l]) + p.x * level_step, 0, cells)
+				wz := clamp(int(clip.gpu_block_z0[l]) + p.y * level_step, 0, cells)
+				testing.expectf(t, clip.blocks[base + pz * width + px] == terrain_test_height(wx, wz), "eye %d level %d sample (%d,%d)", eye_x, l, p.x, p.y)
+			}
+		}
+	}
 }
 
 // A source whose base mip is coarser than the render grid (base step > 1) must
