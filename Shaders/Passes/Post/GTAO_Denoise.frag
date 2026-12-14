@@ -1,10 +1,9 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// Edge-aware denoise for the half-res GTAO result. A 5-tap cross is weighted by
-// view-depth difference and normal agreement, which keeps creases and
-// silhouettes sharp while removing the slice rotation noise. No history is
-// read; the pass runs every frame.
+// Edge-aware denoise for the half-res GTAO result. A 3x3 weighted kernel keeps
+// creases and silhouettes sharp while removing the slice rotation noise. No
+// history is read; the pass runs every frame.
 //
 // The raw AO target stores the view-space normal in .gba (see GTAO.frag), so the
 // normal weight costs no extra depth fetches: one depth sample per neighbour for
@@ -57,9 +56,11 @@ void main() {
 
     // One AO texel is two depth texels at the half-res target.
     vec2 step = 2.0 * depthTexel;
-    vec2 offsets[4] = vec2[4](
+    vec2 offsets[8] = vec2[8](
         vec2(step.x, 0.0), vec2(-step.x, 0.0),
-        vec2(0.0, step.y), vec2(0.0, -step.y)
+        vec2(0.0, step.y), vec2(0.0, -step.y),
+        vec2(step.x, step.y), vec2(-step.x, step.y),
+        vec2(step.x, -step.y), vec2(-step.x, -step.y)
     );
 
     float centerAO = centerRaw.r;
@@ -67,14 +68,20 @@ void main() {
     float weightSum = 1.0;
     float depthScale = 1.0 / max(pc.radius * 0.05, 1e-4);
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         vec2 uv = outUV + offsets[i];
         float depth = textureLod(sceneDepth, uv, 0.0).r;
         if (depth >= 1.0) continue;
         vec4 raw = textureLod(rawAO, uv, 0.0);
         vec3 p = ReconstructViewPosition(uv, depth, cam.projVulkanInv);
         vec3 n = gtao_decode_normal(raw.gba);
-        float depthWeight = exp(-abs(centerP.z - p.z) * depthScale);
+        // Weight by the distance out of the centre tangent plane, not the raw
+        // view-space z delta: on a sloped or distant surface neighbouring pixels
+        // have a large z delta even though they lie on the same plane. The raw
+        // delta made the weight zero at distance, which skipped the denoise and
+        // left the half-res slice-rotation noise as a lattice over the terrain.
+        float planeOffset = dot(centerN, centerP - p);
+        float depthWeight = exp(-abs(planeOffset) * depthScale);
         float normalWeight = pow(max(dot(centerN, n), 0.0), 8.0);
         float weight = depthWeight * normalWeight;
         sum += raw.r * weight;

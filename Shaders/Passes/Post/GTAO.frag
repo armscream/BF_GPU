@@ -8,8 +8,10 @@
 //
 // Each slice searches two horizons (a vertical plane through the normal) and
 // integrates the cosine-weighted visible arc, which is the closed-form GTAO
-// slice integral. Slices are rotated by interleaved gradient noise, so the
-// half-res result is denoised in a second pass rather than temporally.
+// slice integral. Slices are rotated by a per-pixel hash, so the half-res result
+// is denoised in a second pass rather than temporally. Interleaved gradient noise
+// was used here, but at half resolution its fixed horizontal bands showed through
+// the denoise as a lattice on smooth distant surfaces.
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
@@ -26,8 +28,12 @@ layout(set = 0, binding = 3) uniform sampler2D sceneDepth;
 layout(location = 0) in vec2 outUV;
 layout(location = 0) out vec4 outColor;
 
-float gtao_ign(vec2 p) {
-    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+// Hash without sine: a decorrelated per-pixel rotation, so neighbouring half-res
+// samples carry independent slice noise that the denoise can average away.
+float gtao_hash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
 }
 
 // Returns tan(elevation) of the highest occluder along `dir`. Samples behind
@@ -99,6 +105,21 @@ void main() {
         return;
     }
 
+    // Screen radius of the world-space AO radius: it depends only on view depth
+    // and the projection, not on surface slope, so steep close-up terrain keeps
+    // its AO. Once the radius is only a few pixels the occlusion is subpixel and
+    // the per-pixel slice noise dominates, so fade the term out with distance.
+    vec2 depthSize = vec2(textureSize(sceneDepth, 0));
+    float projScale = abs(cam.projVulkan[1][1]) * depthSize.y * 0.5;
+    float radiusPixels = pc.radius * projScale / max(abs(p.z), 1e-4);
+    float aoFade = smoothstep(4.0, 12.0, radiusPixels);
+    if (aoFade <= 0.0) {
+        // Subpixel radius: skip the march and publish the normal so the denoise
+        // pass still has valid gba weights.
+        outColor = vec4(1.0, n * 0.5 + 0.5);
+        return;
+    }
+
     vec3 viewDir = normalize(-p);
     vec3 tangent = cross(n, viewDir);
     if (dot(tangent, tangent) < 1e-8) tangent = cross(n, vec3(0.0, 0.0, 1.0));
@@ -107,7 +128,7 @@ void main() {
 
     uint slices = max(pc.slices, 1u);
     uint steps = max(pc.steps, 1u);
-    float noise = gtao_ign(gl_FragCoord.xy) * 6.2831853;
+    float noise = gtao_hash(gl_FragCoord.xy) * 6.2831853;
     float visibility = 0.0;
     for (uint s = 0u; s < slices; ++s) {
         float phi = noise + (float(s) + 0.5) * 6.2831853 / float(slices);
@@ -122,6 +143,7 @@ void main() {
     float ao = clamp(visibility, 0.0, 1.0);
     ao = pow(ao, max(pc.power, 0.0001));
     ao = clamp(1.0 - (1.0 - ao) * max(pc.intensity, 0.0), 0.0, 1.0);
+    ao = mix(1.0, ao, aoFade);
     // Store the view-space normal in gba so the denoise pass can weight by
     // normal agreement without re-deriving it from depth (which cost two depth
     // fetches per neighbour).
