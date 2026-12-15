@@ -795,9 +795,16 @@ terrain_rebuild_generated :: proc(source, depth_source: string) -> bool {
 		}
 	}
 
-	if st.terrain_generated_pipeline != nil do vulkan_backend_destroy_pipeline_impl(st.terrain_generated_pipeline)
+	// Re-applying the same generated source hits the shader and pipeline caches,
+	// returning the existing entries. Destroying them here would leave the stored
+	// handles dangling; only tear down pipelines that were actually replaced.
+	if st.terrain_generated_pipeline != nil && st.terrain_generated_pipeline != pipeline {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_pipeline)
+	}
+	if st.terrain_generated_depth_pipeline != nil && st.terrain_generated_depth_pipeline != depth_pipeline {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_depth_pipeline)
+	}
 	if st.terrain_generated_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
-	if st.terrain_generated_depth_pipeline != nil do vulkan_backend_destroy_pipeline_impl(st.terrain_generated_depth_pipeline)
 	if st.terrain_generated_depth_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_depth_fragment)
 	st.terrain_generated_pipeline = pipeline
 	st.terrain_generated_fragment = frag
