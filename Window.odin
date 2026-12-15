@@ -1011,6 +1011,7 @@ win_drain_sdl_events :: proc() {
 			if popup == nil {
 				win_input_enqueue(INPUT.Raw_Input_Event {
 					kind      = .Mouse_Motion,
+					binding   = INPUT.Raw_Input_Binding{source = .Mouse_Delta, id = 0},
 					value     = INPUT.Input_Action_Value{vec2_value = {ev.motion.xrel, ev.motion.yrel}},
 					timestamp = f64(ev.motion.timestamp),
 				})
@@ -1056,6 +1057,24 @@ win_drain_sdl_events :: proc() {
 				wheel     = ev.wheel.y,
 				window_id = window_id,
 			})
+			if popup == nil {
+				if ev.wheel.y != 0 {
+					win_input_enqueue(INPUT.Raw_Input_Event {
+						kind      = .Mouse_Wheel,
+						binding   = INPUT.Raw_Input_Binding{source = .Mouse_Wheel, id = 0},
+						value     = INPUT.Input_Action_Value{float_value = ev.wheel.y},
+						timestamp = f64(ev.wheel.timestamp),
+					})
+				}
+				if ev.wheel.x != 0 {
+					win_input_enqueue(INPUT.Raw_Input_Event {
+						kind      = .Mouse_Wheel,
+						binding   = INPUT.Raw_Input_Binding{source = .Mouse_Wheel, id = 1},
+						value     = INPUT.Input_Action_Value{float_value = ev.wheel.x},
+						timestamp = f64(ev.wheel.timestamp),
+					})
+				}
+			}
 		case .TEXT_INPUT:
 			if ev.text.text == nil do continue
 			_, window_id := win_source_window(st, ev.text.windowID)
