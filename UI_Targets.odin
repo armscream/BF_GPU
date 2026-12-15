@@ -17,6 +17,7 @@ import vk "vendor:vulkan"
 import vma "../../dependencies/odin-vma"
 import "../../Core"
 
+import CoreUI "../../Core/UI"
 @(private)
 POPUP_ALPHA_LOGGED: bool
 
@@ -24,9 +25,9 @@ GPU_UI_Target :: struct {
 	window: rawptr,
 
 	// Owned CPU copy of the float's draw list.
-	vertices: [dynamic]Core.UI_Draw_Vertex,
+	vertices: [dynamic]CoreUI.UI_Draw_Vertex,
 	indices:  [dynamic]u32,
-	commands: [dynamic]Core.UI_Draw_Command,
+	commands: [dynamic]CoreUI.UI_Draw_Command,
 	revision: u64,
 	width:    i32,
 	height:   i32,
@@ -408,7 +409,7 @@ ui_target_gpu_destroy :: proc(t: ^GPU_UI_Target) {
 @(private)
 ui_target_upload :: proc(t: ^GPU_UI_Target) -> bool {
 	if len(t.vertices) > 0 {
-		bytes := len(t.vertices) * size_of(Core.UI_Draw_Vertex)
+		bytes := len(t.vertices) * size_of(CoreUI.UI_Draw_Vertex)
 		if !ui_ensure_buffer(&t.vertex_buffer, bytes, {.VERTEX_BUFFER}) do return false
 		if t.vertex_buffer.revision != t.revision {
 			mem.copy(t.vertex_buffer.mapped, raw_data(t.vertices), bytes)
@@ -416,7 +417,7 @@ ui_target_upload :: proc(t: ^GPU_UI_Target) -> bool {
 				VULKAN_STATE.allocator,
 				t.vertex_buffer.buffer.allocation,
 				0,
-				vk.DeviceSize(vk.WHOLE_SIZE),
+				vk.DeviceSize(bytes),
 			)
 			t.vertex_buffer.revision = t.revision
 		}
@@ -430,7 +431,7 @@ ui_target_upload :: proc(t: ^GPU_UI_Target) -> bool {
 				VULKAN_STATE.allocator,
 				t.index_buffer.buffer.allocation,
 				0,
-				vk.DeviceSize(vk.WHOLE_SIZE),
+				vk.DeviceSize(bytes),
 			)
 			t.index_buffer.revision = t.revision
 		}

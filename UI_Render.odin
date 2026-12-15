@@ -16,8 +16,11 @@ import vk "vendor:vulkan"
 import vma "../../dependencies/odin-vma"
 import "../../Core"
 
-UI_VERTEX_STRIDE      :: u32(size_of(Core.UI_Draw_Vertex))
-UI_MAX_TEXTURES       :: u32(64)
+import CoreUI "../../Core/UI"
+UI_VERTEX_STRIDE :: u32(size_of(CoreUI.UI_Draw_Vertex))
+// The descriptor pool starts with room for this many atlas textures plus the
+// backdrop, layer and placeholder sets, and grows by doubling on demand.
+UI_TEXTURE_POOL_INITIAL_SETS :: u32(64) + MAX_FRAMES_IN_FLIGHT + 2
 
 UI_Push_Constant :: struct {
 	viewport:      [2]f32,
@@ -89,6 +92,7 @@ UI_Render_State :: struct {
 
 	texture_layout:  vk.DescriptorSetLayout,
 	descriptor_pool: vk.DescriptorPool,
+	descriptor_pool_capacity: u32,
 	sampler:         vk.Sampler,
 
 	vertex_buffers:  [MAX_FRAMES_IN_FLIGHT]UI_GPU_Buffer,
@@ -124,6 +128,181 @@ UI_Render_State :: struct {
 
 @(private)
 UI_RENDER: UI_Render_State
+
+// ui_descriptor_pool_create makes a pool sized for `capacity` single-image
+// descriptor sets.
+@(private)
+ui_descriptor_pool_create :: proc(capacity: u32) -> (pool: vk.DescriptorPool, ok: bool) {
+	pool_sizes := [1]vk.DescriptorPoolSize {
+		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = capacity},
+	}
+	info := vk.DescriptorPoolCreateInfo {
+		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
+		maxSets       = capacity,
+		poolSizeCount = 1,
+		pPoolSizes    = &pool_sizes[0],
+	}
+	if vk.CreateDescriptorPool(VULKAN_STATE.device, &info, nil, &pool) != .SUCCESS {
+		return {}, false
+	}
+	return pool, true
+}
+
+@(private)
+ui_descriptor_set_allocate :: proc(
+	pool: vk.DescriptorPool,
+	layout: vk.DescriptorSetLayout,
+) -> (set: vk.DescriptorSet, ok: bool) {
+	layouts := [1]vk.DescriptorSetLayout{layout}
+	info := vk.DescriptorSetAllocateInfo {
+		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
+		descriptorPool     = pool,
+		descriptorSetCount = 1,
+		pSetLayouts        = &layouts[0],
+	}
+	if vk.AllocateDescriptorSets(VULKAN_STATE.device, &info, &set) != .SUCCESS {
+		return {}, false
+	}
+	return set, true
+}
+
+@(private)
+ui_descriptor_sets_fill :: proc(
+	pool: vk.DescriptorPool,
+	layout: vk.DescriptorSetLayout,
+	out: []vk.DescriptorSet,
+) -> bool {
+	for i in 0 ..< len(out) {
+		set, ok := ui_descriptor_set_allocate(pool, layout)
+		if !ok do return false
+		out[i] = set
+	}
+	return true
+}
+
+@(private)
+ui_descriptor_set_write_sampler :: proc(set: vk.DescriptorSet, sampler: vk.Sampler, view: vk.ImageView) {
+	info := vk.DescriptorImageInfo {
+		sampler     = sampler,
+		imageView   = view,
+		imageLayout = .SHADER_READ_ONLY_OPTIMAL,
+	}
+	write := vk.WriteDescriptorSet {
+		sType           = .WRITE_DESCRIPTOR_SET,
+		dstSet          = set,
+		dstBinding      = 0,
+		descriptorType  = .COMBINED_IMAGE_SAMPLER,
+		descriptorCount = 1,
+		pImageInfo      = &info,
+	}
+	vk.UpdateDescriptorSets(VULKAN_STATE.device, 1, &write, 0, nil)
+}
+
+UI_Texture_Pool_Entry :: struct {
+	id:  u32,
+	set: vk.DescriptorSet,
+}
+
+// ui_descriptor_pool_grow replaces the pool with one of twice the capacity,
+// reallocating every live set against the same images and samplers. Growth is
+// rare (only past the initial atlas capacity), so waiting for the device before
+// dropping the old pool keeps in-flight command buffers valid.
+@(private)
+ui_descriptor_pool_grow :: proc() -> bool {
+	st := &UI_RENDER
+	if st.descriptor_pool == {} do return false
+
+	capacity := max(st.descriptor_pool_capacity * 2, UI_TEXTURE_POOL_INITIAL_SETS)
+	pool, pool_ok := ui_descriptor_pool_create(capacity)
+	if !pool_ok {
+		log.warn("[BF_GPU/Vulkan] UI overlay: descriptor pool grow failed")
+		return false
+	}
+
+	layer_set: vk.DescriptorSet
+	if st.layer.view != {} {
+		set, ok := ui_descriptor_set_allocate(pool, st.texture_layout)
+		if !ok {
+			vk.DestroyDescriptorPool(VULKAN_STATE.device, pool, nil)
+			return false
+		}
+		ui_descriptor_set_write_sampler(set, st.sampler, st.layer.view)
+		layer_set = set
+	}
+
+	backdrop_sets: [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet
+	if st.backdrop.view != {} {
+		for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
+			set, ok := ui_descriptor_set_allocate(pool, st.backdrop_layout)
+			if !ok {
+				vk.DestroyDescriptorPool(VULKAN_STATE.device, pool, nil)
+				return false
+			}
+			ui_descriptor_set_write_sampler(set, st.backdrop.sampler, st.backdrop.view)
+			backdrop_sets[i] = set
+		}
+	}
+
+	placeholder_set: vk.DescriptorSet
+	if st.placeholder_view != {} {
+		set, ok := ui_descriptor_set_allocate(pool, st.backdrop_layout)
+		if !ok {
+			vk.DestroyDescriptorPool(VULKAN_STATE.device, pool, nil)
+			return false
+		}
+		ui_descriptor_set_write_sampler(set, st.sampler, st.placeholder_view)
+		placeholder_set = set
+	}
+
+	entries: [dynamic]UI_Texture_Pool_Entry
+	defer delete(entries)
+	for id, &tex in st.textures {
+		set, ok := ui_descriptor_set_allocate(pool, st.texture_layout)
+		if !ok {
+			vk.DestroyDescriptorPool(VULKAN_STATE.device, pool, nil)
+			return false
+		}
+		ui_descriptor_set_write_sampler(set, st.sampler, tex.view)
+		append(&entries, UI_Texture_Pool_Entry{id = id, set = set})
+	}
+
+	_ = vk.DeviceWaitIdle(VULKAN_STATE.device)
+	old_pool := st.descriptor_pool
+	st.descriptor_pool = pool
+	st.descriptor_pool_capacity = capacity
+	if st.layer.view != {} do st.layer.set = layer_set
+	if st.backdrop.view != {} do st.backdrop_sets = backdrop_sets
+	if st.placeholder_view != {} do st.placeholder_set = placeholder_set
+	for entry in entries {
+		if tex, ok := st.textures[entry.id]; ok {
+			tex.set = entry.set
+			st.textures[entry.id] = tex
+		}
+	}
+	vk.DestroyDescriptorPool(VULKAN_STATE.device, old_pool, nil)
+	return true
+}
+
+// ui_allocate_descriptor_sets allocates `count` sets, growing the pool once
+// when the initial allocation runs out of room.
+@(private)
+ui_allocate_descriptor_sets :: proc(
+	layout: vk.DescriptorSetLayout,
+	out: []vk.DescriptorSet,
+) -> bool {
+	st := &UI_RENDER
+	for i in 0 ..< len(out) do out[i] = {}
+
+	if ui_descriptor_sets_fill(st.descriptor_pool, layout, out) do return true
+	for i in 0 ..< len(out) {
+		if out[i] != {} {
+			vk.FreeDescriptorSets(VULKAN_STATE.device, st.descriptor_pool, 1, &out[i])
+			out[i] = {}
+		}
+	}
+	if !ui_descriptor_pool_grow() do return false
+	return ui_descriptor_sets_fill(st.descriptor_pool, layout, out)
+}
 
 // Retained layer
 
@@ -172,20 +351,14 @@ ui_layer_ensure :: proc(st: ^UI_Render_State) -> bool {
 		return false
 	}
 
-	layouts := [1]vk.DescriptorSetLayout {st.texture_layout}
-	set: vk.DescriptorSet
-	alloc_info := vk.DescriptorSetAllocateInfo {
-		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
-		descriptorPool     = st.descriptor_pool,
-		descriptorSetCount = 1,
-		pSetLayouts        = &layouts[0],
-	}
-	if vk.AllocateDescriptorSets(VULKAN_STATE.device, &alloc_info, &set) != .SUCCESS {
+	sets: [1]vk.DescriptorSet
+	if !ui_allocate_descriptor_sets(st.texture_layout, sets[:]) {
 		log.warn("[BF_GPU/Vulkan] UI layer: descriptor set allocation failed")
 		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
 		vulkan_destroy_image_now(&image)
 		return false
 	}
+	set := sets[0]
 	image_info := vk.DescriptorImageInfo {
 		sampler     = st.sampler,
 		imageView   = view,
@@ -542,16 +715,8 @@ ui_backdrop_ensure :: proc(st: ^UI_Render_State) -> bool {
 		return false
 	}
 
-	set_layouts: [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSetLayout
-	for i in 0 ..< MAX_FRAMES_IN_FLIGHT do set_layouts[i] = st.backdrop_layout
 	sets: [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet
-	alloc_info := vk.DescriptorSetAllocateInfo {
-		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
-		descriptorPool     = st.descriptor_pool,
-		descriptorSetCount = MAX_FRAMES_IN_FLIGHT,
-		pSetLayouts        = &set_layouts[0],
-	}
-	if vk.AllocateDescriptorSets(VULKAN_STATE.device, &alloc_info, &sets[0]) != .SUCCESS {
+	if !ui_allocate_descriptor_sets(st.backdrop_layout, sets[:]) {
 		log.warn("[BF_GPU/Vulkan] UI backdrop: descriptor set allocation failed")
 		vk.DestroySampler(VULKAN_STATE.device, sampler, nil)
 		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
@@ -633,19 +798,13 @@ ui_placeholder_ensure :: proc(st: ^UI_Render_State) -> bool {
 		return false
 	}
 
-	layouts := [1]vk.DescriptorSetLayout{st.backdrop_layout}
-	set: vk.DescriptorSet
-	alloc_info := vk.DescriptorSetAllocateInfo {
-		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
-		descriptorPool     = st.descriptor_pool,
-		descriptorSetCount = 1,
-		pSetLayouts        = &layouts[0],
-	}
-	if vk.AllocateDescriptorSets(VULKAN_STATE.device, &alloc_info, &set) != .SUCCESS {
+	sets: [1]vk.DescriptorSet
+	if !ui_allocate_descriptor_sets(st.backdrop_layout, sets[:]) {
 		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
 		vulkan_destroy_image_now(&image)
 		return false
 	}
+	set := sets[0]
 
 	image_info := vk.DescriptorImageInfo {
 		sampler     = st.sampler,
@@ -740,23 +899,18 @@ vulkan_ui_init :: proc() -> bool {
 	}
 
 	// One set per atlas texture, one backdrop set per frame in flight, the
-	// retained layer's set and the 1x1 float placeholder.
-	pool_sizes := [1]vk.DescriptorPoolSize {
-		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = UI_MAX_TEXTURES + MAX_FRAMES_IN_FLIGHT + 2},
-	}
-	pool_info := vk.DescriptorPoolCreateInfo {
-		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
-		maxSets       = UI_MAX_TEXTURES + MAX_FRAMES_IN_FLIGHT + 2,
-		poolSizeCount = 1,
-		pPoolSizes    = &pool_sizes[0],
-	}
-	if vk.CreateDescriptorPool(VULKAN_STATE.device, &pool_info, nil, &st.descriptor_pool) != .SUCCESS {
+	// retained layer's set and the 1x1 float placeholder. The pool grows by
+	// doubling when more atlas pages arrive.
+	pool, pool_ok := ui_descriptor_pool_create(UI_TEXTURE_POOL_INITIAL_SETS)
+	if !pool_ok {
 		log.warn("[BF_GPU/Vulkan] UI overlay: descriptor pool failed")
 		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, st.texture_layout, nil)
 		vulkan_backend_destroy_shader_impl(frag)
 		vulkan_backend_destroy_shader_impl(vert)
 		return false
 	}
+	st.descriptor_pool = pool
+	st.descriptor_pool_capacity = UI_TEXTURE_POOL_INITIAL_SETS
 
 	sampler_info := vk.SamplerCreateInfo {
 		sType        = .SAMPLER_CREATE_INFO,
@@ -781,14 +935,14 @@ vulkan_ui_init :: proc() -> bool {
 		{binding = 0, stride = UI_VERTEX_STRIDE, inputRate = .VERTEX},
 	}
 	attributes := [8]vk.VertexInputAttributeDescription {
-		{location = 0, binding = 0, format = .R32G32_SFLOAT,       offset = u32(offset_of(Core.UI_Draw_Vertex, pos))},
-		{location = 1, binding = 0, format = .R16G16_UNORM,        offset = u32(offset_of(Core.UI_Draw_Vertex, uv))},
-		{location = 2, binding = 0, format = .R8G8B8A8_UNORM,      offset = u32(offset_of(Core.UI_Draw_Vertex, colour))},
-		{location = 3, binding = 0, format = .R32G32B32A32_SFLOAT, offset = u32(offset_of(Core.UI_Draw_Vertex, shape))},
-		{location = 4, binding = 0, format = .R32G32_SFLOAT,       offset = u32(offset_of(Core.UI_Draw_Vertex, local))},
-		{location = 5, binding = 0, format = .R16G16B16A16_UNORM,  offset = u32(offset_of(Core.UI_Draw_Vertex, corners))},
-		{location = 6, binding = 0, format = .R16G16B16A16_SNORM,  offset = u32(offset_of(Core.UI_Draw_Vertex, border))},
-		{location = 7, binding = 0, format = .R32_SFLOAT,          offset = u32(offset_of(Core.UI_Draw_Vertex, opacity))},
+		{location = 0, binding = 0, format = .R32G32_SFLOAT,       offset = u32(offset_of(CoreUI.UI_Draw_Vertex, pos))},
+		{location = 1, binding = 0, format = .R16G16_UNORM,        offset = u32(offset_of(CoreUI.UI_Draw_Vertex, uv))},
+		{location = 2, binding = 0, format = .R8G8B8A8_UNORM,      offset = u32(offset_of(CoreUI.UI_Draw_Vertex, colour))},
+		{location = 3, binding = 0, format = .R32G32B32A32_SFLOAT, offset = u32(offset_of(CoreUI.UI_Draw_Vertex, shape))},
+		{location = 4, binding = 0, format = .R32G32_SFLOAT,       offset = u32(offset_of(CoreUI.UI_Draw_Vertex, local))},
+		{location = 5, binding = 0, format = .R16G16B16A16_UNORM,  offset = u32(offset_of(CoreUI.UI_Draw_Vertex, corners))},
+		{location = 6, binding = 0, format = .R16G16B16A16_SNORM,  offset = u32(offset_of(CoreUI.UI_Draw_Vertex, border))},
+		{location = 7, binding = 0, format = .R32_SFLOAT,          offset = u32(offset_of(CoreUI.UI_Draw_Vertex, opacity))},
 	}
 
 	set_layouts := [2]vk.DescriptorSetLayout {st.texture_layout, st.backdrop_layout}
@@ -950,8 +1104,10 @@ ui_ensure_buffer :: proc(buf: ^UI_GPU_Buffer, required: int, usage: vk.BufferUsa
 	if required <= 0 do return true
 	if buf.buffer.buffer != {} && buf.capacity >= required do return true
 
+	previous := buf.capacity
 	ui_destroy_buffer(buf)
-	capacity := max(required + required / 2, 64 * 1024)
+	capacity := max(previous * 2, 64 * 1024)
+	for capacity < required do capacity *= 2
 	created, ok := vulkan_create_buffer(vk.DeviceSize(capacity), usage, .CPU_TO_GPU)
 	if !ok do return false
 
@@ -999,19 +1155,14 @@ ui_ensure_texture :: proc(id: u32, width, height: i32) -> (gpu: UI_GPU_Texture, 
 		return {}, false
 	}
 
-	set: vk.DescriptorSet
-	set_info := vk.DescriptorSetAllocateInfo {
-		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
-		descriptorPool     = st.descriptor_pool,
-		descriptorSetCount = 1,
-		pSetLayouts        = &st.texture_layout,
-	}
-	if vk.AllocateDescriptorSets(VULKAN_STATE.device, &set_info, &set) != .SUCCESS {
+	sets: [1]vk.DescriptorSet
+	if !ui_allocate_descriptor_sets(st.texture_layout, sets[:]) {
 		log.warn("[BF_GPU/Vulkan] UI texture: descriptor set allocation failed")
 		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
 		vulkan_destroy_image_now(&image)
 		return {}, false
 	}
+	set := sets[0]
 
 	image_info := vk.DescriptorImageInfo {
 		sampler     = st.sampler,
@@ -1284,7 +1435,7 @@ vulkan_ui_upload_frame :: proc() {
 		if !ui_ensure_buffer(vb, bytes, {.VERTEX_BUFFER}) do return
 		if vb.revision != cpu.frame_revision {
 			mem.copy(vb.mapped, raw_data(cpu.vertices), bytes)
-			_ = vma.FlushAllocation(VULKAN_STATE.allocator, vb.buffer.allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE))
+			_ = vma.FlushAllocation(VULKAN_STATE.allocator, vb.buffer.allocation, 0, vk.DeviceSize(bytes))
 			vb.revision = cpu.frame_revision
 		}
 	}
@@ -1294,7 +1445,7 @@ vulkan_ui_upload_frame :: proc() {
 		if !ui_ensure_buffer(ib, bytes, {.INDEX_BUFFER}) do return
 		if ib.revision != cpu.frame_revision {
 			mem.copy(ib.mapped, raw_data(cpu.indices), bytes)
-			_ = vma.FlushAllocation(VULKAN_STATE.allocator, ib.buffer.allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE))
+			_ = vma.FlushAllocation(VULKAN_STATE.allocator, ib.buffer.allocation, 0, vk.DeviceSize(bytes))
 			ib.revision = cpu.frame_revision
 		}
 	}
