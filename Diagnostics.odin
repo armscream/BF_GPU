@@ -219,6 +219,11 @@ Renderer_Diagnostics :: struct {
 		terrain_visible:     Stage_Timing,
 		terrain_hiz_culled:  Stage_Timing,
 	},
+	terrain: struct {
+		build_ns:  Stage_Timing,
+		upload_ns: Stage_Timing,
+		chunks:    Stage_Timing,
+	},
 	// CPU visibility bridge work; only meaningful when cpu_visibility is active.
 	cpu_bridge: struct {
 		chunk_visible:    Stage_Timing,
@@ -567,6 +572,17 @@ diag_record_scalar :: proc(stage: ^Stage_Timing, frame_index: u64, value: u64) {
 	if u64(stage.filled) < frame_index + 1 {
 		stage.filled = min(u32(frame_index + 1), u32(DIAG_FRAME_HISTORY))
 	}
+}
+
+// diag_record_terrain stores the latest terrain build/upload cost and chunk count.
+diag_record_terrain :: proc(frame_index: u64, build_ns, upload_ns: u64, chunk_count: u32) {
+	if !DIAGNOSTICS_STATE.initialized do return
+	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
+	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
+	d := &DIAGNOSTICS_STATE
+	diag_record_scalar(&d.terrain.build_ns, frame_index, build_ns)
+	diag_record_scalar(&d.terrain.upload_ns, frame_index, upload_ns)
+	diag_record_scalar(&d.terrain.chunks, frame_index, u64(chunk_count))
 }
 
 // diag_take_gpu_wait_ns records how long the host blocked on the graphics
@@ -1336,7 +1352,10 @@ renderer_diagnostics_json_string :: proc(allocator := context.allocator) -> stri
 		val_at(d.culling.meshlet_hiz_culled),
 		val_at(d.culling.terrain_candidates), val_at(d.culling.terrain_culled),
 		val_at(d.culling.terrain_visible), val_at(d.culling.terrain_hiz_culled))
-	strings.write_string(&sb, "\"cpu_bridge\":")
+strings.write_string(&sb, "\"terrain\":")
+wf(&sb, "{\"build_ns\":%d,\"upload_ns\":%d,\"chunks\":%d},",
+	val_at(d.terrain.build_ns), val_at(d.terrain.upload_ns), val_at(d.terrain.chunks))
+strings.write_string(&sb, "\"cpu_bridge\":")
 	wf(&sb, "{\"chunk_visible\":%d,\"chunk_culled\":%d," +
 		"\"instance_visible\":%d,\"instance_culled\":%d," +
 		"\"mesh_visible\":%d,\"mesh_culled\":%d,\"cached\":%d},",
@@ -1887,6 +1906,12 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 		"Culling terrain - %d/%d (culled/candidates) visible=%d hiz=%d\n",
 		val_at(d.culling.terrain_culled), val_at(d.culling.terrain_candidates),
 		val_at(d.culling.terrain_visible), val_at(d.culling.terrain_hiz_culled),
+	)
+	appendf(&sb,
+		"Terrain profile - build=%.2fms upload=%.3fms chunks=%d\n",
+		f64(val_at(d.terrain.build_ns)) / 1_000_000.0,
+		f64(val_at(d.terrain.upload_ns)) / 1_000_000.0,
+		val_at(d.terrain.chunks),
 	)
 	appendf(&sb,
 		"CPU bridge - chunk=%d/%d instance=%d/%d mesh=%d/%d cached=%d (visible/candidates)\n",

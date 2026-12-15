@@ -3619,8 +3619,21 @@ terrain_mesh_prepare_frame :: proc() {
 		probe := terrain_probe_enabled()
 		upload_start := time.tick_now()
 		nchunks, upload_ok := terrain_mesh_upload_slot_at(i, slot)
+		upload_ns_i64 := time.duration_nanoseconds(time.tick_since(upload_start))
+		{
+			state_diag := &TERRAIN_MESHES[i]
+			sync.mutex_lock(&state_diag.lock)
+			build_ns := state_diag.last_build_ns
+			sync.mutex_unlock(&state_diag.lock)
+			diag_record_terrain(
+				MODULE_STATE_VALUE.frame_ctx.frame_idx,
+				u64(build_ns > 0 ? build_ns : 0),
+				u64(upload_ns_i64 > 0 ? upload_ns_i64 : 0),
+				nchunks,
+			)
+		}
 		if probe {
-			upload_ns := time.duration_nanoseconds(time.tick_since(upload_start))
+			upload_ns := upload_ns_i64
 			if !TERRAIN_PROBE_ONCE {
 				TERRAIN_PROBE_ONCE = true
 				state_diag := &TERRAIN_MESHES[i]
