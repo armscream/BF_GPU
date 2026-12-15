@@ -76,6 +76,9 @@ UI_Layer :: struct {
 	content_bounds:   [4]f32,
 	has_bounds:       bool,
 	initialized:      bool,
+	// needs_full forces the next paint to clear and replay the whole layer.
+	// A direct-path frame (glass) bypasses the layer, so the layer missed it.
+	needs_full:       bool,
 }
 
 UI_Render_State :: struct {
@@ -213,7 +216,7 @@ ui_layer_ensure :: proc(st: ^UI_Render_State) -> bool {
 @(private)
 ui_layer_repaint_rect :: proc(st: ^UI_Render_State, cpu: ^GPU_UI_State) -> (rect: [4]f32, needed: bool) {
 	l := &st.layer
-	if !l.initialized {
+	if !l.initialized || l.needs_full {
 		return {0, 0, f32(l.width), f32(l.height)}, true
 	}
 	if !cpu.frame_partial {
@@ -373,6 +376,7 @@ ui_layer_paint :: proc(cmd: vk.CommandBuffer, st: ^UI_Render_State, cpu: ^GPU_UI
 			l.has_bounds = true
 		}
 		l.initialized = true
+		l.needs_full = false
 		l.painted_revision = cpu.frame_revision
 	}
 
@@ -1461,7 +1465,11 @@ vulkan_ui_draw :: proc(cmd: vk.CommandBuffer, image_index: u32) -> bool {
 	}
 
 	// Glass reads the scene the composite already wrote, so the capture has to
-	// run before the UI blends on top of it.
+	// run before the UI blends on top of it. It also bypasses the retained
+	// layer; the layer missed this frame, so force a full repaint next time.
+	if st.layer.image.image != {} {
+		st.layer.needs_full = true
+	}
 	if cpu.frame_has_glass && st.backdrop.image.image != {} {
 		ui_record_backdrop_capture(cmd, image_index)
 	}
@@ -1495,21 +1503,10 @@ vulkan_ui_draw :: proc(cmd: vk.CommandBuffer, image_index: u32) -> bool {
 		width = f32(extent.width), height = f32(extent.height),
 		minDepth = 0, maxDepth = 1,
 	}
-	// A partial frame only needs the dirty rectangle repainted; the overlay
-	// pass loads the rest of the swapchain, so a scissor is enough.
+	// The direct path draws into the swapchain the scene was re-rendered into
+	// this frame, so every pixel of the frame has to be replayed. `frame_partial`
+	// only applies to the retained layer, which keeps the rest of its pixels.
 	scissor := vk.Rect2D{offset = {0, 0}, extent = extent}
-	if cpu.frame_partial {
-		x0 := max(cpu.frame_dirty[0], 0)
-		y0 := max(cpu.frame_dirty[1], 0)
-		x1 := min(cpu.frame_dirty[0] + cpu.frame_dirty[2], f32(extent.width))
-		y1 := min(cpu.frame_dirty[1] + cpu.frame_dirty[3], f32(extent.height))
-		if x1 > x0 && y1 > y0 {
-			scissor = vk.Rect2D {
-				offset = {i32(x0), i32(y0)},
-				extent = {u32(x1 - x0), u32(y1 - y0)},
-			}
-		}
-	}
 	vk.CmdSetViewport(cmd, 0, 1, &viewport)
 	vk.CmdSetScissor(cmd, 0, 1, &scissor)
 

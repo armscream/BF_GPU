@@ -44,8 +44,9 @@ GPU_UI_State :: struct {
 	frame_scale:   f32,
 	frame_revision: u64,
 	frame_valid:   bool,
-	// A partial frame only repaints `frame_dirty`; the rest of the swapchain
-	// is left as the overlay pass's LOAD left it.
+	// A partial frame only repaints `frame_dirty` in the retained UI layer;
+	// the direct overlay path ignores it because the scene overwrote the
+	// swapchain this frame.
 	frame_partial: bool,
 	frame_dirty:   [4]f32,
 	// True when any submitted command draws a backdrop-glass shape; only then does
