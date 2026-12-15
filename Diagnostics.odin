@@ -459,24 +459,12 @@ Renderer_Diagnostics :: struct {
 	frames_completion_frame_id: u64,
 }
 
-@(private)
-DIAGNOSTICS_STATE: Renderer_Diagnostics
-
-// DIAGNOSTICS_MUTEX serialises every read+write of DIAGNOSTICS_STATE so the
-// recorders (render / asset / completion threads) cannot clobber each other and
-// tests can snapshot+restore under the same lock. Recursive because a recorder
-// can re-enter through the dump path (init -> dump -> string; tick -> same).
-@(private)
-DIAGNOSTICS_MUTEX: sync.Recursive_Mutex
-
 // diag_lock / diag_unlock are the canonical entry/exit points.
 @(private)
-diag_lock :: proc() { sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX) }
+diag_lock :: proc() { sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex) }
 @(private)
-diag_unlock :: proc() { sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX) }
+diag_unlock :: proc() { sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex) }
 
-@(private)
-DIAGNOSTICS_GPU_STATE: Vulkan_Diagnostics_State
 
 // Vulkan_Diagnostics_State is the backend-private side of the diagnostics. Lives
 // in BF_GPU, never escapes the package. Tests that touch it simulate a no-Vulkan
@@ -495,12 +483,12 @@ Vulkan_Diagnostics_State :: struct {
 // accumulators, then writes an initial empty snapshot so the file exists even
 // if a crash prevents the periodic dump.
 renderer_diagnostics_init :: proc() {
-	if DIAGNOSTICS_STATE.initialized do return
-	DIAGNOSTICS_STATE.initialized = true
-	DIAGNOSTICS_STATE.wall_clock_anchor_ns = time.time_to_unix_nano(time.now())
-	DIAGNOSTICS_STATE.frames.in_flight = u32(MAX_FRAMES_IN_FLIGHT)
-	DIAGNOSTICS_STATE.frames.completion_value = 0
-	DIAGNOSTICS_STATE.frames.oldest_uncompleted_value = 0
+	if BF_GPU_STATE.diagnostics.initialized do return
+	BF_GPU_STATE.diagnostics.initialized = true
+	BF_GPU_STATE.diagnostics.wall_clock_anchor_ns = time.time_to_unix_nano(time.now())
+	BF_GPU_STATE.diagnostics.frames.in_flight = u32(MAX_FRAMES_IN_FLIGHT)
+	BF_GPU_STATE.diagnostics.frames.completion_value = 0
+	BF_GPU_STATE.diagnostics.frames.oldest_uncompleted_value = 0
 	log.info("[BF_GPU] Renderer diagnostics initialised")
 	diag_dump_to_file()
 }
@@ -508,16 +496,16 @@ renderer_diagnostics_init :: proc() {
 // renderer_diagnostics_shutdown zeros the aggregate counters. The Vulkan-side
 // state is released by vulkan_diag_shutdown before this runs.
 renderer_diagnostics_shutdown :: proc() {
-	if !DIAGNOSTICS_STATE.initialized do return
-	DIAGNOSTICS_STATE = {}
-	DIAGNOSTICS_STATE.frames.in_flight = u32(MAX_FRAMES_IN_FLIGHT)
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	BF_GPU_STATE.diagnostics = {}
+	BF_GPU_STATE.diagnostics.frames.in_flight = u32(MAX_FRAMES_IN_FLIGHT)
 	log.info("[BF_GPU] Renderer diagnostics shut down")
 }
 
 // renderer_diagnostics returns a read-only pointer to the rolling snapshot.
 // Production callers should copy the struct out before reading fields.
 renderer_diagnostics :: proc() -> ^Renderer_Diagnostics {
-	return &DIAGNOSTICS_STATE
+	return &BF_GPU_STATE.diagnostics
 }
 
 // diag_begin_frame marks the wall-clock start of a logical frame.
@@ -528,10 +516,10 @@ diag_begin_frame :: proc() -> i64 {
 // diag_finish_stage records the end time of a named CPU stage and rolls the
 // delta into the matching Stage_Timing ring slot.
 diag_finish_stage :: proc(stage: ^Stage_Timing, frame_index: u64, begin_ns: i64) {
-	if !DIAGNOSTICS_STATE.initialized do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
 	if stage == nil do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
 	end_ns := time.time_to_unix_nano(time.now())
 	delta := u64(end_ns - begin_ns)
 	if delta < 0 do delta = 0
@@ -547,10 +535,10 @@ diag_finish_stage :: proc(stage: ^Stage_Timing, frame_index: u64, begin_ns: i64)
 // diag_record_post_state snapshots the active post-chain settings. The
 // exposure value is the CPU-resolved multiplier (0 for auto mode).
 diag_record_post_state :: proc(settings: Post_Settings, exposure: f32) {
-	if !DIAGNOSTICS_STATE.initialized do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
 	diag_lock()
 	defer diag_unlock()
-	DIAGNOSTICS_STATE.post = {
+	BF_GPU_STATE.diagnostics.post = {
 		exposure_mode = u32(settings.exposure_mode),
 		exposure      = exposure,
 		tonemap       = u32(settings.tonemap),
@@ -562,10 +550,10 @@ diag_record_post_state :: proc(settings: Post_Settings, exposure: f32) {
 // diag_record_scalar writes a scalar (visible count, indirect count, upload
 // bytes, ...) into the Stage_Timing ring as its payload.
 diag_record_scalar :: proc(stage: ^Stage_Timing, frame_index: u64, value: u64) {
-	if !DIAGNOSTICS_STATE.initialized do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
 	if stage == nil do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
 	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
 	stage.ns[ring_index] = value
 	stage.index = ring_index
@@ -576,10 +564,10 @@ diag_record_scalar :: proc(stage: ^Stage_Timing, frame_index: u64, value: u64) {
 
 // diag_record_terrain stores the latest terrain build/upload cost and chunk count.
 diag_record_terrain :: proc(frame_index: u64, build_ns, upload_ns: u64, chunk_count: u32) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	diag_record_scalar(&d.terrain.build_ns, frame_index, build_ns)
 	diag_record_scalar(&d.terrain.upload_ns, frame_index, upload_ns)
 	diag_record_scalar(&d.terrain.chunks, frame_index, u64(chunk_count))
@@ -588,14 +576,14 @@ diag_record_terrain :: proc(frame_index: u64, build_ns, upload_ns: u64, chunk_co
 // diag_take_gpu_wait_ns records how long the host blocked on the graphics
 // timeline before reusing a frame slot (GPU-bound vs CPU-bound framing).
 diag_take_gpu_wait_ns :: proc(frame_index: u64, wait_ns: u64) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
 	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
-	DIAGNOSTICS_STATE.cpu.gpu_wait.ns[ring_index] = wait_ns
-	DIAGNOSTICS_STATE.cpu.gpu_wait.index = ring_index
-	if u64(DIAGNOSTICS_STATE.cpu.gpu_wait.filled) < frame_index + 1 {
-		DIAGNOSTICS_STATE.cpu.gpu_wait.filled = min(
+	BF_GPU_STATE.diagnostics.cpu.gpu_wait.ns[ring_index] = wait_ns
+	BF_GPU_STATE.diagnostics.cpu.gpu_wait.index = ring_index
+	if u64(BF_GPU_STATE.diagnostics.cpu.gpu_wait.filled) < frame_index + 1 {
+		BF_GPU_STATE.diagnostics.cpu.gpu_wait.filled = min(
 			u32(frame_index + 1),
 			u32(DIAG_FRAME_HISTORY),
 		)
@@ -610,10 +598,10 @@ LAST_PRESENTED_FRAME_NS: u64
 // diag_record_frame_finish writes the end-of-frame wall time into
 // cpu.total_frame.
 diag_record_frame_finish :: proc(frame_index: u64, begin_ns: i64) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	diag_finish_stage(&DIAGNOSTICS_STATE.cpu.total_frame, frame_index, begin_ns)
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.total_frame, frame_index, begin_ns)
 	idx := u32(frame_index % u64(DIAG_FRAME_HISTORY))
-	LAST_PRESENTED_FRAME_NS = DIAGNOSTICS_STATE.cpu.total_frame.ns[idx]
+	LAST_PRESENTED_FRAME_NS = BF_GPU_STATE.diagnostics.cpu.total_frame.ns[idx]
 }
 
 // diag_record_frame_skipped records a skipped frame without poisoning the
@@ -621,10 +609,10 @@ diag_record_frame_finish :: proc(frame_index: u64, begin_ns: i64) {
 // near-zero total and an fps spike; carrying the last real frame keeps the
 // latest value and the p50 window representative.
 diag_record_frame_skipped :: proc(frame_index: u64) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	stage := &DIAGNOSTICS_STATE.cpu.total_frame
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	stage := &BF_GPU_STATE.diagnostics.cpu.total_frame
 	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
 	stage.ns[ring_index] = LAST_PRESENTED_FRAME_NS
 	stage.index = ring_index
@@ -636,11 +624,11 @@ diag_record_frame_skipped :: proc(frame_index: u64) {
 // diag_record_extraction folds the Extraction_Stats into the visible-count and
 // scene-cost rings.
 diag_record_extraction :: proc(frame_index: u64, stats: ^Extraction_Stats) {
-	if !DIAGNOSTICS_STATE.initialized do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
 	if stats == nil do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	diag_record_scalar(&d.visible.chunks,           frame_index, u64(stats.chunks_visited))
 	diag_record_scalar(&d.visible.models,           frame_index, u64(stats.entities_visited))
 	diag_record_scalar(&d.indirect.draw_calls,      frame_index, u64(stats.instances_retained))
@@ -663,11 +651,11 @@ diag_record_extraction :: proc(frame_index: u64, stats: ^Extraction_Stats) {
 
 // diag_record_gpu_scene mirrors the per-frame counts published on GPU_Scene.
 diag_record_gpu_scene :: proc(frame_index: u64, gpu: ^GPU_Scene) {
-	if !DIAGNOSTICS_STATE.initialized do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
 	if gpu == nil do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	diag_record_scalar(&d.visible.meshes,         frame_index, u64(gpu.frame_all_transforms))
 	morton_clusters: u32 = 0
 	if vulkan_morton_active() do morton_clusters = vulkan_morton_cluster_count()
@@ -754,10 +742,10 @@ diag_record_gpu_scene :: proc(frame_index: u64, gpu: ^GPU_Scene) {
 // diag_record_pipeline_audit snapshots the pipeline / state audit and the
 // tuning configuration. `store` may be nil (tests / pre-init).
 diag_record_pipeline_audit :: proc(scene: ^Render_Scene, gpu: ^GPU_Scene, store: ^GPU_Resource_Store) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 
 	stats := vulkan_pipeline_audit_stats()
 	p := &d.pipelines
@@ -840,11 +828,11 @@ diag_record_pipeline_audit :: proc(scene: ^Render_Scene, gpu: ^GPU_Scene, store:
 // diag_record_scene_memory snapshots the resident byte count of the CPU
 // Render_Scene + GPU_Scene mirror and stashes the latest GPU pool breakdown.
 diag_record_scene_memory :: proc(frame_index: u64, scene: ^Render_Scene, gpu: ^GPU_Scene) {
-	if !DIAGNOSTICS_STATE.initialized do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
 	if scene == nil || gpu == nil do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 
 	rbytes := total_render_pool_bytes(render_scene_byte_count(scene))
 	gbytes := Total(gpu_scene_byte_count(gpu))
@@ -858,11 +846,11 @@ diag_record_scene_memory :: proc(frame_index: u64, scene: ^Render_Scene, gpu: ^G
 // accumulates into the per-frame ring, the lifetime by_kind bytes counter and
 // the per-kind ring. No-op when bytes == 0.
 diag_record_upload_bandwidth_with_kind :: proc(kind: Upload_Kind, frame_index: u64, bytes: u64) {
-	if !DIAGNOSTICS_STATE.initialized do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
 	if bytes == 0 do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
 	d.upload.bytes_submitted.ns[ring_index] += bytes
 	d.upload.bytes_submitted.index = ring_index
@@ -888,10 +876,10 @@ diag_record_upload_bandwidth_with_kind :: proc(kind: Upload_Kind, frame_index: u
 // diag_record_upload_count_with_kind tracks per-kind upload call counts
 // (lifetime + per-frame).
 diag_record_upload_count_with_kind :: proc(kind: Upload_Kind, frame_index: u64) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
 	d.upload.uploads.ns[ring_index] += 1
 	d.upload.uploads.index = ring_index
@@ -916,10 +904,10 @@ diag_record_upload_count_with_kind :: proc(kind: Upload_Kind, frame_index: u64) 
 // diag_record_asset_buffer_created_with_kind bumps the per-frame asset-buffer
 // ring and the per-kind lifetime count.
 diag_record_asset_buffer_created_with_kind :: proc(kind: Upload_Kind, frame_index: u64) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
 	d.upload.asset_buffers.ns[ring_index] += 1
 	d.upload.asset_buffers.index = ring_index
@@ -938,10 +926,10 @@ diag_record_asset_buffer_created_with_kind :: proc(kind: Upload_Kind, frame_inde
 // diag_record_image_created / destroyed accumulate per-frame image churn and
 // keep the lifetime image counter in gpu_memory.
 diag_record_image_created :: proc(frame_index: u64) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
 	d.upload.images_created.ns[ring_index] += 1
 	d.upload.images_created.index = ring_index
@@ -954,10 +942,10 @@ diag_record_image_created :: proc(frame_index: u64) {
 	d.gpu_memory.image_count += 1
 }
 diag_record_image_destroyed :: proc(frame_index: u64) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
 	d.upload.images_destroyed.ns[ring_index] += 1
 	d.upload.images_destroyed.index = ring_index
@@ -974,16 +962,16 @@ diag_record_image_destroyed :: proc(frame_index: u64) {
 
 // diag_record_sampler_created / destroyed mirror the image hooks for VkSampler.
 diag_record_sampler_created :: proc() {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	DIAGNOSTICS_STATE.gpu_memory.sampler_count += 1
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	BF_GPU_STATE.diagnostics.gpu_memory.sampler_count += 1
 }
 diag_record_sampler_destroyed :: proc() {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	if d.gpu_memory.sampler_count > 0 {
 		d.gpu_memory.sampler_count -= 1
 	}
@@ -991,10 +979,10 @@ diag_record_sampler_destroyed :: proc() {
 
 // diag_inc_asset_created bumps a lifetime asset-creation counter.
 diag_inc_asset_created :: proc(kind: Asset_Creation_Kind) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	switch kind {
 	case .Model:     d.asset.models_created += 1
 	case .Mesh:      d.asset.meshes_created += 1
@@ -1047,11 +1035,11 @@ diag_kind_from_usage :: proc(usage: Gpu_Buffer_Usage) -> Upload_Kind {
 // per-heap-bucket and suballocator stats. Cheap but does a Vulkan call, so the
 // caller throttles it via DIAG_MEMORY_SAMPLE_PERIOD.
 diag_update_memory_snapshot :: proc() {
-	if !DIAGNOSTICS_STATE.initialized do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
 	allocator := diag_vma_allocator()
 	if allocator == nil do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
 
 	mem_props: vk.PhysicalDeviceMemoryProperties2
 	mem_props.sType = .PHYSICAL_DEVICE_MEMORY_PROPERTIES_2
@@ -1069,7 +1057,7 @@ diag_update_memory_snapshot :: proc() {
 	stats: vma.TotalStatistics
 	vma.CalculateStatistics(allocator, &stats)
 
-	d := &DIAGNOSTICS_STATE
+	d := &BF_GPU_STATE.diagnostics
 	// Zero the per-bucket counters before re-aggregation so a bucket that went
 	// empty keeps no stale used/budget.
 	for i in 0..<int(Heap_Bucket.COUNT)         do d.gpu_memory.heaps[i] = {}
@@ -1123,7 +1111,7 @@ diag_update_memory_snapshot :: proc() {
 	sub.allocation_bytes_max   = u64(stats.total.allocationSizeMax)
 }
 
-// diag_vma_allocator / diag_vma_physical_device reach VULKAN_STATE through
+// diag_vma_allocator / diag_vma_physical_device reach BF_GPU_STATE.vulkan through
 // shims defined in Vulkan.odin (avoids a circular VMA import).
 @(private)
 diag_vma_allocator: proc() -> vma.Allocator = allocator_accessor
@@ -1133,7 +1121,7 @@ diag_vma_physical_device: proc() -> vk.PhysicalDevice = physical_device_accessor
 // diag_maybe_tick triggers the slow-path telemetry + defragmentation passes on
 // their own periods. Called once per frame from vulkan_frame.
 diag_maybe_tick :: proc(frame_index: u64) {
-	if !DIAGNOSTICS_STATE.initialized do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
 	if (frame_index % DIAG_MEMORY_SAMPLE_PERIOD) == 0 {
 		diag_update_memory_snapshot()
 	}
@@ -1151,7 +1139,7 @@ diag_maybe_tick :: proc(frame_index: u64) {
 		// The same numbers on one log line. `total` tracking `gpu_wait` means
 		// the GPU owns the frame; `submit` tracking `total` means the host is
 		// spending the frame recording / blocking in the submit step.
-		d := &DIAGNOSTICS_STATE
+		d := &BF_GPU_STATE.diagnostics
 		// `fps` is the latest frame only; `fps_p50` is the rolling-window
 		// median, the number to read for real throughput.
 		median_ms := f64(ring_stats(d.cpu.total_frame).p50) / 1_000_000.0
@@ -1185,10 +1173,10 @@ diag_defrag_telemetry :: proc(
 	stats: vma.DefragmentationStats,
 	skipped: bool,
 ) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	dt := &d.gpu_memory.defrag
 	dt.last_run_frame         = frame_index
 	dt.last_pre_unused_bytes  = pre_unused
@@ -1217,10 +1205,10 @@ diag_record_timeline_values :: proc(
 	compute_completed: u64 = 0,
 	async_compute: bool = false,
 ) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	d.frames.graphics_submitted_value = graphics_submitted
 	d.frames.completion_value = graphics_completed
 	d.frames.transfer_submitted_value = transfer_submitted
@@ -1294,13 +1282,13 @@ diag_write_jsonf :: proc(sb: ^strings.Builder, format: string, args: ..any) {
 // of renderer_diagnostics_string (BF_GPU_DIAGNOSTICS_JSON=1). Keys mirror the
 // .txt section headings.
 renderer_diagnostics_json_string :: proc(allocator := context.allocator) -> string {
-	if !DIAGNOSTICS_STATE.initialized {
+	if !BF_GPU_STATE.diagnostics.initialized {
 		// Fresh "{}" because callers `delete` the returned string.
 		return strings.clone("{}", allocator)
 	}
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	sb := strings.builder_make(allocator)
 	defer strings.builder_destroy(&sb)
 	wf :: diag_write_jsonf
@@ -1524,12 +1512,12 @@ renderer_diagnostics_dispatch :: proc(allocator := context.allocator) -> string 
 // renderer_diagnostics_brief_string is the editor-overlay variant: frame,
 // fps, aggregate memory pressure, warning rows, timeline lag and recent defrag.
 renderer_diagnostics_brief_string :: proc(allocator := context.allocator) -> string {
-	if !DIAGNOSTICS_STATE.initialized {
+	if !BF_GPU_STATE.diagnostics.initialized {
 		return strings.clone("[BF_GPU] diagnostics uninit", allocator)
 	}
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	sb := strings.builder_make(allocator)
 	defer strings.builder_destroy(&sb)
 	wf :: diag_write_jsonf
@@ -1624,7 +1612,7 @@ diag_log_file_path_json :: proc(allocator := context.allocator) -> string {
 // Errors are swallowed; a diagnostic path must never break the render loop.
 @(private)
 diag_dump_to_file :: proc() {
-	if !DIAGNOSTICS_STATE.initialized do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
 	body := renderer_diagnostics_dispatch()
 	defer delete(body)
 	path := diag_log_file_path()
@@ -1689,7 +1677,7 @@ diag_dump_to_file :: proc() {
 // diag_dump_json_to_file is the JSON counterpart of diag_dump_to_file.
 @(private)
 diag_dump_json_to_file :: proc() {
-	if !DIAGNOSTICS_STATE.initialized do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
 	body := renderer_diagnostics_json_string()
 	defer delete(body)
 	path := diag_log_file_path_json()
@@ -1736,10 +1724,10 @@ diag_record_frames_completed :: proc(
 	submitted_slots, signaled_slots, completed_slots: u32,
 	oldest_uncompleted_value: u64,
 ) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	diag_record_scalar(&d.frames.slots_submitted, frame_index, u64(submitted_slots))
 	diag_record_scalar(&d.frames.slots_signaled,  frame_index, u64(signaled_slots))
 	diag_record_scalar(&d.frames.slots_completed, frame_index, u64(completed_slots))
@@ -1752,14 +1740,14 @@ diag_record_frames_completed :: proc(
 // DIAG_FRAME_HISTORY window. The returned string is heap-allocated via the
 // caller's allocator and must be `delete`d.
 renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
-	if !DIAGNOSTICS_STATE.initialized {
+	if !BF_GPU_STATE.diagnostics.initialized {
 		return strings.clone("[BF_GPU] Renderer diagnostics not initialised.", allocator)
 	}
 	// Lock for the entire walk so a concurrent recorder can't tear the
 	// snapshot. Once a second, so the hold time is irrelevant.
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 
 	sb := strings.builder_make(allocator)
 	defer strings.builder_destroy(&sb)
@@ -1853,7 +1841,7 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 		val_at(d.visible.morton_chunks),
 	)
 	{
-		gpu := &MODULE_STATE_VALUE.gpu
+		gpu := &BF_GPU_STATE.module.gpu
 		active_sparse := sparse_map_dense(&gpu.sparse.cameras, gpu.frame_active_camera_entity)
 		main_sparse := sparse_map_dense(&gpu.sparse.cameras, gpu.frame_main_camera_entity)
 		appendf(&sb,
@@ -2488,10 +2476,10 @@ DIAG_UPLOAD_KIND_NAMES := [int(Upload_Kind.COUNT)]string{
 
 // diag_record_arena_created bumps the arena counter + capacity for a class.
 diag_record_arena_created_impl :: proc(class: GPU_Resource_Class, capacity: u64) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	idx := int(class)
 	if idx < 0 || idx >= int(GPU_Resource_Class.COUNT) do return
 	d.arenas[idx].class    = class
@@ -2501,10 +2489,10 @@ diag_record_arena_created_impl :: proc(class: GPU_Resource_Class, capacity: u64)
 
 // diag_record_arena_destroyed is the matching teardown hook.
 diag_record_arena_destroyed_impl :: proc(class: GPU_Resource_Class) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	idx := int(class)
 	if idx < 0 || idx >= int(GPU_Resource_Class.COUNT) do return
 	d.arenas[idx] = {}
@@ -2514,10 +2502,10 @@ diag_record_arena_destroyed_impl :: proc(class: GPU_Resource_Class) {
 // diag_record_arena_stats_impl replaces the per-arena snapshot with a fresh
 // GPU_Arena_Stats.
 diag_record_arena_stats_impl :: proc(stats_in: GPU_Arena_Stats) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	idx := int(stats_in.class)
 	if idx < 0 || idx >= int(GPU_Resource_Class.COUNT) do return
 	stats := stats_in
@@ -2528,10 +2516,10 @@ diag_record_arena_stats_impl :: proc(stats_in: GPU_Arena_Stats) {
 // diag_record_domain_uploads folds the upload pass's per-domain telemetry into
 // the snapshot. `stats` is indexed by Scene_Domain.
 diag_record_domain_uploads :: proc(stats: []Scene_Domain_Stats) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	sync.recursive_mutex_lock(&DIAGNOSTICS_MUTEX)
-	defer sync.recursive_mutex_unlock(&DIAGNOSTICS_MUTEX)
-	d := &DIAGNOSTICS_STATE
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
 	for stat, i in stats {
 		if i < 0 || i >= int(Scene_Domain.COUNT) do break
 		d.upload.by_domain[i] = stat
@@ -2629,33 +2617,33 @@ vulkan_debug_utils_extension_names :: proc() -> []cstring {
 // GPU timestamp query pool. Safe with validation off; the pool is created
 // unconditionally so the timer profiles work in either build mode.
 vulkan_diag_init :: proc() -> bool {
-	if DIAGNOSTICS_GPU_STATE.initialized do return true
+	if BF_GPU_STATE.vulkan.diagnostics_gpu.initialized do return true
 
 	// Host ns = (delta * period) / 1e6.
-	if VULKAN_STATE.physical_device != nil && VULKAN_STATE.device != nil {
+	if BF_GPU_STATE.vulkan.physical_device != nil && BF_GPU_STATE.vulkan.device != nil {
 		props := vk.PhysicalDeviceProperties{}
-		vk.GetPhysicalDeviceProperties(VULKAN_STATE.physical_device, &props)
-		DIAGNOSTICS_GPU_STATE.timestamp_period_ns = props.limits.timestampPeriod
+		vk.GetPhysicalDeviceProperties(BF_GPU_STATE.vulkan.physical_device, &props)
+		BF_GPU_STATE.vulkan.diagnostics_gpu.timestamp_period_ns = props.limits.timestampPeriod
 	}
 
 	// One slice per frame in flight, Timer_Slot.COUNT timestamps each.
-	if VULKAN_STATE.device != nil {
+	if BF_GPU_STATE.vulkan.device != nil {
 		pool_info := vk.QueryPoolCreateInfo {
 			sType              = .QUERY_POOL_CREATE_INFO,
 			queryType          = .TIMESTAMP,
 			queryCount         = u32(MAX_FRAMES_IN_FLIGHT) * u32(Timer_Slot.COUNT),
 		}
 		pool: vk.QueryPool
-		result := vk.CreateQueryPool(VULKAN_STATE.device, &pool_info, nil, &pool)
+		result := vk.CreateQueryPool(BF_GPU_STATE.vulkan.device, &pool_info, nil, &pool)
 		if result == .SUCCESS {
-			DIAGNOSTICS_GPU_STATE.query_pool = rawptr(uintptr(pool))
-			DIAGNOSTICS_GPU_STATE.query_pool_valid = true
+			BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool = rawptr(uintptr(pool))
+			BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool_valid = true
 			// Reset every slot so a stale GPU write cannot poison the first
 			// read. vkResetQueryPool needs hostQueryReset; otherwise use a
 			// transient vkCmdResetQueryPool, which is always valid.
 			query_count := u32(MAX_FRAMES_IN_FLIGHT) * u32(Timer_Slot.COUNT)
-			if VULKAN_STATE.host_query_reset_available {
-				vk.ResetQueryPool(VULKAN_STATE.device, pool, 0, query_count)
+			if BF_GPU_STATE.vulkan.host_query_reset_available {
+				vk.ResetQueryPool(BF_GPU_STATE.vulkan.device, pool, 0, query_count)
 			} else if vulkan_diag_reset_pool_via_cmd_buffer(pool, query_count) {
 				log.debug("[BF_GPU/Vulkan] Timestamp pool reset via vkCmdResetQueryPool (hostQueryReset unavailable)")
 			} else {
@@ -2666,17 +2654,17 @@ vulkan_diag_init :: proc() -> bool {
 		}
 	}
 
-	DIAGNOSTICS_GPU_STATE.initialized = true
-	DIAGNOSTICS_STATE.debug.timestamp_pool_ready = DIAGNOSTICS_GPU_STATE.query_pool_valid
-	DIAGNOSTICS_STATE.debug.validation_enabled  = BF_GPU_DIAG_ENABLE_VALIDATION && VALIDATION_LAYER_AVAILABLE
-	DIAGNOSTICS_STATE.debug.label_capability    = DIAGNOSTICS_GPU_STATE.debug_utils_supported \
+	BF_GPU_STATE.vulkan.diagnostics_gpu.initialized = true
+	BF_GPU_STATE.diagnostics.debug.timestamp_pool_ready = BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool_valid
+	BF_GPU_STATE.diagnostics.debug.validation_enabled  = BF_GPU_DIAG_ENABLE_VALIDATION && VALIDATION_LAYER_AVAILABLE
+	BF_GPU_STATE.diagnostics.debug.label_capability    = BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported \
 		? .Enabled_With_Validation \
 		: .Unsupported
 	log.infof(
 		"[BF_GPU/Vulkan] Diagnostics ready: validation=%v label=%v timestamp_pool=%v",
-		DIAGNOSTICS_STATE.debug.validation_enabled,
-		DIAGNOSTICS_STATE.debug.label_capability,
-		DIAGNOSTICS_STATE.debug.timestamp_pool_ready,
+		BF_GPU_STATE.diagnostics.debug.validation_enabled,
+		BF_GPU_STATE.diagnostics.debug.label_capability,
+		BF_GPU_STATE.diagnostics.debug.timestamp_pool_ready,
 	)
 	if !diag_gpu_timers_enabled() {
 		log.info("[BF_GPU] GPU pass timers disabled (BF_GPU_GPU_TIMERS=0); gpu_ms[] reads 0")
@@ -2687,16 +2675,16 @@ vulkan_diag_init :: proc() -> bool {
 // vulkan_diag_shutdown releases the debug messenger / query pool.
 // Invoked from vulkan_shutdown before the device goes away.
 vulkan_diag_shutdown :: proc() {
-	if !DIAGNOSTICS_GPU_STATE.initialized do return
-	if VULKAN_STATE.device != nil && DIAGNOSTICS_GPU_STATE.query_pool != nil {
-		pool := vk.QueryPool(uintptr(DIAGNOSTICS_GPU_STATE.query_pool))
-		vk.DestroyQueryPool(VULKAN_STATE.device, pool, nil)
+	if !BF_GPU_STATE.vulkan.diagnostics_gpu.initialized do return
+	if BF_GPU_STATE.vulkan.device != nil && BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool != nil {
+		pool := vk.QueryPool(uintptr(BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool))
+		vk.DestroyQueryPool(BF_GPU_STATE.vulkan.device, pool, nil)
 	}
-	if VULKAN_STATE.instance != nil && DIAGNOSTICS_GPU_STATE.debug_messenger != nil {
-		messenger := vk.DebugUtilsMessengerEXT(uintptr(DIAGNOSTICS_GPU_STATE.debug_messenger))
-		vk.DestroyDebugUtilsMessengerEXT(VULKAN_STATE.instance, messenger, nil)
+	if BF_GPU_STATE.vulkan.instance != nil && BF_GPU_STATE.vulkan.diagnostics_gpu.debug_messenger != nil {
+		messenger := vk.DebugUtilsMessengerEXT(uintptr(BF_GPU_STATE.vulkan.diagnostics_gpu.debug_messenger))
+		vk.DestroyDebugUtilsMessengerEXT(BF_GPU_STATE.vulkan.instance, messenger, nil)
 	}
-	DIAGNOSTICS_GPU_STATE = {}
+	BF_GPU_STATE.vulkan.diagnostics_gpu = {}
 }
 
 @(private)
@@ -2712,14 +2700,14 @@ vulkan_diag_init_logger :: proc() {
 // transient one-shot command buffer, for when hostQueryReset is unavailable.
 // Failures are non-fatal; a stale pool only affects the first read of a slot.
 vulkan_diag_reset_pool_via_cmd_buffer :: proc(pool: vk.QueryPool, query_count: u32) -> bool {
-	if VULKAN_STATE.device == nil || pool == cast(vk.QueryPool)0 || query_count == 0 {
+	if BF_GPU_STATE.vulkan.device == nil || pool == cast(vk.QueryPool)0 || query_count == 0 {
 		return false
 	}
 	// Reuse the first frame's graphics command pool / buffer.
-	if len(VULKAN_STATE.frames) > 0 {
-		frame := &VULKAN_STATE.frames[0]
+	if len(BF_GPU_STATE.vulkan.frames) > 0 {
+		frame := &BF_GPU_STATE.vulkan.frames[0]
 		if frame.command_pool != cast(vk.CommandPool)0 && frame.command_buffer != cast(vk.CommandBuffer)uintptr(0) {
-			if vk.ResetCommandPool(VULKAN_STATE.device, frame.command_pool, {}) != .SUCCESS {
+			if vk.ResetCommandPool(BF_GPU_STATE.vulkan.device, frame.command_pool, {}) != .SUCCESS {
 				return false
 			}
 			begin_info := vk.CommandBufferBeginInfo {
@@ -2769,8 +2757,8 @@ vulkan_diag_debug_callback :: proc "system" (
 // live instance. Failure is logged and ignored.
 @(private)
 vulkan_diag_create_debug_messenger :: proc() -> bool {
-	if !DIAGNOSTICS_GPU_STATE.debug_utils_supported do return false
-	if VULKAN_STATE.instance == nil do return false
+	if !BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported do return false
+	if BF_GPU_STATE.vulkan.instance == nil do return false
 
 	create_info := vk.DebugUtilsMessengerCreateInfoEXT {
 		sType = .DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
@@ -2781,7 +2769,7 @@ vulkan_diag_create_debug_messenger :: proc() -> bool {
 	}
 	messenger: vk.DebugUtilsMessengerEXT
 	result := vk.CreateDebugUtilsMessengerEXT(
-		VULKAN_STATE.instance,
+		BF_GPU_STATE.vulkan.instance,
 		&create_info,
 		nil,
 		&messenger,
@@ -2790,7 +2778,7 @@ vulkan_diag_create_debug_messenger :: proc() -> bool {
 		log.warnf("[BF_GPU/Vulkan] CreateDebugUtilsMessengerEXT failed: %v", result)
 		return false
 	}
-	DIAGNOSTICS_GPU_STATE.debug_messenger = rawptr(uintptr(messenger))
+	BF_GPU_STATE.vulkan.diagnostics_gpu.debug_messenger = rawptr(uintptr(messenger))
 	return true
 }
 
@@ -2798,27 +2786,27 @@ vulkan_diag_create_debug_messenger :: proc() -> bool {
 // every debug label helper and messenger creation.
 vulkan_diag_probe_debug_utils :: proc() {
 	if !BF_GPU_DIAG_ENABLE_VALIDATION {
-		DIAGNOSTICS_GPU_STATE.debug_utils_supported = false
+		BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported = false
 		return
 	}
-	if VULKAN_STATE.instance == nil do return
+	if BF_GPU_STATE.vulkan.instance == nil do return
 	raw_data_count: u32 = 0
 	result := vk.EnumerateInstanceExtensionProperties(nil, &raw_data_count, nil)
 	if result != .SUCCESS || raw_data_count == 0 {
-		DIAGNOSTICS_GPU_STATE.debug_utils_supported = false
+		BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported = false
 		return
 	}
 	props := make([]vk.ExtensionProperties, raw_data_count)
 	defer delete(props)
 	result = vk.EnumerateInstanceExtensionProperties(nil, &raw_data_count, raw_data(props))
 	if result != .SUCCESS {
-		DIAGNOSTICS_GPU_STATE.debug_utils_supported = false
+		BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported = false
 		return
 	}
 	for &p in props {
 		name := cstring(&p.extensionName[0])
 		if name == "VK_EXT_debug_utils" {
-			DIAGNOSTICS_GPU_STATE.debug_utils_supported = true
+			BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported = true
 			// The proc-addr loader pulled CreateDebugUtilsMessengerEXT
 			// during load_proc_addresses_instance; we just need to
 			// wire the messenger.
@@ -2826,13 +2814,13 @@ vulkan_diag_probe_debug_utils :: proc() {
 			return
 		}
 	}
-	DIAGNOSTICS_GPU_STATE.debug_utils_supported = false
+	BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported = false
 }
 
 // vulkan_diag_begin_frame_label wraps vk.CmdBeginDebugUtilsLabelEXT so RenderDoc
 // renders nested scopes on the GPU timeline.
 vulkan_diag_begin_frame_label :: proc(command_buffer: vk.CommandBuffer, name: cstring, color: [4]f32 = {0.05, 0.55, 0.85, 1.0}) {
-	if !DIAGNOSTICS_GPU_STATE.debug_utils_supported do return
+	if !BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported do return
 	if cast(rawptr)vk.CmdBeginDebugUtilsLabelEXT == nil do return
 	label := vk.DebugUtilsLabelEXT {
 		sType      = .DEBUG_UTILS_LABEL_EXT,
@@ -2844,7 +2832,7 @@ vulkan_diag_begin_frame_label :: proc(command_buffer: vk.CommandBuffer, name: cs
 
 // vulkan_diag_end_frame_label pairs vulkan_diag_begin_frame_label.
 vulkan_diag_end_frame_label :: proc(command_buffer: vk.CommandBuffer) {
-	if !DIAGNOSTICS_GPU_STATE.debug_utils_supported do return
+	if !BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported do return
 	if cast(rawptr)vk.CmdEndDebugUtilsLabelEXT == nil do return
 	vk.CmdEndDebugUtilsLabelEXT(command_buffer)
 }
@@ -2877,13 +2865,13 @@ DIAG_TIMER_UNAVAILABLE_REPORTED: bool
 // the matching Timer_Slot for the current frame; the host reads it back in
 // vulkan_diag_collect_timestamps.
 vulkan_diag_write_timestamp :: proc(command_buffer: vk.CommandBuffer, slot: Timer_Slot) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	if !DIAGNOSTICS_GPU_STATE.query_pool_valid do return
-	if VULKAN_STATE.device == nil do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	if !BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool_valid do return
+	if BF_GPU_STATE.vulkan.device == nil do return
 	if command_buffer == nil do return
 	if !diag_gpu_timers_enabled() do return
-	pool := vk.QueryPool(uintptr(DIAGNOSTICS_GPU_STATE.query_pool))
-	frame_slot := VULKAN_STATE.frame_index * u32(Timer_Slot.COUNT) + u32(slot)
+	pool := vk.QueryPool(uintptr(BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool))
+	frame_slot := BF_GPU_STATE.vulkan.frame_index * u32(Timer_Slot.COUNT) + u32(slot)
 	// A query must be unavailable before vkCmdWriteTimestamp2; reset this slot
 	// on the recording command buffer immediately before use.
 	vk.CmdResetQueryPool(command_buffer, pool, frame_slot, 1)
@@ -2894,13 +2882,13 @@ vulkan_diag_write_timestamp :: proc(command_buffer: vk.CommandBuffer, slot: Time
 // vulkan_diag_reset_timestamp clears the slot's query without writing it, so a
 // compute-queue pass cannot leave a stale value that reads as a fresh one.
 vulkan_diag_reset_timestamp :: proc(command_buffer: vk.CommandBuffer, slot: Timer_Slot) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	if !DIAGNOSTICS_GPU_STATE.query_pool_valid do return
-	if VULKAN_STATE.device == nil do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	if !BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool_valid do return
+	if BF_GPU_STATE.vulkan.device == nil do return
 	if command_buffer == nil do return
 	if !diag_gpu_timers_enabled() do return
-	pool := vk.QueryPool(uintptr(DIAGNOSTICS_GPU_STATE.query_pool))
-	frame_slot := VULKAN_STATE.frame_index * u32(Timer_Slot.COUNT) + u32(slot)
+	pool := vk.QueryPool(uintptr(BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool))
+	frame_slot := BF_GPU_STATE.vulkan.frame_index * u32(Timer_Slot.COUNT) + u32(slot)
 	vk.CmdResetQueryPool(command_buffer, pool, frame_slot, 1)
 }
 
@@ -2922,29 +2910,29 @@ vkprof_diag_on :: proc() -> bool {
 // timestamps, converts them via timestampPeriod, and rolls the deltas into the
 // GPU Stage_Timing rings.
 vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
-	if !DIAGNOSTICS_STATE.initialized do return
-	if !DIAGNOSTICS_GPU_STATE.query_pool_valid do return
-	if VULKAN_STATE.device == nil do return
-	if DIAGNOSTICS_GPU_STATE.timestamp_period_ns == 0 do return
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	if !BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool_valid do return
+	if BF_GPU_STATE.vulkan.device == nil do return
+	if BF_GPU_STATE.vulkan.diagnostics_gpu.timestamp_period_ns == 0 do return
 
 	// Probe mode: force every in-flight submission to finish so the query
 	// results are guaranteed available. This serializes the GPU (destroying
 	// perf) but is exactly what we want when measuring per-pass cost.
 	if render_probe_enabled() {
-		vk.DeviceWaitIdle(VULKAN_STATE.device)
+		vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 	}
 
-	pool := vk.QueryPool(uintptr(DIAGNOSTICS_GPU_STATE.query_pool))
+	pool := vk.QueryPool(uintptr(BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool))
 	if render_probe_enabled() || vkprof_diag_on() {
-		vk.DeviceWaitIdle(VULKAN_STATE.device)
-		pslot := VULKAN_STATE.frame_index * u32(Timer_Slot.COUNT)
+		vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
+		pslot := BF_GPU_STATE.vulkan.frame_index * u32(Timer_Slot.COUNT)
 		kinds := [7][2]u64{}
 		// DeviceWaitIdle above already completed every submission, so nothing here
 		// needs WAIT; asking for it would block forever on a reset-only slot.
 		for i in 0 ..< int(Timer_Slot.COUNT) {
 			d: [2]u64 = {}
 			vk.GetQueryPoolResults(
-				VULKAN_STATE.device, pool, pslot + u32(i), 1, size_of(d), &d[0],
+				BF_GPU_STATE.vulkan.device, pool, pslot + u32(i), 1, size_of(d), &d[0],
 				2 * size_of(u64), {._64, .WITH_AVAILABILITY},
 			)
 			kinds[i][0] = d[0]
@@ -2953,17 +2941,17 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 		begin_t := kinds[0][0]
 		fmt.eprintfln("[QPROF] f=%d up=%.2f(av%d) cull=%.2f(av%d) trad=%.2f(av%d) sub=%.2f(av%d) total=%.2f",
 			frame_index,
-			f64(kinds[1][0]-begin_t)*f64(DIAGNOSTICS_GPU_STATE.timestamp_period_ns)/1e6, kinds[1][1],
-			f64(kinds[2][0]-begin_t)*f64(DIAGNOSTICS_GPU_STATE.timestamp_period_ns)/1e6, kinds[2][1],
-			f64(kinds[3][0]-begin_t)*f64(DIAGNOSTICS_GPU_STATE.timestamp_period_ns)/1e6, kinds[3][1],
-			f64(kinds[5][0]-begin_t)*f64(DIAGNOSTICS_GPU_STATE.timestamp_period_ns)/1e6, kinds[5][1],
-			f64(kinds[5][0]-begin_t)*f64(DIAGNOSTICS_GPU_STATE.timestamp_period_ns)/1e6)
+			f64(kinds[1][0]-begin_t)*f64(BF_GPU_STATE.vulkan.diagnostics_gpu.timestamp_period_ns)/1e6, kinds[1][1],
+			f64(kinds[2][0]-begin_t)*f64(BF_GPU_STATE.vulkan.diagnostics_gpu.timestamp_period_ns)/1e6, kinds[2][1],
+			f64(kinds[3][0]-begin_t)*f64(BF_GPU_STATE.vulkan.diagnostics_gpu.timestamp_period_ns)/1e6, kinds[3][1],
+			f64(kinds[5][0]-begin_t)*f64(BF_GPU_STATE.vulkan.diagnostics_gpu.timestamp_period_ns)/1e6, kinds[5][1],
+			f64(kinds[5][0]-begin_t)*f64(BF_GPU_STATE.vulkan.diagnostics_gpu.timestamp_period_ns)/1e6)
 	}
 
 	// Called at the top of vulkan_frame, immediately after the wait on this
 	// slot's previous timeline value, so its query results are available and
 	// this is the only window in which they can be read.
-	slot := VULKAN_STATE.frame_index
+	slot := BF_GPU_STATE.vulkan.frame_index
 	frame_slot := slot * u32(Timer_Slot.COUNT)
 	// Read value + availability one query at a time. Skipped passes leave no
 	// click; a range read then returns NOT_READY forever on some drivers, and a
@@ -2977,7 +2965,7 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 		// offset 8 reports every timestamp as unavailable (seen on Intel UHD).
 		d: [2]u64 = {}
 		r := vk.GetQueryPoolResults(
-			VULKAN_STATE.device,
+			BF_GPU_STATE.vulkan.device,
 			pool,
 			frame_slot + u32(i),
 			1,
@@ -3015,13 +3003,13 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 				fmt.printfln(
 					"[BF_GPU] GPU pass timers recorded but never readable (first result=%v, period=%.3f ns); gpu_ms will read 0",
 					first_result,
-					DIAGNOSTICS_GPU_STATE.timestamp_period_ns,
+					BF_GPU_STATE.vulkan.diagnostics_gpu.timestamp_period_ns,
 				)
 			}
 		}
 	}
 
-	period := DIAGNOSTICS_GPU_STATE.timestamp_period_ns
+	period := BF_GPU_STATE.vulkan.diagnostics_gpu.timestamp_period_ns
 	if period == 0 do period = 1.0
 
 	if render_probe_enabled() && frame_index % 5 == 0 {
@@ -3066,7 +3054,7 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 	}
 	render_ns  := culling_ns + trad_ns + mesh_ns
 
-	d := &DIAGNOSTICS_STATE
+	d := &BF_GPU_STATE.diagnostics
 	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
 
 	d.gpu.culling_ns.ns[ring_index]     = culling_ns
@@ -3245,7 +3233,7 @@ diag_baseline_update :: proc() {
 
 	diag_lock()
 	defer diag_unlock()
-	d := &DIAGNOSTICS_STATE
+	d := &BF_GPU_STATE.diagnostics
 
 	d.baseline.configured = true
 	d.baseline.write_mode = BASELINE_WRITE_MODE

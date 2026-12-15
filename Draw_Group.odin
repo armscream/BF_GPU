@@ -1,9 +1,6 @@
 // BF_GPU/Draw_Group.odin
-//
 // Host-side mirror of the per-(mesh, material, LOD, raster, pipeline, domain)
-// partition the GPU culling chain produces. Instances sharing every dimension
-// of the draw key collapse into one indirect draw command. Rebuilt every frame
-// from Render_Scene; never owns GPU resource ids.
+// draw partition. Rebuilt every frame from Render_Scene; never owns GPU ids.
 
 package BF_GPU
 
@@ -11,8 +8,7 @@ import "base:runtime"
 import "core:log"
 import "core:slice"
 
-// Draw_Group_Key is the compact identifier for one indirect draw command.
-// Equality is structural; the layout packs into two u64 halves.
+// Compact structural key for one indirect draw command.
 Draw_Group_Key :: struct {
 	domain:         Render_Domain,
 	pipeline:       Render_Pipeline,
@@ -24,7 +20,6 @@ Draw_Group_Key :: struct {
 	mesh:           GPU_Mesh_ID,
 }
 
-// draw_group_key_equal is the structural comparator (used by the map and tests).
 draw_group_key_equal :: proc(a, b: Draw_Group_Key) -> bool {
 	return a.domain == b.domain &&
 	       a.pipeline == b.pipeline &&
@@ -51,47 +46,33 @@ draw_group_key_hash :: proc(k: Draw_Group_Key) -> u64 {
 	return h
 }
 
-// ---------------------------------------------------------------------------
-// Draw group.
-// ---------------------------------------------------------------------------
-
-// Draw_Group is one indirect draw command's worth of state. The instance slots
-// live in the set's flat `instances` array at [instance_offset, +instance_count)
-// so the per-frame partition owns a single contiguous list instead of one
-// allocation per group.
+// One indirect draw command's state; instance slots live in the set's flat
+// `instances` slice at [instance_offset, +instance_count).
 Draw_Group :: struct {
 	key:             Draw_Group_Key,
 	instance_count:  u32,
 	instance_offset: u32,
-	// Stable index into Draw_Group_Set.groups for the current frame.
 	group_index:     u32,
 }
 
-// Sentinel used by the two-pass build for slots that do not join a group.
+// Sentinel for slots that do not join a group.
 DRAW_GROUP_INVALID :: ~u32(0)
 
-// ---------------------------------------------------------------------------
-// Draw group set.
-// ---------------------------------------------------------------------------
-
-// Draw_Group_Set is the per-frame partition. `groups` is the canonical order
-// draw commands emit in; `by_key` merges instances sharing a key in O(1).
-// `instances` is the flat, per-group contiguous slot list (SoA) and the two
-// scratch arrays are reused across builds so a rebuild is allocation-free.
+// Per-frame partition. `groups` is canonical emission order; `by_key` merges
+// instances sharing a key. Scratch arrays are reused so rebuild is allocation-free.
 Draw_Group_Set :: struct {
 	allocator:      runtime.Allocator,
 	groups:         [dynamic]Draw_Group,
 	by_key:         map[u64]u32,
 	instances:      [dynamic]u32,
-	// slot_groups maps a Render_Scene slot to its group during the build; the
-	// cursors give the scatter pass one write position per group.
+	// slot_groups maps a Render_Scene slot to its group during the build;
+	// group_cursors are the scatter write positions.
 	slot_groups:    [dynamic]u32,
 	group_cursors:  [dynamic]u32,
-	// Per-command table consumed by the GPU compaction pass. One row per
+	// Per-command table consumed by the GPU compaction pass, one row per
 	// loader-built candidate command slot.
 	table:          [dynamic]Gpu_Draw_Group,
-	// Distinct (pipeline, material_class) pairs present in `table`; the number
-	// of pipeline-state batches the compacted draw list occupies.
+	// Distinct (pipeline, material_class) runs in `table`.
 	batch_count:    u32,
 }
 
@@ -123,7 +104,7 @@ draw_group_set_is_valid :: #force_inline proc(set: ^Draw_Group_Set) -> bool {
 	return set != nil && set.allocator.procedure != nil
 }
 
-// draw_group_set_clear empties the set without releasing allocations.
+// Empties the set without releasing allocations.
 draw_group_set_clear :: proc(set: ^Draw_Group_Set) {
 	if !draw_group_set_is_valid(set) do return
 	clear(&set.groups)
@@ -133,13 +114,8 @@ draw_group_set_clear :: proc(set: ^Draw_Group_Set) {
 	set.batch_count = 0
 }
 
-// ---------------------------------------------------------------------------
-// Key derivation.
-// ---------------------------------------------------------------------------
-
-// draw_group_key_compute derives the draw key for one Render_Instance.
-// Returns false when the instance cannot draw this frame (unresolved model,
-// pending asset). The host keys on the model's first mesh; the GPU culling
+// Derives the key for one Render_Instance; false when it cannot draw this frame
+// (unresolved model, pending asset). Keys on the model's first mesh; the culling
 // shader splits per-mesh draws itself.
 draw_group_key_compute :: proc(
 	store: ^GPU_Resource_Store,
@@ -164,11 +140,12 @@ draw_group_key_compute :: proc(
 	material := gpu_material_get(store, material_id)
 	if material == nil do return {}, false
 
+	material_class, cull_mode := material_render_attributes(material.flags)
 	key = Draw_Group_Key {
 		domain         = .Geometry,
 		pipeline       = gpu.settings.mesh_shaders ? .Mesh : .Traditional,
-		material_class = material.flags & MATERIAL_FLAG_TRANSPARENT != 0 ? .Transparent : .Opaque,
-		cull_mode      = material.flags & MATERIAL_FLAG_DOUBLE_SIDED != 0 ? .None : .Back,
+		material_class = material_class,
+		cull_mode      = cull_mode,
 		lod            = int(instance.spatial_index) < len(gpu.culling) ? gpu.culling[instance.spatial_index].lod : 0,
 		material       = material_id,
 		mesh           = GPU_Mesh_ID(mesh_index),
@@ -176,14 +153,8 @@ draw_group_key_compute :: proc(
 	return key, true
 }
 
-// ---------------------------------------------------------------------------
-// Set build.
-// ---------------------------------------------------------------------------
-
-// draw_group_set_build rebuilds the per-frame partition. Every live,
-// non-pending instance contributes to exactly one group; instances sharing a
-// key merge. Groups keep stable insertion order so the indirect command
-// layout stays deterministic.
+// Rebuilds the partition: every live instance joins one group, instances sharing
+// a key merge, and group insertion order stays deterministic.
 draw_group_set_build :: proc(
 	set: ^Draw_Group_Set,
 	gpu: ^GPU_Scene,
@@ -197,8 +168,7 @@ draw_group_set_build :: proc(
 
 	if len(scene.instances) == 0 do return
 
-	// Pass 1: assign each contributing slot a group and count it. Group
-	// insertion order follows first occurrence, keeping emission deterministic.
+	// Pass 1: assign each contributing slot a group and count it.
 	slot_groups := &set.slot_groups
 	resize(slot_groups, len(scene.instances))
 	for &gi in slot_groups do gi = DRAW_GROUP_INVALID
@@ -214,7 +184,7 @@ draw_group_set_build :: proc(
 		if existing, found := set.by_key[hash]; found && draw_group_key_equal(set.groups[existing].key, key) {
 			group_index = existing
 		} else {
-			// Re-check equality: a hash collision could pair distinct keys.
+			// Hash collision: only reuse the found group when the keys match.
 			group_index = u32(len(set.groups))
 			append(&set.groups, Draw_Group {
 				key         = key,
@@ -226,8 +196,8 @@ draw_group_set_build :: proc(
 		slot_groups[slot] = group_index
 	}
 
-	// Prefix-sum the group sizes into instance offsets, then scatter the slots
-	// into one flat array; within-group order follows ascending scene slot.
+	// Prefix-sum group sizes into instance offsets, then scatter slots in
+	// ascending scene-slot order.
 	total: u32 = 0
 	for &g in set.groups {
 		g.instance_offset = total
@@ -247,17 +217,10 @@ draw_group_set_build :: proc(
 	}
 }
 
-// draw_group_set_build_table snapshots the loader-built candidate command
-// slots into the GPU-facing table.
-//
-// The table is per candidate command, not per instance: a command belongs to a
-// (mesh, LOD) allocation, so every instance of the same mesh+material shares
-// one indirect command (the culling shaders only atomicAdd its instance count).
-// Rows are ordered and deduplicated by pipeline state so the compaction pass
-// walks contiguous batches:
-//   - (pipeline, material_class, command_index, descriptor_index) order;
-//   - identical rows (a reached-through duplicate allocation) collapse to one;
-//   - rows owned by evicted models are dropped (their instance range is dead).
+// Snapshots the loader-built candidate command slots into `table`.
+// One row per candidate command (not per instance): instances of the same
+// mesh+material share one indirect command. Rows sort and dedupe by pipeline
+// state, and evicted-model rows are dropped.
 @(private = "file")
 draw_group_row_batch_less :: proc(a, b: Gpu_Draw_Group) -> bool {
 	if a.pipeline != b.pipeline do return a.pipeline < b.pipeline
@@ -277,8 +240,7 @@ draw_group_row_identical :: proc(a, b: Gpu_Draw_Group) -> bool {
 	       a.pipeline == b.pipeline
 }
 
-// draw_group_table_batch sorts the table by pipeline state and folds identical
-// duplicate rows in place.
+// Sorts by pipeline state and folds identical duplicate rows in place.
 @(private = "file")
 draw_group_table_batch :: proc(table: ^[dynamic]Gpu_Draw_Group) {
 	if len(table^) < 2 do return
@@ -293,8 +255,7 @@ draw_group_table_batch :: proc(table: ^[dynamic]Gpu_Draw_Group) {
 	resize(table, write)
 }
 
-// draw_group_table_batch_count is the number of contiguous (pipeline,
-// material_class) runs in an already-sorted table.
+// Number of contiguous (pipeline, material_class) runs in a sorted table.
 @(private = "file")
 draw_group_table_batch_count :: proc(table: []Gpu_Draw_Group) -> u32 {
 	if len(table) == 0 do return 0
@@ -313,10 +274,8 @@ draw_group_set_build_table :: proc(set: ^Draw_Group_Set, gpu: ^GPU_Scene) {
 	clear(&set.table)
 	set.batch_count = 0
 
-	// Walk the model allocations so an evicted model (max_instances == 0) can be
-	// skipped before its still-active mesh allocations reach the table. A
-	// streaming session otherwise accumulates dead rows in the reset and
-	// compaction dispatches.
+	// Skip evicted models (max_instances == 0) so their dead rows never reach
+	// the reset / compaction dispatches.
 	for &model_alloc in gpu.model_allocations.data {
 		if model_alloc.max_instances == 0 do continue
 
@@ -353,8 +312,7 @@ draw_group_set_build_table :: proc(set: ^Draw_Group_Set, gpu: ^GPU_Scene) {
 	set.batch_count = draw_group_table_batch_count(set.table[:])
 }
 
-// draw_group_set_batch_count returns the number of pipeline-state batches the
-// current table occupies (see draw_group_set_build_table).
+// Number of pipeline-state batches the current table occupies.
 draw_group_set_batch_count :: #force_inline proc(set: ^Draw_Group_Set) -> u32 {
 	if !draw_group_set_is_valid(set) do return 0
 	return set.batch_count
@@ -369,13 +327,7 @@ draw_group_table_instance_capacity :: proc(set: ^Draw_Group_Set) -> u32 {
 	return total
 }
 
-// ---------------------------------------------------------------------------
-// Query helpers.
-// ---------------------------------------------------------------------------
-
-// draw_group_indirect_count returns the number of groups matching
-// (domain, pipeline) -- the value pushed into the per-domain region of
-// .Global_Draw_Count.
+// Number of groups matching (domain, pipeline).
 draw_group_indirect_count :: proc(
 	set: ^Draw_Group_Set,
 	domain: Render_Domain,
@@ -391,9 +343,7 @@ draw_group_indirect_count :: proc(
 	return count
 }
 
-// draw_group_emit_commands appends one GPU_Indirect_Command per matching
-// group in stable insertion order. `first_index` / `vertex_offset` are zero
-// today (single geometry arena) but threaded through for per-mesh offsets.
+// Appends one GPU_Indirect_Command per matching group in insertion order.
 draw_group_emit_commands :: proc(
 	set: ^Draw_Group_Set,
 	domain: Render_Domain,
@@ -416,13 +366,12 @@ draw_group_emit_commands :: proc(
 	}
 }
 
-// Total number of groups in the set, regardless of domain or pipeline.
 draw_group_set_total_count :: #force_inline proc(set: ^Draw_Group_Set) -> u32 {
 	if !draw_group_set_is_valid(set) do return 0
 	return u32(len(set.groups))
 }
 
-// Host-side resident bytes of the set (group slots + instance slots).
+// Host-side resident bytes of the set.
 draw_group_set_byte_count :: proc(set: ^Draw_Group_Set) -> uint {
 	if !draw_group_set_is_valid(set) do return 0
 	bytes: uint = uint(len(set.groups)) * uint(size_of(Draw_Group))
@@ -432,7 +381,6 @@ draw_group_set_byte_count :: proc(set: ^Draw_Group_Set) -> uint {
 	return bytes
 }
 
-// One-line debug summary of the partition.
 draw_group_set_log_summary :: proc(set: ^Draw_Group_Set) {
 	if !draw_group_set_is_valid(set) do return
 	total := draw_group_set_total_count(set)

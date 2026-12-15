@@ -1,13 +1,6 @@
-// BF_GPU/Vk_Descriptor.odin
-//
-// Bindless descriptor model. Three sets: 0 = frame, 1 = persistent / bindless,
-// 2 = per-pass. The pool uses UPDATE_AFTER_BIND and the bindless arrays use
-// PARTIALLY_BOUND | UPDATE_AFTER_BIND | VARIABLE_DESCRIPTOR_COUNT so the
-// renderer can add / remove descriptors without rebuilding the sets.
-//
-// GPU_Texture_ID is the asset-stable identity; vulkan_descriptor_bind_texture
-// hands out a u32 bindless index that lives only in this module, so rebinding
-// an asset to a different VkImage never changes shader-visible indices.
+// Bindless descriptor model: set 0 = frame, 1 = persistent / bindless, 2 = per-pass.
+// Bindless indices come from vulkan_descriptor_bind_texture and stay stable across
+// rebinding an asset to a different VkImage.
 
 package BF_GPU
 
@@ -15,14 +8,12 @@ import "core:log"
 import "core:os"
 import vk "vendor:vulkan"
 
-// Set indices + binding model. Baked into the GLSL source; any change here
-// must match every shader that uses layout(set = N, ...).
+// Set indices + binding model; baked into the GLSL source.
 
 DESCRIPTOR_SET_FRAME      :: 0
 DESCRIPTOR_SET_PERSISTENT :: 1
 DESCRIPTOR_SET_PER_PASS   :: 2
 
-// Binding slots inside each set.
 BIND_FRAME_GLOBAL_CONTEXT :: 0 // set 0, UBO with view/proj/eye/etc.
 
 BIND_PERSISTENT_MATERIAL_POOL :: 0 // set 1, storage buffer
@@ -38,15 +29,11 @@ BIND_PER_PASS_SHADOW_MAP    :: 1 // set 2, combined image sampler (directional s
 BIND_PER_PASS_ENV_CUBE      :: 2 // set 2, combined image sampler (prefiltered specular cube)
 BIND_PER_PASS_IRRADIANCE_CUBE :: 3 // set 2, combined image sampler (diffuse irradiance cube)
 
-// Capacity for the bindless texture / cube / sampler arrays. Sized for the
-// planned "many thousands of textures" while staying under the per-stage
-// descriptor-indexing limit.
+// Capacity for the bindless arrays, under per-stage descriptor-indexing limits.
 DESCRIPTOR_BINDLESS_TEXTURES_MAX :: 8192
 DESCRIPTOR_BINDLESS_CUBES_MAX    :: 32
 DESCRIPTOR_BINDLESS_SAMPLERS_MAX :: 32
-// Material textures live in texture2DArray atlases; one slot per atlas. Kept
-// well under the flat array so the persistent set's total sampled-image count
-// stays below common per-set device limits.
+// Material textures live in texture2DArray atlases; one slot per atlas.
 DESCRIPTOR_BINDLESS_ATLASES_MAX  :: 2048
 
 // Pool sizing: 3 sets per MAX_FRAMES_IN_FLIGHT.
@@ -58,8 +45,7 @@ Vulkan_Descriptor_Layouts :: struct {
 	per_pass:   vk.DescriptorSetLayout,
 }
 
-// Vulkan_Descriptor_Sets is the per-frame-in-flight set triple; bindless
-// indices are global so all frames see the same slot for a texture.
+// Per-frame-in-flight set triple; bindless indices are global.
 Vulkan_Descriptor_Sets :: struct {
 	frame:      [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet,
 	persistent: [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet,
@@ -73,13 +59,12 @@ Vulkan_Descriptor_State :: struct {
 	layouts: Vulkan_Descriptor_Layouts,
 	pool:    vk.DescriptorPool,
 	sets:    Vulkan_Descriptor_Sets,
-	// Texture handle -> bindless slot, stable until the handle is unbound.
+	// Texture handle -> bindless slot, stable until unbound.
 	texture_to_index:   map[Gpu_Image_Handle]u32,
 	sampler_to_index:   map[Gpu_Sampler_Handle]u32,
 	cube_to_index:      map[Gpu_Image_Handle]u32,
 	atlas_to_index:     map[Gpu_Image_Handle]u32,
-	// Reverse map: bindless slot -> handle. Used to free every texture at
-	// device destruction.
+	// Reverse map: bindless slot -> handle, used to free every texture at destruction.
 	index_to_texture:   [dynamic]Gpu_Image_Handle,
 	index_to_sampler:   [dynamic]Gpu_Sampler_Handle,
 	index_to_cube:      [dynamic]Gpu_Image_Handle,
@@ -92,31 +77,26 @@ Vulkan_Descriptor_State :: struct {
 	initialized:        bool,
 }
 
-// ---------------------------------------------------------------------------
-//* Public lifecycle.
-// ---------------------------------------------------------------------------
 
-// vulkan_descriptor_init creates the layouts plus either the descriptor pool /
-// per-frame sets or the descriptor buffer backend. Call once after the device
-// exists; re-init only after vulkan_descriptor_shutdown.
+// Creates the layouts plus either the descriptor pool / per-frame sets or the
+// descriptor buffer backend.
 vulkan_descriptor_init :: proc() -> bool {
 	if VULKAN_DESCRIPTOR_STATE.initialized {
 		log.warn("[BF_GPU/Vulkan] descriptor_init called twice; ignoring")
 		return true
 	}
-	if VULKAN_STATE.device == nil {
+	if BF_GPU_STATE.vulkan.device == nil {
 		log.error("[BF_GPU/Vulkan] descriptor_init before device creation")
 		return false
 	}
 
-	// Capability gate + fallback. BF_GPU_DESCRIPTOR_BUFFER=0 forces sets, =1
-	// forces the buffer backend (still only when the device exposes it).
+	// BF_GPU_DESCRIPTOR_BUFFER=0 forces sets, =1 forces buffer (when available).
 	_DESCRIPTOR_BACKEND = .Set
-	if VULKAN_STATE.descriptor_buffer_available {
+	if BF_GPU_STATE.vulkan.descriptor_buffer_available {
 		env := os.get_env_alloc("BF_GPU_DESCRIPTOR_BUFFER", context.temp_allocator)
 		_DESCRIPTOR_BACKEND = descriptor_backend_select(
 			true,
-			VULKAN_STATE.profile.prefer_descriptor_buffer,
+			BF_GPU_STATE.vulkan.profile.prefer_descriptor_buffer,
 			string(env),
 		)
 	}
@@ -128,16 +108,14 @@ vulkan_descriptor_init :: proc() -> bool {
 			log.info("[BF_GPU/Vulkan] bindless descriptor model initialized (descriptor buffer backend)")
 			return true
 		}
-		// Any descriptor-buffer failure drops to the baseline path rather than
-		// leaving the renderer without descriptors.
+		// Any buffer failure drops to the baseline path rather than leaving no descriptors.
 		log.warn("[BF_GPU/Vulkan] descriptor buffer init failed; falling back to descriptor sets")
 		vulkan_descriptor_buffer_shutdown()
 		vulkan_descriptor_destroy_layouts()
 		_DESCRIPTOR_BACKEND = .Set
 	}
 
-	// Create the three layouts. Each is independent; the culling compute
-	// pipelines use set 2 only, the shading pipelines compose all three.
+	// Culling pipelines use set 2 only; shading pipelines compose all three.
 	if !vulkan_descriptor_create_layouts() {
 		log.error("[BF_GPU/Vulkan] descriptor layout creation failed")
 		return false
@@ -160,8 +138,7 @@ vulkan_descriptor_init :: proc() -> bool {
 	return true
 }
 
-// vulkan_descriptor_init_tables initializes the bindless index tables. Kept
-// separate so both backends share exactly the same slot-allocation logic.
+// Initializes the bindless index tables (shared by both backends).
 @(private)
 vulkan_descriptor_init_tables :: proc() {
 	VULKAN_DESCRIPTOR_STATE.texture_to_index = make(map[Gpu_Image_Handle]u32)
@@ -184,11 +161,8 @@ vulkan_descriptor_shutdown :: proc() {
 	if _DESCRIPTOR_BACKEND == .Buffer {
 		vulkan_descriptor_buffer_shutdown()
 	} else {
-		// The persistent set holds descriptors that reference the live
-		// bindless images/samplers. Reset them to an unbound state so
-		// vkDestroy* on the underlying views/samplers (which happens
-		// after the device is idle in vulkan_shutdown) does not see
-		// dangling descriptor references.
+		// Reset persistent descriptors to unbound so destroying views/samplers after
+		// device idle does not see dangling descriptor references.
 		vulkan_descriptor_reset_persistent_sets()
 	}
 
@@ -213,8 +187,6 @@ vulkan_descriptor_shutdown :: proc() {
 	VULKAN_DESCRIPTOR_STATE.initialized = false
 }
 
-// vulkan_descriptor_initialized is the read-only readiness flag used by tests,
-// diagnostics, and the pipeline builder gate.
 vulkan_descriptor_initialized :: proc() -> bool {
 	return VULKAN_DESCRIPTOR_STATE.initialized
 }
@@ -223,13 +195,11 @@ vulkan_descriptor_layouts_get :: proc() -> Vulkan_Descriptor_Layouts {
 	return VULKAN_DESCRIPTOR_STATE.layouts
 }
 
-// vulkan_descriptor_sets_get exposes the allocated sets by value.
 vulkan_descriptor_sets_get :: proc() -> Vulkan_Descriptor_Sets {
 	return VULKAN_DESCRIPTOR_STATE.sets
 }
 
-// vulkan_descriptor_pipeline_layouts returns the three layouts in set order,
-// ready for VkPipelineLayoutCreateInfo.pSetLayouts. Empty before init.
+// Returns the three layouts in set order for VkPipelineLayoutCreateInfo.
 @(private)
 _VK_DESCRIPTOR_PIPELINE_LAYOUTS: [3]vk.DescriptorSetLayout
 
@@ -241,8 +211,7 @@ vulkan_descriptor_pipeline_layouts :: proc() -> []vk.DescriptorSetLayout {
 	return _VK_DESCRIPTOR_PIPELINE_LAYOUTS[:]
 }
 
-// Layout creation. The binding tables are shared with the descriptor-buffer
-// backend so both layouts stay byte-for-byte identical to the shaders.
+// Binding tables are shared with the descriptor-buffer backend.
 
 @(private)
 descriptor_frame_bindings :: proc() -> [1]vk.DescriptorSetLayoutBinding {
@@ -334,11 +303,9 @@ descriptor_per_pass_bindings :: proc() -> [4]vk.DescriptorSetLayoutBinding {
 	}
 }
 
-// vulkan_descriptor_create_layouts creates the three layouts. Frame / per-pass
-// are plain; persistent needs UPDATE_AFTER_BIND, PARTIALLY_BOUND, and a
-// VARIABLE_DESCRIPTOR_COUNT on its last (sampler) binding.
+// Frame / per-pass are plain; persistent needs UPDATE_AFTER_BIND, PARTIALLY_BOUND,
+// and VARIABLE_DESCRIPTOR_COUNT on its last (sampler) binding.
 vulkan_descriptor_create_layouts :: proc() -> bool {
-	// --- set 0 (frame) ---
 	frame_bindings := descriptor_frame_bindings()
 
 	frame_flags := [1]vk.DescriptorBindingFlags {}
@@ -356,7 +323,7 @@ vulkan_descriptor_create_layouts :: proc() -> bool {
 		pBindings    = &frame_bindings[0],
 	}
 	result := vk.CreateDescriptorSetLayout(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		&frame_info,
 		nil,
 		&VULKAN_DESCRIPTOR_STATE.layouts.frame,
@@ -366,13 +333,11 @@ vulkan_descriptor_create_layouts :: proc() -> bool {
 		return false
 	}
 
-	// --- set 1 (persistent / bindless) ---
 	persistent_bindings := descriptor_persistent_bindings()
-	// descriptorBindingSampledImageUpdateAfterBind must be enabled for
-	// UPDATE_AFTER_BIND on SAMPLED_IMAGE; without it fall back to
-	// PARTIALLY_BOUND only (read-only after population).
+	// UPDATE_AFTER_BIND on SAMPLED_IMAGE needs the sampled-image feature; without
+	// it fall back to PARTIALLY_BOUND only (read-only after population).
 	bindless_tex_flags: vk.DescriptorBindingFlags = {.PARTIALLY_BOUND}
-	if VULKAN_STATE.descriptor_binding_sampled_image_update_after_bind_available {
+	if BF_GPU_STATE.vulkan.descriptor_binding_sampled_image_update_after_bind_available {
 		bindless_tex_flags += {.UPDATE_AFTER_BIND}
 	}
 	persistent_flags := [7]vk.DescriptorBindingFlags {
@@ -399,7 +364,7 @@ vulkan_descriptor_create_layouts :: proc() -> bool {
 		pBindings    = &persistent_bindings[0],
 	}
 	result = vk.CreateDescriptorSetLayout(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		&persistent_info,
 		nil,
 		&VULKAN_DESCRIPTOR_STATE.layouts.persistent,
@@ -410,7 +375,7 @@ vulkan_descriptor_create_layouts :: proc() -> bool {
 			result,
 		)
 		vk.DestroyDescriptorSetLayout(
-			VULKAN_STATE.device,
+			BF_GPU_STATE.vulkan.device,
 			VULKAN_DESCRIPTOR_STATE.layouts.frame,
 			nil,
 		)
@@ -418,7 +383,6 @@ vulkan_descriptor_create_layouts :: proc() -> bool {
 		return false
 	}
 
-	// --- set 2 (per-pass) ---
 	per_pass_bindings := descriptor_per_pass_bindings()
 	per_pass_flags := [4]vk.DescriptorBindingFlags {}
 	per_pass_flags_info := vk.DescriptorSetLayoutBindingFlagsCreateInfo {
@@ -434,7 +398,7 @@ vulkan_descriptor_create_layouts :: proc() -> bool {
 		pBindings    = &per_pass_bindings[0],
 	}
 	result = vk.CreateDescriptorSetLayout(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		&per_pass_info,
 		nil,
 		&VULKAN_DESCRIPTOR_STATE.layouts.per_pass,
@@ -445,12 +409,12 @@ vulkan_descriptor_create_layouts :: proc() -> bool {
 			result,
 		)
 		vk.DestroyDescriptorSetLayout(
-			VULKAN_STATE.device,
+			BF_GPU_STATE.vulkan.device,
 			VULKAN_DESCRIPTOR_STATE.layouts.persistent,
 			nil,
 		)
 		vk.DestroyDescriptorSetLayout(
-			VULKAN_STATE.device,
+			BF_GPU_STATE.vulkan.device,
 			VULKAN_DESCRIPTOR_STATE.layouts.frame,
 			nil,
 		)
@@ -462,24 +426,24 @@ vulkan_descriptor_create_layouts :: proc() -> bool {
 }
 
 vulkan_descriptor_destroy_layouts :: proc() {
-	if VULKAN_STATE.device == nil do return
+	if BF_GPU_STATE.vulkan.device == nil do return
 	if VULKAN_DESCRIPTOR_STATE.layouts.frame != {} {
 		vk.DestroyDescriptorSetLayout(
-			VULKAN_STATE.device,
+			BF_GPU_STATE.vulkan.device,
 			VULKAN_DESCRIPTOR_STATE.layouts.frame,
 			nil,
 		)
 	}
 	if VULKAN_DESCRIPTOR_STATE.layouts.persistent != {} {
 		vk.DestroyDescriptorSetLayout(
-			VULKAN_STATE.device,
+			BF_GPU_STATE.vulkan.device,
 			VULKAN_DESCRIPTOR_STATE.layouts.persistent,
 			nil,
 		)
 	}
 	if VULKAN_DESCRIPTOR_STATE.layouts.per_pass != {} {
 		vk.DestroyDescriptorSetLayout(
-			VULKAN_STATE.device,
+			BF_GPU_STATE.vulkan.device,
 			VULKAN_DESCRIPTOR_STATE.layouts.per_pass,
 			nil,
 		)
@@ -487,9 +451,8 @@ vulkan_descriptor_destroy_layouts :: proc() {
 	VULKAN_DESCRIPTOR_STATE.layouts = {}
 }
 
-// vulkan_descriptor_create_pool allocates the pool every set is drawn from.
-// Bindless counts are sized to the maximum array lengths so the persistent
-// set's VARIABLE_DESCRIPTOR_COUNT allocation fits.
+// Every set is drawn from this pool. Bindless counts are sized to the maximum
+// array lengths so the persistent set's VARIABLE_DESCRIPTOR_COUNT fits.
 vulkan_descriptor_create_pool :: proc() -> bool {
 	sizes := [6]vk.DescriptorPoolSize {
 		{type = .UNIFORM_BUFFER,        descriptorCount = MAX_FRAMES_IN_FLIGHT},
@@ -510,7 +473,7 @@ vulkan_descriptor_create_pool :: proc() -> bool {
 		pPoolSizes    = &sizes[0],
 	}
 	result := vk.CreateDescriptorPool(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		&pool_info,
 		nil,
 		&VULKAN_DESCRIPTOR_STATE.pool,
@@ -523,16 +486,14 @@ vulkan_descriptor_create_pool :: proc() -> bool {
 }
 
 vulkan_descriptor_destroy_pool :: proc() {
-	if VULKAN_STATE.device == nil || VULKAN_DESCRIPTOR_STATE.pool == {} do return
-	vk.DestroyDescriptorPool(VULKAN_STATE.device, VULKAN_DESCRIPTOR_STATE.pool, nil)
+	if BF_GPU_STATE.vulkan.device == nil || VULKAN_DESCRIPTOR_STATE.pool == {} do return
+	vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, VULKAN_DESCRIPTOR_STATE.pool, nil)
 	VULKAN_DESCRIPTOR_STATE.pool = {}
 }
 
-// Set allocation.
 
-// vulkan_descriptor_allocate_sets allocates (MAX_FRAMES_IN_FLIGHT x 3) sets. The
-// persistent set declares the maximum bindless sampler count as its variable
-// descriptor count.
+// Allocates (MAX_FRAMES_IN_FLIGHT x 3) sets; the persistent set declares the max
+// bindless sampler count as its variable descriptor count.
 vulkan_descriptor_allocate_sets :: proc() -> bool {
 	persistent_layouts: [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSetLayout
 	frame_layouts:      [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSetLayout
@@ -585,8 +546,7 @@ vulkan_descriptor_allocate_sets :: proc() -> bool {
 	return true
 }
 
-// vulkan_allocate_one_set wraps AllocateDescriptorSets with the optional
-// variable-count pNext.
+// Wraps AllocateDescriptorSets with the optional variable-count pNext.
 vulkan_allocate_one_set :: proc(
 	layouts: ^vk.DescriptorSetLayout,
 	count: u32,
@@ -600,7 +560,7 @@ vulkan_allocate_one_set :: proc(
 		descriptorSetCount = count,
 		pSetLayouts        = layouts,
 	}
-	result := vk.AllocateDescriptorSets(VULKAN_STATE.device, &allocate_info, out)
+	result := vk.AllocateDescriptorSets(BF_GPU_STATE.vulkan.device, &allocate_info, out)
 	if result != .SUCCESS {
 		log.errorf("[BF_GPU/Vulkan] AllocateDescriptorSets failed: %v", result)
 		return false
@@ -609,8 +569,7 @@ vulkan_allocate_one_set :: proc(
 }
 
 vulkan_descriptor_destroy_sets :: proc() {
-	// Sets allocated from a pool with FREE_DESCRIPTOR_SET are freed
-	// implicitly when the pool is destroyed. Nothing to do here.
+	// Pool has FREE_DESCRIPTOR_SET, so sets are freed implicitly on pool destroy.
 	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		VULKAN_DESCRIPTOR_STATE.sets.frame[i]      = {}
 		VULKAN_DESCRIPTOR_STATE.sets.persistent[i] = {}
@@ -618,11 +577,9 @@ vulkan_descriptor_destroy_sets :: proc() {
 	}
 }
 
-// Bindless texture / sampler registration.
 
-// vulkan_descriptor_bind_texture returns the bindless index for `handle`,
-// allocating a slot on first use and writing the descriptor into every
-// per-frame persistent set. Re-binding the same handle keeps its index.
+// Returns the bindless index for `handle`, allocating a slot on first use and
+// writing the descriptor into every per-frame persistent set.
 vulkan_descriptor_bind_texture :: proc(
 	handle: Gpu_Image_Handle,
 	view: vk.ImageView,
@@ -658,9 +615,8 @@ vulkan_descriptor_unbind_texture :: proc(handle: Gpu_Image_Handle) -> bool {
 	return true
 }
 
-// vulkan_descriptor_rebind_texture moves a bindless slot from `old_handle` to
-// `new_handle` so recreated render targets keep stable shader-side indices.
-// Falls back to a fresh bind when the old handle was never registered.
+// Moves a bindless slot from `old_handle` to `new_handle` so recreated render
+// targets keep stable shader-side indices. Falls back to a fresh bind if unregistered.
 vulkan_descriptor_rebind_texture :: proc(
 	old_handle, new_handle: Gpu_Image_Handle,
 	view: vk.ImageView,
@@ -716,8 +672,7 @@ vulkan_descriptor_unbind_sampler :: proc(handle: Gpu_Sampler_Handle) -> bool {
 	if !exists do return false
 	// Must NOT write a null sampler: SAMPLER bindings require a valid VkSampler
 	// (VUID-VkWriteDescriptorSet-descriptorType-00325; igvk64 faults otherwise).
-	// The binding is PARTIALLY_BOUND, so the stale descriptor stays legal and is
-	// overwritten by the next bind_sampler; callers only unbind at teardown.
+	// PARTIALLY_BOUND keeps the stale descriptor legal; callers only unbind at teardown.
 	delete_key(&VULKAN_DESCRIPTOR_STATE.sampler_to_index, handle)
 	append(&VULKAN_DESCRIPTOR_STATE.free_sampler_slots, index)
 	return true
@@ -731,8 +686,7 @@ vulkan_descriptor_bindless_sampler_index :: proc(handle: Gpu_Sampler_Handle) -> 
 	return INVALID_DESCRIPTOR_INDEX
 }
 
-// vulkan_descriptor_bind_cube_texture is the cube-map counterpart of
-// vulkan_descriptor_bind_texture, using the separate textureCube array.
+// Cube-map counterpart of vulkan_descriptor_bind_texture, using the cube array.
 vulkan_descriptor_bind_cube_texture :: proc(
 	handle: Gpu_Image_Handle,
 	view: vk.ImageView,
@@ -786,8 +740,8 @@ vulkan_descriptor_acquire_cube_slot :: proc(handle: Gpu_Image_Handle) -> u32 {
 
 INVALID_DESCRIPTOR_INDEX :: u32(0xFFFFFFFF)
 
-// Texture2DArray atlas counterparts. Each atlas binds one array view and
-// exposes one slot; material texture words carry (atlas slot, layer).
+// Texture2DArray atlas counterparts: each atlas binds one array view and exposes
+// one slot; material texture words carry (atlas slot, layer).
 vulkan_descriptor_bind_texture_atlas :: proc(
 	handle: Gpu_Image_Handle,
 	view: vk.ImageView,
@@ -839,8 +793,7 @@ vulkan_descriptor_acquire_atlas_slot :: proc(handle: Gpu_Image_Handle) -> u32 {
 	return u32(len(VULKAN_DESCRIPTOR_STATE.index_to_atlas) - 1)
 }
 
-// vulkan_descriptor_acquire_texture_slot returns a fresh bindless slot,
-// preferring the recycle list and appending otherwise.
+// Returns a fresh bindless slot, preferring the recycle list.
 vulkan_descriptor_acquire_texture_slot :: proc(handle: Gpu_Image_Handle) -> u32 {
 	if len(VULKAN_DESCRIPTOR_STATE.free_texture_slots) > 0 {
 		// Pop the last free slot; the reverse map entry is overwritten below.
@@ -881,8 +834,7 @@ vulkan_descriptor_acquire_sampler_slot :: proc(handle: Gpu_Sampler_Handle) -> u3
 	return u32(len(VULKAN_DESCRIPTOR_STATE.index_to_sampler) - 1)
 }
 
-// vulkan_descriptor_write_bindless_all_frames writes one descriptor into the
-// named bindless binding of every per-frame persistent set.
+// Writes one descriptor into the named bindless binding of every per-frame set.
 @(private)
 vulkan_descriptor_write_bindless_all_frames :: proc(
 	binding: u32,
@@ -904,7 +856,7 @@ vulkan_descriptor_write_bindless_all_frames :: proc(
 			pImageInfo      = &infos[i],
 		}
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, MAX_FRAMES_IN_FLIGHT, &writes[0], 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, MAX_FRAMES_IN_FLIGHT, &writes[0], 0, nil)
 }
 
 // A zero view writes a null descriptor (legal under PARTIALLY_BOUND).
@@ -913,7 +865,7 @@ vulkan_descriptor_write_texture_all_frames :: proc(
 	view: vk.ImageView,
 	layout: vk.ImageLayout,
 ) {
-	if VULKAN_STATE.device == nil do return
+	if BF_GPU_STATE.vulkan.device == nil do return
 	if _DESCRIPTOR_BACKEND == .Buffer {
 		for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 			vulkan_descriptor_buffer_write_sampled_image(
@@ -935,7 +887,7 @@ vulkan_descriptor_write_cube_all_frames :: proc(
 	view: vk.ImageView,
 	layout: vk.ImageLayout,
 ) {
-	if VULKAN_STATE.device == nil do return
+	if BF_GPU_STATE.vulkan.device == nil do return
 	if _DESCRIPTOR_BACKEND == .Buffer {
 		for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 			vulkan_descriptor_buffer_write_sampled_image(
@@ -957,7 +909,7 @@ vulkan_descriptor_write_texture_atlas_all_frames :: proc(
 	view: vk.ImageView,
 	layout: vk.ImageLayout,
 ) {
-	if VULKAN_STATE.device == nil do return
+	if BF_GPU_STATE.vulkan.device == nil do return
 	if _DESCRIPTOR_BACKEND == .Buffer {
 		for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 			vulkan_descriptor_buffer_write_sampled_image(
@@ -975,7 +927,7 @@ vulkan_descriptor_write_texture_atlas_all_frames :: proc(
 }
 
 vulkan_descriptor_write_sampler_all_frames :: proc(index: u32, sampler: vk.Sampler) {
-	if VULKAN_STATE.device == nil do return
+	if BF_GPU_STATE.vulkan.device == nil do return
 	if _DESCRIPTOR_BACKEND == .Buffer {
 		for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 			vulkan_descriptor_buffer_write_sampler(
@@ -992,12 +944,10 @@ vulkan_descriptor_write_sampler_all_frames :: proc(index: u32, sampler: vk.Sampl
 	)
 }
 
-// vulkan_descriptor_reset_persistent_sets writes null image descriptors for
-// every allocated bindless slot so the underlying views can be destroyed.
-// Sampler slots are skipped: null VkSampler is invalid and the sets are
-// destroyed right after.
+// Writes null image descriptors for every allocated slot so views can be destroyed.
+// Sampler slots are skipped: null VkSampler is invalid and the sets go away right after.
 vulkan_descriptor_reset_persistent_sets :: proc() {
-	if VULKAN_STATE.device == nil || VULKAN_DESCRIPTOR_STATE.pool == {} do return
+	if BF_GPU_STATE.vulkan.device == nil || VULKAN_DESCRIPTOR_STATE.pool == {} do return
 
 	for _, index in VULKAN_DESCRIPTOR_STATE.texture_to_index {
 		vulkan_descriptor_write_texture_all_frames(index, {}, .UNDEFINED)
@@ -1010,10 +960,8 @@ vulkan_descriptor_reset_persistent_sets :: proc() {
 	}
 }
 
-// Persistent buffer binding updates.
 
-// vulkan_descriptor_update_persistent_buffer writes a STORAGE_BUFFER descriptor
-// into every per-frame persistent set (e.g. after a pool realloc).
+// Writes a STORAGE_BUFFER descriptor into every per-frame persistent set.
 vulkan_descriptor_update_persistent_buffer :: proc(
 	binding: u32,
 	buffer: vk.Buffer,
@@ -1052,12 +1000,11 @@ vulkan_descriptor_update_persistent_buffer :: proc(
 			pBufferInfo     = &infos[i],
 		}
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, MAX_FRAMES_IN_FLIGHT, &writes[0], 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, MAX_FRAMES_IN_FLIGHT, &writes[0], 0, nil)
 }
 
-// vulkan_descriptor_update_frame_ubo writes the frame UBO descriptor into the
-// named per-frame set. The buffer must stay valid until the GPU finishes that
-// frame's submission (the renderer's deferred queue guarantees it).
+// Writes the frame UBO descriptor into the named per-frame set. The buffer must
+// stay valid until the GPU finishes that frame's submission.
 vulkan_descriptor_update_frame_ubo :: proc(
 	frame_index: int,
 	buffer: vk.Buffer,
@@ -1094,14 +1041,11 @@ vulkan_descriptor_update_frame_ubo :: proc(
 		descriptorType  = .UNIFORM_BUFFER,
 		pBufferInfo     = &info,
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, 1, &write, 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, 1, &write, 0, nil)
 }
 
-// Per-pass image binding.
 
-// vulkan_descriptor_update_per_pass_depth_pyramid writes the combined
-// sampler + image depth-pyramid descriptor (matches `uniform sampler2D
-// depthPyramid;` in the shader).
+// Writes the combined sampler + depth-pyramid descriptor for set 2.
 vulkan_descriptor_update_per_pass_depth_pyramid :: proc(
 	frame_index: int,
 	view: vk.ImageView,
@@ -1141,13 +1085,12 @@ vulkan_descriptor_update_per_pass_depth_pyramid :: proc(
 		descriptorType  = .COMBINED_IMAGE_SAMPLER,
 		pImageInfo      = &info,
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, 1, &write, 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, 1, &write, 0, nil)
 }
 
-// vulkan_descriptor_update_per_pass_scene writes the fixed scene resources the
-// forward shading pass samples: directional shadow map, environment cube, and
-// irradiance cube. These are static combined samplers, not bindless: a runtime
-// array costs an order of magnitude more per sampled fragment.
+// Writes the fixed scene resources (shadow map, environment cube, irradiance
+// cube). Static combined samplers, not bindless: a runtime array costs an order
+// of magnitude more per sampled fragment.
 vulkan_descriptor_update_per_pass_scene :: proc(
 	frame_index: int,
 	shadow_view: vk.ImageView,
@@ -1201,11 +1144,10 @@ vulkan_descriptor_update_per_pass_scene :: proc(
 			pImageInfo      = &infos[2],
 		},
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, u32(len(writes)), &writes[0], 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(len(writes)), &writes[0], 0, nil)
 }
 
-// vulkan_descriptor_update_per_pass_sampled_image writes a single sampled image
-// descriptor into the per-pass set.
+// Writes a single sampled image descriptor into the per-pass set.
 vulkan_descriptor_update_per_pass_sampled_image :: proc(
 	frame_index: int,
 	binding: u32,
@@ -1240,13 +1182,12 @@ vulkan_descriptor_update_per_pass_sampled_image :: proc(
 		descriptorType  = .SAMPLED_IMAGE,
 		pImageInfo      = &info,
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, 1, &write, 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, 1, &write, 0, nil)
 }
 
-// Bind helper.
 
-// vulkan_descriptor_bind_sets binds the frame / persistent / per-pass sets
-// starting at first_set (first_set=2 binds only set 2).
+// Binds the frame / persistent / per-pass sets starting at first_set
+// (first_set=2 binds only set 2).
 vulkan_descriptor_bind_sets :: proc(
 	cmd: vk.CommandBuffer,
 	bind_point: vk.PipelineBindPoint,

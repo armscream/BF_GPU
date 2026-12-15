@@ -1,23 +1,9 @@
-// BF_GPU/Vk_Indirect_Count.odin
-//
-// GPU indirect-count rendering plumbing.
-//
-// DrawCompaction.comp walks the host-built draw group table, copies each
-// non-empty candidate into .Global_Compact_Indirect_Command, writes the matching
-// descriptor index into .Global_Compact_Indirect_Command_Descriptor and
-// atomically bumps the material-class counter in .Global_Compact_Draw_Count.
-// The compact lists are split into one region per Render_Material_Class; the
-// opaque / transparent passes each draw only their region, the shadow and
-// overdraw passes draw both. Counts and commands stay GPU-resident, and the
-// vertex shader resolves its descriptor through compact_descriptor_index[
-// gl_DrawID] so reordering cannot break gl_DrawID.
-//
-// The meshlet path draws .Global_Draw_Count through
-// vkCmdDrawMeshTasksIndirectCountEXT. On the CPU visibility bridge or when the
-// compaction pipeline failed, indirect_count_record_traditional keeps the sparse
-// full-array vkCmdDrawIndexedIndirect; the CPU never reads a visibility value to
-// decide a draw. Only the compact count readback is a one-frame-old diagnostics
-// sample.
+// GPU indirect-count rendering. DrawCompaction.comp walks the host-built draw
+// group table and fills the compact command/descriptor/count lists, split into
+// one region per Render_Material_Class. The vertex shader resolves its descriptor
+// through compact_descriptor_index[gl_DrawID]. Counts and commands stay
+// GPU-resident; only the compact count readback is a one-frame-old diagnostic.
+// On CPU visibility or failed compaction, record keeps the sparse full-array draw.
 
 package BF_GPU
 
@@ -33,30 +19,23 @@ import vk "vendor:vulkan"
 TR_TRADITIONAL_BUCKET_COUNT :: u32(4)
 ML_MESHLET_BUCKET_COUNT      :: u32(4)
 
-// Sentinal for "draw every material class" used by the shadow and overdraw
-// passes, which need both opaque and transparent geometry. Opaque and
+// Sentinel for "draw every material class" (shadow / overdraw). Opaque and
 // transparent use 0 and 1, matching Render_Material_Class.
 TR_DRAW_CLASS_ALL :: u32(COMPACT_DRAW_CLASS_COUNT)
 
-// compact_draw_class_capacity is the number of commands each material-class
-// region of .Global_Compact_Indirect_Command can hold given the buffer's total
-// element capacity. The compaction pass and the draw passes must agree on
-// this value; it is the shader's push-constant compactClassCapacity.
+// Commands each material-class region can hold. Must match the shader's
+// push-constant compactClassCapacity.
 compact_draw_class_capacity :: #force_inline proc(total_capacity: u64) -> u64 {
 	return total_capacity / u64(COMPACT_DRAW_CLASS_COUNT)
 }
 
-// compact_draw_class_region returns the element offset of a class's region.
-// Out-of-range classes clamp to the last region, mirroring the shader.
+// Element offset of a class's region; out-of-range classes clamp to the last region.
 compact_draw_class_region :: #force_inline proc(total_capacity: u64, material_class: u32) -> u64 {
 	class := min(material_class, COMPACT_DRAW_CLASS_COUNT - 1)
 	return u64(class) * compact_draw_class_capacity(total_capacity)
 }
 
-// compact_descriptor_class_base is the base the vertex shader adds to
-// gl_DrawID when it resolves a compact descriptor. gl_DrawID restarts at zero
-// for every class's indirect draw, so the descriptor list needs the same class
-// region split as the command list.
+// Base the vertex shader adds to gl_DrawID (which restarts at zero per class indirect draw).
 compact_descriptor_class_base :: #force_inline proc(total_capacity: u64, material_class: u32) -> u32 {
 	return u32(compact_draw_class_region(total_capacity, material_class))
 }
@@ -67,8 +46,7 @@ TR_STRIDE_BYTES :: u32(size_of(GPU_Indirect_Command))
 @(private = "file")
 ML_STRIDE_BYTES :: u32(ML_INDIRECT_CMD_STRIDE_BYTES)
 
-// Indirect_Count_Bucket snapshots the per-region stride + max-count values for
-// one draw domain (tests validate command offsets and draw-call arguments).
+// Snapshots the per-region stride + max-count values for one draw domain.
 Indirect_Count_Bucket :: struct {
 	stride_bytes:   u32, // bytes per indirect command entry
 	bucket_count:   u32, // number of slots the region holds
@@ -84,16 +62,13 @@ indirect_count_buckets_meshlet :: proc() -> Indirect_Count_Bucket {
 	}
 }
 
-// indirect_count_value_for returns the upper-bound maxDrawCount pushed into
-// .Global_Draw_Count. The Vulkan draw reads the lower GPU-resident count from
-// countBuffer and trims trailing no-op draws.
+// Upper-bound maxDrawCount pushed into .Global_Draw_Count; the draw reads the
+// lower GPU-resident count from countBuffer.
 indirect_count_value_for :: proc(bucket: Indirect_Count_Bucket) -> u32 {
 	return bucket.bucket_count
 }
 
-// indirect_count_compacted_count counts non-empty buckets in bucket_counts
-// (the tighter host-side estimate for .Global_Draw_Count; the shader chain may
-// tighten it further after frustum / LOD / HiZ rejection).
+// Counts non-empty buckets (host-side estimate for .Global_Draw_Count).
 indirect_count_compacted_count :: proc(
 	bucket_counts: []u32,
 	bucket_count: u32,
@@ -106,9 +81,7 @@ indirect_count_compacted_count :: proc(
 	return count
 }
 
-// indirect_count_compacted_count_traditional counts non-empty buckets in the
-// traditional region (indices 0..3), capped so a smaller bucket_counts array
-// cannot read past the end.
+// Counts non-empty buckets in the traditional region (indices 0..3), capped.
 indirect_count_compacted_count_traditional :: proc(bucket_counts: []u32) -> u32 {
 	view := bucket_counts
 	if u32(len(view)) > TR_TRADITIONAL_BUCKET_COUNT {
@@ -117,8 +90,7 @@ indirect_count_compacted_count_traditional :: proc(bucket_counts: []u32) -> u32 
 	return indirect_count_compacted_count(view, TR_TRADITIONAL_BUCKET_COUNT)
 }
 
-// indirect_count_compacted_count_meshlet counts non-empty buckets in the meshlet
-// region (indices 4..7).
+// Counts non-empty buckets in the meshlet region (indices 4..7).
 indirect_count_compacted_count_meshlet :: proc(bucket_counts: []u32) -> u32 {
 	all := bucket_counts
 	if u32(len(all)) >= GEOMETRY_BUCKET_COUNT {
@@ -128,17 +100,14 @@ indirect_count_compacted_count_meshlet :: proc(bucket_counts: []u32) -> u32 {
 	return 0
 }
 
-// indirect_count_record_traditional issues a vkCmdDrawIndexedIndirectCount over
-// the compacted draw list, or the sparse full-array draw when compaction is
-// unavailable. False means a precondition is unmet; the caller then skips the
-// frame.
+// Issues vkCmdDrawIndexedIndirectCount over the compacted list, or the sparse
+// full-array draw when compaction is unavailable.
 indirect_count_record_traditional :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
 	material_class: u32,
-	// The caller's push-constant block, when it has one. The compact path
-	// republishes it per material class so the vertex shader can add the
-	// class region base to gl_DrawID.
+	// Caller's push-constant block, republished per class so the vertex shader can
+	// add the class region base to gl_DrawID.
 	push_layout: vk.PipelineLayout = {},
 	push_pc: ^PC_Traditional_Meshlet_Pass = nil,
 ) -> bool {
@@ -146,7 +115,7 @@ indirect_count_record_traditional :: proc(
 	if !vulkan_traditional_initialized() do return true
 
 	if indirect_count_compaction_active(frame) {
-		// The shadow and overdraw passes need every class.
+		// Shadow and overdraw passes need every class.
 		if material_class == TR_DRAW_CLASS_ALL {
 			ok := true
 			for class in u32(0) ..< COMPACT_DRAW_CLASS_COUNT {
@@ -169,13 +138,12 @@ indirect_count_record_traditional :: proc(
 
 		compact_capacity := frame.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command].capacity
 		class_capacity := compact_draw_class_capacity(compact_capacity)
-		max_draws := u32(MODULE_STATE_VALUE.gpu.frame_draw_group_count)
+		max_draws := u32(BF_GPU_STATE.module.gpu.frame_draw_group_count)
 		max_draws = u32(min(u64(max_draws), class_capacity))
 		if max_draws == 0 do return true
 
-		// Each class draw restarts gl_DrawID at zero, so the shader needs the
-		// class base added; without it the transparent draw resolves opaque
-		// descriptors.
+		// Each class draw restarts gl_DrawID at zero, so the shader needs the class
+		// base added; without it transparent draws resolve opaque descriptors.
 		if push_layout != {} && push_pc != nil {
 			pc_class := push_pc^
 			pc_class.base_descriptor_offset = compact_descriptor_class_base(compact_capacity, class)
@@ -201,20 +169,18 @@ indirect_count_record_traditional :: proc(
 		return true
 	}
 
-	// Sparse fallback (CPU visibility bridge or failed compaction): draw the
-	// whole resident command array once; the fragment shader discards the other
-	// class.
+	// Sparse fallback: draw the whole resident command array; the fragment shader
+	// discards the other class.
 	indirect_handle := frame.buffers[Gpu_Buffer_Kind.Global_Indirect_Command].handle
 	indirect_entry, indirect_ok := VULKAN_BUFFER_MAP[indirect_handle]
 	if !indirect_ok || indirect_entry == nil || indirect_entry.buffer == {} {
 		return true // no geometry; the reset + culling chain still ran upstream
 	}
 
-	// Every (mesh, lod) owns its own command slot, so non-empty slots are sparse.
-	// Truncating to a GPU-resident "non-empty slot count" would drop models past
-	// the first N slots; drawing the whole array costs a few dozen no-op commands
-	// and is correct regardless of LOD.
-	draw_count := u32(len(MODULE_STATE_VALUE.gpu.indirect_commands))
+	// Every (mesh, lod) owns its command slot, so non-empty slots are sparse.
+	// Drawing the whole array costs a few dozen no-op commands and is correct
+	// regardless of LOD; truncating to a GPU count would drop later slots.
+	draw_count := u32(len(BF_GPU_STATE.module.gpu.indirect_commands))
 	if draw_count == 0 do return true
 	if draw_count > 1024 do draw_count = 1024
 	vk.CmdDrawIndexedIndirect(
@@ -227,10 +193,8 @@ indirect_count_record_traditional :: proc(
 	return true
 }
 
-// indirect_count_record_meshlet issues one vkCmdDrawMeshTasksIndirectEXT over
-// the dense meshlet command list. A command whose groupCountX is 0 is a GPU
-// no-op, so every resident (mesh, lod) range can be listed without a per-frame
-// visibility readback. A no-op when meshlet state is uninitialised.
+// Issues one vkCmdDrawMeshTasksIndirectEXT over the dense meshlet list. Zero
+// groupCountX commands are GPU no-ops. No-op when meshlet state is uninitialised.
 indirect_count_record_meshlet :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
@@ -254,9 +218,7 @@ indirect_count_record_meshlet :: proc(
 	return true
 }
 
-// The compaction compute pass walks the host-built draw group table in stable
-// order, copying each non-empty candidate into the dense compact command buffer,
-// writing the matching descriptor index and publishing the dense count.
+// DrawCompaction.comp walks the host-built draw group table in stable order.
 COMPACTION_SHADER_PATH :: "Passes/Compaction/DrawCompaction.comp"
 // Reorders the opaque compact regions front-to-back after compaction.
 SORT_COMPACT_SHADER_PATH :: "Passes/Compaction/SortCompactDraws.comp"
@@ -275,11 +237,7 @@ Vulkan_Compaction_State :: struct {
 @(private)
 VULKAN_COMPACTION_STATE: Vulkan_Compaction_State
 
-// Front-to-back opaque draw ordering. On by default; BF_GPU_FRONT_TO_BACK=0
-// disables it for A/B runs. Opaque order is output-independent, so the only
-// observable change is fill / overdraw cost (a small win on dense scenes,
-// ~neutral on Bistro where early-Z already rejects the non-discarding
-// overdraw).
+// Front-to-back opaque draw ordering (BF_GPU_FRONT_TO_BACK=0 disables for A/B).
 @(private)
 FRONT_TO_BACK_READ: bool
 @(private)
@@ -298,9 +256,8 @@ front_to_back_enabled :: proc() -> bool {
 	return FRONT_TO_BACK_ENABLED
 }
 
-// Host-visible compact draw-count readback: one slot per frame in flight holding
-// one u32 per material class. The host samples the sum of the slot it is about
-// to reuse, so the value is one frame old.
+// Host-visible compact draw-count readback: one slot per frame in flight, one u32
+// per material class. The host samples a slot it is about to reuse (one frame old).
 Compact_Count_Slot :: struct {
 	buffer: Vulkan_Buffer,
 	mapped: [^]u32,
@@ -322,7 +279,7 @@ LATEST_COMPACT_DRAW_COUNT_VALID: bool
 vulkan_compact_count_init :: proc() -> bool {
 	state := &VULKAN_COMPACT_COUNT_STATE
 	if state.initialized do return true
-	if VULKAN_STATE.device == nil || VULKAN_STATE.allocator == nil do return false
+	if BF_GPU_STATE.vulkan.device == nil || BF_GPU_STATE.vulkan.allocator == nil do return false
 
 	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		buf, ok := vulkan_create_buffer(
@@ -333,7 +290,7 @@ vulkan_compact_count_init :: proc() -> bool {
 		if !ok do return false
 
 		mapped: rawptr
-		if vma.MapMemory(VULKAN_STATE.allocator, buf.allocation, &mapped) != .SUCCESS || mapped == nil {
+		if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, buf.allocation, &mapped) != .SUCCESS || mapped == nil {
 			vulkan_destroy_buffer_now(&buf)
 			return false
 		}
@@ -353,8 +310,8 @@ vulkan_compact_count_init :: proc() -> bool {
 vulkan_compact_count_shutdown :: proc() {
 	state := &VULKAN_COMPACT_COUNT_STATE
 	for &slot in state.slots {
-		if slot.mapped != nil && slot.buffer.allocation != nil && VULKAN_STATE.allocator != nil {
-			vma.UnmapMemory(VULKAN_STATE.allocator, slot.buffer.allocation)
+		if slot.mapped != nil && slot.buffer.allocation != nil && BF_GPU_STATE.vulkan.allocator != nil {
+			vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, slot.buffer.allocation)
 		}
 		if slot.buffer.buffer != {} {
 			vulkan_destroy_buffer_now(&slot.buffer)
@@ -366,8 +323,7 @@ vulkan_compact_count_shutdown :: proc() {
 	LATEST_COMPACT_DRAW_COUNT_VALID = false
 }
 
-// vulkan_compact_count_sample copies the slot's final compact count into the
-// package sample. Call only after that slot's graphics submission completed.
+// Copies the slot's final compact count; call after that slot's submission completed.
 vulkan_compact_count_sample :: proc(slot: int) {
 	state := &VULKAN_COMPACT_COUNT_STATE
 	if !state.initialized || slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
@@ -386,7 +342,7 @@ vulkan_compact_count_latest :: proc() -> (u32, bool) {
 vulkan_compaction_init :: proc() -> bool {
 	state := &VULKAN_COMPACTION_STATE
 	if state.initialized do return true
-	if VULKAN_STATE.device == nil do return false
+	if BF_GPU_STATE.vulkan.device == nil do return false
 	if !vulkan_descriptor_initialized() do return false
 
 	cpath := strings.clone_to_cstring(COMPACTION_SHADER_PATH, context.temp_allocator)
@@ -397,7 +353,7 @@ vulkan_compaction_init :: proc() -> bool {
 	}
 
 	layouts := vulkan_descriptor_pipeline_layouts()
-	// Wavefront-sized workgroup (the shader declares local_size_x_id = 0).
+	// Wavefront-sized workgroup (local_size_x_id = 0).
 	workgroup := vulkan_compute_workgroup(COMPACTION_WORKGROUP_SIZE)
 	workgroup_entry := [1]vk.SpecializationMapEntry {
 		{constantID = COMPUTE_WORKGROUP_SPEC_ID, offset = 0, size = size_of(u32)},
@@ -421,8 +377,7 @@ vulkan_compaction_init :: proc() -> bool {
 	state.pipeline = pipeline
 	state.shader = shader
 
-	// Optional front-to-back sort pass. A failed build leaves the flag unset, so
-	// the compact list keeps the compaction order.
+	// Optional front-to-back sort. A failed build leaves the list in compaction order.
 	if sort_shader := vulkan_backend_compile_shader_impl(
 		strings.clone_to_cstring(SORT_COMPACT_SHADER_PATH, context.temp_allocator), "compute",
 	); sort_shader != nil {
@@ -473,9 +428,7 @@ vulkan_compaction_initialized :: proc() -> bool {
 	return VULKAN_COMPACTION_STATE.initialized
 }
 
-// vulkan_compaction_enabled reports whether the compact-draw path is opted in.
-// Default-on; BF_GPU_COMPACT_DRAWS=0 (or off/false) keeps the sparse draw for
-// A/B testing.
+// Reports whether the compact-draw path is opted in (BF_GPU_COMPACT_DRAWS=0 disables).
 @(private)
 vulkan_compaction_enabled :: proc() -> bool {
 	env := os.get_env_alloc("BF_GPU_COMPACT_DRAWS", context.temp_allocator)
@@ -483,12 +436,11 @@ vulkan_compaction_enabled :: proc() -> bool {
 	return !(env == "0" || env == "off" || env == "false")
 }
 
-// indirect_count_compaction_active reports whether this frame's draws come from
-// the compact list. The CPU visibility bridge and a failed compaction pipeline
-// keep the sparse path, as does BF_GPU_COMPACT_DRAWS=0.
+// Whether this frame's draws come from the compact list (CPU bridge / failed
+// pipeline / BF_GPU_COMPACT_DRAWS=0 keep the sparse path).
 indirect_count_compaction_active :: proc(frame: ^Frame_Context_State) -> bool {
 	if frame == nil do return false
-	if MODULE_STATE_VALUE.gpu.cpu_visibility do return false
+	if BF_GPU_STATE.module.gpu.cpu_visibility do return false
 	if !vulkan_compaction_enabled() do return false
 	if !VULKAN_COMPACTION_STATE.initialized do return false
 	if frame.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command].handle == 0 do return false
@@ -519,10 +471,8 @@ indirect_count_barrier :: proc(
 	vk.CmdPipelineBarrier2(cmd, &dep)
 }
 
-// vulkan_record_compaction records the compaction dispatch. Runs after the
-// culling chain and before the shadow / traditional passes. `on_compute`
-// selects a barrier source-stage set the recording queue family accepts
-// (graphics stages such as DRAW_INDIRECT are illegal on a compute-only queue).
+// Records the compaction dispatch after culling and before shadow / traditional.
+// `on_compute` selects barrier source stages valid on a compute-only queue.
 vulkan_record_compaction :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
@@ -536,8 +486,7 @@ vulkan_record_compaction :: proc(
 	group_count := gpu.frame_draw_group_count
 	if group_count == 0 do return true
 
-	// Defensive: never dispatch past the table or compact capacities the
-	// upload pass seeded this frame.
+	// Defensive: never dispatch past the table or compact capacities.
 	group_count = u32(min(u64(group_count), frame.buffers[Gpu_Buffer_Kind.Global_Draw_Group].capacity))
 	compact_capacity := min(
 		frame.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command].capacity,
@@ -566,11 +515,9 @@ vulkan_record_compaction :: proc(
 		return true
 	}
 
-	// The draw-count buffer is reset by a transfer clear. It was last touched
-	// by an earlier pass (this frame's depth prepass DrawIndexedIndirectCount on
-	// the graphics queue, or this pass's own transfer copy / fill on either
-	// queue), so make those accesses visible to the CLEAR write first. The fill
-	// executes at the CLEAR stage, so that stage must appear in the masks.
+	// The draw-count buffer is reset by a transfer clear. Make earlier accesses
+	// (depth prepass, this pass's own copy/fill) visible to the CLEAR write first;
+	// the fill executes at CLEAR, so that stage must be in the masks.
 	reset_src_stage: vk.PipelineStageFlags2 = {.COMPUTE_SHADER, .ALL_TRANSFER, .CLEAR}
 	reset_src_access: vk.AccessFlags2 = {.SHADER_READ, .SHADER_WRITE, .TRANSFER_READ, .TRANSFER_WRITE}
 	if !on_compute {
@@ -579,8 +526,7 @@ vulkan_record_compaction :: proc(
 	}
 	indirect_count_barrier(cmd_buffer, reset_src_stage, reset_src_access, {.CLEAR, .ALL_TRANSFER}, {.TRANSFER_WRITE})
 
-	// Reset the per-class dense counts as a transfer op so no thread can race
-	// the reset inside the dispatch.
+	// Reset per-class dense counts as a transfer op so no thread races the reset.
 	vk.CmdFillBuffer(cmd_buffer, count_entry.buffer, 0, vk.DeviceSize(4 * COMPACT_DRAW_CLASS_COUNT), 0)
 	indirect_count_barrier(cmd_buffer, {.CLEAR, .ALL_TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
 
@@ -599,10 +545,9 @@ vulkan_record_compaction :: proc(
 
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
 
-	// The shader reaches through buffer device addresses only, but bind the
-	// sets anyway so a statically-used bindless declaration never sees an
-	// unbound set.
-	fid := int(VULKAN_STATE.frame_index)
+	// The shader uses buffer device addresses only; bind the sets anyway so a
+	// bindless declaration never sees an unbound set.
+	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
 		vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 0, 3, fid)
 	}
@@ -620,9 +565,7 @@ vulkan_record_compaction :: proc(
 	groups := (group_count + workgroup - 1) / workgroup
 	vk.CmdDispatch(cmd_buffer, groups, 1, 1)
 
-	// Front-to-back reorder of the opaque compact regions. Runs after compaction
-	// so it sees the dense commands and their resolved instance meta; the
-	// per-class counts are unchanged (a permutation).
+	// Front-to-back reorder of opaque regions; counts are unchanged (a permutation).
 	if VULKAN_COMPACTION_STATE.sort_pipeline != nil && front_to_back_enabled() {
 		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
 		sort_pipeline, sort_layout := vulkan_pipeline_vk(VULKAN_COMPACTION_STATE.sort_pipeline)
@@ -649,7 +592,7 @@ vulkan_record_compaction :: proc(
 	// Publish the dense count to the host-visible diagnostic slot; the compute
 	// -> transfer barrier must precede the copy.
 	count_state := &VULKAN_COMPACT_COUNT_STATE
-	frame_slot := int(VULKAN_STATE.frame_index)
+	frame_slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if count_state.initialized && frame_slot >= 0 && frame_slot < MAX_FRAMES_IN_FLIGHT {
 		host_buffer := count_state.slots[frame_slot].buffer.buffer
 		if host_buffer != {} {

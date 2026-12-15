@@ -1,16 +1,9 @@
 // BF_GPU/Resources.odin
-//
-// Asset_ID -> GPU resource identity. This is the only place Core/ECS asset
-// identity is related to GPU_Model_ID / GPU_Mesh_ID / GPU_Material_ID /
-// GPU_Texture_ID, and the lookup extraction uses to resolve a Render_Model into
-// the GPU model the culling pipeline can draw.
-//
-// Registration is idempotent per asset: re-registering updates the payload in
-// place and keeps the id stable, so instances stay valid across a reload.
+// Asset_ID -> GPU resource identity. Registration is idempotent per asset:
+// re-registering updates in place and keeps the id stable across reloads.
 
 package BF_GPU
 
-// Lifecycle.
 gpu_store_init :: proc(store: ^GPU_Resource_Store, allocator := context.allocator) -> bool {
 	if store == nil do return false
 	if store.initialized do return true
@@ -53,7 +46,6 @@ gpu_store_is_valid :: #force_inline proc(store: ^GPU_Resource_Store) -> bool {
 	return store != nil && store.initialized
 }
 
-// Models.
 gpu_model_find :: #force_inline proc(
 	store: ^GPU_Resource_Store,
 	asset: Asset_ID,
@@ -102,7 +94,6 @@ gpu_model_get :: #force_inline proc(
 	return &store.models[u32(id)]
 }
 
-// Meshes.
 gpu_mesh_find :: #force_inline proc(store: ^GPU_Resource_Store, asset: Asset_ID) -> GPU_Mesh_ID {
 	if !gpu_store_is_valid(store) || asset == Asset_ID(0) do return GPU_MESH_INVALID
 	if id, ok := store.mesh_by_asset[asset]; ok do return id
@@ -143,17 +134,15 @@ gpu_mesh_get :: #force_inline proc(store: ^GPU_Resource_Store, id: GPU_Mesh_ID) 
 	return &store.meshes[u32(id)]
 }
 
-// Materials.
-// A cooked .bmat can hold many materials, so a material is identified by
-// (asset, index) inside the container with its baked name as the stable
-// cross-tool key.
+// A cooked .bmat can hold many materials: identified by (asset, index) with its
+// baked name as the stable cross-tool key.
 Material_Slot_Key :: struct {
 	asset: Asset_ID,
 	index: u32,
 }
 
-// Mixes the container asset and the material name so two .bmat files with the
-// same material name never collide, without storing a borrowed string key.
+// Mixes container asset and name so same-named materials across .bmat files
+// never collide, without a borrowed string key.
 material_name_hash :: proc(asset: Asset_ID, name: string) -> u64 {
 	h := u64(0xcbf29ce484222325)
 	a := u64(asset)
@@ -176,8 +165,7 @@ gpu_material_find :: #force_inline proc(
 	return GPU_MATERIAL_INVALID
 }
 
-// Returns the material at `index` inside container `asset`; index 0 falls back
-// to the asset-level mapping so a single-material .bmat keeps working.
+// Index 0 falls back to the asset-level mapping for single-material .bmat files.
 gpu_material_find_slot :: #force_inline proc(
 	store: ^GPU_Resource_Store,
 	asset: Asset_ID,
@@ -193,7 +181,6 @@ gpu_material_find_slot :: #force_inline proc(
 	return GPU_MATERIAL_INVALID
 }
 
-// Resolves a material by its baked name inside container `asset`.
 gpu_material_find_name :: #force_inline proc(
 	store: ^GPU_Resource_Store,
 	asset: Asset_ID,
@@ -216,8 +203,7 @@ gpu_material_register :: proc(
 	return gpu_material_register_slot(store, asset, 0, "", material)
 }
 
-// Appends (or replaces) one material inside a shared .bmat container and
-// records both the index and name lookups.
+// Appends or replaces one material inside a shared .bmat container.
 gpu_material_register_slot :: proc(
 	store: ^GPU_Resource_Store,
 	asset: Asset_ID,
@@ -248,8 +234,7 @@ gpu_material_unregister :: proc(store: ^GPU_Resource_Store, asset: Asset_ID) -> 
 	if !gpu_store_is_valid(store) do return false
 	if _, ok := store.material_by_asset[asset]; !ok do return false
 
-	// A shared .bmat owns one entry per material index; clear every slot key for
-	// this asset (collect keys first: maps cannot be mutated while iterating).
+	// Collect keys before deleting: maps cannot be mutated while iterating.
 	keys := make([dynamic]Material_Slot_Key, 0, 4, store.allocator)
 	defer delete(keys)
 	for key in store.material_by_slot {
@@ -275,7 +260,6 @@ gpu_material_get :: #force_inline proc(
 	return &store.materials[u32(id)]
 }
 
-// Textures.
 gpu_texture_find :: #force_inline proc(
 	store: ^GPU_Resource_Store,
 	asset: Asset_ID,
@@ -292,8 +276,8 @@ gpu_texture_register :: proc(
 ) -> GPU_Texture_ID {
 	if !gpu_store_is_valid(store) || asset == Asset_ID(0) do return GPU_TEXTURE_INVALID
 	if existing, ok := store.texture_by_asset[asset]; ok {
-		// Replacing an atlas entry drops its layer reference; a standalone entry
-		// was already deferred by the caller's defer_prev_texture_handles.
+		// Replacing an atlas entry drops its layer reference; standalone entries are
+		// already deferred by the caller's defer_prev_texture_handles.
 		texture_atlas_release_texture(store.textures[u32(existing)])
 		store.textures[u32(existing)] = texture
 		store.revision += 1
@@ -326,8 +310,7 @@ gpu_texture_get :: #force_inline proc(
 	return &store.textures[u32(id)]
 }
 
-// Material resolution: the override when bound and resolved, otherwise the
-// first material of the model's mesh range.
+// Override when bound and resolved, otherwise the first material of the mesh range.
 gpu_instance_material :: proc(
 	store: ^GPU_Resource_Store,
 	instance: ^Render_Instance,

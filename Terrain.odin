@@ -3296,7 +3296,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 		for i in 0 ..< n do dst[i] = clip.indices[i]
 		st.terrain_slot_index_signature[slot] = 1
 		_ = vma.FlushAllocation(
-			VULKAN_STATE.allocator,
+			BF_GPU_STATE.vulkan.allocator,
 			st.terrain_index_buffers[slot].allocation,
 			0,
 			vk.DeviceSize(u64(n) * u64(size_of(u32))),
@@ -3312,7 +3312,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 		nc := min(int(clip.chunk_count), int(TERRAIN_CHUNK_CAP))
 		mem.copy(rawptr(dst_chunks), rawptr(raw_data(clip.chunks)), nc * size_of(Terrain_Cull_Chunk))
 		_ = vma.FlushAllocation(
-			VULKAN_STATE.allocator,
+			BF_GPU_STATE.vulkan.allocator,
 			st.terrain_chunk_buffers[slot].allocation,
 			chunk_offset,
 			vk.DeviceSize(u64(nc) * u64(size_of(Terrain_Cull_Chunk))),
@@ -3329,7 +3329,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 			dst_heights := cast([^]f32)rawptr(uintptr(st.terrain_height_mapped[slot]) + uintptr(height_offset))
 			mem.copy(rawptr(dst_heights), rawptr(raw_data(clip.blocks)), int(bytes))
 			_ = vma.FlushAllocation(
-				VULKAN_STATE.allocator,
+				BF_GPU_STATE.vulkan.allocator,
 				st.terrain_height_buffers[slot].allocation,
 				height_offset,
 				bytes,
@@ -3340,7 +3340,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 				dst_aabb := rawptr(uintptr(st.terrain_height_mapped[slot]) + uintptr(aabb_offset))
 				mem.copy(dst_aabb, rawptr(raw_data(clip.aabb)), int(aabb_bytes))
 				_ = vma.FlushAllocation(
-					VULKAN_STATE.allocator,
+					BF_GPU_STATE.vulkan.allocator,
 					st.terrain_height_buffers[slot].allocation,
 					aabb_offset,
 					aabb_bytes,
@@ -3357,7 +3357,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 			dst_heights := cast([^]f32)rawptr(uintptr(st.terrain_height_mapped[slot]) + uintptr(height_offset))
 			mem.copy(rawptr(dst_heights), rawptr(raw_data(clip.blocks)), int(bytes))
 			_ = vma.FlushAllocation(
-				VULKAN_STATE.allocator,
+				BF_GPU_STATE.vulkan.allocator,
 				st.terrain_height_buffers[slot].allocation,
 				height_offset,
 				bytes,
@@ -3398,7 +3398,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 				}
 			}
 			_ = vma.FlushAllocation(
-				VULKAN_STATE.allocator,
+				BF_GPU_STATE.vulkan.allocator,
 				st.terrain_height_buffers[slot].allocation,
 				block_offset,
 				block_bytes,
@@ -3412,7 +3412,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 				dst_aabb := rawptr(uintptr(st.terrain_height_mapped[slot]) + uintptr(aabb_offset))
 				mem.copy(dst_aabb, rawptr(aabb_src), int(aabb_bytes))
 				_ = vma.FlushAllocation(
-					VULKAN_STATE.allocator,
+					BF_GPU_STATE.vulkan.allocator,
 					st.terrain_height_buffers[slot].allocation,
 					aabb_offset,
 					aabb_bytes,
@@ -3459,7 +3459,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 		root.splat_params = {0, 0, 0, 0}
 	}
 	_ = vma.FlushAllocation(
-		VULKAN_STATE.allocator,
+		BF_GPU_STATE.vulkan.allocator,
 		st.terrain_root_buffers[slot].allocation,
 		root_offset,
 		TERRAIN_ROOT_BYTES,
@@ -3475,7 +3475,7 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 		prepass_root.nodes = u64(st.terrain_prepass_node_buffers[slot].device_address) +
 			u64(terrain_instance_offset(TERRAIN_NODE_BYTES, index))
 		_ = vma.FlushAllocation(
-			VULKAN_STATE.allocator,
+			BF_GPU_STATE.vulkan.allocator,
 			st.terrain_prepass_root_buffers[slot].allocation,
 			root_offset,
 			TERRAIN_ROOT_BYTES,
@@ -3560,7 +3560,7 @@ terrain_mesh_bind_pipeline :: proc(cmd: vk.CommandBuffer, slot: int, debug_code:
 // culling pass (terrain_mesh_record_gpu_cull).
 terrain_mesh_prepare_frame :: proc() {
 	st := &DEBUG_STATE
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
 	for i in 0 ..< TERRAIN_MAX_INSTANCES {
 		st.terrain_slot_draw_count[slot][i] = 0
@@ -3574,7 +3574,7 @@ terrain_mesh_prepare_frame :: proc() {
 	if !terrain_mesh_active() do return
 	if st.terrain_root_mapped[slot] == nil do return
 
-	gpu := &MODULE_STATE_VALUE.gpu
+	gpu := &BF_GPU_STATE.module.gpu
 	if terrain_sweep_enabled() do terrain_sweep_camera(gpu)
 	cfg := terrain_runtime_config(&gpu.settings)
 	if cfg.hidden do return
@@ -3584,7 +3584,7 @@ terrain_mesh_prepare_frame :: proc() {
 	TERRAIN_LOD_SUBDIVIDE_RUNTIME = cfg.lod_subdivide
 	TERRAIN_LOD_BASE_LEVEL_RUNTIME = cfg.base_level
 	TERRAIN_CHUNK_CELLS_RUNTIME = cfg.chunk_cells
-	if !VULKAN_STATE.draw_indirect_first_instance_available {
+	if !BF_GPU_STATE.vulkan.draw_indirect_first_instance_available {
 		if !TERRAIN_FIRST_INSTANCE_WARNED {
 			TERRAIN_FIRST_INSTANCE_WARNED = true
 			log.warn("[BF_GPU] terrain: drawIndirectFirstInstance unsupported; terrain hidden")
@@ -3626,7 +3626,7 @@ terrain_mesh_prepare_frame :: proc() {
 			build_ns := state_diag.last_build_ns
 			sync.mutex_unlock(&state_diag.lock)
 			diag_record_terrain(
-				MODULE_STATE_VALUE.frame_ctx.frame_idx,
+				BF_GPU_STATE.module.frame_ctx.frame_idx,
 				u64(build_ns > 0 ? build_ns : 0),
 				u64(upload_ns_i64 > 0 ? upload_ns_i64 : 0),
 				nchunks,
@@ -3647,7 +3647,7 @@ terrain_mesh_prepare_frame :: proc() {
 				cell_x := int((ix - origin.x) / csize)
 				cell_z := int((iz - origin.z) / csize)
 				fmt.printfln("[BF_GPU/TERRAIN] probe ON inst %d frame %d chunks=%d ok=%v cells=%d cell=%.2f uniform=%v levels=%d cap=%d eye_cell=(%d,%d) view=%.1f",
-					i, MODULE_STATE_VALUE.frame_ctx.frame_idx, nchunks, upload_ok, cells, csize, uniform, levels, chunk_cap, cell_x, cell_z, cfg.view_distance)
+					i, BF_GPU_STATE.module.frame_ctx.frame_idx, nchunks, upload_ok, cells, csize, uniform, levels, chunk_cap, cell_x, cell_z, cfg.view_distance)
 			}
 			prev := TERRAIN_PROBE_LAST_CHUNKS[i]
 			if nchunks != prev || !upload_ok {
@@ -3658,7 +3658,7 @@ terrain_mesh_prepare_frame :: proc() {
 				sync.mutex_unlock(&state_probe.lock)
 				fmt.printfln(
 					"[BF_GPU/TERRAIN] inst %d frame %d slot %d chunks %d->%d gen %d build=%.2fms upload=%.3fms ok=%v",
-					i, MODULE_STATE_VALUE.frame_ctx.frame_idx, slot, prev, nchunks, gen,
+					i, BF_GPU_STATE.module.frame_ctx.frame_idx, slot, prev, nchunks, gen,
 					f64(build_ns) / 1.0e6, f64(upload_ns) / 1.0e6, upload_ok,
 				)
 				if nchunks == 0 && upload_ok {
@@ -3667,7 +3667,7 @@ terrain_mesh_prepare_frame :: proc() {
 				TERRAIN_PROBE_LAST_CHUNKS[i] = nchunks
 			}
 		}
-		if probe && (MODULE_STATE_VALUE.frame_ctx.frame_idx % 60) == 0 {
+		if probe && (BF_GPU_STATE.module.frame_ctx.frame_idx % 60) == 0 {
 			csz := f32(0)
 			sync.mutex_lock(&state.lock)
 			csz = state.cell_size
@@ -3678,11 +3678,11 @@ terrain_mesh_prepare_frame :: proc() {
 				ecx = int((ix - origin.x) / csz)
 				ecz = int((iz - origin.z) / csz)
 			}
-			fmt.printfln("[BF_GPU/TERRAIN] tick frame %d eye_cell=(%d,%d) chunks=%d ok=%v | cull cand=%d visible=%d culled=%d hiz=%d", MODULE_STATE_VALUE.frame_ctx.frame_idx, ecx, ecz, nchunks, upload_ok,
-				MODULE_STATE_VALUE.gpu.frame_culling.terrain_candidates,
-				MODULE_STATE_VALUE.gpu.frame_culling.terrain_visible,
-				MODULE_STATE_VALUE.gpu.frame_culling.terrain_culled,
-				MODULE_STATE_VALUE.gpu.frame_culling.terrain_hiz_culled)
+			fmt.printfln("[BF_GPU/TERRAIN] tick frame %d eye_cell=(%d,%d) chunks=%d ok=%v | cull cand=%d visible=%d culled=%d hiz=%d", BF_GPU_STATE.module.frame_ctx.frame_idx, ecx, ecz, nchunks, upload_ok,
+				BF_GPU_STATE.module.gpu.frame_culling.terrain_candidates,
+				BF_GPU_STATE.module.gpu.frame_culling.terrain_visible,
+				BF_GPU_STATE.module.gpu.frame_culling.terrain_culled,
+				BF_GPU_STATE.module.gpu.frame_culling.terrain_hiz_culled)
 		}
 		if !upload_ok do continue
 		st.terrain_slot_upload_ok[slot][i] = true
@@ -3848,7 +3848,7 @@ terrain_mesh_record_gpu_cull :: proc(
 	if cmd == {} || frame == nil || gpu == nil do return false
 	if !terrain_mesh_active() do return false
 	st := &DEBUG_STATE
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 
 	any_uploaded := false
@@ -3987,7 +3987,7 @@ terrain_mesh_record_gpu_cull :: proc(
 			}
 			fmt.printfln(
 				"[BF_GPU/TERRAIN] cull frame=%d flags=%d frustum=%v gpu_build=%v debug=%v active_cam=%d/%d cull_entity=%d frozen=%v | origin=(%.2f,%.2f) cell=%.3f span=%.1f eye=(%.1f,%.1f,%.1f)",
-				MODULE_STATE_VALUE.frame_ctx.frame_idx, flags, gpu.settings.frustum_culling,
+				BF_GPU_STATE.module.frame_ctx.frame_idx, flags, gpu.settings.frustum_culling,
 				gpu_build, debug_enabled != 0,
 				cam_idx, gpu.frame_active_camera_entity, gpu.frame_cull_camera_entity,
 				renderer_get_culling_debug_frozen(),
@@ -4019,7 +4019,7 @@ terrain_mesh_compact_against_hzb :: proc(
 ) -> bool {
 	if cmd == {} || frame == nil do return false
 	st := &DEBUG_STATE
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 
 	count := st.terrain_slot_draw_count[slot][index]
@@ -4096,7 +4096,7 @@ terrain_mesh_record_hzb_cull :: proc(cmd: vk.CommandBuffer, frame: ^Frame_Contex
 	// chunks in a frame late, so draw the frustum set when no fresh pyramid exists.
 	if !vulkan_traditional_hzb_prepass_available() do return false
 	st := &DEBUG_STATE
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 
 	for i in 0 ..< TERRAIN_MAX_INSTANCES {
@@ -4161,7 +4161,7 @@ terrain_draw_source :: proc(
 @(private)
 terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
 	st := &DEBUG_STATE
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 	if st.terrain_index_buffers[slot].buffer == {} || st.terrain_args_buffers[slot].buffer == {} do return false
 
@@ -4173,7 +4173,7 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
 	}
 	if !any_ready do return false
 
-	gpu := &MODULE_STATE_VALUE.gpu
+	gpu := &BF_GPU_STATE.module.gpu
 	camera_index := int(gpu.frame_active_camera)
 	if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return false
 	camera := &gpu.cameras.data[camera_index]
@@ -4232,7 +4232,7 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
 terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 	st := &DEBUG_STATE
 	if cmd == {} || st.terrain_depth_pipeline == nil do return false
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 	if st.terrain_index_buffers[slot].buffer == {} do return false
 
@@ -4258,7 +4258,7 @@ terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 	}
 	if !any_ready do return false
 
-	gpu := &MODULE_STATE_VALUE.gpu
+	gpu := &BF_GPU_STATE.module.gpu
 	camera_index := int(gpu.frame_active_camera)
 	if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return false
 	camera := &gpu.cameras.data[camera_index]
@@ -4315,7 +4315,7 @@ terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 @(private)
 terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 	st := &DEBUG_STATE
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 	if st.terrain_overdraw_pipeline == nil do return false
 	if st.terrain_index_buffers[slot].buffer == {} || st.terrain_args_buffers[slot].buffer == {} do return false
@@ -4331,7 +4331,7 @@ terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 	pipeline, layout := vulkan_pipeline_vk(st.terrain_overdraw_pipeline)
 	if pipeline == {} || layout == {} do return false
 
-	gpu := &MODULE_STATE_VALUE.gpu
+	gpu := &BF_GPU_STATE.module.gpu
 	camera_index := int(gpu.frame_active_camera)
 	if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return false
 	camera := &gpu.cameras.data[camera_index]

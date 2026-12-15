@@ -15,6 +15,7 @@ import "core:time"
 import "base:runtime"
 import sdl "vendor:sdl3"
 import "../../Core"
+import CoreUI "../../Core/UI"
 import INPUT "../BF_Input"
 
 // Window state + handle. The internal pointer is ^sdl.Window because this file
@@ -120,7 +121,7 @@ Window_State :: struct {
 	events_drained:    bool,
 
 	// UI-specific event ring consumed by BF_UI through BF_GPU.UIInput.
-	ui_events:         [WIN_UI_EVENT_CAPACITY]Core.UI_Input_Event,
+	ui_events:         [WIN_UI_EVENT_CAPACITY]CoreUI.UI_Input_Event,
 	ui_event_read:     int,
 	ui_event_write:    int,
 
@@ -252,7 +253,7 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 
 	// Seed the UI input ring with the initial drawable size; BF_UI contexts
 	// created during activation otherwise keep their default until a resize.
-	win_ui_event_enqueue(Core.UI_Input_Event {
+	win_ui_event_enqueue(CoreUI.UI_Input_Event {
 		kind   = .Resized,
 		width  = f32(st.width),
 		height = f32(st.height),
@@ -363,7 +364,7 @@ window_update_title :: proc(st: ^Window_State) {
 
 	buf: [192]u8
 	title := fmt.bprintf(buf[:len(buf) - 1], "%s - %.1f FPS | %.2f ms | %d draws",
-		st.base_title, fps, avg_ms, MODULE_STATE_VALUE.gpu.frame_indirect_cmd_count)
+		st.base_title, fps, avg_ms, BF_GPU_STATE.module.gpu.frame_indirect_cmd_count)
 	buf[len(title)] = 0
 	_ = sdl.SetWindowTitle(st.window, cstring(&buf[0]))
 }
@@ -460,7 +461,7 @@ win_input_pop :: proc(out: ^INPUT.Raw_Input_Event) -> bool {
 }
 
 @(private = "file")
-win_ui_event_enqueue :: proc(ev: Core.UI_Input_Event) {
+win_ui_event_enqueue :: proc(ev: CoreUI.UI_Input_Event) {
 	st := &WINDOW_STATE_VALUE
 	e := ev
 	// Stamp the main window id so BF_UI can route the event to the contexts
@@ -474,7 +475,7 @@ win_ui_event_enqueue :: proc(ev: Core.UI_Input_Event) {
 
 // gpu_ui_input_poll_event is the BF_GPU.UIInput service entry point. BF_UI
 // drains it at .PreUpdate and forwards each event to its CalcUI contexts.
-gpu_ui_input_poll_event :: proc(instance: rawptr, out: ^Core.UI_Input_Event) -> bool {
+gpu_ui_input_poll_event :: proc(instance: rawptr, out: ^CoreUI.UI_Input_Event) -> bool {
 	st := cast(^Window_State)instance
 	if st == nil || !st.initialized || out == nil do return false
 	if st.ui_event_read == st.ui_event_write do return false
@@ -727,7 +728,7 @@ win_popup_sync_pending :: proc() {
 				p.density = density
 				// Re-pack the float at the new density and repaint its window.
 				gpu_ui_target_mark_dirty(cast(rawptr)p)
-				win_ui_event_enqueue(Core.UI_Input_Event {
+				win_ui_event_enqueue(CoreUI.UI_Input_Event {
 					kind      = .Exposed,
 					window_id = p.window_id,
 				})
@@ -864,7 +865,7 @@ win_focus_is_ours :: proc(st: ^Window_State) -> bool {
 }
 
 @(private)
-GPU_UI_INPUT_SERVICE: Core.UI_Input_Source_ABI
+GPU_UI_INPUT_SERVICE: CoreUI.UI_Input_Source_ABI
 
 @(private = "file")
 register_ui_input_service :: proc(ctx: ^Core.Lib_Context) {
@@ -879,7 +880,7 @@ register_ui_input_service :: proc(ctx: ^Core.Lib_Context) {
 	}
 	api := cast(^Core.Component_Registration_API)api_raw
 
-	GPU_UI_INPUT_SERVICE = Core.UI_Input_Source_ABI {
+	GPU_UI_INPUT_SERVICE = CoreUI.UI_Input_Source_ABI {
 		instance      = cast(rawptr)&WINDOW_STATE_VALUE,
 		destroy       = nil,
 		poll_event    = gpu_ui_input_poll_event,
@@ -898,10 +899,10 @@ register_ui_input_service :: proc(ctx: ^Core.Lib_Context) {
 		window_set_rect = gpu_ui_input_window_set_rect,
 		window_id_of    = gpu_ui_input_window_id_of,
 		window_pixel_density = gpu_ui_input_window_pixel_density,
-		api_version   = Core.UI_INPUT_SOURCE_SERVICE_VERSION,
+		api_version   = CoreUI.UI_INPUT_SOURCE_SERVICE_VERSION,
 	}
 	if !api.add_service(ctx, Core.Service_Registration {
-		name     = Core.UI_INPUT_SOURCE_SERVICE_NAME,
+		name     = CoreUI.UI_INPUT_SOURCE_SERVICE_NAME,
 		instance = cast(rawptr)&GPU_UI_INPUT_SERVICE,
 		destroy  = nil,
 	}) {
@@ -924,7 +925,7 @@ win_drain_sdl_events :: proc() {
 				st.engine_state.quit_requested = true
 			}
 			win_input_enqueue(INPUT.Raw_Input_Event{kind = .Quit})
-			win_ui_event_enqueue(Core.UI_Input_Event{kind = .Quit, window_id = st.window_id})
+			win_ui_event_enqueue(CoreUI.UI_Input_Event{kind = .Quit, window_id = st.window_id})
 			log.info("[BF_GPU] SDL_EVENT_QUIT -> engine_state.quit_requested = true")
 		case .WINDOW_RESIZED, .WINDOW_MAXIMIZED, .WINDOW_RESTORED,
 		     .WINDOW_ENTER_FULLSCREEN, .WINDOW_LEAVE_FULLSCREEN,
@@ -936,7 +937,7 @@ win_drain_sdl_events :: proc() {
 				// rescaled, so mark the target dirty and repack at the new density.
 				gpu_ui_target_mark_dirty(cast(rawptr)popup)
 				if ev.type == .WINDOW_DISPLAY_SCALE_CHANGED {
-					win_ui_event_enqueue(Core.UI_Input_Event {
+					win_ui_event_enqueue(CoreUI.UI_Input_Event {
 						kind      = .Exposed,
 						window_id = popup.window_id,
 					})
@@ -947,7 +948,7 @@ win_drain_sdl_events :: proc() {
 			st.resize_pending = true
 			w, h: c.int
 			_ = sdl.GetWindowSize(st.window, &w, &h)
-			win_ui_event_enqueue(Core.UI_Input_Event {
+			win_ui_event_enqueue(CoreUI.UI_Input_Event {
 				kind      = .Resized,
 				width     = f32(w),
 				height    = f32(h),
@@ -965,7 +966,7 @@ win_drain_sdl_events :: proc() {
 			} else if st.window != nil {
 				_ = sdl.SetWindowRelativeMouseMode(cast(^sdl.Window)st.window, false)
 			}
-			win_ui_event_enqueue(Core.UI_Input_Event{kind = .Focus_Lost, window_id = window_id})
+			win_ui_event_enqueue(CoreUI.UI_Input_Event{kind = .Focus_Lost, window_id = window_id})
 			if popup == nil {
 				win_input_enqueue(INPUT.Raw_Input_Event{kind = .Window_Focus_Lost})
 			}
@@ -976,11 +977,11 @@ win_drain_sdl_events :: proc() {
 			}
 		case .WINDOW_MOUSE_LEAVE:
 			_, window_id := win_source_window(st, ev.window.windowID)
-			win_ui_event_enqueue(Core.UI_Input_Event{kind = .Mouse_Leave, window_id = window_id})
+			win_ui_event_enqueue(CoreUI.UI_Input_Event{kind = .Mouse_Leave, window_id = window_id})
 		case .WINDOW_EXPOSED:
 			popup, window_id := win_source_window(st, ev.window.windowID)
 			if popup != nil do gpu_ui_target_mark_dirty(cast(rawptr)popup)
-			win_ui_event_enqueue(Core.UI_Input_Event{kind = .Exposed, window_id = window_id})
+			win_ui_event_enqueue(CoreUI.UI_Input_Event{kind = .Exposed, window_id = window_id})
 		case .KEY_DOWN, .KEY_UP:
 			kind := INPUT.Raw_Input_Event_Kind.Key_Up
 			if ev.key.down do kind = .Key_Down
@@ -990,10 +991,10 @@ win_drain_sdl_events :: proc() {
 			if .LSHIFT in ev.key.mod || .RSHIFT in ev.key.mod do ui_mods |= 1
 			if .LCTRL  in ev.key.mod || .RCTRL  in ev.key.mod do ui_mods |= 2
 			if .LALT   in ev.key.mod || .RALT   in ev.key.mod do ui_mods |= 4
-			ui_kind: Core.UI_Input_Event_Kind = ev.key.down ? .Key_Down : .Key_Up
+			ui_kind: CoreUI.UI_Input_Event_Kind = ev.key.down ? .Key_Down : .Key_Up
 			// Repeats go to the UI (text editing needs them) but not to BF_Input,
 			// which latches key levels.
-			win_ui_event_enqueue(Core.UI_Input_Event {
+			win_ui_event_enqueue(CoreUI.UI_Input_Event {
 				kind      = ui_kind,
 				key       = u32(ev.key.scancode),
 				mods      = ui_mods,
@@ -1014,7 +1015,7 @@ win_drain_sdl_events :: proc() {
 		case .MOUSE_MOTION:
 			popup, window_id := win_source_window(st, ev.motion.windowID)
 			gx, gy := win_event_pos(popup, ev.motion.x, ev.motion.y)
-			win_ui_event_enqueue(Core.UI_Input_Event {
+			win_ui_event_enqueue(CoreUI.UI_Input_Event {
 				kind      = .Mouse_Move,
 				x         = ev.motion.x,
 				y         = ev.motion.y,
@@ -1039,7 +1040,7 @@ win_drain_sdl_events :: proc() {
 			if button > 0 do button -= 1 // SDL buttons start at 1
 			popup, window_id := win_source_window(st, ev.button.windowID)
 			gx, gy := win_event_pos(popup, ev.button.x, ev.button.y)
-			win_ui_event_enqueue(Core.UI_Input_Event {
+			win_ui_event_enqueue(CoreUI.UI_Input_Event {
 				kind      = ev.button.down ? .Mouse_Down : .Mouse_Up,
 				x         = ev.button.x,
 				y         = ev.button.y,
@@ -1086,7 +1087,7 @@ win_drain_sdl_events :: proc() {
 		case .MOUSE_WHEEL:
 			popup, window_id := win_source_window(st, ev.wheel.windowID)
 			gx, gy := win_event_pos(popup, ev.wheel.mouse_x, ev.wheel.mouse_y)
-			win_ui_event_enqueue(Core.UI_Input_Event {
+			win_ui_event_enqueue(CoreUI.UI_Input_Event {
 				kind      = .Wheel,
 				x         = ev.wheel.mouse_x,
 				y         = ev.wheel.mouse_y,
@@ -1117,8 +1118,8 @@ win_drain_sdl_events :: proc() {
 			if ev.text.text == nil do continue
 			_, window_id := win_source_window(st, ev.text.windowID)
 			text := string(ev.text.text)
-			n := min(len(text), Core.UI_INPUT_TEXT_MAX)
-			e := Core.UI_Input_Event {
+			n := min(len(text), CoreUI.UI_INPUT_TEXT_MAX)
+			e := CoreUI.UI_Input_Event {
 				kind      = .Text_Input,
 				text_len  = u32(n),
 				window_id = window_id,
@@ -1129,8 +1130,8 @@ win_drain_sdl_events :: proc() {
 			if ev.edit.text == nil do continue
 			_, window_id := win_source_window(st, ev.edit.windowID)
 			text := string(ev.edit.text)
-			n := min(len(text), Core.UI_INPUT_TEXT_MAX)
-			e := Core.UI_Input_Event {
+			n := min(len(text), CoreUI.UI_INPUT_TEXT_MAX)
+			e := CoreUI.UI_Input_Event {
 				kind        = .Ime_Editing,
 				text_len    = u32(n),
 				ime_start   = i32(ev.edit.start),
@@ -1248,11 +1249,11 @@ vulkan_create_surface :: proc() -> bool {
 	}
 
 	sdl_window := cast(^sdl.Window)window.handle
-	if !sdl.Vulkan_CreateSurface(sdl_window, VULKAN_STATE.instance, nil, &VULKAN_STATE.surface) {
+	if !sdl.Vulkan_CreateSurface(sdl_window, BF_GPU_STATE.vulkan.instance, nil, &BF_GPU_STATE.vulkan.surface) {
 		log.errorf("[BF_GPU/Vulkan] SDL_Vulkan_CreateSurface failed: %s", sdl.GetError())
 		return false
 	}
-	window_set_surface(cast(u64)VULKAN_STATE.surface)
+	window_set_surface(cast(u64)BF_GPU_STATE.vulkan.surface)
 	return true
 }
 

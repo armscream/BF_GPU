@@ -1,14 +1,7 @@
-// BF_GPU/Scene.odin
-//
-// Render_Scene -> GPU_Scene. GPU_Scene owns the host-side mirror of every
-// buffer the culling pipeline reads: dense SoA pools (uploaded verbatim) and the
-// entity -> dense sparse maps the shaders translate through. It never owns ECS
-// state. Slot parity holds: GPU_Scene dense index == Render_Scene slot index, so
-// the update path is a direct scatter. Updates are incremental from the
-// added / updated / removed change sets; only frame-global scalars, cameras and
-// bucket counts are recomputed wholesale.
-//
-// Also hosts the CPU-side culling-counter hierarchy (see Culling_Stats below).
+// Render_Scene -> GPU_Scene host mirror. Dense SoA pools upload verbatim;
+// entity -> dense sparse maps are read by shaders. Slot parity: GPU_Scene dense
+// index == Render_Scene slot, so updates scatter directly from change sets.
+// Also hosts the CPU culling-counter hierarchy (Culling_Stats below).
 
 package BF_GPU
 
@@ -21,8 +14,6 @@ import "core:time"
 import Core "../../Core"
 import mth "../../Core/BF_Math"
 
-// Dense pools. One SoA slab per component kind; the GPU backend uploads these
-// each frame as the matching GLSL buffer.
 
 Transform_Pool :: struct {
 	data:       [dynamic]Gpu_Transform_Component,
@@ -44,22 +35,19 @@ Material_Pool :: struct {
 	dense_used: u32,
 }
 
-// Per (model, mesh) -> dense material index. Its own small buffer so the
-// culling shaders can fetch by materialOffset + meshIndex directly.
+// Per (model, mesh) -> dense material index; shaders fetch by materialOffset + meshIndex.
 Material_Lookup :: struct {
 	data:       [dynamic]u32,
 	dense_used: u32,
 }
 
-// Per (model, mesh) -> 0 (traditional) or 1 (meshlet). All entries are forced
-// to 0 at startup when MeshShaders == false.
+// Per (model, mesh) -> 0 (traditional) or 1 (meshlet); forced to 0 if no mesh shaders.
 Pipeline_Lookup :: struct {
 	data:       [dynamic]u32,
 	dense_used: u32,
 }
 
-// Per (model, mesh, lod) -> Gpu_Mesh_Allocation (indexed via meshAllocOffset +
-// mesh * 4 + lod).
+// Per (model, mesh, lod) -> Gpu_Mesh_Allocation (meshAllocOffset + mesh * 4 + lod).
 Model_Allocation_Pool :: struct {
 	data:       [dynamic]Gpu_Model_Allocation,
 	dense_used: u32,
@@ -70,22 +58,20 @@ Mesh_Allocation_Pool :: struct {
 	dense_used: u32,
 }
 
-// MeshDrawDescriptor pool: per-draw constant data read via gl_DrawID.
+// Per-draw constant data read via gl_DrawID.
 Mesh_Draw_Descriptor_Pool :: struct {
 	data:       [dynamic]Gpu_Mesh_Draw_Descriptor,
 	dense_used: u32,
 }
 
-// Model address pool: per GPU_Model_ID -> Gpu_Model_Addresses.
+// Per GPU_Model_ID -> Gpu_Model_Addresses.
 Model_Address_Pool :: struct {
 	data:       [dynamic]Gpu_Model_Addresses,
 	dense_used: u32,
 }
 
-// Sparse maps: entity_id -> dense_index (or INVALID_INDEX), maintained from
-// Render_Scene's change sets and read by the culling shaders via the matching
-// FrameGlobalContext field. Two parallel arrays so the GPU reads them as u32[]
-// with no stride or padding.
+// entity_id -> dense_index (or INVALID_INDEX). Two parallel arrays so the GPU
+// reads them as u32[] with no stride or padding.
 
 Sparse_Map :: struct {
 	entity_to_dense:   [dynamic]u32, // entity index -> dense index
@@ -99,18 +85,15 @@ Scene_Sparse_Maps :: struct {
 	cameras:    Sparse_Map,
 }
 
-// Scene domains and upload policy. Every persistent GPU buffer is classified
-// once here instead of through ad hoc lists inside the upload path.
-//
-//   Static      asset-derived tables; uploaded when the asset revision changes
-//   Streaming   residency-derived data; uploaded when the asset becomes resident
-//   Dynamic     per-instance state; uploaded from dirty slots and the grown tail
-//   Visibility  GPU-written visible lists / counters; host uploads the CPU bridge
+// Scene domains and upload policy, the single source of truth for persistent
+// buffers:
+//   Static      asset-derived tables; uploaded on asset revision change
+//   Streaming   residency-derived data; uploaded when resident
+//   Dynamic     per-instance state; dirty slots + grown tail
+//   Visibility  GPU-written visible lists / counters; CPU bridge host-uploads
 //   Commands    GPU-written candidate / compact / indirect data
 //   Frame       frame-global scalars rebuilt every frame
-//
-// Asset payloads (geometry, textures) live in the arenas and the pending asset
-// upload queue, which are the Streaming domain.
+// Asset payloads live in arenas and pending_asset_uploads (Streaming).
 
 Scene_Domain :: enum u8 {
 	Static,
@@ -123,23 +106,21 @@ Scene_Domain :: enum u8 {
 }
 
 Upload_Policy :: enum u8 {
-	Asset_Revision, // upload when the pool's asset revision changes
-	Residency,      // upload when the asset becomes resident
-	Dirty_Ranges,   // upload dirty slots / entities plus the grown tail
-	Gpu_Written,    // GPU owns the contents; the host seeds only the CPU bridge
-	Per_Frame,      // upload the live range every frame (content-gated)
+	Asset_Revision, // upload on pool asset revision change
+	Residency,      // upload when asset becomes resident
+	Dirty_Ranges,   // dirty slots / entities plus grown tail
+	Gpu_Written,    // GPU owns contents; host seeds only the CPU bridge
+	Per_Frame,      // upload live range every frame (content-gated)
 }
 
-// Scene_Domain_Stats is per-frame upload telemetry for one Scene_Domain.
+// Per-frame upload telemetry for one Scene_Domain.
 Scene_Domain_Stats :: struct {
 	bytes:  u64, // host -> device bytes copied this frame
 	copies: u64, // vkCmdCopyBuffer calls issued this frame
 	pools:  u32, // pools that contributed to the domain this frame
 }
 
-// gpu_buffer_domain classifies a persistent buffer into its scene domain.
-// gpu_buffer_upload_policy returns the matching upload behaviour. These two
-// tables are the single source of truth.
+// Single source of truth for buffer classification and upload behaviour.
 
 gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 	#partial switch kind {
@@ -209,10 +190,10 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	case .Skin_Instance, .Skin_Instance_Sparse_Map, .Anim_Params, .Anim_Graph, .Anim_State_Input:
 		return .Per_Frame
 	case .Anim_Runtime_State:
-		// Written by the state pass; the host only sizes and seeds it.
+		// Written by the state pass; host only sizes and seeds it.
 		return .Gpu_Written
 	case .Skin_Palette:
-		// Written by the skinning compute pass; the host only sizes it.
+		// Written by the skinning compute pass; host only sizes it.
 		return .Gpu_Written
 	case .Global_Indirect_Command, .Global_Indirect_Command_Descriptor,
 	     .Global_Meshlet_Indirect_Command, .Global_Meshlet_Draw_Descriptor,
@@ -239,8 +220,8 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	     .Forward_Plus_Cluster_Spot_Indices,
 	     .Forward_Plus_Overflow_Count,
 	     .Forward_Plus_Cluster_Total_Count:
-		// Written by the Forward+ compute pass every frame. The upload pass only
-		// sizes them (and fills the counters to zero).
+		// Written by the Forward+ compute pass; upload only sizes them and
+		// zeroes the counters.
 		return .Gpu_Written
 	case .Direction_Light_Pool, .Point_Light_Pool, .Spot_Light_Pool, .Light_Sparse_Map:
 		return .Per_Frame
@@ -249,8 +230,7 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	}
 }
 
-// effective_upload_policy applies the CPU visibility bridge override: those
-// pools become host-written every frame regardless of their GPU-side policy.
+// CPU visibility bridge makes Visibility/Commands pools host-written every frame.
 @(private)
 effective_upload_policy :: proc(gpu: ^GPU_Scene, kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	policy := gpu_buffer_upload_policy(kind)
@@ -262,21 +242,19 @@ effective_upload_policy :: proc(gpu: ^GPU_Scene, kind: Gpu_Buffer_Kind) -> Uploa
 	return policy
 }
 
-// gpu_scene_mark_asset_dirty bumps the asset revision of one pool; static and
-// streaming pools compare their upload cursor against it.
+// Bumps one pool's asset revision; static/streaming uploads compare against it.
 gpu_scene_mark_asset_dirty :: proc(gpu: ^GPU_Scene, kind: Gpu_Buffer_Kind) {
 	if gpu == nil || int(kind) < 0 || int(kind) >= int(Gpu_Buffer_Kind.COUNT) do return
 	gpu.kind_revision[kind] += 1
 }
 
-// Clears the per-frame domain telemetry. Called once at the start of the upload
-// pass, before any pool is copied.
+// Called at the start of the upload pass, before any pool is copied.
 gpu_scene_begin_domain_frame :: proc(gpu: ^GPU_Scene) {
 	if gpu == nil do return
 	for &stat in gpu.domain_stats do stat = {}
 }
 
-// Folds one pool (or asset payload) into the per-frame domain telemetry.
+
 gpu_scene_record_domain_upload :: proc(
 	gpu: ^GPU_Scene,
 	domain: Scene_Domain,
@@ -290,24 +268,22 @@ gpu_scene_record_domain_upload :: proc(
 	stat.pools += 1
 }
 
-// GPU_Scene. One per renderer; lives for the module lifetime.
+// One per renderer; lives for the module lifetime.
 
 Pending_Asset_Upload :: struct {
 	buffer: Gpu_Buffer_Handle,
-	data:   []u8, // owned; freed by the upload pass after the whole copy is recorded
-	// offset is how many bytes of `data` the upload pass has already copied. A
-	// payload larger than one ring slot streams over several frames.
+	data:   []u8, // owned; freed by upload pass once copy is recorded
+	// Bytes of `data` already copied; payloads bigger than a ring slot stream
+	// over several frames.
 	offset: u64,
-	// ready_model is the model whose address table must stay is_ready=0 until
-	// every payload copy for it has been recorded. Culling a model whose copies
-	// have not landed would read un-uploaded arena memory (garbage indices).
-	// GPU_MODEL_INVALID (0) means the copy is not gated.
+	// Model whose address table stays is_ready=0 until every payload copy is
+	// recorded, so culling never reads un-uploaded arena memory. GPU_MODEL_INVALID
+	// means the copy is not gated.
 	ready_model: GPU_Model_ID,
 }
 
-// DRAW_GROUP_ASSET_KINDS are the asset revisions the draw partition and its GPU
-// command table derive from; matching revisions let a static frame reuse the
-// previous partition.
+// Asset revisions the draw partition and its GPU command table derive from;
+// matching revisions let a static frame reuse the previous partition.
 DRAW_GROUP_ASSET_KINDS :: [?]Gpu_Buffer_Kind {
 	.Global_Model_Allocation,
 	.Global_Mesh_Allocation,
@@ -315,9 +291,7 @@ DRAW_GROUP_ASSET_KINDS :: [?]Gpu_Buffer_Kind {
 	.Global_Indirect_Command_Descriptor,
 }
 
-// Cpu_Bridge_Stats reports the hierarchy work the CPU visibility bridge did,
-// proving frustum rejection happened and letting diagnostics compare it with
-// the GPU chain.
+// Hierarchy work the CPU visibility bridge did (diagnostics comparison).
 Cpu_Bridge_Stats :: struct {
 	chunks_visible:    u32,
 	chunks_culled:     u32,
@@ -325,13 +299,11 @@ Cpu_Bridge_Stats :: struct {
 	instances_culled:  u32,
 	meshes_visible:    u32,
 	meshes_culled:     u32,
-	// cached is true when the bridge skipped the rebuild because camera, change
-	// sets, chunk layout and asset revisions were unchanged.
+	// True when the bridge skipped the rebuild because inputs were unchanged.
 	cached:            bool,
 }
 
-// Cpu_Bridge_Key is everything the bridge output depends on; on a match the
-// host keeps the previous instance list / command counts.
+// Everything the bridge output depends on; a match reuses previous results.
 Cpu_Bridge_Key :: struct {
 	camera_valid:         bool,
 	camera_view:          mth.Mat4,
@@ -363,8 +335,7 @@ Cpu_Bridge_Cache :: struct {
 	key:   Cpu_Bridge_Key,
 }
 
-// CPU_BRIDGE_MESH_CAP is the per-instance mesh count the structural cache
-// stores world colliders for.
+// Per-instance mesh count the structural cache stores world colliders for.
 CPU_BRIDGE_MESH_CAP :: 8
 
 Cpu_Mesh_World :: struct {
@@ -373,9 +344,8 @@ Cpu_Mesh_World :: struct {
 	generation: u32,
 }
 
-// Cpu_Bridge_Data_Key is the camera-independent half of Cpu_Bridge_Key. When it
-// is unchanged only the camera moved, so world colliders and per-instance
-// scales stay valid.
+// Camera-independent half of Cpu_Bridge_Key: when unchanged only the camera
+// moved, so world colliders and per-instance scales stay valid.
 Cpu_Bridge_Data_Key :: struct {
 	changes:              int,
 	transform_epoch:      u64,
@@ -397,8 +367,7 @@ Cpu_Bridge_Structure :: struct {
 	generation:      u32,
 	data_valid:      bool,
 	data:            Cpu_Bridge_Data_Key,
-	// Per instance slot. A stale generation means the entry belongs to an older
-	// transform/asset state and must be recomputed.
+	// Stale generation means older transform/asset state; must be recomputed.
 	slot_generation: [dynamic]u32,
 	slot_scale:      [dynamic]f32,
 	// slot * CPU_BRIDGE_MESH_CAP + mesh index.
@@ -409,80 +378,72 @@ GPU_Scene :: struct {
 	allocator:                   runtime.Allocator,
 	settings:                    GPU_Runtime_Settings,
 
-	// Asset-side revision per persistent buffer. Static / streaming pools upload
-	// when this moves or the pool grows; gpu_scene_mark_asset_dirty is the only
-	// writer.
+	// Asset-side revision per buffer; static/streaming upload when it moves or
+	// the pool grows. gpu_scene_mark_asset_dirty is the only writer.
 	kind_revision:               [Gpu_Buffer_Kind.COUNT]u64,
-	// Per-domain upload telemetry for the frame the upload pass is recording.
+	// Per-domain upload telemetry for the frame being recorded.
 	domain_stats:                [Scene_Domain.COUNT]Scene_Domain_Stats,
 
-	// Slot-parallel pools (dense index == Render_Scene slot).
+
 	transforms:                  Transform_Pool,
 	models:                      Model_Pool,
 	culling:                     [dynamic]GPU_Culling_Instance,
 
-	// Frame-global pools.
+
 	cameras:                     Camera_Pool,
 	materials:                   Material_Pool,
-	// Forward+ light pools. Rebuilt every frame; the light culling pass consumes
-	// them and traditional shading reads the per-tile index lists it publishes.
+	// Rebuilt every frame; light culling consumes them and shading reads the
+	// per-tile index lists the pass publishes.
 	directional_lights:          [dynamic]Gpu_Directional_Light,
 	point_lights:                [dynamic]Gpu_Point_Light,
 	spot_lights:                 [dynamic]Gpu_Spot_Light,
-	// Particle emitters are frame state: rebuilt from Render_Scene and uploaded
-	// as a dense pool the simulation reads.
+	// Rebuilt from Render_Scene and uploaded for the simulation.
 	particle_emitters:           [dynamic]Gpu_Particle_Emitter,
-	// Entity -> packed Gpu_Light_Ref. Rebuilt every frame.
+	// Entity -> packed Gpu_Light_Ref, rebuilt every frame.
 	light_sparse_map:            [dynamic]u32,
 	frame_direction_light_count: u32,
 	frame_point_light_count:     u32,
 	frame_spot_light_count:      u32,
-	// GPU-side Forward+ culling counters, sampled from the host-visible stats
-	// array (one frame old).
+	// Sampled from the host-visible stats array (one frame old).
 	frame_light_culling:         Light_Culling_Stats,
 	material_dense:              map[GPU_Material_ID]u32,
-	// Dense material-pool slots released by eviction. register_material reuses
-	// them instead of appending, so material churn does not grow the pool.
+	// Dense material-pool slots freed by eviction; reused instead of appending.
 	material_free:               [dynamic]u32,
 	material_lookup:             Material_Lookup,
 	pipeline_lookup:             Pipeline_Lookup,
 	model_allocations:           Model_Allocation_Pool,
 	mesh_allocations:            Mesh_Allocation_Pool,
-	// Host-only cook data the CPU visibility bridge needs to mirror the GPU LOD
-	// selector. One local-space collider and four target errors per mesh, indexed
-	// like mesh_allocations; neither is uploaded.
+	// Host-only cook data for CPU bridge LOD mirroring (one collider + four
+	// target errors per mesh, indexed like mesh_allocations; not uploaded).
 	mesh_colliders:              [dynamic]Gpu_Mesh_Collider,
 	mesh_lod_errors:             [dynamic][ASSET_LOD_SLOTS]f32,
 	draw_descriptors:            Mesh_Draw_Descriptor_Pool,
 	model_addresses:             Model_Address_Pool,
-	// Per-asset skinned-model table (Gpu_Skin.odin). Loaded with the model and
-	// uploaded every frame so the palette address and clip frame stay current.
+	// Per-asset skin model table; uploaded every frame so palette address and clip
+	// frame stay current.
 	skin_models:                 [dynamic]Gpu_Skin_Model,
-	// Per-asset clip metadata, parallel to skin_models.
+
 	skin_model_clips:            [dynamic]Skin_Model_Clips,
-	// CPU-side skeleton (parents, rest locals, joint names) the socket evaluator
-	// reads. Parallel to skin_models.
+	// CPU-side skeleton (parents, rest locals, joint names) for socket eval.
 	skin_sources:                [dynamic]Skin_Model_Source,
-	// Global Gpu_Skin_Clip table; a model's clip_base indexes into it. Entries
-	// like `frames` move as clips enter / leave residency.
+	// Global clip table; a model's clip_base indexes it. `frames` moves as clips
+	// enter / leave residency.
 	skin_clip_table:             [dynamic]Gpu_Skin_Clip,
-	// Per-render-slot playback state the palette pass reads.
+
 	skin_instances:              [dynamic]Gpu_Skin_Instance,
-	// Per-render-slot authored blend programs the GPU blend pass resolves into
-	// the packed clip slots above (Gpu_Anim.odin).
+	// Per-render-slot blend programs resolved into the packed clip slots above.
 	anim_params:                 [dynamic]Gpu_Anim_Params,
-	// Per-entity state machine graphs and the per-frame slot selection the
-	// state pass reads. Runtime state lives on the GPU (Anim_Runtime_State).
+	// Per-entity state graphs and per-frame slot selection. Runtime state lives
+	// on the GPU (Anim_Runtime_State).
 	anim_graphs:                 [dynamic]Gpu_Anim_Graph,
 	anim_state_inputs:           [dynamic]Gpu_Anim_State_Input,
-	// entity -> render slot for the vertex shader (INVALID when static).
+
 	skin_instance_sparse:        [dynamic]u32,
-	// entity -> skin model index, for the playback APIs.
+	// entity -> skin model index for playback APIs.
 	entity_skin_model:           [dynamic]u32,
 	skin_playbacks:              map[u32]Skin_Playback,
-	// CPU mirror of a state machine's persisted runtime, advanced once per frame
-	// in gpu_skin_update so socket resolution can read the resolved clips without
-	// a GPU readback. Keyed by entity index.
+	// CPU mirror of persisted state runtime, advanced each frame in gpu_skin_update
+	// for socket resolution without GPU readback. Keyed by entity index.
 	anim_state_cpu:              map[u32]Anim_State_CPU,
 	retiring_skin_clip_buffers:  [dynamic]Retiring_Skin_Buffer,
 	skin_epoch:                  time.Tick,
@@ -490,47 +451,39 @@ GPU_Scene :: struct {
 	skin_frame:                  u64,
 	skin_max_joints:             u32,
 	skin_instance_count:         u32,
-	// Set by gpu_skin_update each frame when at least one live instance resolved
-	// a skinned model. Gates the static-vertex pipeline (no skinning / animation).
+	// True when a live instance resolved a skinned model; gates static-vertex path.
 	frame_has_skinned:           bool,
 	// Running joint offset into the shared per-instance palette buffer.
 	skin_palette_joints:         u32,
-	// Per-transform dense slot -> model dense slot link the culling shaders
-	// read before they have a model component index.
+	// Per transform dense slot -> model dense slot for culling before a model
+	// component index exists.
 	transform_model_links:       [dynamic]Gpu_Transform_Model_Link,
 	indirect_commands:           [dynamic]GPU_Indirect_Command,
-	// Meshlet draws live in their own command + descriptor lists so the mesh
-	// task shader's gl_DrawID indexes the cluster-only list directly.
+	// Meshlet draws use their own lists so the mesh task shader's gl_DrawID
+	// indexes the cluster-only list directly.
 	meshlet_indirect_commands:   [dynamic]GPU_Meshlet_Indirect_Command,
 	meshlet_draw_descriptors:    [dynamic]Gpu_Mesh_Draw_Descriptor,
 	instance_indices:            [dynamic]u32,
 	cpu_visibility:              bool,
-	// Asset payloads waiting for the next frame's upload pass. The loader runs
-	// after the current frame's upload pass is recorded, so copies land at the
-	// top of the next frame, before any culling or shading reads them.
+	// Payloads queued by the loader; copied at the next frame's upload pass before
+	// any culling or shading reads them.
 	pending_asset_uploads:       [dynamic]Pending_Asset_Upload,
-	// pending_model_uploads counts the payload copies still queued for each model.
-	// A model's address table publishes is_ready only once this reaches zero (see
-	// model_upload_release), so a model never renders before its geometry lands.
+	// Pending payload copies per model. Address table publishes is_ready only at
+	// zero (model_upload_release), so a model never renders before geometry lands.
 	pending_model_uploads:       map[GPU_Model_ID]u32,
 
-	// Chunk-scoped instance ranges, mirroring Render_Scene.chunks. The GPU
-	// side consumes them as the static-chunk buffer; the CPU side keeps the
-	// flattened instance list they index.
+	// Chunk-scoped instance ranges mirroring Render_Scene.chunks; the CPU keeps
+	// the flattened instance list they index.
 	static_chunks:               [dynamic]Gpu_Static_Chunk,
 	chunk_instances:             [dynamic]u32,
-	// Double-buffer scratch for gpu_scene_update_chunks: the new layout is built
-	// here, compared against the previous mirror, and swapped in so the upload
-	// pass can copy only changed ranges.
+	// Double-buffer scratch for gpu_scene_update_chunks; diff against the mirror
+	// so upload copies only changed ranges.
 	chunk_mirror_scratch:        [dynamic]Gpu_Static_Chunk,
 	chunk_instances_scratch:     [dynamic]u32,
-	// Signature of the last mirrored chunk layout (ids, ranges, flags and the
-	// flat instance list). When it matches, the mirror and its GPU upload are
-	// left untouched.
+	// Signature of the last mirrored layout (ids, ranges, flags, flat instances).
+	// Match means mirror and GPU upload stay untouched.
 	chunk_layout_signature:      u64,
-	// Host-built octree over the chunk AABBs, plus the per-frame candidate list
-	// it compacts. The GPU chunk pass reads the candidate ids instead of
-	// indexing every chunk when the list is active.
+	// Host octree over chunk AABBs plus the compacted per-frame candidate list.
 	chunk_hierarchy:             Chunk_Hierarchy,
 	chunk_candidates:            [dynamic]u32,
 	frame_chunk_candidates:      u32,
@@ -541,43 +494,40 @@ GPU_Scene :: struct {
 	// Default geometry bucket set: (pipeline, material class, cull mode).
 	bucket_counts:               [GEOMETRY_BUCKET_COUNT]u32,
 
-	// Per-(mesh, material, lod, raster, pipeline, domain) draw grouping the host
-	// rebuilds from Render_Scene; feeds .Global_Draw_Count and the diagnostics.
+	// Draw grouping rebuilt from Render_Scene; feeds .Global_Draw_Count.
 	draw_groups:                 Draw_Group_Set,
 
-	// Per-draw-group slot mapping (slot -> Draw_Group_Set.groups index).
+	// Per-draw-group slot mapping (slot -> groups index).
 	instance_groups:             [dynamic]u32,
 
-	// Per-frame counts surfaced to the FrameGlobalContext scalar fields.
+	// Per-frame counts surfaced to FrameGlobalContext scalars.
 	frame_main_camera:           u32,
 	frame_active_camera:         u32,
-	// Entity ids (not dense camera indices) the GPU shaders use to resolve
-	// the main camera through the camera sparse map.
+	// Entity ids (not dense indices) resolved through the camera sparse map.
 	frame_main_camera_entity:   u32,
 	frame_active_camera_entity: u32,
-	// Camera entity the culling passes resolve. Normally the active camera; a
-	// synthetic frozen-camera entity while the CullingBounds snapshot is pinned.
+	// Camera entity culling resolves: active camera, or a synthetic frozen entity
+	// while the CullingBounds snapshot is pinned.
 	frame_cull_camera_entity:   u32,
 	frame_traditional_cmd_count: u32,
 	frame_meshlet_cmd_count:     u32,
 	frame_indirect_cmd_count:    u32,
 
-	// Hierarchical culling counters, filled by culling_stats_evaluate each frame.
+	// Filled by culling_stats_evaluate each frame.
 	frame_culling:               Culling_Stats,
 	cpu_bridge_stats:            Cpu_Bridge_Stats,
 	cpu_bridge_cache:            Cpu_Bridge_Cache,
 	cpu_bridge_structure:        Cpu_Bridge_Structure,
-	// Indirect-draw count by (domain, pipeline); both sum to
-	// frame_indirect_cmd_count for the Geometry domain.
+	// Indirect draws by (domain, pipeline); sum to frame_indirect_cmd_count.
 	frame_indirect_draw_traditional: u32,
 	frame_indirect_draw_meshlet:     u32,
 	// Non-empty bucket counts pushed into .Global_Draw_Count.
 	frame_traditional_draw_count: u32,
 	frame_meshlet_draw_count:     u32,
-	// Compaction inputs: draw group table row count and its instance range sum.
+	// Compaction inputs: draw group row count and instance range sum.
 	frame_draw_group_count:          u32,
 	frame_draw_group_instance_slots: u32,
-	// Distinct (pipeline, material_class) batches in the draw group table.
+	// Distinct (pipeline, material_class) batches.
 	frame_draw_batch_count:          u32,
 	frame_instance_group_count:      u32,
 	frame_static_chunk_count:    u32,
@@ -588,15 +538,13 @@ GPU_Scene :: struct {
 	frame_model_count:           u32,
 	frame_pending_assets:        u32,
 
-	// Draw-group partition cache: a static scene skips the per-slot key
-	// derivation when nothing it reads moved.
+	// Static scenes skip per-slot key derivation when nothing they read moved.
 	draw_groups_cache_valid:    bool,
 	draw_groups_store_revision: u64,
 	draw_groups_asset_revision: [len(DRAW_GROUP_ASSET_KINDS)]u64,
 	draw_groups_mesh_shaders:   bool,
 
-	// Per-frame CPU cost of the scene-update sub-steps (nanoseconds; debugging
-	// only).
+	// CPU cost of scene-update sub-steps in ns (debugging only).
 	frame_slot_update_ns:      u64,
 	frame_counts_ns:           u64,
 	frame_culling_stats_ns:    u64,
@@ -607,32 +555,26 @@ GPU_Scene :: struct {
 	// Frame number (debugging only).
 	frame_idx:                   u64,
 
-	// Next free instance-index slot for indirect draws. The loader appends one
-	// model at a time, so it needs the running cursor to assign new ranges without
-	// rescanning every prior model (which made streaming N models O(N^2)).
+	// Next free instance-index slot for indirect draws. Running cursor avoids
+	// rescanning prior models (streaming N models was O(N^2)).
 	instance_cursor:             u32,
-	// Persistent scratch for gpu_scene_sync_instance_capacity, so the upload
-	// path does not allocate two per-model arrays every dirty frame.
+	// Persistent scratch for gpu_scene_sync_instance_capacity (no per-frame allocs).
 	capacity_counts:             [dynamic]u32,
 	capacity_required:           [dynamic]u32,
-	// Persistent per-command instance counters for the CPU visibility bridge,
-	// sized to indirect_commands and zeroed on reuse instead of reallocated.
+	// Persistent per-command counters for CPU bridge (zeroed on reuse).
 	cpu_visibility_counts:       [dynamic]u32,
-	// Per-slot claim epochs used by the CPU paths to collapse the duplicate
-	// chunk-list entries multi-cell membership produces. A slot is processed only
-	// when its stored epoch differs from the current run's epoch.
+	// Per-slot claim epochs collapse duplicate chunk-list entries from multi-cell
+	// membership: a slot processes only when its epoch differs.
 	cpu_claim:                   [dynamic]u32,
 	cpu_claim_epoch:             u32,
 }
 
-//* Lifecycle.
 
 DEFAULT_POOL_CAPACITY :: 1024
 DEFAULT_SPARSE_CAPACITY :: 65_536
-// Streaming pools seed large so a Bistro-class map (thousands of models,
-// ~20k mesh/LOD allocations, ~14k indirect commands) never reallocates a
-// buffer while the asset loader is appending. The GPU layout table mirrors
-// these floors; a resize invalidates the other frame slot's device address.
+// Streaming pools seed large so a Bistro-class map never reallocates while the
+// loader appends. GPU layout table mirrors these floors; resize invalidates the
+// other frame slot's device address.
 STREAM_POOL_CAPACITY    :: 16_384
 STREAM_COMMAND_CAPACITY :: 65_536
 
@@ -810,9 +752,8 @@ gpu_scene_is_valid :: #force_inline proc(gpu: ^GPU_Scene) -> bool {
 	return gpu != nil && gpu.allocator.procedure != nil
 }
 
-// draw_groups_inputs_changed reports whether the draw partition and its GPU
-// command table need rebuilding: change sets, store revision, allocation-table
-// revisions, or the mesh-shader selection.
+// True when change sets, store revision, allocation revisions or mesh-shader
+// selection require rebuild.
 @(private)
 draw_groups_inputs_changed :: proc(
 	gpu: ^GPU_Scene,
@@ -844,7 +785,6 @@ draw_groups_cache_snapshot :: proc(gpu: ^GPU_Scene, store: ^GPU_Resource_Store) 
 	}
 }
 
-// Sparse map maintenance.
 
 sparse_map_clear :: proc(m: ^Sparse_Map) {
 	for i in 0 ..< len(m.entity_to_dense) {
@@ -869,7 +809,7 @@ sparse_map_grow_dense :: proc(m: ^Sparse_Map, dense: u32, entity: u32) {
 	m.dense_to_entity[dense] = entity
 }
 
-// Bind entity <-> dense in both directions.
+	// Bind entity <-> dense.
 sparse_map_assign :: proc(m: ^Sparse_Map, entity, dense: u32) {
 	sparse_map_reserve_entity(m, entity)
 	if m.entity_to_dense[entity] == INVALID_INDEX {
@@ -879,8 +819,7 @@ sparse_map_assign :: proc(m: ^Sparse_Map, entity, dense: u32) {
 	sparse_map_grow_dense(m, dense, entity)
 }
 
-// Release a (entity, dense) pair. The dense guard keeps a stale removal from
-// clobbering a slot that has already been handed to another entity.
+// Dense guard keeps a stale removal from clobbering a reused slot.
 sparse_map_release :: proc(m: ^Sparse_Map, entity, dense: u32) {
 	if int(dense) < len(m.dense_to_entity) {
 		if m.dense_to_entity[dense] != entity do return
@@ -897,15 +836,9 @@ sparse_map_dense :: #force_inline proc(m: ^Sparse_Map, entity: u32) -> u32 {
 	return m.entity_to_dense[entity]
 }
 
-// gpu_scene_update applies one frame of Render_Scene change sets. `store` is
-// needed only to classify buckets. Steps:
-//   1. Dynamic    slot writes + dirty marks (the only incremental step)
-//   2. Dynamic    static chunk set (rebuilt wholesale)
-//   3. Frame      cameras + frame-global counters
-//   4. Dynamic    instance ranges + CPU visibility bridge
-//   5. Visibility CPU mirror of the hierarchical culling counters
-//   6. Commands   draw group partition + per-(domain, pipeline) counts
-// The upload pass (Vk_Buffer.odin) consumes the dirty marks afterwards.
+// Applies one frame of Render_Scene change sets; `store` classifies buckets.
+// Order: slot writes, chunk set, cameras/counters, instance ranges + CPU
+// bridge, culling counters, draw grouping. Upload pass consumes dirty marks.
 gpu_scene_update :: proc(
 	gpu: ^GPU_Scene,
 	scene: ^Render_Scene,
@@ -913,11 +846,11 @@ gpu_scene_update :: proc(
 ) -> bool {
 	if !gpu_scene_is_valid(gpu) || !render_scene_is_valid(scene) do return false
 
-	// 1. Dynamic: slot-parallel transforms, models and transform->model links.
+
 	gpu_scene_reserve(gpu, len(scene.instances))
 
-	// Removals first: a retired slot cannot be reused before the next extraction,
-	// so clearing before writing keeps stale entities out of the sparse maps.
+	// Removals first: retired slots cannot be reused before next extraction, so
+	// clearing before writing keeps stale entities out of sparse maps.
 	slot_begin := time.tick_now()
 	for removal in scene.removed {
 		gpu_scene_clear_slot(gpu, removal)
@@ -932,14 +865,13 @@ gpu_scene_update :: proc(
 	gpu_scene_mark_dirty(gpu, scene)
 	gpu.frame_slot_update_ns = u64(time.duration_nanoseconds(time.tick_since(slot_begin)))
 
-	// Everything downstream of the slot writes is a pure function of the live
-	// slot set, the resource store and the asset tables. When none of those
-	// moved this frame the per-slot passes can be reused verbatim.
+	// Downstream passes are pure functions of live slots, store and asset tables;
+	// reuse them verbatim when none moved.
 	geometry_dirty := draw_groups_inputs_changed(gpu, scene, store)
 
-	// 2. Dynamic: the chunk set the renderer received this frame.
+
 	gpu_scene_update_chunks(gpu, scene)
-	// 3. Frame state: cameras and the frame-global counters.
+
 	gpu_scene_update_cameras(gpu, scene)
 	gpu_scene_update_lights(gpu, scene)
 	gpu_scene_update_particles(gpu, scene)
@@ -949,8 +881,8 @@ gpu_scene_update :: proc(
 	}
 	gpu.frame_counts_ns = u64(time.duration_nanoseconds(time.tick_since(counts_begin)))
 
-	// 4. Dynamic: instance ranges and (on integrated GPUs) the CPU
-	// visibility bridge that fills the command buffers directly.
+	// Instance ranges and (on integrated GPUs) the CPU visibility bridge that
+	// fills command buffers directly.
 	if geometry_dirty {
 		gpu_scene_sync_instance_capacity(gpu, scene)
 	}
@@ -958,20 +890,22 @@ gpu_scene_update :: proc(
 	gpu_scene_build_cpu_visibility(gpu, scene)
 	gpu.frame_bridge_ns = u64(time.duration_nanoseconds(time.tick_since(bridge_begin)))
 
-	// 5. Visibility: hierarchical culling counters. Must run after the counts /
-	// chunk passes. Always runs: the frustum, not the change sets, decides.
-	cull_begin := time.tick_now()
-	gpu_scene_update_culling_stats(gpu, scene, store)
-	gpu.frame_culling_stats_ns = u64(time.duration_nanoseconds(time.tick_since(cull_begin)))
+	// Must run after counts / chunk passes; always runs because the frustum, not
+	// the change sets, decides.
+	if gpu.cpu_visibility || !vulkan_gpu_culling_stats_available() {
+		cull_begin := time.tick_now()
+		gpu_scene_update_culling_stats(gpu, scene, store)
+		gpu.frame_culling_stats_ns = u64(time.duration_nanoseconds(time.tick_since(cull_begin)))
+	} else {
+		gpu.frame_culling_stats_ns = 0
+	}
 
-	// 6. Commands: draw grouping, rebuilt after the slot counts and model pool.
 	// Skipped whole on a scene / asset-static frame.
 	if geometry_dirty {
 		build_begin := time.tick_now()
 		draw_group_set_build(&gpu.draw_groups, gpu, scene, store)
 
-		// The GPU-facing table and per-slot mapping are built from the same
-		// frame state the instance partition just read.
+		// GPU-facing table and per-slot mapping use the same frame state.
 		draw_group_set_build_table(&gpu.draw_groups, gpu)
 		gpu.frame_draw_batch_count = draw_group_set_batch_count(&gpu.draw_groups)
 		gpu_scene_build_instance_groups(gpu, scene)
@@ -994,13 +928,13 @@ gpu_scene_update :: proc(
 	)
 
 	gpu.frame_idx = scene.frame_index
-	// Rebuild the per-slot skin instance table after the slot writes resolve
-	// their model ids. Playback state is per entity, so this runs every frame.
+	// Rebuild per-slot skin instance table after slot writes resolve model ids;
+	// playback state is per entity, so this runs every frame.
 	gpu_skin_update(gpu, scene)
 	return true
 }
 
-// gpu_scene_next_pow2 rounds `value` up to the next power of two.
+
 @(private)
 gpu_scene_next_pow2 :: proc(value: u32) -> u32 {
 	if value <= 1 do return 1
@@ -1009,20 +943,16 @@ gpu_scene_next_pow2 :: proc(value: u32) -> u32 {
 	return out
 }
 
-// alloc_has_command reports whether a mesh allocation owns a draw command on
-// either pipeline (meshlet rows leave the traditional slot inactive).
+// True when a mesh allocation owns a draw command on either pipeline.
 @(private)
 alloc_has_command :: proc(alloc: Gpu_Mesh_Allocation) -> bool {
 	return alloc.active_types[PIPELINE_TRADITIONAL][0] != 0 ||
 	       alloc.active_types[PIPELINE_MESHLET][0] != 0
 }
 
-// Re-assigns command instance ranges from `capacities` (one per model
-// allocation), starting at `start_model`. Ranges are contiguous and
-// non-overlapping, which the GPU culling path relies on. A caller appending one
-// model passes its index and the current cursor so it does not rescan every
-// prior model; a full resize passes the defaults. Grows the instance index
-// buffer to the high-water mark and returns the new cursor.
+// Contiguous non-overlapping ranges the GPU culling path relies on. Appending
+// callers pass start_model + cursor to avoid rescanning; full resize uses
+// defaults. Grows instance_indices to the high-water mark and returns cursor.
 gpu_scene_assign_instance_ranges :: proc(
 	gpu: ^GPU_Scene,
 	capacities: []u32,
@@ -1035,8 +965,8 @@ gpu_scene_assign_instance_ranges :: proc(
 		capacity: u32 = ASSET_INSTANCE_CAPACITY
 		if i < len(capacities) do capacity = capacities[i]
 		if capacity == 0 {
-			// Evicted model: leave the allocation dead and assign no range. The
-			// cursor is not advanced, so its instance slots are reclaimed.
+			// Evicted model: leave allocation dead, no range; cursor not advanced, so
+			// its instance slots are reclaimed.
 			gpu.model_allocations.data[i].max_instances = 0
 			continue
 		}
@@ -1047,7 +977,7 @@ gpu_scene_assign_instance_ranges :: proc(
 		for mesh_index in int(alloc.mesh_alloc_offset)..<int(mesh_end) {
 			if mesh_index >= len(gpu.mesh_allocations.data) do break
 			mesh_alloc := &gpu.mesh_allocations.data[mesh_index]
-			// Only allocations that own a command have an instance range.
+			// Only allocations owning a command have an instance range.
 			if !alloc_has_command(mesh_alloc^) do continue
 
 			for pipeline in 0..<PIPELINE_COUNT {
@@ -1071,8 +1001,7 @@ gpu_scene_assign_instance_ranges :: proc(
 		}
 	}
 
-	// Grow the instance index buffer to the new high-water mark, doubling
-	// so the growth is amortised.
+	// Double so growth is amortised.
 	if len(gpu.instance_indices) < int(cursor) {
 		new_capacity := max(len(gpu.instance_indices), int(INSTANCE_INDEX_INITIAL_CAPACITY))
 		for new_capacity < int(cursor) do new_capacity *= 2
@@ -1081,9 +1010,8 @@ gpu_scene_assign_instance_ranges :: proc(
 		for i in old_len..<new_capacity do gpu.instance_indices[i] = INVALID_INDEX
 	}
 
-	// The per-command instance ranges and the per-model capacities just
-	// moved, so the allocation tables need a fresh upload on the next frame
-	// even though their element count did not change.
+	// Ranges and capacities moved; allocation tables need a fresh upload even
+	// though element count did not change.
 	gpu_scene_mark_asset_dirty(gpu, .Global_Model_Allocation)
 	gpu_scene_mark_asset_dirty(gpu, .Global_Indirect_Command_Descriptor)
 	gpu_scene_mark_asset_dirty(gpu, .Global_Mesh_Allocation)
@@ -1091,17 +1019,14 @@ gpu_scene_assign_instance_ranges :: proc(
 	return cursor
 }
 
-// Sizes every model's per-command instance range from the live instance count.
-// The loader seeds ASSET_INSTANCE_CAPACITY slots; when a model outgrows it the
-// ranges are re-assigned (power-of-two) and the instance buffer grows. Returns
-// true when anything changed.
+// Loader seeds ASSET_INSTANCE_CAPACITY; if a model outgrows it, ranges are
+// re-assigned (power-of-two) and the instance buffer grows. True if changed.
 gpu_scene_sync_instance_capacity :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) -> bool {
 	if !gpu_scene_is_valid(gpu) || !render_scene_is_valid(scene) do return false
 	model_count := len(gpu.model_allocations.data)
 	if model_count == 0 do return false
 
-	// Persistent scratch (never shrinks) so the upload path does not allocate
-	// per dirty frame.
+	// Persistent scratch (never shrinks) avoids per-frame allocation.
 	if len(gpu.capacity_counts) < model_count {
 		resize(&gpu.capacity_counts, model_count)
 		resize(&gpu.capacity_required, model_count)
@@ -1120,8 +1045,7 @@ gpu_scene_sync_instance_capacity :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) 
 		counts[index] += 1
 	}
 
-	// Required capacity per model: power of two, at least the floor and
-	// at most the hard ceiling.
+	// Power of two, at least floor and at most hard ceiling.
 
 	needs_resize := false
 	for i in 0..<model_count {
@@ -1200,8 +1124,7 @@ cpu_screen_size_pixels :: proc(
 	return max(size, 0)
 }
 
-// Hashes the chunk layout the bridge walks (chunk id, first instance, count and
-// flat list length). Extraction change sets cover entity-level edits.
+// Hashes the chunk layout (id, first instance, count, flat list length).
 @(private)
 cpu_bridge_chunk_signature :: proc(scene: ^Render_Scene) -> u64 {
 	hash: u64 = 14695981039346656037
@@ -1257,8 +1180,7 @@ cpu_bridge_key :: proc(
 	return key
 }
 
-// Grows the structural cache and zeroes new entries so a stale generation never
-// matches the live one.
+// Grows structural cache and zeroes new entries so stale generations never match.
 @(private)
 cpu_bridge_structure_reserve :: proc(structure: ^Cpu_Bridge_Structure, slot_count: int) {
 	if len(structure.slot_generation) < slot_count {
@@ -1285,8 +1207,7 @@ CPU_BRIDGE_NOCACHE_INIT: bool
 @(private)
 CPU_BRIDGE_NOCACHE: bool
 
-// A/B switch for the camera-motion structural cache.
-// BF_GPU_CPU_BRIDGE_NOCACHE=1 recomputes world colliders / scales every frame.
+// A/B switch: BF_GPU_CPU_BRIDGE_NOCACHE=1 recomputes colliders/scales each frame.
 @(private)
 bridge_structure_cache_disabled :: proc() -> bool {
 	if !CPU_BRIDGE_NOCACHE_INIT {
@@ -1296,10 +1217,8 @@ bridge_structure_cache_disabled :: proc() -> bool {
 	return CPU_BRIDGE_NOCACHE
 }
 
-// gpu_scene_refresh_chunk_candidates rebuilds the per-frame candidate list from
-// the host octree. Runs after gpu_scene_update so the chunk set and main camera
-// are current. Falls back to direct dispatch when frustum culling is off, the
-// main camera is missing, or the level is below the hierarchy threshold.
+// Rebuilds per-frame candidates from the host octree after gpu_scene_update.
+// Falls back to direct dispatch when disabled, camera missing or below threshold.
 gpu_scene_refresh_chunk_candidates :: proc(gpu: ^GPU_Scene) {
 	if gpu == nil do return
 	gpu.frame_chunk_hierarchy = false
@@ -1320,8 +1239,7 @@ gpu_scene_refresh_chunk_candidates :: proc(gpu: ^GPU_Scene) {
 	gpu.frame_chunk_candidates = count
 }
 
-// gpu_cpu_claim_begin starts a new claim run. Slots are claimed by storing the
-// run epoch, so the table never needs clearing; it only grows.
+// New claim run: slots claimed by epoch, so the table never needs clearing.
 @(private = "file")
 gpu_cpu_claim_begin :: proc(gpu: ^GPU_Scene, slot_count: int) {
 	if gpu.cpu_claim.allocator.procedure == nil {
@@ -1339,7 +1257,7 @@ gpu_cpu_claim_begin :: proc(gpu: ^GPU_Scene, slot_count: int) {
 	}
 }
 
-// gpu_cpu_claim returns true the first time `slot` is seen in the current run.
+// True the first time `slot` is seen in the current run.
 @(private = "file")
 gpu_cpu_claim :: #force_inline proc(gpu: ^GPU_Scene, slot: u32) -> bool {
 	if int(slot) >= len(gpu.cpu_claim) do return true
@@ -1348,14 +1266,12 @@ gpu_cpu_claim :: #force_inline proc(gpu: ^GPU_Scene, slot: u32) -> bool {
 	return true
 }
 
-// gpu_scene_build_cpu_visibility mirrors the GPU visibility + LOD selection on
-// the CPU: chunk -> instance -> mesh, frustum-rejected per level, LOD from cooked
-// target errors. Hi-Z is deliberately absent (no depth pyramid without readback).
+// Mirrors GPU visibility + LOD on the CPU: chunk -> instance -> mesh, frustum
+// per level, LOD from cooked target errors. Hi-Z is absent (no readback).
 @(private)
 gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	if !gpu.cpu_visibility {
-		// Force a rebuild when the bridge is selected again (the GPU path may
-		// have written different contents meanwhile).
+		// Force rebuild when selected again (GPU path may have written other data).
 		gpu.cpu_bridge_cache.valid = false
 		gpu.cpu_bridge_stats = {}
 		return
@@ -1365,19 +1281,23 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		return
 	}
 
-	// Multi-cell membership lists an instance in every cell its AABB overlaps;
-	// the claim keeps the bridge from emitting it once per cell.
+	// Multi-cell membership lists an instance per overlapping cell; claim prevents
+	// duplicate emission.
 	gpu_cpu_claim_begin(gpu, len(scene.instances))
 
-	// Cull against the camera the geometry is rendered with (active), matching
-	// Traditional.vert and the Hi-Z linearize.
+	// Cull against the camera geometry renders with, matching Traditional.vert
+	// and Hi-Z linearize.
 	active_camera: ^Gpu_Camera = nil
 	if gpu.frame_active_camera != INVALID_INDEX && int(gpu.frame_active_camera) < len(gpu.cameras.data) {
 		active_camera = &gpu.cameras.data[gpu.frame_active_camera]
 	}
 	use_frustum := active_camera != nil
 	planes: [6]mth.Vec4
-	if use_frustum do planes = active_camera.frustum
+	eye: mth.Vec3
+	if use_frustum {
+		planes = active_camera.frustum
+		eye = mth.Vec3{active_camera.eye.x, active_camera.eye.y, active_camera.eye.z}
+	}
 	frustum := cpu_frustum_from_planes(planes)
 
 	// The GPU selector uses the internal render extent, not the swapchain.
@@ -1387,8 +1307,8 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		screen_w = f32(extent.width)
 		screen_h = f32(extent.height)
 	} else {
-		screen_w = MODULE_STATE_VALUE.frame_ctx.frame_ctx.screen_width
-		screen_h = MODULE_STATE_VALUE.frame_ctx.frame_ctx.screen_height
+		screen_w = BF_GPU_STATE.module.frame_ctx.frame_ctx.screen_width
+		screen_h = BF_GPU_STATE.module.frame_ctx.frame_ctx.screen_height
 		if screen_w <= 0 do screen_w = 1920
 		if screen_h <= 0 do screen_h = 1080
 	}
@@ -1396,8 +1316,7 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	force_lod0 := force_lod0_enabled()
 	lod_count_setting := lod_select_threshold_count(gpu.settings.lod_count)
 
-	// Static-camera cache: if nothing the bridge reads moved, keep the previous
-	// instance list / command counts; the upload path then skips the copy too.
+	// Static-camera cache: unchanged inputs keep previous lists/counts and upload.
 	key := cpu_bridge_key(
 		gpu, scene, active_camera,
 		screen_w, screen_h, gpu.settings.lod_bias,
@@ -1408,8 +1327,8 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		return
 	}
 
-	// Camera-only motion keeps the cached world colliders / scales; any scene
-	// change, chunk-layout change or asset revision bumps the generation.
+	// Camera-only motion reuses colliders/scales; scene, layout or asset changes
+	// bump the generation.
 	structure := &gpu.cpu_bridge_structure
 	data := Cpu_Bridge_Data_Key {
 		changes              = key.changes,
@@ -1443,8 +1362,7 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	for &cmd in gpu.indirect_commands do cmd.instance_count = 0
 	gpu.cpu_bridge_stats = {}
 
-	// Persistent per-command counters (never shrink) so a rebuild does not
-	// allocate on the visibility hot path.
+	// Persistent counters (never shrink) avoid hot-path allocation.
 	cmd_count := len(gpu.indirect_commands)
 	if len(gpu.cpu_visibility_counts) < cmd_count {
 		resize(&gpu.cpu_visibility_counts, cmd_count)
@@ -1455,11 +1373,11 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	overflow_reported := false
 	draw_count: u32 = 0
 
-	// Walk the extracted chunk list; a failing chunk rejects its subtree. With no
-	// chunk table (tests / synthetic scenes) use one implicit chunk over the pool.
+	// Failing chunk rejects its subtree; no chunk table uses one implicit chunk.
 	chunked := len(scene.chunks) > 0
 	chunk_count := len(scene.chunks)
 	if chunk_count == 0 do chunk_count = 1
+	max_slot := min(len(scene.instances), len(gpu.culling))
 
 	for chunk_i in 0 ..< chunk_count {
 		first := 0
@@ -1467,8 +1385,8 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		if chunked {
 			chunk := scene.chunks[chunk_i]
 			chunk_bounds := aabb_to_culling_bounds(chunk.bounds)
-			// chunk.bounds already covers any member that crosses the cell, so the
-			// coarse test is authoritative for every chunk.
+			// chunk.bounds covers any member crossing the cell, so the coarse test is
+			// authoritative for every chunk.
 			if use_frustum &&
 			   sphere_outside_frustum_cpu(chunk_bounds.centre, chunk_bounds.radius, frustum) {
 				gpu.cpu_bridge_stats.chunks_culled += 1
@@ -1484,7 +1402,7 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		for slot_idx in first ..< first + count {
 			slot := slot_idx
 			if chunked do slot = int(scene.chunk_instances[slot_idx])
-			if slot < 0 || slot >= len(scene.instances) || slot >= len(gpu.culling) do continue
+			if slot >= max_slot do continue
 			if !gpu_cpu_claim(gpu, u32(slot)) do continue
 
 			instance := scene.instances[slot]
@@ -1511,10 +1429,10 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 			if mesh_count > u32(available) do mesh_count = u32(available)
 
 			transform := gpu.transforms.data[slot].transform
-			// A proxy-mode model skips its mesh draws; the proxy pass covers it.
+			// Proxy-mode models skip mesh draws; the proxy pass covers them.
 			if instance_proxy_mode(gpu, model_id, model_alloc, transform) != 0 do continue
-			// Column lengths are the model-space -> world-space scale, cached by
-			// generation so a camera-only rebuild skips the square roots.
+			// Column lengths are model -> world scale, cached by generation so a
+			// camera-only rebuild skips square roots.
 			instance_scale := f32(1)
 			slot_i := int(slot)
 			scale_cached := slot_i < len(structure.slot_generation) &&
@@ -1541,9 +1459,9 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 				mesh_slot := int(model_alloc.mesh_alloc_offset) + int(mesh_i) * int(ASSET_LOD_SLOTS)
 				if mesh_slot + int(ASSET_LOD_SLOTS) > len(gpu.mesh_allocations.data) do break
 
-				// Per-mesh collider in world space, matching TransformSphere in
-				// CullingMath.glsl. It depends only on the instance transform, so a
-				// camera-only rebuild reuses it. Falls back to the instance bounds.
+				// Per-mesh world collider matching TransformSphere in CullingMath.glsl;
+				// depends only on the instance transform, so camera-only rebuilds reuse
+				// it. Falls back to instance bounds.
 				world_center := instance_bounds.centre
 				world_radius := instance_bounds.radius
 				lod_local_radius := world_radius
@@ -1572,19 +1490,16 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 				}
 
 				// A fully-inside instance cannot have a mesh culled by the frustum,
-				// so skip the per-mesh plane tests.
+				// so skip per-mesh plane tests.
 				if use_frustum && !instance_inside && has_collider && sphere_outside_frustum_cpu(world_center, world_radius, frustum) {
 					gpu.cpu_bridge_stats.meshes_culled += 1
 					continue
 				}
 
-				camera_distance := f32(0)
-				if active_camera != nil {
-					dx := world_center.x - active_camera.eye.x
-					dy := world_center.y - active_camera.eye.y
-					dz := world_center.z - active_camera.eye.z
-					camera_distance = math.sqrt(dx * dx + dy * dy + dz * dz)
-				}
+				dx := world_center.x - eye.x
+				dy := world_center.y - eye.y
+				dz := world_center.z - eye.z
+				camera_distance := math.sqrt(dx * dx + dy * dy + dz * dz) * (use_frustum ? 1.0 : 0.0)
 				// Per-asset distance cull, matching GeometryMeshCulling.comp.
 				if model_alloc.cull_distance > 0 && camera_distance > model_alloc.cull_distance {
 					gpu.cpu_bridge_stats.meshes_culled += 1
@@ -1620,8 +1535,8 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 					}
 				}
 
-				// Walk down to the nearest baked LOD so a mesh with fewer cooked
-				// levels than the model maximum is not dropped.
+				// Walk down to nearest baked LOD so meshes with fewer cooked levels
+				// than the model maximum are not dropped.
 				resolved: ^Gpu_Mesh_Allocation = nil
 				lod_try := lod
 				for {
@@ -1670,10 +1585,8 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.cpu_bridge_cache = Cpu_Bridge_Cache{valid = true, key = key}
 }
 
-// Maps each drawable Render_Scene slot to its draw group. The partition build
-// already gathered the drawable slots into one contiguous per-group list, so
-// inverting it here is a single pass instead of re-resolving every slot's
-// model, LOD and command.
+// Partition build already gathered drawable slots into contiguous per-group
+// lists, so inversion is one pass.
 @(private)
 gpu_scene_build_instance_groups :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	if !gpu_scene_is_valid(gpu) || !render_scene_is_valid(scene) do return
@@ -1697,12 +1610,8 @@ gpu_scene_build_instance_groups :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	}
 }
 
-// gpu_scene_mark_dirty turns Render_Scene's change sets into Vulkan upload
-// cursors: slot-parallel buffers get a slot mark, sparse maps an entity mark.
-//
-// The change sets are disjoint: the sweep produces removals after merge, and
-// acquire only reuses slots freed by previous frames. Removals are processed
-// last so a removal mark always wins without needing per-frame suppression maps.
+// Change sets are disjoint: acquire reuses slots freed by previous frames;
+// removals process last so a removal mark always wins without suppression maps.
 @(private)
 gpu_scene_mark_dirty :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	_ = gpu
@@ -1743,8 +1652,7 @@ gpu_scene_mark_dirty :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	}
 }
 
-// Grows every slot-parallel pool so that `slots` entries exist. New entries
-// start out empty (model_index == INVALID_INDEX) so the shaders skip them.
+// New entries start empty (model_index == INVALID_INDEX) so shaders skip them.
 gpu_scene_reserve :: proc(gpu: ^GPU_Scene, slots: int) {
 	for len(gpu.transforms.data) < slots {
 		append(&gpu.transforms.data, Gpu_Transform_Component{})
@@ -1801,7 +1709,7 @@ gpu_scene_write_slot :: proc(
 
 	gpu.transforms.data[slot] = Gpu_Transform_Component {
 		transform    = transform.world,
-		// Inverse-transpose of the upper-left 3x3, derived on demand.
+		// Inverse-transpose of upper-left 3x3, derived on demand.
 		transform_it = mat4_from_mat3(mat3_normal_from_mat4(transform.world)),
 	}
 	gpu.models.data[slot] = Gpu_Model_Component {
@@ -1856,8 +1764,7 @@ gpu_scene_clear_slot :: proc(gpu: ^GPU_Scene, removal: Render_Removal) {
 	if gpu.anim_state_cpu != nil do delete_key(&gpu.anim_state_cpu, entity_index)
 }
 
-// The chunk set the renderer received this frame, mirrored into the GPU
-// static-chunk buffer. `chunk_instances` is the flattened per-chunk slot list.
+// Flattened per-chunk slot list (`chunk_instances`) mirrored to static-chunk buffer.
 @(private = "file")
 gpu_chunk_layout_signature :: proc(scene: ^Render_Scene) -> u64 {
 	hash: u64 = 14695981039346656037
@@ -1866,8 +1773,8 @@ gpu_chunk_layout_signature :: proc(scene: ^Render_Scene) -> u64 {
 		hash ~= u64(chunk.first_instance); hash *= 1099511628211
 		hash ~= u64(chunk.instance_count); hash *= 1099511628211
 		hash ~= u64(transmute(u8)chunk.flags); hash *= 1099511628211
-		// Oversized-instance fallback expands a cell's bounds without changing its
-		// instance list, so the bounds are part of the layout too.
+		// Oversized-instance fallback expands bounds without changing the instance
+		// list, so bounds are part of the layout.
 		hash ~= u64(transmute(u32)chunk.bounds.min.x); hash *= 1099511628211
 		hash ~= u64(transmute(u32)chunk.bounds.min.y); hash *= 1099511628211
 		hash ~= u64(transmute(u32)chunk.bounds.min.z); hash *= 1099511628211
@@ -1896,7 +1803,7 @@ gpu_scene_update_chunks :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	if gpu.chunk_layout_signature == signature do return
 	gpu.chunk_layout_signature = signature
 
-	// Build the new mirror in scratch, then diff it against the previous frame.
+	// Build new mirror in scratch, then diff against previous frame.
 	next_chunks := &gpu.chunk_mirror_scratch
 	next_instances := &gpu.chunk_instances_scratch
 	clear(next_chunks)
@@ -1914,8 +1821,7 @@ gpu_scene_update_chunks :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		})
 	}
 
-	// Static chunk rows: mark only the rows that changed. The buffer is small,
-	// but this keeps a one-chunk edit from touching every row.
+	// Static chunk rows: mark only changed rows so a one-chunk edit is cheap.
 	old_chunks := gpu.static_chunks[:]
 	new_chunks := next_chunks[:]
 	row_count := max(len(old_chunks), len(new_chunks))
@@ -1928,8 +1834,8 @@ gpu_scene_update_chunks :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		}
 	}
 
-	// Instance list: offsets shift when a chunk count changes, so mark from the
-	// first differing element to the end. A tail-only edit uploads only the tail.
+	// Instance list: offsets shift when chunk count changes, so mark from the
+	// first differing element to the end.
 	old_instances := gpu.chunk_instances[:]
 	new_instances := next_instances[:]
 	limit := min(len(old_instances), len(new_instances))
@@ -1951,14 +1857,12 @@ gpu_scene_update_chunks :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.chunk_instances, gpu.chunk_instances_scratch = gpu.chunk_instances_scratch, gpu.chunk_instances
 	gpu.frame_static_chunk_count = u32(len(gpu.static_chunks))
 
-	// The octree depends only on the chunk AABBs, which move only with this
-	// layout, so it is rebuilt here instead of every frame.
+	// Octree depends only on chunk AABBs, which move only with this layout.
 	chunk_hierarchy_build(&gpu.chunk_hierarchy, gpu.static_chunks[:])
 }
 
-// Mirrors the four-level hierarchy on the CPU so the per-frame counters stay
-// total before the GPU chain runs. Must run after update_counts / update_chunks
-// so the dense pools and static-chunk list reflect this frame's Render_Scene.
+// CPU mirror of the four-level hierarchy keeps counters total before the GPU
+// chain runs. Must run after update_counts / update_chunks for this frame.
 gpu_scene_update_culling_stats :: proc(
 	gpu: ^GPU_Scene,
 	scene: ^Render_Scene,
@@ -1966,7 +1870,7 @@ gpu_scene_update_culling_stats :: proc(
 ) {
 	if gpu == nil || scene == nil do return
 
-	// Use the exact active-camera entry the render and FrameGlobalContext use.
+
 	active_camera: ^Gpu_Camera = nil
 	if gpu.frame_active_camera != INVALID_INDEX &&
 	   int(gpu.frame_active_camera) < len(gpu.cameras.data) {
@@ -2008,10 +1912,9 @@ gpu_scene_update_cameras :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.frame_main_camera_entity = u32(scene.main_camera_entity.ix)
 	gpu.frame_active_camera_entity = u32(scene.active_camera_entity.ix)
 
-	// CullingBounds freeze: append a synthetic camera holding the matrices
-	// captured when the freeze started, and point the culling passes at it. The
-	// shading pass keeps resolving activeCameraEntity, so the view camera is free
-	// to move while the culled set stays fixed to the frozen frustum.
+	// CullingBounds freeze: append a synthetic camera with the freeze matrices
+	// and point culling at it. Shading still resolves activeCameraEntity, so the
+	// view can move while the culled set stays pinned.
 	gpu.frame_cull_camera_entity = gpu.frame_active_camera_entity
 	if renderer_get_culling_debug_frozen() {
 		if !CULLING_FROZEN_CAMERA_VALID &&
@@ -2021,10 +1924,9 @@ gpu_scene_update_cameras :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 			CULLING_FROZEN_CAMERA_VALID = true
 		}
 		if CULLING_FROZEN_CAMERA_VALID {
-			// Pick an entity id one past every real camera entity, so it never
-			// collides with a live camera and stays stable across frozen frames
-			// (sparse_map_clear keeps the array length, so using len() would grow
-			// the map every frame).
+			// Entity id one past every real camera entity: never collides and stays
+			// stable across frozen frames (sparse_map_clear keeps array length, so
+			// using len() would grow the map every frame).
 			max_entity: u32 = 0
 			for camera in scene.cameras {
 				max_entity = max(max_entity, u32(camera.entity.ix))
@@ -2059,8 +1961,7 @@ gpu_camera_from_render_camera :: proc(camera: Render_Camera) -> Gpu_Camera {
 	return out
 }
 
-// Rebuilds the Forward+ light pools from Render_Scene.lights. The pools are
-// frame state: a whole-pool rebuild is cheaper than dirty tracking.
+// Frame state: whole-pool rebuild is cheaper than dirty tracking.
 @(private = "file")
 gpu_scene_update_lights :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	clear(&gpu.directional_lights)
@@ -2078,7 +1979,7 @@ gpu_scene_update_lights :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 			append(
 				&gpu.directional_lights,
 				Gpu_Directional_Light {
-					// The shading path expects the surface-to-light vector.
+					// Shading expects the surface-to-light vector.
 					direction_intensity = mth.Vec4{-light.world_direction[0], -light.world_direction[1], -light.world_direction[2], light.intensity},
 					colour = mth.Vec4{light.colour[0], light.colour[1], light.colour[2], 0},
 					flags = {light.shadow_map_index, cast_flag, 0, 0},
@@ -2118,17 +2019,9 @@ gpu_scene_update_lights :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.frame_spot_light_count = u32(len(gpu.spot_lights))
 }
 
-// forward_plus_cluster_range returns the view-space depth bounds for the
-// Forward+ cluster grid. The near bound keeps the requested 0.1 unless the
-// camera clips closer, and the far bound is capped to the farthest distance any
-// point/spot light can illuminate from the active camera:
-//
-//     max over lights of (|light position - eye| + range)
-//
-// A surface beyond that distance cannot be within any light's range, so ending
-// the log partition there keeps its slices concentrated where lights exist
-// instead of stretching every slice toward the camera far plane. With no lights
-// (or no active camera) the camera far plane is returned unchanged.
+// View-space depth bounds for the Forward+ cluster grid. Far bound is capped
+// at max over lights of (|light pos - eye| + range), keeping log slices
+// concentrated where lights exist. No lights / camera returns camera far.
 forward_plus_cluster_range :: proc(gpu: ^GPU_Scene) -> (near_z, far_z: f32) {
 	near_z = FORWARD_PLUS_CLUSTER_NEAR
 	far_z = 0
@@ -2159,9 +2052,8 @@ forward_plus_cluster_range :: proc(gpu: ^GPU_Scene) -> (near_z, far_z: f32) {
 	return
 }
 
-// Rebuilds the particle emitter pool from Render_Scene.particles. Quality scales
-// the authored per-emitter cap; the budget clamp happens in the shader's atomic
-// append, so emitters never need a host-side share of the budget.
+// Quality scales the authored per-emitter cap; budget clamp happens in the
+// shader's atomic append, so no host-side budget share is needed.
 @(private = "file")
 gpu_scene_update_particles :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	clear(&gpu.particle_emitters)
@@ -2211,8 +2103,7 @@ light_sparse_assign :: proc(out_map: ^[dynamic]u32, entity: u32, ref: Gpu_Light_
 	out_map[entity] = u32(ref)
 }
 
-// Frame-global counters and the default geometry bucket set, both recomputed
-// wholesale from the live slots.
+// Rebuilt wholesale from live slots.
 @(private = "file")
 gpu_scene_update_counts :: proc(
 	gpu: ^GPU_Scene,
@@ -2244,8 +2135,8 @@ gpu_scene_update_counts :: proc(
 	gpu.frame_traditional_cmd_count = traditional
 	gpu.frame_meshlet_cmd_count = meshlet
 	gpu.frame_indirect_cmd_count = traditional + meshlet
-	// Populated by draw_group_set_build, which runs after this proc; start at
-	// zero so an aborted frame leaves a known state.
+	// Populated by draw_group_set_build later; start at zero so an aborted
+	// frame leaves a known state.
 	gpu.frame_indirect_draw_traditional = 0
 	gpu.frame_indirect_draw_meshlet = 0
 	gpu.frame_draw_batch_count = 0
@@ -2263,9 +2154,8 @@ gpu_scene_update_counts :: proc(
 	gpu.frame_pending_assets = scene.pending_asset_count
 }
 
-// Returns the host-side indirect-count draw estimate pushed into
-// .Global_Draw_Count: the count of buckets with a live, non-pending instance.
-// Never reads back GPU state.
+// Host-side estimate for .Global_Draw_Count: buckets with a live, non-pending
+// instance. Never reads GPU state.
 gpu_scene_indirect_draw_count :: proc(
 	gpu: ^GPU_Scene,
 	domain: Render_Pipeline,
@@ -2280,9 +2170,7 @@ gpu_scene_indirect_draw_count :: proc(
 	return 0
 }
 
-// The bucket an instance lands in. Material class and cull mode come from the
-// resolved GPU material's flags; the pipeline comes from the renderer's
-// mesh-shader configuration.
+// Bucket key from material flags + renderer mesh-shader configuration.
 gpu_scene_bucket_key :: proc(
 	gpu: ^GPU_Scene,
 	store: ^GPU_Resource_Store,
@@ -2297,12 +2185,7 @@ gpu_scene_bucket_key :: proc(
 	material_id := gpu_instance_material(store, instance)
 	material := gpu_material_get(store, material_id)
 	if material != nil {
-		if material.flags & MATERIAL_FLAG_TRANSPARENT != 0 {
-			key.material_class = .Transparent
-		}
-		if material.flags & MATERIAL_FLAG_DOUBLE_SIDED != 0 {
-			key.cull_mode = .None
-		}
+		key.material_class, key.cull_mode = material_render_attributes(material.flags)
 	}
 	return key
 }
@@ -2318,10 +2201,8 @@ gpu_pack_instance_flags :: proc(flags: Render_Instance_Flags) -> u32 {
 	return packed
 }
 
-// Asset upload helpers: append to the matching pool and mark its asset revision.
 
-// register_gpu_model_addresses reserves the address-pool slot for a
-// GPU_Model_ID; the caller fills the addresses in afterwards.
+// Reserves the address-pool slot for a GPU_Model_ID; caller fills addresses.
 register_gpu_model_addresses :: proc(gpu: ^GPU_Scene, model: GPU_Model_ID) -> ^Gpu_Model_Addresses {
 	if !gpu_scene_is_valid(gpu) || model == GPU_MODEL_INVALID do return nil
 	for len(gpu.model_addresses.data) <= int(model) {
@@ -2332,12 +2213,9 @@ register_gpu_model_addresses :: proc(gpu: ^GPU_Scene, model: GPU_Model_ID) -> ^G
 	return &gpu.model_addresses.data[u32(model)]
 }
 
-// model_upload_release records that one queued payload copy for `model` was
-// resolved by the upload pass. The model's address table only advertises
-// is_ready once every copy has been recorded (and therefore ordered before any
-// culling dispatch that reads it), so a streamed model is never drawn against
-// arena memory that has not been written yet. `recorded=false` means the copy
-// was dropped because its buffer no longer exists; the model is left not-ready.
+// Records one resolved payload copy for `model`. is_ready publishes only when
+// every copy is recorded (ordered before culling), so a streamed model is never
+// drawn against unwritten arena memory. recorded=false leaves it not-ready.
 model_upload_release :: proc(gpu: ^GPU_Scene, model: GPU_Model_ID, recorded: bool) {
 	if gpu == nil || model == GPU_MODEL_INVALID do return
 	remaining, ok := gpu.pending_model_uploads[model]
@@ -2355,20 +2233,17 @@ model_upload_release :: proc(gpu: ^GPU_Scene, model: GPU_Model_ID, recorded: boo
 }
 
 gpu_texture_bindless_index :: proc(store: ^GPU_Resource_Store, id: GPU_Texture_ID) -> u32 {
-	// GPU_TEXTURE_INVALID (0) addresses the store's sentinel, whose bindless_index
-	// is 0. The shader's "no texture" value is 0xFFFFFFFF (HAS_VALID_TEXTURE),
-	// so absent slots must map there.
+	// GPU_TEXTURE_INVALID (0) addresses the sentinel whose bindless_index is 0;
+	// shader "no texture" is 0xFFFFFFFF (HAS_VALID_TEXTURE).
 	if store == nil || id == GPU_TEXTURE_INVALID do return 0xFFFFFFFF
 	if int(id) >= len(store.textures) do return 0xFFFFFFFF
-	// An unregistered texture leaves a zeroed store entry; bindless_index 0 is
-	// the sentinel, not a valid texture, so map it to the shader's no-texture
-	// value instead of letting HAS_VALID_TEXTURE accept it.
+	// Unregistered texture leaves a zeroed entry; bindless_index 0 is the sentinel,
+	// so map to no-texture instead of passing HAS_VALID_TEXTURE.
 	if store.textures[u32(id)].bindless_index == 0 do return 0xFFFFFFFF
 	return store.textures[u32(id)].bindless_index
 }
 
-// gpu_scene_register_material copies a store material into the shader-visible
-// pool; returns the dense index material_lookup stores.
+// Copies store material into the shader-visible pool; returns dense index.
 gpu_scene_register_material :: proc(
 	gpu: ^GPU_Scene,
 	store: ^GPU_Resource_Store,
@@ -2398,7 +2273,7 @@ gpu_scene_register_material :: proc(
 		normal_texture        = gpu_texture_bindless_index(store, material.texture_normal),
 		metallic_roughness_texture = gpu_texture_bindless_index(store, material.texture_orm),
 		emissive_texture      = gpu_texture_bindless_index(store, material.texture_emissive),
-		// Unset slots carry the shader's "no texture" sentinel; zero would pass
+		// Unset slots use the shader's no-texture sentinel; zero would pass
 		// HAS_*_TEX and sample bindless texture 0.
 		metalness_texture         = INVALID_INDEX,
 		roughness_texture         = INVALID_INDEX,
@@ -2417,9 +2292,8 @@ gpu_scene_register_material :: proc(
 	return dense
 }
 
-// Re-resolves the bindless texture slots cached in the GPU material pool from
-// the current texture store. Materials can first pack before their textures
-// upload, leaving stale slots; returns true if anything changed.
+// Re-resolves cached material texture slots; materials can pack before their
+// textures upload, leaving stale slots. True if anything changed.
 gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resource_Store) -> bool {
 	if gpu == nil || store == nil do return false
 	changed := false
@@ -2427,9 +2301,8 @@ gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resourc
 		if int(dense) >= len(gpu.materials.data) do continue
 		mat := gpu_material_get(store, material_id)
 		if mat == nil do continue
-		// A material registered before its textures were resident starts with
-		// invalid texture ids; retry the asset-ref resolution now that more
-		// textures may have uploaded.
+		// Material registered before its textures were resident starts invalid;
+		// retry asset-ref resolution now that more textures may have uploaded.
 		if mat.texture_base_colour == GPU_TEXTURE_INVALID && mat.source_base_colour.id != 0 {
 			mat.texture_base_colour = resolve_texture_ref(store, mat.source_base_colour)
 		}
@@ -2442,8 +2315,8 @@ gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resourc
 		if mat.texture_emissive == GPU_TEXTURE_INVALID && mat.source_emissive.id != 0 {
 			mat.texture_emissive = resolve_texture_ref(store, mat.source_emissive)
 		}
-		// Recompute the virtual-texture flag: a VT that bound after registration
-		// would otherwise leave bit 4 clear and the shader would skip VT sampling.
+		// Recompute virtual-texture flag: a VT binding after registration would
+		// otherwise leave bit 4 clear and skip VT sampling.
 		is_virtual :=
 			gpu_texture_is_virtual(store, mat.texture_base_colour) ||
 			gpu_texture_is_virtual(store, mat.texture_normal) ||
@@ -2481,7 +2354,7 @@ gpu_material_dense_index :: proc(gpu: ^GPU_Scene, material_id: GPU_Material_ID) 
 	return 0xFFFFFFFF
 }
 
-// register_gpu_material appends a material and returns the dense index.
+
 register_gpu_material :: proc(gpu: ^GPU_Scene, material: Gpu_Material) -> u32 {
 	append(&gpu.materials.data, material)
 	gpu.materials.dense_used = u32(len(gpu.materials.data))
@@ -2489,12 +2362,11 @@ register_gpu_material :: proc(gpu: ^GPU_Scene, material: Gpu_Material) -> u32 {
 	return gpu.materials.dense_used - 1
 }
 
-// register_mesh_allocation appends one Gpu_Mesh_Allocation slot, zeroing the
-// meshlet active_types row when MeshShaders is disabled.
+// Zeroes the meshlet active_types row when MeshShaders is disabled.
 register_mesh_allocation :: proc(gpu: ^GPU_Scene, base: Gpu_Mesh_Allocation) -> u32 {
 	alloc := base
 	if !gpu.settings.mesh_shaders {
-		// Zeroing the meshlet row stops culling shaders atomicAdd-ing into it.
+		// Zeroed meshlet row stops culling shaders atomicAdd-ing into it.
 		for k in 0 ..< MATERIAL_RENDER_COUNT {
 			alloc.active_types[PIPELINE_MESHLET][k] = 0
 		}
@@ -2505,8 +2377,7 @@ register_mesh_allocation :: proc(gpu: ^GPU_Scene, base: Gpu_Mesh_Allocation) -> 
 	return gpu.mesh_allocations.dense_used - 1
 }
 
-// register_draw_descriptor appends a Gpu_Mesh_Draw_Descriptor and returns the
-// assigned descriptor index (gl_DrawID at shading time).
+// Appends a descriptor; returns index (gl_DrawID).
 register_draw_descriptor :: proc(gpu: ^GPU_Scene, descriptor: Gpu_Mesh_Draw_Descriptor) -> u32 {
 	append(&gpu.draw_descriptors.data, descriptor)
 	gpu.draw_descriptors.dense_used = u32(len(gpu.draw_descriptors.data))
@@ -2514,8 +2385,7 @@ register_draw_descriptor :: proc(gpu: ^GPU_Scene, descriptor: Gpu_Mesh_Draw_Desc
 	return gpu.draw_descriptors.dense_used - 1
 }
 
-// register_pipeline_lookup writes 0 (traditional) / 1 (meshlet) for a
-// (model, mesh) slot; forced to 0 when MeshShaders is false.
+// Writes 0 (traditional) / 1 (meshlet); forced to 0 if no mesh shaders.
 register_pipeline_lookup :: proc(gpu: ^GPU_Scene, mesh_index: u32, pipeline: u32) {
 	for len(gpu.pipeline_lookup.data) <= int(mesh_index) {
 		append(&gpu.pipeline_lookup.data, 0)
@@ -2525,7 +2395,7 @@ register_pipeline_lookup :: proc(gpu: ^GPU_Scene, mesh_index: u32, pipeline: u32
 	gpu_scene_mark_asset_dirty(gpu, .Pipeline_Lookup)
 }
 
-// register_material_lookup writes the material index for a (model, mesh) slot.
+
 register_material_lookup :: proc(gpu: ^GPU_Scene, mesh_index, material_index: u32) {
 	for len(gpu.material_lookup.data) <= int(mesh_index) {
 		append(&gpu.material_lookup.data, 0)
@@ -2534,9 +2404,8 @@ register_material_lookup :: proc(gpu: ^GPU_Scene, mesh_index, material_index: u3
 	gpu.material_lookup.dense_used = u32(len(gpu.material_lookup.data))
 	gpu_scene_mark_asset_dirty(gpu, .Material_Lookup)
 }
-// Stats: one (candidates, culled) pair per hierarchy level, plus the
-// per-frame meshlet coherence flag so diagnostics do not report stale
-// meshlet numbers when BF_GPU_Mesh is inactive.
+// One (candidates, culled) pair per hierarchy level plus meshlet_active so
+// diagnostics don't report stale meshlet numbers when BF_GPU_Mesh is inactive.
 Culling_Stats :: struct {
 	chunk_candidates:  u32,
 	chunk_culled:      u32,
@@ -2558,8 +2427,7 @@ Culling_Stats :: struct {
 	meshlet_visible:    u32,
 	meshlet_hiz_culled: u32,
 
-	// Terrain chunks (the heightfield is culled on the GPU against the cull
-	// camera). `terrain_culled` folds frustum + distance + Hi-Z rejections.
+	// Terrain chunks (GPU-culled). terrain_culled folds frustum + distance + Hi-Z.
 	terrain_candidates:  u32,
 	terrain_culled:      u32,
 	terrain_visible:     u32,
@@ -2567,36 +2435,35 @@ Culling_Stats :: struct {
 
 	meshlet_active:    bool,
 
-	// LOD selection histogram; the CPU mirror leaves it zero.
+	// CPU mirror leaves it zero.
 	lod_selected:      [LOD_BUCKET_COUNT]u32,
 }
 
 CULLING_STATS_DEFAULT :: Culling_Stats{}
 
-// Zeroes every field; called once per frame before the counters are recomputed.
+
 culling_stats_clear :: proc(stats: ^Culling_Stats) {
 	if stats == nil do return
 	stats^ = CULLING_STATS_DEFAULT
 }
 
-// Applies the cheapest chunk-level rejection: frustum. HiZ counts come from
-// the GPU counters.
+// Cheapest chunk-level rejection: frustum. HiZ counts come from GPU counters.
 culling_stats_record_chunk :: proc(
 	stats: ^Culling_Stats,
 	bounds: Culling_Bounds,
 	frustum: Cpu_Frustum,
-) {
-	if stats == nil do return
+) -> bool {
+	if stats == nil do return false
 	stats.chunk_candidates += 1
 	if sphere_outside_frustum_cpu(bounds.centre, bounds.radius, frustum) {
 		stats.chunk_culled += 1
-		return
+		return false
 	}
 	stats.chunk_visible += 1
+	return true
 }
 
-// records an already-evaluated frustum decision so the hierarchy walk can
-// reuse one test for both the model and mesh counters.
+// Reuses one frustum test for both model and mesh counters.
 culling_stats_record_model_result :: proc(stats: ^Culling_Stats, visible: bool) {
 	if stats == nil do return
 	stats.model_candidates += 1
@@ -2607,8 +2474,7 @@ culling_stats_record_model_result :: proc(stats: ^Culling_Stats, visible: bool) 
 	}
 }
 
-// Copies the model's visibility decision onto `mesh_count` mesh slots (per-
-// mesh bounds are not uploaded yet, so this is the CPU upper bound).
+// Per-mesh bounds are not uploaded yet; this is the CPU upper bound.
 culling_stats_record_mesh :: proc(
 	stats: ^Culling_Stats,
 	mesh_count: u32,
@@ -2624,8 +2490,7 @@ culling_stats_record_mesh :: proc(
 	}
 }
 
-// Records a per-meshlet upper bound; cone and per-meshlet HiZ rejection are
-// GPU-side, so the caller's `model_visible` decision is trusted.
+// Per-meshlet upper bound; cone and Hi-Z rejection are GPU-side.
 culling_stats_record_meshlet :: proc(
 	stats: ^Culling_Stats,
 	meshlet_count: u32,
@@ -2642,9 +2507,8 @@ culling_stats_record_meshlet :: proc(
 	}
 }
 
-// Culling_Gpu_Stats mirrors the counter array the culling shaders atomically
-// increment (Shaders/Includes/Common/Culling.glsl). Field order must match
-// the CULLING_STAT_* indices.
+// Mirrors the counter array the culling shaders atomically increment
+// (Shaders/Includes/Common/Culling.glsl). Field order must match CULLING_STAT_*.
 Culling_Gpu_Stats :: struct {
 	chunk_candidates:       u32,
 	chunk_visible:          u32,
@@ -2669,12 +2533,12 @@ Culling_Gpu_Stats :: struct {
 	spot_light_admitted:    u32,
 	spot_light_overflow:    u32,
 	spot_light_max_per_tile: u32,
-	// LOD selection histogram; matches CULLING_STAT_LOD_* in Culling.glsl.
+	// Matches CULLING_STAT_LOD_* in Culling.glsl.
 	lod_selected:           [LOD_BUCKET_COUNT]u32,
-	// Stage 9c: columns whose admitted list exceeded the per-tile cap.
+	// Columns whose admitted list exceeded the per-tile cap.
 	tile_light_overflow:    u32,
-	// Terrain level (TerrainCull.comp / TerrainHzbCulling.comp). Visible is the
-	// post-occlusion survivor count.
+	// Terrain level (TerrainCull.comp / TerrainHzbCulling.comp); visible is
+	// the post-occlusion survivor count.
 	terrain_candidates:       u32,
 	terrain_visible:          u32,
 	terrain_frustum_culled:   u32,
@@ -2683,8 +2547,7 @@ Culling_Gpu_Stats :: struct {
 
 #assert(size_of(Culling_Gpu_Stats) == 128)
 
-// Host-facing summary derived from the GPU light counters. Candidates are the
-// scene light counts; the rest are GPU-produced.
+// Host summary from GPU light counters; candidates are scene light counts.
 Light_Culling_Stats :: struct {
 	point_candidates:    u32,
 	spot_candidates:     u32,
@@ -2716,7 +2579,7 @@ light_culling_stats_from_gpu :: proc(
 	}
 }
 
-// Replaces the CPU frustum mirror with the numbers the GPU chain produced.
+// Replaces CPU frustum mirror with GPU chain numbers.
 culling_stats_from_gpu :: proc(stats: ^Culling_Stats, gpu_stats: Culling_Gpu_Stats) {
 	if stats == nil do return
 
@@ -2742,9 +2605,7 @@ culling_stats_from_gpu :: proc(stats: ^Culling_Stats, gpu_stats: Culling_Gpu_Sta
 	stats.meshlet_active     = gpu_stats.meshlet_candidates > 0
 
 	stats.terrain_candidates = gpu_stats.terrain_candidates
-	// TerrainCull.comp reports the pre-occlusion survivor count; the Hi-Z
-	// compaction adds the occlusion rejections, so subtract them for the final
-	// visible count.
+	// TerrainCull reports pre-occlusion survivors; Hi-Z adds occlusion rejections.
 	pre_occlusion_visible := gpu_stats.terrain_visible
 	occlusion_culled := gpu_stats.terrain_occlusion_culled
 	stats.terrain_visible    = pre_occlusion_visible - min(pre_occlusion_visible, occlusion_culled)
@@ -2754,9 +2615,8 @@ culling_stats_from_gpu :: proc(stats: ^Culling_Stats, gpu_stats: Culling_Gpu_Sta
 	stats.lod_selected = gpu_stats.lod_selected
 }
 
-// culling_stats_evaluate walks the whole hierarchy against a fixed camera and
-// fills the per-frame counters. `store` provides the model -> meshes_count
-// lookup; nil means "every model has 1 mesh".
+// Walks the hierarchy against a fixed camera and fills per-frame counters.
+// `store` provides model -> mesh count lookup; nil means 1 mesh per model.
 culling_stats_evaluate :: proc(
 	stats: ^Culling_Stats,
 	gpu: ^GPU_Scene,
@@ -2771,18 +2631,13 @@ culling_stats_evaluate :: proc(
 	frustum := cpu_frustum_from_planes(camera_planes)
 	gpu_cpu_claim_begin(gpu, len(scene.instances))
 
-	// Render_Chunk.first_instance / .instance_count already partition the flat
-	// chunk_instances slot list; the hot path stays allocator-free.
+	// Render_Chunk ranges partition chunk_instances; hot path stays allocator-free.
 	for chunk in scene.chunks {
 		chunk_bounds := aabb_to_culling_bounds(chunk.bounds)
-		culling_stats_record_chunk(stats, chunk_bounds, frustum)
-
 		// A culled chunk culls every model / mesh / meshlet under it.
-		if sphere_outside_frustum_cpu(chunk_bounds.centre, chunk_bounds.radius, frustum) {
-			continue
-		}
+		if !culling_stats_record_chunk(stats, chunk_bounds, frustum) do continue
 
-		// Iterate the slots the chunk owns.
+
 		slot_first := int(chunk.first_instance)
 		slot_last  := slot_first + int(chunk.instance_count)
 		if slot_last > len(scene.chunk_instances) {
@@ -2792,8 +2647,7 @@ culling_stats_evaluate :: proc(
 			slot := scene.chunk_instances[slot_idx]
 			if !gpu_cpu_claim(gpu, slot) do continue
 
-			// Model level: evaluate the frustum test once; the same decision
-			// gates the mesh and meshlet counters.
+			// Model level: one frustum test gates mesh and meshlet counters.
 			model_visible: bool = false
 			if int(slot) < len(gpu.culling) {
 				model_visible = !sphere_outside_frustum_cpu(
@@ -2804,8 +2658,7 @@ culling_stats_evaluate :: proc(
 				culling_stats_record_model_result(stats, model_visible)
 			}
 
-			// Mesh + meshlet level: walk the instance so we can resolve the
-			// model's mesh count from the GPU resource store.
+			// Mesh + meshlet level: resolve mesh count from the resource store.
 			if int(slot) >= len(scene.instances) do continue
 			instance := scene.instances[slot]
 			if .Live not_in instance.flags do continue
@@ -2820,26 +2673,17 @@ culling_stats_evaluate :: proc(
 			}
 			culling_stats_record_mesh(stats, meshes_in_model, model_visible)
 			if meshlet_active {
-				// No per-mesh meshlet count yet: one meshlet per mesh is the
-				// upper bound until the asset pipeline bakes real counts.
+				// No per-mesh meshlet count yet: one per mesh is upper bound.
 				culling_stats_record_meshlet(stats, meshes_in_model, model_visible)
 			}
 		}
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Frustum math (CPU mirror of Shaders/Includes/Utils/CullingMath.glsl).
-// ---------------------------------------------------------------------------
+// CPU mirror of Shaders/Includes/Utils/CullingMath.glsl.
 
-// Mirrors GLSL TestSphereFrustum: true when any plane puts the centre further
-// than the radius to the inside. False when the sphere survives.
-//
-// All six plane distances are evaluated in one 8-lane pass (two lanes pad the
-// vector and are never read).
-// Precomputed plane vectors for the CPU visibility bridge. Building the four
-// 8-lane vectors once per rebuild avoids re-transposing the six planes for
-// every chunk/instance/mesh sphere test.
+// Precomputed plane vectors for the CPU visibility bridge: transposes the six
+// planes once per rebuild into 8-lane vectors (two padding lanes).
 Cpu_Frustum :: struct {
 	nx: simd.f32x8,
 	ny: simd.f32x8,
@@ -2848,11 +2692,13 @@ Cpu_Frustum :: struct {
 }
 
 cpu_frustum_from_planes :: proc(planes: [6]mth.Vec4) -> Cpu_Frustum {
+	// pw padding is +inf-like (-1e30) so padded lanes evaluate to +1e30 and
+	// reduce_min can ignore them.
 	return Cpu_Frustum{
 		nx = {planes[0].x, planes[1].x, planes[2].x, planes[3].x, planes[4].x, planes[5].x, 0, 0},
 		ny = {planes[0].y, planes[1].y, planes[2].y, planes[3].y, planes[4].y, planes[5].y, 0, 0},
 		nz = {planes[0].z, planes[1].z, planes[2].z, planes[3].z, planes[4].z, planes[5].z, 0, 0},
-		pw = {planes[0].w, planes[1].w, planes[2].w, planes[3].w, planes[4].w, planes[5].w, 0, 0},
+		pw = {planes[0].w, planes[1].w, planes[2].w, planes[3].w, planes[4].w, planes[5].w, -1e30, -1e30},
 	}
 }
 
@@ -2861,21 +2707,15 @@ cpu_frustum_sphere_distances :: #force_inline proc(centre: mth.Vec3, f: Cpu_Frus
 	return f.nx * centre.x + f.ny * centre.y + f.nz * centre.z - f.pw
 }
 
-// Hot-path variants that take a precomputed Cpu_Frustum.
+
 sphere_outside_frustum_cpu :: #force_inline proc(centre: mth.Vec3, radius: f32, f: Cpu_Frustum) -> bool {
 	d := cpu_frustum_sphere_distances(centre, f)
-	for i in 0 ..< 6 {
-		if simd.extract(d, u32(i)) < -radius do return true
-	}
-	return false
+	return simd.reduce_min(d) < -radius
 }
 
 sphere_inside_frustum_cpu :: #force_inline proc(centre: mth.Vec3, radius: f32, f: Cpu_Frustum) -> bool {
 	d := cpu_frustum_sphere_distances(centre, f)
-	for i in 0 ..< 6 {
-		if simd.extract(d, u32(i)) < radius do return false
-	}
-	return true
+	return simd.reduce_min(d) >= radius
 }
 
 sphere_outside_frustum :: proc(

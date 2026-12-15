@@ -6,7 +6,7 @@ package BF_GPU
 import "core:testing"
 import "core:sync"
 
-// Tests that assign the package-global VULKAN_STATE.profile run in the parallel
+// Tests that assign the package-global BF_GPU_STATE.vulkan.profile run in the parallel
 // test runner, so serialise them.
 @(private)
 GPU_PROFILE_TEST_MUTEX: sync.Mutex
@@ -124,14 +124,14 @@ compute_workgroup_follows_profile :: proc(t: ^testing.T) {
 	sync.mutex_lock(&GPU_PROFILE_TEST_MUTEX)
 	defer sync.mutex_unlock(&GPU_PROFILE_TEST_MUTEX)
 
-	previous := VULKAN_STATE.profile
-	defer VULKAN_STATE.profile = previous
+	previous := BF_GPU_STATE.vulkan.profile
+	defer BF_GPU_STATE.vulkan.profile = previous
 
-	VULKAN_STATE.profile = gpu_profile_resolve(PCI_AMD, RX_6800_ID, false, true, true, 64 * 1024, 64, true)
+	BF_GPU_STATE.vulkan.profile = gpu_profile_resolve(PCI_AMD, RX_6800_ID, false, true, true, 64 * 1024, 64, true)
 	testing.expect_value(t, vulkan_compute_workgroup(32), u32(64))
 
 	// No profile resolved: the caller's fallback wins.
-	VULKAN_STATE.profile = {}
+	BF_GPU_STATE.vulkan.profile = {}
 	testing.expect_value(t, vulkan_compute_workgroup(32), u32(32))
 	testing.expect_value(t, vulkan_compute_workgroup(64), u32(64))
 }
@@ -141,15 +141,15 @@ morton_shared_capacity_follows_profile :: proc(t: ^testing.T) {
 	sync.mutex_lock(&GPU_PROFILE_TEST_MUTEX)
 	defer sync.mutex_unlock(&GPU_PROFILE_TEST_MUTEX)
 
-	previous := VULKAN_STATE.profile
-	defer VULKAN_STATE.profile = previous
+	previous := BF_GPU_STATE.vulkan.profile
+	defer BF_GPU_STATE.vulkan.profile = previous
 
 	// 48 KiB shared memory on a modern discrete part reaches the full 4,096
 	// element capacity (MORTON_MAX_TRANSFORMS).
-	VULKAN_STATE.profile = gpu_profile_resolve(PCI_NVIDIA, RTX_3080_ID, false, true, true, 48 * 1024, 32, true)
+	BF_GPU_STATE.vulkan.profile = gpu_profile_resolve(PCI_NVIDIA, RTX_3080_ID, false, true, true, 48 * 1024, 32, true)
 	testing.expect_value(t, vulkan_morton_shared_capacity(), u32(4096))
 
 	// The fast-path kill switch drops back to the 16 KiB floor.
-	VULKAN_STATE.profile = gpu_profile_resolve(PCI_NVIDIA, RTX_3080_ID, false, true, true, 48 * 1024, 32, false)
+	BF_GPU_STATE.vulkan.profile = gpu_profile_resolve(PCI_NVIDIA, RTX_3080_ID, false, true, true, 48 * 1024, 32, false)
 	testing.expect_value(t, vulkan_morton_shared_capacity(), u32(2048))
 }

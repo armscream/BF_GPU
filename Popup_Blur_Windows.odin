@@ -1,13 +1,9 @@
 #+build windows
 package BF_GPU
 
-// DWM composition for float windows.
-//
-// A torn-out panel has no scene behind it, so its glass is composited by the OS.
-// The swapchain is non-opaque (see UI_Targets.odin) and this file asks DWM to
-// blur the desktop behind the window: Windows 11 uses the system backdrop
-// attribute, older Windows the acrylic accent through the undocumented user32
-// entry point. When neither is available the window stays opaque.
+// DWM composition for float windows: Windows 11 system backdrop, else acrylic via
+// the undocumented SetWindowCompositionAttribute, else opaque. The swapchain must
+// be non-opaque (see UI_Targets.odin).
 
 import "core:log"
 import "core:sys/windows"
@@ -79,8 +75,7 @@ win_popup_acrylic :: proc(hwnd: windows.HWND) -> bool {
 	return set_attribute(hwnd, &data) != false
 }
 
-// win_popup_enable_blur makes the popup window OS-composited. Safe to call
-// more than once; a failure leaves the window opaque.
+// Safe to call more than once; failure leaves the window opaque.
 win_popup_enable_blur :: proc(window: ^sdl.Window) {
 	hwnd, ok := win_popup_hwnd(window)
 	if !ok do return

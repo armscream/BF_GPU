@@ -1,14 +1,7 @@
-// BF_GPU/Post_Chain.odin
-//
-// Post-processing chain. Owns the scene-referred HDR target, the bloom, AO
-// (half-res GTAO or legacy SSAO), LDR and exposure targets, and every
-// fullscreen pipeline that runs after geometry: sky, bloom extract, AO,
-// composite, FXAA and the histogram auto-exposure compute pair.
-//
-// Records as one Frame_Recorder pass after geometry: optional exposure compute
-// -> optional AO -> optional bloom -> composite -> optional FXAA / scale blit
-// -> present transition. The post targets are recreated on swapchain resize;
-// HDR and bloom keep their bindless texture indices across recreation.
+// Post-processing chain: owns HDR, bloom, AO (GTAO or SSAO), LDR and exposure
+// targets plus all post-geometry fullscreen pipelines. Records as one
+// Frame_Recorder pass after geometry; HDR/bloom keep bindless indices across
+// target recreation.
 
 package BF_GPU
 
@@ -18,14 +11,13 @@ import "core:strings"
 import "../../Core"
 import vk "vendor:vulkan"
 
-// Post-chain enums are aliases of the public SDK types so Renderer_Service can
-// exchange them without a second definition.
+// Aliases of the public SDK types so Renderer_Service can exchange them.
 Exposure_Mode :: Core.Exposure_Mode
 Tonemap_Mode :: Core.Tonemap_Mode
 Anti_Aliasing_Mode :: Core.Anti_Aliasing_Mode
 Ambient_Occlusion_Mode :: Core.Ambient_Occlusion_Mode
 
-// anti_aliasing_samples maps an AA mode to the geometry-pass sample count.
+
 anti_aliasing_samples :: proc(mode: Anti_Aliasing_Mode) -> u32 {
 	switch mode {
 	case .Off, .Fxaa, .Smaa, .SmaaDepth, .Cmaa2: return 1
@@ -35,23 +27,20 @@ anti_aliasing_samples :: proc(mode: Anti_Aliasing_Mode) -> u32 {
 	return 1
 }
 
-// post_chain_msaa_samples follows the traditional pass but collapses to 1 when
-// the MSAA colour target could not be created.
+// Follows the traditional pass; collapses to 1 when MSAA target creation failed.
 post_chain_msaa_samples :: proc() -> u32 {
-	if POST_CHAIN_STATE.hdr_msaa.image == {} do return 1
+	if BF_GPU_STATE.vulkan.post_chain.hdr_msaa.image == {} do return 1
 	return vulkan_traditional_msaa_samples()
 }
 
-// post_chain_hdr_format is the scene-referred colour format shared by the HDR
-// target, its multisampled sibling and the geometry pipelines. R11G11B10F is
-// chosen when the device supports it as a filterable colour attachment.
+// Scene-referred colour format shared by HDR target, its MSAA sibling and
+// geometry pipelines; B10G11R11 is used when filterable on this device.
 post_chain_hdr_format :: proc() -> Image_Format {
 	if vulkan_format_supports_hdr_target(.B10G11R11_UFLOAT_PACK32) do return .B10G11R11_Ufloat
 	return .R16G16B16A16_Sfloat
 }
 
-// Post_Settings is the resolved post-chain configuration. It mirrors
-// Core.Renderer_Post_Settings and lives on GPU_Runtime_Settings.
+// Resolved post-chain config mirroring Core.Renderer_Post_Settings.
 Post_Settings :: struct {
 	exposure_mode:  Exposure_Mode,
 	exposure_ev:    f32,
@@ -68,8 +57,7 @@ Post_Settings :: struct {
 	cmaa2_extra_sharpness: bool,
 	cmaa2_geometry_edges: bool,
 	cmaa2_geometry_threshold: f32,
-	// Colour-edge detection threshold. Lower detects more edges and blends
-	// more (stronger AA); higher leaves more aliasing. See CMAA2_EDGE_* below.
+	// Colour-edge detection threshold; see CMAA2_EDGE_* below.
 	cmaa2_edge_threshold: f32,
 
 	fog_density:      f32,
@@ -90,36 +78,33 @@ Post_Settings :: struct {
 	vignette_radius:    f32,
 }
 
-// EV100 reference used by manual exposure; it only sets the default.
+// EV100 reference for manual exposure default.
 DEFAULT_EXPOSURE_EV100 :: f32(2.0)
 
-// BLOOM_STRENGTH_DEFAULT matches the pre-Stage-7 composite constant.
+
 BLOOM_STRENGTH_DEFAULT :: f32(0.30)
 
-// AO defaults: a one-metre horizon radius keeps contact shadows without
-// bleeding across a room. Four slices x seven steps is the half-res budget.
+// One-metre horizon radius avoids bleeding across a room; 4x7 half-res budget.
 AO_RADIUS_DEFAULT :: f32(1.0)
 AO_INTENSITY_DEFAULT :: f32(1.25)
 AO_POWER_DEFAULT :: f32(1.0)
 GTAO_SLICES_DEFAULT :: u32(4)
 GTAO_STEPS_DEFAULT :: u32(7)
 
-// Integrated-GPU GTAO budget. The defaults march 4 slices x 7 steps x 2
-// horizons = 56 depth fetches per half-res pixel, which is too heavy for a
-// shared-memory iGPU. Clamp to 2 x 5 (20 fetches) unless the project asks for
-// less. Discrete GPUs keep the configured values.
+// Integrated-GPU budget: default 4x7x2 horizons = 56 fetches per half-res pixel
+// is too heavy for shared-memory iGPUs; clamp to 2x5 unless the project asks
+// for less. Discrete GPUs keep configured values.
 GTAO_LOW_TIER_SLICES :: u32(2)
 GTAO_LOW_TIER_STEPS  :: u32(5)
 
-// Fog defaults. Density 0 keeps the post chain byte-identical until a project
-// turns the term on; the remaining values describe a calm outdoor haze.
+// Density 0 keeps post output unchanged until a project enables fog.
 FOG_FALLOFF_DEFAULT :: f32(0.02)
 FOG_MAX_DISTANCE_DEFAULT :: f32(500.0)
 FOG_COLOR_DEFAULT :: [3]f32{0.55, 0.65, 0.82}
 FOG_SUN_SCATTER_DEFAULT :: f32(1.0)
 FOG_ANISOTROPY_DEFAULT :: f32(0.6)
 
-// Colour grading defaults. Every neutral value leaves the composite unchanged.
+// Neutral values leave the composite unchanged.
 COLOR_SATURATION_DEFAULT :: f32(1.0)
 COLOR_CONTRAST_DEFAULT :: f32(1.0)
 COLOR_BRIGHTNESS_DEFAULT :: f32(0.0)
@@ -128,17 +113,14 @@ COLOR_TINT_DEFAULT :: [3]f32{1.0, 1.0, 1.0}
 VIGNETTE_INTENSITY_DEFAULT :: f32(0.0)
 VIGNETTE_RADIUS_DEFAULT :: f32(0.75)
 
-// CMAA2 depth-edge threshold: a relative depth jump (fraction of the nearer
-// depth) above which neighbouring pixels count as a silhouette. Lower values
-// detect more silhouettes (more AA, more halo risk); higher values are safer.
+// Relative depth jump (fraction of nearer depth) above which neighbours count
+// as a silhouette; lower detects more edges (more AA, more halo risk).
 CMAA2_GEOMETRY_THRESHOLD_DEFAULT :: f32(0.02)
 CMAA2_GEOMETRY_THRESHOLD_MIN     :: f32(0.002)
 CMAA2_GEOMETRY_THRESHOLD_MAX     :: f32(0.2)
 
-// CMAA2 colour-edge threshold. This is the algorithm's main quality lever: the
-// Intel presets only differ here (LOW 0.15, MEDIUM 0.10, HIGH 0.07, ULTRA 0.05).
-// Default to ULTRA so diagonals get the most coalescing CMAA2 can give; the
-// panel slider lets the user trade a little edge softness for crispness.
+// Main quality lever; Intel presets differ only here (LOW 0.15, MEDIUM 0.10,
+// HIGH 0.07, ULTRA 0.05). Default ULTRA for most coalescing.
 CMAA2_EDGE_THRESHOLD_DEFAULT :: f32(0.05)
 CMAA2_EDGE_THRESHOLD_MIN     :: f32(0.02)
 CMAA2_EDGE_THRESHOLD_MAX     :: f32(0.15)
@@ -179,8 +161,7 @@ post_settings_default :: #force_inline proc() -> Post_Settings {
 	}
 }
 
-// post_settings_sanitize clamps the values that reach shaders so a hand-edited
-// project.toml cannot produce a degenerate image.
+// Clamps shader-bound values so a hand-edited project.toml cannot degenerate.
 post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 	out := settings
 	switch out.exposure_mode {
@@ -269,15 +250,13 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 	return out
 }
 
-// post_exposure_from_ev100 is the standard ISO-100 photographic mapping:
-// exposure = 1 / (1.2 * 2^EV100). A scene-normalised environment typically
-// lands in the single-digit EV range.
+// ISO-100 photographic mapping: exposure = 1 / (1.2 * 2^EV100).
 post_exposure_from_ev100 :: proc(ev100: f32) -> f32 {
 	ev := clamp(ev100, -20.0, 40.0)
 	return 1.0 / max(1.2 * math.pow(f32(2.0), ev), 1.0e-6)
 }
 
-// post_settings_from_core converts the SDK mirror into the chain's settings.
+
 post_settings_from_core :: proc(settings: Core.Renderer_Post_Settings) -> Post_Settings {
 	return post_settings_sanitize(Post_Settings {
 		exposure_mode  = Exposure_Mode(settings.exposure_mode),
@@ -350,10 +329,8 @@ post_settings_to_core :: proc(settings: Post_Settings) -> Core.Renderer_Post_Set
 	}
 }
 
-// State.
 
-// Post_Target groups one colour image with its view, bindless handle and the
-// layout the last recorded barrier left it in.
+// One colour image with its view, handle and last recorded layout.
 Post_Target :: struct {
 	image:  vk.Image,
 	view:   vk.ImageView,
@@ -364,7 +341,7 @@ Post_Target :: struct {
 }
 
 Post_Chain_State :: struct {
-	// Fullscreen pipelines.
+
 	pipeline_sky:        rawptr,
 	pipeline_bloom:      rawptr,
 	pipeline_composite:  rawptr,
@@ -386,27 +363,24 @@ Post_Chain_State :: struct {
 	post_exposure_histogram_shader: rawptr,
 	post_exposure_adapt_shader:     rawptr,
 
-	// Render targets. The HDR and bloom targets are bindless; AO, AO raw and
-	// LDR are sampled only through the chain's static descriptor set.
+	// HDR and bloom are bindless; AO, AO raw and LDR are sampled through the
+	// chain's static descriptor set.
 	hdr:      Post_Target,
 	bloom:    Post_Target,
 	ao:       Post_Target,
 	ao_raw:   Post_Target,
 	ldr:      Post_Target,
-	// Multisampled geometry colour target. Empty when anti-aliasing is not an
-	// Msaa* mode or the device could not back the sample count. The traditional
-	// pass renders into it and resolves into `hdr`.
+	// Empty when anti-aliasing is not an Msaa* mode or sample count is unsupported.
+	// Traditional pass renders into it and resolves into `hdr`.
 	hdr_msaa: Post_Target,
-	// Debug overdraw accumulation target (R16_UNORM, additive). DEBUG only;
-	// RELEASE leaves it empty and never records the pass.
+	// Debug overdraw target (R16_UNORM, additive); DEBUG only.
 	overdraw: Post_Target,
 
 	// Internal render extent (swapchain extent scaled by render_scale).
 	render_extent: vk.Extent2D,
 
 	post_sampler: Gpu_Sampler_Handle,
-	// Nearest/clamp sampler for the scene depth: depth formats are not
-	// guaranteed to support linear filtering.
+	// Nearest/clamp sampler: depth formats need not support linear filtering.
 	post_depth_sampler: Gpu_Sampler_Handle,
 
 	// One static combined-sampler set per frame in flight. Bindings:
@@ -417,19 +391,17 @@ Post_Chain_State :: struct {
 	post_sets:          [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet,
 	post_env_valid:     bool,
 
-	// Seed uploads for the auto-exposure buffers; only done once.
+	// One-time seed uploads for auto-exposure buffers.
 	exposure_seeded: bool,
 
 	initialized: bool,
 }
 
-POST_CHAIN_STATE: Post_Chain_State
-
 POST_STATIC_SET_COUNT :: MAX_FRAMES_IN_FLIGHT
 // Bindings 0..6 are the scene targets and 7..9 the debug views.
 POST_STATIC_BINDING_COUNT :: 10
 
-// PC_Post_Pass mirrors Shaders/Includes/PushConstants/PostPassPC.glsl.
+// Mirrors Shaders/Includes/PushConstants/PostPassPC.glsl.
 PC_Post_Pass :: struct {
 	frame_global_context_buffer_addr: u64,
 	exposure_state_buffer_addr:       u64,
@@ -440,7 +412,7 @@ PC_Post_Pass :: struct {
 	exposure:                         f32,
 	tonemap:                          u32,
 	flags:                            u32,
-	// Core.Debug_View ordinal the composite branches on (0 = Off).
+	// Core.Debug_View ordinal composite branches on (0 = Off).
 	debug_view:                       u32,
 	color_saturation:                 f32,
 	color_contrast:                   f32,
@@ -455,8 +427,7 @@ PC_Post_Pass :: struct {
 
 #assert(size_of(PC_Post_Pass) == 88)
 
-// PC_Exposure is the push-constant block for the histogram / adaptation
-// compute shaders; both dispatches share it.
+// Push-constant block shared by the exposure histogram / adaptation compute pair.
 PC_Exposure :: struct {
 	frame_global_context_buffer_addr: u64,
 	histogram_buffer_addr:            u64,
@@ -469,8 +440,7 @@ PC_Exposure :: struct {
 
 #assert(size_of(PC_Exposure) == 40)
 
-// PC_GTAO is the dedicated push-constant block for the GTAO and GTAO-denoise
-// fragment passes; smaller than the shared post block.
+// Dedicated smaller block for the GTAO and GTAO-denoise fragment passes.
 PC_GTAO :: struct {
 	frame_global_context_buffer_addr: u64,
 	radius:                           f32,
@@ -483,26 +453,24 @@ PC_GTAO :: struct {
 
 #assert(size_of(PC_GTAO) == 32)
 
-// Post debug / stage flags carried in PC_Post_Pass.flags.
+// Flags carried in PC_Post_Pass.flags.
 POST_FLAG_DEBUG_AO      :: u32(1 << 0)
 POST_FLAG_DEBUG_BLOOM   :: u32(1 << 1)
 POST_FLAG_AO_ACTIVE     :: u32(1 << 2)
 POST_FLAG_BLOOM_ACTIVE  :: u32(1 << 3)
 POST_FLAG_FXAA_LOW      :: u32(1 << 4)
 
-// Lifecycle.
 
-// vulkan_post_chain_initialized gates the post pass builder.
+
 vulkan_post_chain_initialized :: proc() -> bool {
-	return POST_CHAIN_STATE.initialized
+	return BF_GPU_STATE.vulkan.post_chain.initialized
 }
 
-// vulkan_post_chain_init builds the static bindings, targets and pipelines.
 // Called from vulkan_traditional_init after the depth attachment exists.
 vulkan_post_chain_init :: proc() -> bool {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if st.initialized do return true
-	if VULKAN_STATE.device == nil || VULKAN_STATE.swapchain.handle == {} {
+	if BF_GPU_STATE.vulkan.device == nil || BF_GPU_STATE.vulkan.swapchain.handle == {} {
 		log.error("[BF_GPU/Vulkan] post chain init before device / swapchain creation")
 		return false
 	}
@@ -527,13 +495,12 @@ vulkan_post_chain_init :: proc() -> bool {
 	}
 	post_chain_seed_exposure()
 
-	// SMAA is a spatial pass over the LDR target, built once here and resident;
-	// switching FXAA <-> SMAA needs no rebuild. Failure disables SMAA.
+	// Spatial pass over LDR, resident after init; switching AA modes needs no
+	// rebuild. Failure disables SMAA.
 	if !vulkan_smaa_init() {
 		log.warn("[BF_GPU/Vulkan] post chain: SMAA unavailable")
 	}
-	// CMAA2 is likewise a spatial pass over the LDR target, built here so
-	// switching between Fxaa/Smaa/Cmaa2 needs no rebuild.
+	// Likewise resident for Fxaa/Smaa/Cmaa2 switching.
 	if !vulkan_cmaa2_init() {
 		log.warn("[BF_GPU/Vulkan] post chain: CMAA2 unavailable")
 	}
@@ -550,7 +517,7 @@ vulkan_post_chain_init :: proc() -> bool {
 }
 
 vulkan_post_chain_shutdown :: proc() {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	vulkan_smaa_shutdown()
 	vulkan_cmaa2_shutdown()
 	// A partially initialized chain may still own targets / pipelines.
@@ -560,11 +527,10 @@ vulkan_post_chain_shutdown :: proc() {
 	st^ = {}
 }
 
-// vulkan_post_chain_recreate reallocates every extent-bound target. Bindless
-// texture indices are transferred to the new images, so no shader-side index
-// changes across a resize.
+// Reallocates every extent-bound target; bindless indices transfer to the new
+// images, so shader-side indices stay stable across resize.
 vulkan_post_chain_recreate :: proc() {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if !st.initialized do return
 
 	old_hdr := st.hdr.handle
@@ -572,19 +538,18 @@ vulkan_post_chain_recreate :: proc() {
 	post_chain_destroy_targets(true)
 	if !post_chain_create_targets(false) {
 		log.error("[BF_GPU/Vulkan] post chain: target recreation failed")
-		// Drop the stale bindless slots; the chain records without post effects
-		// until the next successful recreation.
+		// Drop stale bindless slots; the chain records without post effects until
+		// the next successful recreation.
 		if old_hdr != Gpu_Image_Handle(0) do vulkan_descriptor_unbind_texture(old_hdr)
 		if old_bloom != Gpu_Image_Handle(0) do vulkan_descriptor_unbind_texture(old_bloom)
-		// The SMAA/CMAA2 descriptors referenced the old LDR view; tear them
-		// down so no live set advertises a destroyed view.
+		// SMAA/CMAA2 descriptors referenced the old LDR view.
 		vulkan_smaa_shutdown()
 		vulkan_cmaa2_shutdown()
 		return
 	}
 
-	// Rebind the SMAA intermediates + LDR view to the new targets; give a
-	// never-initialized (or previously failed) module a fresh start.
+	// Rebind SMAA intermediates + LDR view; give a failed/never-initialized
+	// module a fresh start.
 	if SMAA_STATE.initialized {
 		vulkan_smaa_recreate()
 	} else {
@@ -597,17 +562,15 @@ vulkan_post_chain_recreate :: proc() {
 		_ = vulkan_cmaa2_init()
 	}
 
-	// Seed the transfer on the first target creation after initialization;
-	// re-registering also makes the new views visible to the bindless sets.
+	// Re-registering makes the new views visible to the bindless sets.
 	post_chain_rebind_target(&st.hdr, old_hdr)
 	post_chain_rebind_target(&st.bloom, old_bloom)
 }
 
-// vulkan_post_chain_rebuild_msaa_target recreates only the multisampled colour
-// target for the current geometry sample count, leaving the other targets (and
-// their bindless indices / frame-context handles) untouched.
+// Recreates only the multisampled colour target for the current geometry sample
+// count, leaving other targets and handles untouched.
 vulkan_post_chain_rebuild_msaa_target :: proc() {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if !st.initialized do return
 	post_chain_destroy_target(&st.hdr_msaa)
 
@@ -627,10 +590,10 @@ vulkan_post_chain_rebuild_msaa_target :: proc() {
 	st.hdr_msaa = created
 }
 
-// vulkan_post_chain_rebuild_sky_pipeline rebuilds the sky pipeline after a live
-// sample-count change; shaders, layout and sets survive.
+// Rebuilds the sky pipeline after a live sample-count change; shaders, layout
+// and sets survive.
 vulkan_post_chain_rebuild_sky_pipeline :: proc() {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if !st.initialized do return
 	if st.pipeline_sky != nil {
 		vulkan_backend_destroy_pipeline_impl(st.pipeline_sky)
@@ -642,11 +605,10 @@ vulkan_post_chain_rebuild_sky_pipeline :: proc() {
 	}
 }
 
-// Targets.
 
 @(private)
 post_chain_create_targets :: proc(register_bindless: bool) -> bool {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	extent := vulkan_traditional_render_extent()
 	if extent.width == 0 || extent.height == 0 do return false
 
@@ -679,16 +641,14 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		return false
 	}
 
-	// Raw GTAO output feeds the edge-aware denoise; the composite samples the
-	// denoised target. SSAO writes ao directly and guards the extra target. The
-	// raw target also carries the view-space normal (gba) so the denoise does
-	// not have to re-derive it from depth.
+	// Raw GTAO feeds denoise; composite samples the denoised target. SSAO writes
+	// ao directly. Raw target also carries view-space normal (gba).
 	ao_raw, ao_raw_ok := post_chain_create_target(.R8G8B8A8_Unorm, ao_extent, {.Color_Attachment, .Sampled})
 	if !ao_raw_ok {
 		log.warn("[BF_GPU/Vulkan] post chain: GTAO raw target unavailable; GTAO disabled")
 	}
 
-	ldr_format := vk_to_image_format(VULKAN_STATE.swapchain.format)
+	ldr_format := vk_to_image_format(BF_GPU_STATE.vulkan.swapchain.format)
 	ldr, ldr_ok := Post_Target{}, false
 	if ldr_format != .Undefined {
 		ldr, ldr_ok = post_chain_create_target(
@@ -698,14 +658,13 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		)
 	}
 	if !ldr_ok {
-		// AA and scaled-render upscaling are unavailable without it; the
-		// composite then writes the swapchain directly.
+		// Without it AA and scaled upscaling are disabled; composite writes
+		// the swapchain directly.
 		log.warn("[BF_GPU/Vulkan] post chain: LDR target unavailable; AA and scaled present disabled")
 	}
 
-	// Multisampled geometry colour target for Msaa2x/Msaa4x. The requested
-	// sample count is owned by the traditional pass (which creates the matching
-	// depth attachment first); this target mirrors it.
+	// Sample count is owned by the traditional pass (which creates the matching
+	// depth attachment); this target mirrors it.
 	hdr_msaa := Post_Target{}
 	if VULKAN_TRADITIONAL_STATE.msaa_samples > 1 {
 		created, ok := post_chain_create_target(
@@ -721,8 +680,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		}
 	}
 
-	// Debug overdraw accumulation. Optional and DEBUG-only: a failure just
-	// disables the Overdraw view.
+	// Optional and DEBUG-only; failure disables the Overdraw view.
 	overdraw := Post_Target{}
 	when ODIN_DEBUG {
 		if target, ok := post_chain_create_target(
@@ -793,8 +751,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		st.post_depth_sampler = depth_sampler
 	}
 
-	// Register the two bindless targets. First creation mints fresh slots;
-	// recreation transfers the old slots after the new images exist.
+	// First creation mints fresh slots; recreation transfers old ones.
 	if register_bindless {
 		if vulkan_descriptor_bind_texture(st.hdr.handle, st.hdr.view, .SHADER_READ_ONLY_OPTIMAL) == INVALID_DESCRIPTOR_INDEX {
 			log.error("[BF_GPU/Vulkan] post chain: HDR bindless registration failed")
@@ -843,8 +800,8 @@ post_chain_create_target :: proc(
 	}, true
 }
 
-// post_chain_rebind_target transfers the bindless slot the old image owned to
-// the new image, so the texture index stays stable across a resize.
+// Transfers the old image's bindless slot so the texture index stays stable
+// across resize.
 @(private)
 post_chain_rebind_target :: proc(target: ^Post_Target, old_handle: Gpu_Image_Handle) {
 	if target.handle == Gpu_Image_Handle(0) do return
@@ -853,14 +810,14 @@ post_chain_rebind_target :: proc(target: ^Post_Target, old_handle: Gpu_Image_Han
 			return
 		}
 	}
-	// The old slot was never registered or the transfer failed; mint one so the
-	// auto-exposure compute can still sample the target.
+	// Old slot unregistered or transfer failed; mint one so auto-exposure can
+	// still sample the target.
 	_ = vulkan_descriptor_bind_texture(target.handle, target.view, .SHADER_READ_ONLY_OPTIMAL)
 }
 
 @(private)
 post_chain_destroy_targets :: proc(keep_bindless: bool) {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if !keep_bindless {
 		if st.hdr.handle != Gpu_Image_Handle(0) do vulkan_descriptor_unbind_texture(st.hdr.handle)
 		if st.bloom.handle != Gpu_Image_Handle(0) do vulkan_descriptor_unbind_texture(st.bloom.handle)
@@ -888,8 +845,8 @@ post_chain_destroy_targets :: proc(keep_bindless: bool) {
 @(private)
 post_chain_destroy_target :: proc(target: ^Post_Target) {
 	if target == nil do return
-	if target.view != {} && VULKAN_STATE.device != nil {
-		vk.DestroyImageView(VULKAN_STATE.device, target.view, nil)
+	if target.view != {} && BF_GPU_STATE.vulkan.device != nil {
+		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, target.view, nil)
 	}
 	if target.handle != Gpu_Image_Handle(0) {
 		vulkan_backend_destroy_image(target.handle)
@@ -897,11 +854,10 @@ post_chain_destroy_target :: proc(target: ^Post_Target) {
 	target^ = {}
 }
 
-// Static post descriptor set.
 
 @(private)
 post_chain_create_static :: proc() -> bool {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if st.post_static_layout != {} do return true
 
 	bindings: [POST_STATIC_BINDING_COUNT]vk.DescriptorSetLayoutBinding
@@ -918,7 +874,7 @@ post_chain_create_static :: proc() -> bool {
 		bindingCount = u32(len(bindings)),
 		pBindings    = &bindings[0],
 	}
-	if vk.CreateDescriptorSetLayout(VULKAN_STATE.device, &layout_info, nil, &st.post_static_layout) != .SUCCESS {
+	if vk.CreateDescriptorSetLayout(BF_GPU_STATE.vulkan.device, &layout_info, nil, &st.post_static_layout) != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] post static: set layout failed")
 		return false
 	}
@@ -932,7 +888,7 @@ post_chain_create_static :: proc() -> bool {
 		poolSizeCount = 1,
 		pPoolSizes    = &pool_size[0],
 	}
-	if vk.CreateDescriptorPool(VULKAN_STATE.device, &pool_info, nil, &st.post_static_pool) != .SUCCESS {
+	if vk.CreateDescriptorPool(BF_GPU_STATE.vulkan.device, &pool_info, nil, &st.post_static_pool) != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] post static: pool failed")
 		post_chain_destroy_static()
 		return false
@@ -946,7 +902,7 @@ post_chain_create_static :: proc() -> bool {
 		descriptorSetCount = POST_STATIC_SET_COUNT,
 		pSetLayouts        = &layouts[0],
 	}
-	if vk.AllocateDescriptorSets(VULKAN_STATE.device, &alloc_info, &st.post_sets[0]) != .SUCCESS {
+	if vk.AllocateDescriptorSets(BF_GPU_STATE.vulkan.device, &alloc_info, &st.post_sets[0]) != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] post static: set allocation failed")
 		post_chain_destroy_static()
 		return false
@@ -956,23 +912,22 @@ post_chain_create_static :: proc() -> bool {
 
 @(private)
 post_chain_destroy_static :: proc() {
-	st := &POST_CHAIN_STATE
-	if st.post_static_pool != {} && VULKAN_STATE.device != nil {
-		vk.DestroyDescriptorPool(VULKAN_STATE.device, st.post_static_pool, nil)
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if st.post_static_pool != {} && BF_GPU_STATE.vulkan.device != nil {
+		vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, st.post_static_pool, nil)
 	}
-	if st.post_static_layout != {} && VULKAN_STATE.device != nil {
-		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, st.post_static_layout, nil)
+	if st.post_static_layout != {} && BF_GPU_STATE.vulkan.device != nil {
+		vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, st.post_static_layout, nil)
 	}
 	st.post_static_pool = {}
 	st.post_static_layout = {}
 	st.post_sets = {}
 }
 
-// post_chain_write_sets refreshes this frame slot's static set. Called before
-// the slot's command buffer starts recording.
+// Refreshes this frame slot's static set before the slot's command buffer records.
 @(private)
 post_chain_write_sets :: proc(slot: int) {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if slot < 0 || slot >= POST_STATIC_SET_COUNT do return
 	if st.post_sets[slot] == {} do return
 
@@ -994,13 +949,12 @@ post_chain_write_sets :: proc(slot: int) {
 
 	ao_view := st.ao.view
 	if ao_view == {} do ao_view = st.hdr.view
-	// Binding 6 is the raw GTAO target only when GTAO is the effective mode
-	// (the AO debug view promotes Off to GTAO). The SSAO fallback writes the
-	// denoised target directly.
-	effective_gtao := MODULE_STATE_VALUE.settings.post.ao_mode == .GTAO
+	// Binding 6 is raw GTAO only when GTAO is effective (AO debug view promotes
+	// Off to GTAO); SSAO writes the denoised target directly.
+	effective_gtao := BF_GPU_STATE.module.settings.post.ao_mode == .GTAO
 	when ODIN_DEBUG {
-		if MODULE_STATE_VALUE.debug.view == .AmbientOcclusion &&
-		   MODULE_STATE_VALUE.settings.post.ao_mode == .Off {
+		if BF_GPU_STATE.module.debug.view == .AmbientOcclusion &&
+		   BF_GPU_STATE.module.settings.post.ao_mode == .Off {
 			effective_gtao = true
 		}
 	}
@@ -1011,13 +965,11 @@ post_chain_write_sets :: proc(slot: int) {
 	ldr_view := st.ldr.view
 	if ldr_view == {} do ldr_view = st.hdr.view
 
-	// Debug views. Bindings must stay valid even when a resource is absent;
-	// every fallback points at the HDR target with the shared sampler.
+	// Bindings stay valid when a resource is absent; fallbacks point at HDR.
 	hiz_view := st.hdr.view
 	hiz_sampler := sampler
 	hiz_layout := vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
-	// One pyramid per frame slot: bind this post set's own slot so the debug
-	// composite shows the pyramid that slot's culling samples.
+	// Bind this slot's pyramid so the debug view matches what culling samples.
 	if VULKAN_HIZ_STATE.initialized {
 		if hiz_slot := vulkan_hiz_slot_at(slot); hiz_slot != nil && hiz_slot.sampled_view != {} {
 			hiz_view = hiz_slot.sampled_view
@@ -1028,8 +980,7 @@ post_chain_write_sets :: proc(slot: int) {
 	shadow_view := st.hdr.view
 	shadow_sampler := depth_sampler
 	shadow_layout := vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
-	// Bind the layered shadow view whenever it exists. The composite shader
-	// declares sampler2DArray, so a 2D fallback would violate
+	// Composite declares sampler2DArray, so a 2D fallback violates
 	// VUID-vkCmdDraw-viewType-07752.
 	if view, shadow_s, ok := vulkan_shadow_static(); ok {
 		shadow_view = view
@@ -1042,13 +993,11 @@ post_chain_write_sets :: proc(slot: int) {
 		{sampler = sampler, imageView = st.hdr.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = st.bloom.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = env_sampler, imageView = env_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
-		// The scene depth is sampled after the geometry pass leaves it in
-		// DEPTH_STENCIL_READ_ONLY_OPTIMAL.
+		// Geometry pass leaves depth in DEPTH_STENCIL_READ_ONLY_OPTIMAL.
 		{sampler = depth_sampler, imageView = depth_view, imageLayout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = ao_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = ldr_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
-		// Raw GTAO output for the AO debug split; SSAO frames bind the
-		// denoised target here (the debug branch still reads a valid image).
+		// Raw GTAO for AO debug split; SSAO binds the denoised target.
 		{sampler = sampler, imageView = ao_raw_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = hiz_sampler, imageView = hiz_view, imageLayout = hiz_layout},
 		{sampler = shadow_sampler, imageView = shadow_view, imageLayout = shadow_layout},
@@ -1065,22 +1014,19 @@ post_chain_write_sets :: proc(slot: int) {
 			pImageInfo      = &infos[i],
 		}
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, u32(len(writes)), &writes[0], 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(len(writes)), &writes[0], 0, nil)
 }
 
-// vulkan_post_chain_prepare_frame_sets is the frame prologue hook.
+
 vulkan_post_chain_prepare_frame_sets :: proc(slot: int) {
 	post_chain_write_sets(slot)
 }
 
-// Pipelines.
 
-// post_chain_build_sky_pipeline builds the sky pipeline for the current
-// geometry sample count. The sky is drawn inside the geometry scope, so its
-// pipeline matches the multisampled attachments.
+// Sky is drawn in the geometry scope, so it matches the multisampled attachments.
 @(private)
 post_chain_build_sky_pipeline :: proc(vertex_shader, sky_shader: rawptr) -> rawptr {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if vertex_shader == nil || sky_shader == nil do return nil
 
 	formats := [1]vk.Format{st.hdr.format}
@@ -1106,7 +1052,7 @@ post_chain_build_sky_pipeline :: proc(vertex_shader, sky_shader: rawptr) -> rawp
 
 @(private)
 post_chain_build_pipelines :: proc() -> bool {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 
 	vertex_path := "Passes/Post/Fullscreen.vert"
 	sources := []struct {
@@ -1145,12 +1091,12 @@ post_chain_build_pipelines :: proc() -> bool {
 
 	post_layouts := []vk.DescriptorSetLayout{st.post_static_layout}
 	hdr_format := st.hdr.format
-	swapchain_format := VULKAN_STATE.swapchain.format
+	swapchain_format := BF_GPU_STATE.vulkan.swapchain.format
 
 	common := Graphics_Pipeline_Description {
 		vertex_shader          = shaders[0],
-		// Only PostPassPC (48 bytes) is written; declaring the full geometry
-		// range would leave the tail unset (BestPractices-PushConstants).
+		// Declaring the full geometry range would leave the tail unset
+		// (BestPractices-PushConstants).
 		push_constant_size     = u32(size_of(PC_Post_Pass)),
 		descriptor_set_layouts = post_layouts,
 		depth_test             = false,
@@ -1159,8 +1105,7 @@ post_chain_build_pipelines :: proc() -> bool {
 		front_face             = .CLOCKWISE,
 		samples                = 1,
 		blend_enable           = false,
-		// Post passes bind post_static_layout, not the renderer's
-		// descriptor-buffer sets.
+		// Post passes bind post_static_layout, not descriptor-buffer sets.
 		uses_classic_sets      = true,
 	}
 
@@ -1190,14 +1135,14 @@ post_chain_build_pipelines :: proc() -> bool {
 	ssao_desc.depth_format = .UNDEFINED
 	ssao_pipeline := vulkan_create_graphics_pipeline(&ssao_desc)
 
-	// GTAO carries its own, smaller push-constant block.
+	// GTAO carries its own smaller push-constant block.
 	gtao_common := common
 	gtao_common.push_constant_size = u32(size_of(PC_GTAO))
 	gtao_desc := gtao_common
 	gtao_desc.name = "BF_GPU.Post.GTAO"
 	gtao_desc.fragment_shader = shaders[5]
-	// The horizon pass writes AO in .r and the view normal in .gba, so its target
-	// is RGBA8. The denoise writes the denoised AO into the R8 composite target.
+	// Horizon pass writes AO in .r and view normal in .gba (RGBA8); denoise
+	// writes AO into the R8 composite target.
 	gtao_formats := [1]vk.Format{.R8G8B8A8_UNORM}
 	gtao_desc.color_formats = gtao_formats[:]
 	gtao_desc.depth_format = .UNDEFINED
@@ -1249,8 +1194,7 @@ post_chain_build_pipelines :: proc() -> bool {
 	st.pipeline_gtao_denoise = gtao_denoise_pipeline
 	st.pipeline_fxaa = fxaa_pipeline
 
-	// Histogram auto-exposure compute pipelines. They sample the HDR target
-	// through the bindless set, so they need the full descriptor layout triple.
+	// Sample HDR through the bindless set, so they need the full layout triple.
 	compute_layouts := vulkan_descriptor_pipeline_layouts()
 	histogram_shader := vulkan_backend_compile_shader_impl(
 		cstring_source("Passes/Post/ExposureHistogram.comp"),
@@ -1304,7 +1248,7 @@ post_chain_build_pipelines :: proc() -> bool {
 
 @(private)
 post_chain_destroy_pipelines :: proc() {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	for p in ([]rawptr{
 		st.pipeline_sky, st.pipeline_bloom, st.pipeline_composite, st.pipeline_ssao,
 		st.pipeline_gtao, st.pipeline_gtao_denoise, st.pipeline_fxaa,
@@ -1322,26 +1266,23 @@ post_chain_destroy_pipelines :: proc() {
 	}
 }
 
-// cstring_source turns a shader path / stage into the NUL-terminated string
-// the compile hook expects. The resolver consumes it synchronously.
+// NUL-terminated path/stage for the compile hook; consumed synchronously.
 @(private)
 cstring_source :: proc(value: string) -> cstring {
 	return strings.clone_to_cstring(value, context.temp_allocator)
 }
 
-// Recording.
 
-// post_chain_draw_sky draws the environment background into the HDR target.
 // Called from the geometry pass while its rendering scope is open.
 post_chain_draw_sky :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_State) {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if !st.initialized do return
 	if st.pipeline_sky == nil || !st.post_env_valid || render_probe_skip_sky() do return
 
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline_sky)
 	if pipeline == {} || layout == {} do return
 
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= POST_STATIC_SET_COUNT do return
 
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
@@ -1369,14 +1310,13 @@ post_chain_draw_fullscreen :: proc(
 	vk.CmdDraw(cmd, 3, 1, 0, 0)
 }
 
-// post_chain_record runs the whole post chain. Called once per frame after the
-// geometry pass; returns false only for a fatal recording error.
+// Called once per frame after geometry; false only for a fatal recording error.
 post_chain_record :: proc(
 	cmd: vk.CommandBuffer,
 	frame_ctx: ^Frame_Context_State,
 	image_index: u32,
 ) -> bool {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if !st.initialized do return true
 	if cmd == {} || frame_ctx == nil do return false
 	if st.hdr.image == {} {
@@ -1386,12 +1326,11 @@ post_chain_record :: proc(
 		return true
 	}
 
-	settings := post_settings_sanitize(MODULE_STATE_VALUE.settings.post)
+	settings := post_settings_sanitize(BF_GPU_STATE.module.settings.post)
 	frame_addr := frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
 
 	if render_probe_skip_post() {
-		// Keep the swapchain in a presentable state when the chain is skipped
-		// for profiling.
+		// Keep the swapchain presentable when skipped for profiling.
 		vulkan_transition_swapchain_to_color_attachment(cmd, image_index)
 		vulkan_transition_swapchain_to_present(cmd, image_index)
 		return true
@@ -1403,11 +1342,10 @@ post_chain_record :: proc(
 	}
 
 	debug_flags := post_chain_debug_flags()
-	// Geometry debug views replace the shaded image, so AO / bloom would only
-	// waste bandwidth.
+	// Geometry debug views replace the shaded image; skip AO / bloom.
 	debug_raw := debug_view_raw_geometry()
 
-	// --- AO (half resolution) ---
+
 	debug_ao := (debug_flags & POST_FLAG_DEBUG_AO) != 0
 	ao_mode := settings.ao_mode
 	if debug_ao && ao_mode == .Off do ao_mode = .GTAO
@@ -1428,7 +1366,7 @@ post_chain_record :: proc(
 		}
 	}
 
-	// --- Bloom extract at quarter resolution ---
+
 	bloom_available := !debug_raw && (settings.bloom || (debug_flags & POST_FLAG_DEBUG_BLOOM) != 0) &&
 	                   st.bloom.image != {} && st.pipeline_bloom != nil
 	if bloom_available {
@@ -1436,7 +1374,7 @@ post_chain_record :: proc(
 		st.bloom.layout = .COLOR_ATTACHMENT_OPTIMAL
 
 		bloom_pipeline, bloom_layout := vulkan_pipeline_vk(st.pipeline_bloom)
-		slot := int(VULKAN_STATE.frame_index)
+		slot := int(BF_GPU_STATE.vulkan.frame_index)
 		post_chain_begin_rendering(cmd, st.bloom.view, .COLOR_ATTACHMENT_OPTIMAL, st.bloom.extent)
 		vk.CmdBindPipeline(cmd, .GRAPHICS, bloom_pipeline)
 		post_chain_set_viewport(cmd, st.bloom.extent)
@@ -1451,12 +1389,11 @@ post_chain_record :: proc(
 		st.bloom.layout = .SHADER_READ_ONLY_OPTIMAL
 	}
 
-	// The composite samples the AO and bloom bindings unconditionally (the
-	// shader branches on flags), so bring both to a sampled layout on the first
-	// frame / after a resize even when the stages are off.
+	// Composite samples AO and bloom bindings unconditionally (branches on
+	// flags), so reach a sampled layout on first frame / after resize even if off.
 	if st.ao.image != {} && st.ao.layout == .UNDEFINED {
-		// UNDEFINED -> read-only is flagged as a discarding transition; route
-		// through the attachment layout so the barrier is unambiguous.
+		// UNDEFINED -> read-only is a discarding transition; route through the
+		// attachment layout so the barrier is unambiguous.
 		post_chain_transition_color(cmd, st.ao.image, .UNDEFINED, .COLOR_ATTACHMENT_OPTIMAL)
 		post_chain_transition_color(cmd, st.ao.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
 		st.ao.layout = .SHADER_READ_ONLY_OPTIMAL
@@ -1471,23 +1408,22 @@ post_chain_record :: proc(
 		post_chain_transition_color(cmd, st.bloom.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
 		st.bloom.layout = .SHADER_READ_ONLY_OPTIMAL
 	}
-	// The overdraw debug target is bound unconditionally at binding 9, so it
-	// must reach the sampled layout even when the Overdraw view is not selected.
+	// Overdraw is bound unconditionally at binding 9, so it must reach the
+	// sampled layout even when not selected.
 	if st.overdraw.image != {} && st.overdraw.layout == .UNDEFINED {
 		post_chain_transition_color(cmd, st.overdraw.image, .UNDEFINED, .COLOR_ATTACHMENT_OPTIMAL)
 		post_chain_transition_color(cmd, st.overdraw.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
 		st.overdraw.layout = .SHADER_READ_ONLY_OPTIMAL
 	}
 
-	// --- Composite ---
-	// Every spatial AA path (FXAA, SMAA, CMAA2) resolves from the LDR
-	// intermediate; a scaled render without AA reuses LDR + a hardware blit.
+	// Every spatial AA path resolves from LDR; scaled render without AA reuses
+	// LDR + a hardware blit.
 	fxaa_active := settings.aa == .Fxaa && st.ldr.image != {} && st.pipeline_fxaa != nil
 	smaa_active := (settings.aa == .Smaa || settings.aa == .SmaaDepth) && st.ldr.image != {} && vulkan_smaa_ready()
 	cmaa2_active := settings.aa == .Cmaa2 && st.ldr.image != {} && vulkan_cmaa2_ready()
 	aa_active := fxaa_active || smaa_active || cmaa2_active
-	scaled := st.render_extent.width != VULKAN_STATE.swapchain.extent.width ||
-	          st.render_extent.height != VULKAN_STATE.swapchain.extent.height
+	scaled := st.render_extent.width != BF_GPU_STATE.vulkan.swapchain.extent.width ||
+	          st.render_extent.height != BF_GPU_STATE.vulkan.swapchain.extent.height
 	use_ldr := (scaled || aa_active) && st.ldr.image != {}
 
 	composite_view: vk.ImageView
@@ -1499,8 +1435,8 @@ post_chain_record :: proc(
 		st.ldr.layout = .COLOR_ATTACHMENT_OPTIMAL
 	} else {
 		vulkan_transition_swapchain_to_color_attachment(cmd, image_index)
-		composite_view = VULKAN_STATE.swapchain.image_views[image_index]
-		composite_extent = VULKAN_STATE.swapchain.extent
+		composite_view = BF_GPU_STATE.vulkan.swapchain.image_views[image_index]
+		composite_extent = BF_GPU_STATE.vulkan.swapchain.extent
 	}
 
 	exposure := post_chain_resolved_exposure(settings, exposure_state_addr)
@@ -1510,7 +1446,7 @@ post_chain_record :: proc(
 	diag_record_post_state(settings, settings.exposure_mode == .Auto ? 0.0 : exposure)
 
 	composite_pipeline, composite_layout := vulkan_pipeline_vk(st.pipeline_composite)
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	post_chain_begin_rendering(cmd, composite_view, .COLOR_ATTACHMENT_OPTIMAL, composite_extent, {0, 0, 0, 0})
 	vk.CmdBindPipeline(cmd, .GRAPHICS, composite_pipeline)
 	post_chain_set_viewport(cmd, composite_extent)
@@ -1534,10 +1470,8 @@ post_chain_record :: proc(
 	})
 	vk.CmdEndRendering(cmd)
 
-	// Fold the retained UI overlay into this pass when the composite wrote the
-	// swapchain directly (no LDR / FXAA round trip). The UI blends straight on
-	// top and the single present transition covers both writes. Skipped when the
-	// meshlet pass runs: it re-targets the swapchain after the post chain.
+	// Fold retained UI into this pass when composite wrote swapchain directly.
+	// Skipped when the meshlet pass runs: it re-targets swapchain after post.
 	if !use_ldr && !vulkan_meshlet_initialized() && gpu_ui_frame_drawable() && vulkan_ui_draw(cmd, image_index) {
 		UI_RENDER.ui_consumed = true
 	}
@@ -1547,9 +1481,9 @@ post_chain_record :: proc(
 		st.ldr.layout = .SHADER_READ_ONLY_OPTIMAL
 		if smaa_active {
 			if vulkan_smaa_record(cmd, image_index, frame_addr, settings.aa == .SmaaDepth) do return true
-			// SMAA bailed before writing the swapchain; still present a valid
-			// layout. `to_present` assumes COLOR_ATTACHMENT.
-			if VULKAN_STATE.swapchain.image_layouts[image_index] != .COLOR_ATTACHMENT_OPTIMAL {
+			// SMAA bailed before writing swapchain; still present a valid layout.
+			// `to_present` assumes COLOR_ATTACHMENT.
+			if BF_GPU_STATE.vulkan.swapchain.image_layouts[image_index] != .COLOR_ATTACHMENT_OPTIMAL {
 				vulkan_transition_swapchain_to_color_attachment(cmd, image_index)
 			}
 			vulkan_transition_swapchain_to_present(cmd, image_index)
@@ -1557,7 +1491,7 @@ post_chain_record :: proc(
 		}
 		if cmaa2_active {
 			if vulkan_cmaa2_record(cmd, image_index, frame_addr) do return true
-			if VULKAN_STATE.swapchain.image_layouts[image_index] != .COLOR_ATTACHMENT_OPTIMAL {
+			if BF_GPU_STATE.vulkan.swapchain.image_layouts[image_index] != .COLOR_ATTACHMENT_OPTIMAL {
 				vulkan_transition_swapchain_to_color_attachment(cmd, image_index)
 			}
 			vulkan_transition_swapchain_to_present(cmd, image_index)
@@ -1583,12 +1517,11 @@ post_chain_resolved_exposure :: proc(settings: Post_Settings, exposure_state_add
 		return post_exposure_from_ev100(settings.exposure_ev)
 	case .Auto:
 		if exposure_state_addr != 0 {
-			// The composite reads the adapted value from the state buffer; the
-			// push constant is only the fallback path.
+			// Composite reads adapted value from state buffer; push constant is fallback.
 			return 1.0
 		}
 	}
-	exposure := MODULE_STATE_VALUE.environment.exposure
+	exposure := BF_GPU_STATE.module.environment.exposure
 	if !(exposure > 0) do exposure = 1.0
 	return exposure
 }
@@ -1596,7 +1529,7 @@ post_chain_resolved_exposure :: proc(settings: Post_Settings, exposure_state_add
 @(private)
 post_chain_debug_flags :: proc() -> u32 {
 	when ODIN_DEBUG {
-		#partial switch MODULE_STATE_VALUE.debug.view {
+		#partial switch BF_GPU_STATE.module.debug.view {
 		case .AmbientOcclusion: return POST_FLAG_DEBUG_AO
 		case .Bloom:            return POST_FLAG_DEBUG_BLOOM
 		case:                   return 0
@@ -1611,9 +1544,8 @@ post_chain_begin_rendering :: proc(
 	view: vk.ImageView,
 	layout: vk.ImageLayout,
 	extent: vk.Extent2D,
-	// Swapchain-format targets are not custom-clear-compressible, so the GPU
-	// only fast-clears them for an all-0 or all-1 value. The composite and FXAA
-	// write fullscreen, so the actual clear colour never shows.
+	// Swapchain targets are not custom-clear-compressible, so the GPU only
+	// fast-clears all-0 or all-1. Composite/FXAA write fullscreen; colour never shows.
 	clear: [4]f32 = {0, 0, 0, 1},
 ) {
 	attachment := vk.RenderingAttachmentInfo {
@@ -1647,9 +1579,8 @@ post_chain_set_viewport :: proc(cmd: vk.CommandBuffer, extent: vk.Extent2D) {
 	vk.CmdSetScissor(cmd, 0, 1, &scissor)
 }
 
-// post_chain_set_viewport_rect maps the fullscreen pass into the editor's
-// viewport cell. The source targets are already clip-sized, so UV 0..1 maps
-// the cell exactly.
+// Maps the fullscreen pass into the editor viewport cell; targets are already
+// clip-sized, so UV 0..1 maps the cell exactly.
 @(private)
 post_chain_set_viewport_rect :: proc(cmd: vk.CommandBuffer, rect: vk.Rect2D) {
 	viewport := vk.Viewport {
@@ -1663,8 +1594,7 @@ post_chain_set_viewport_rect :: proc(cmd: vk.CommandBuffer, rect: vk.Rect2D) {
 	vk.CmdSetScissor(cmd, 0, 1, &scissor)
 }
 
-// post_chain_begin_rendering_rect is post_chain_begin_rendering with an offset
-// render area, used when the final present pass targets the viewport cell.
+// Offset render area variant for the final present pass into the viewport cell.
 @(private)
 post_chain_begin_rendering_rect :: proc(
 	cmd: vk.CommandBuffer,
@@ -1693,12 +1623,12 @@ post_chain_begin_rendering_rect :: proc(
 
 @(private)
 post_chain_record_ssao :: proc(cmd: vk.CommandBuffer, frame_addr: u64) {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	post_chain_transition_color(cmd, st.ao.image, st.ao.layout, .COLOR_ATTACHMENT_OPTIMAL)
 	st.ao.layout = .COLOR_ATTACHMENT_OPTIMAL
 
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline_ssao)
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	post_chain_begin_rendering(cmd, st.ao.view, .COLOR_ATTACHMENT_OPTIMAL, st.ao.extent)
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
 	post_chain_set_viewport(cmd, st.ao.extent)
@@ -1711,26 +1641,25 @@ post_chain_record_ssao :: proc(cmd: vk.CommandBuffer, frame_addr: u64) {
 	st.ao.layout = .SHADER_READ_ONLY_OPTIMAL
 }
 
-// gtao_effective_slices/steps cap the AO cost on integrated GPUs without
-// mutating the user's configured values (the editor still shows what they set).
+// Caps AO cost on integrated GPUs without mutating the user's configured values.
 @(private)
 gtao_effective_slices :: proc(slices: u32) -> u32 {
-	if VULKAN_STATE.profile.discrete do return slices
+	if BF_GPU_STATE.vulkan.profile.discrete do return slices
 	return min(slices, GTAO_LOW_TIER_SLICES)
 }
 
 @(private)
 gtao_effective_steps :: proc(steps: u32) -> u32 {
-	if VULKAN_STATE.profile.discrete do return steps
+	if BF_GPU_STATE.vulkan.profile.discrete do return steps
 	return min(steps, GTAO_LOW_TIER_STEPS)
 }
 
-// post_chain_record_gtao runs the horizon pass into the raw target and the
-// edge-aware denoise into the composite-facing AO target. Both share PC_GTAO.
+// Horizon pass into raw target, edge-aware denoise into composite-facing AO;
+// both share PC_GTAO.
 @(private)
 post_chain_record_gtao :: proc(cmd: vk.CommandBuffer, frame_addr: u64, settings: Post_Settings) {
-	st := &POST_CHAIN_STATE
-	slot := int(VULKAN_STATE.frame_index)
+	st := &BF_GPU_STATE.vulkan.post_chain
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	pc := PC_GTAO {
 		frame_global_context_buffer_addr = frame_addr,
 		radius                           = settings.ao_radius,
@@ -1775,9 +1704,8 @@ post_chain_draw_fullscreen_gtao :: proc(
 		vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
 	}
 	pc_copy := pc
-	// The pipeline layout declares its push range for every bound stage; the
-	// fullscreen vertex shader ignores these bytes, but stageFlags must cover
-	// the range's VERTEX|FRAGMENT.
+	// Layout declares push range for every bound stage; fullscreen vertex shader
+	// ignores these bytes, but stageFlags must cover VERTEX|FRAGMENT.
 	vk.CmdPushConstants(
 		cmd, layout, {.VERTEX, .FRAGMENT}, 0,
 		u32(size_of(PC_GTAO)), transmute([^]u8)&pc_copy,
@@ -1787,32 +1715,30 @@ post_chain_draw_fullscreen_gtao :: proc(
 
 @(private)
 post_chain_record_fxaa :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: u64) -> bool {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline_fxaa)
-	slot := int(VULKAN_STATE.frame_index)
-	swap_extent := VULKAN_STATE.swapchain.extent
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
+	swap_extent := BF_GPU_STATE.vulkan.swapchain.extent
 	clip := scene_clip_rect(swap_extent)
-	post_chain_begin_rendering_rect(cmd, VULKAN_STATE.swapchain.image_views[image_index], .COLOR_ATTACHMENT_OPTIMAL, clip, {0, 0, 0, 0})
+	post_chain_begin_rendering_rect(cmd, BF_GPU_STATE.vulkan.swapchain.image_views[image_index], .COLOR_ATTACHMENT_OPTIMAL, clip, {0, 0, 0, 0})
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
 	post_chain_set_viewport_rect(cmd, clip)
 	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_addr,
 		param  = 1.0 / f32(max(st.render_extent.width, 1)),
 		param2 = 1.0 / f32(max(st.render_extent.height, 1)),
-		// Integrated GPUs use the shorter FXAA edge search; discrete keeps the
-		// full-quality 12-step search.
-		flags  = VULKAN_STATE.profile.discrete ? 0 : POST_FLAG_FXAA_LOW,
+		// Integrated GPUs use the shorter FXAA edge search.
+		flags  = BF_GPU_STATE.vulkan.profile.discrete ? 0 : POST_FLAG_FXAA_LOW,
 	})
 	vk.CmdEndRendering(cmd)
 	vulkan_transition_swapchain_to_present(cmd, image_index)
 	return true
 }
 
-// Exposure (histogram + adaptation).
 
 @(private)
 post_chain_exposure_buffers :: proc() -> (histogram: Gpu_Buffer_Entry, state: Gpu_Buffer_Entry, ok: bool) {
-	fc := &MODULE_STATE_VALUE.frame_ctx
+	fc := &BF_GPU_STATE.module.frame_ctx
 	histogram = fc.buffers[Gpu_Buffer_Kind.Exposure_Histogram]
 	state = fc.buffers[Gpu_Buffer_Kind.Exposure_State]
 	ok = histogram.handle != Gpu_Buffer_Handle(0) && state.handle != Gpu_Buffer_Handle(0) &&
@@ -1822,40 +1748,40 @@ post_chain_exposure_buffers :: proc() -> (histogram: Gpu_Buffer_Entry, state: Gp
 
 @(private)
 post_chain_seed_exposure :: proc() {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if st.exposure_seeded do return
 	histogram, state, ok := post_chain_exposure_buffers()
 	if !ok do return
-	if MODULE_STATE_VALUE.backend == nil || MODULE_STATE_VALUE.backend.upload_buffer_immediate == nil do return
+	if BF_GPU_STATE.module.backend == nil || BF_GPU_STATE.module.backend.upload_buffer_immediate == nil do return
 
 	bins: [257]u32
 	initial := Gpu_Exposure_State {
 		exposure          = 0.0, // adaptation adopts the first target immediately
 		average_luminance = 0.0,
 	}
-	seed_ok := MODULE_STATE_VALUE.backend.upload_buffer_immediate(histogram.handle, raw_data(bins[:]), u64(size_of(bins)))
-	seed_ok &= MODULE_STATE_VALUE.backend.upload_buffer_immediate(state.handle, &initial, u64(size_of(Gpu_Exposure_State)))
+	seed_ok := BF_GPU_STATE.module.backend.upload_buffer_immediate(histogram.handle, raw_data(bins[:]), u64(size_of(bins)))
+	seed_ok &= BF_GPU_STATE.module.backend.upload_buffer_immediate(state.handle, &initial, u64(size_of(Gpu_Exposure_State)))
 	st.exposure_seeded = seed_ok
 	if !seed_ok {
 		log.warn("[BF_GPU/Vulkan] post chain: exposure buffer seeding failed; auto exposure resets on first read")
 	}
 }
 
-// post_chain_record_exposure dispatches the histogram and adaptation compute
-// passes and returns the exposure state buffer address for the composite.
+// Dispatches histogram and adaptation compute passes; returns state buffer
+// address for the composite.
 @(private)
 post_chain_record_exposure :: proc(
 	cmd: vk.CommandBuffer,
 	frame_ctx: ^Frame_Context_State,
 	settings: Post_Settings,
 ) -> u64 {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if st.pipeline_exposure_histogram == nil || st.pipeline_exposure_adapt == nil do return 0
 
 	histogram, state, ok := post_chain_exposure_buffers()
 	if !ok do return 0
 
-	fid := int(VULKAN_STATE.frame_index)
+	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT do return 0
 	if vulkan_descriptor_backend() == .Set {
 		persistent := vulkan_descriptor_sets_get().persistent[fid]
@@ -1887,14 +1813,12 @@ post_chain_record_exposure :: proc(
 	vk.CmdPushConstants(cmd, adapt_layout, {.COMPUTE}, 0, u32(size_of(PC_Exposure)), transmute([^]u8)&pc)
 	vk.CmdDispatch(cmd, 1, 1, 1)
 
-	// Make the adapted exposure visible to the composite's buffer_reference
-	// read.
+	// Make adapted exposure visible to composite buffer_reference reads.
 	frame_recorder_compute_to_graphics_barrier(cmd)
 	return state.device_addr
 }
 
-// EXPOSURE_HISTOGRAM_GROUPS is the grid of 16x16 workgroups the luminance
-// histogram samples over; 8x8 groups cover a 128x128 grid of screen samples.
+// Grid of 8x8 16x16 workgroups covers a 128x128 sample grid.
 EXPOSURE_HISTOGRAM_GROUPS :: u32(8)
 
 @(private)
@@ -1914,19 +1838,17 @@ post_chain_compute_barrier :: proc(cmd: vk.CommandBuffer) {
 	vk.CmdPipelineBarrier2(cmd, &dep)
 }
 
-// Layout transitions.
 
-// post_chain_blit_to_swapchain upscales the render-extent LDR target into the
-// swapchain with one hardware blit. This is the scaled-render path when FXAA
-// is off.
+// Upscales render-extent LDR to swapchain with one hardware blit (scaled
+// render path when FXAA is off).
 post_chain_blit_to_swapchain :: proc(cmd: vk.CommandBuffer, image_index: u32) {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if st.ldr.image == {} do return
 
 	post_chain_transition_ldr(cmd, st.ldr.layout, .TRANSFER_SRC_OPTIMAL)
 	st.ldr.layout = .TRANSFER_SRC_OPTIMAL
 
-	swapchain := &VULKAN_STATE.swapchain
+	swapchain := &BF_GPU_STATE.vulkan.swapchain
 	clip := scene_clip_rect(swapchain.extent)
 	vulkan_image_barrier(
 		cmd,
@@ -1986,8 +1908,7 @@ post_chain_blit_to_swapchain :: proc(cmd: vk.CommandBuffer, image_index: u32) {
 	swapchain.image_layouts[image_index] = .PRESENT_SRC_KHR
 }
 
-// post_chain_transition_color moves an offscreen colour image between
-// attachment and sampled layouts.
+// Moves an offscreen colour image between attachment and sampled layouts.
 post_chain_transition_color :: proc(
 	cmd: vk.CommandBuffer,
 	image: vk.Image,
@@ -2022,15 +1943,13 @@ post_chain_transition_color :: proc(
 	)
 }
 
-// post_chain_record_pass is the Frame_Recorder adapter for the post chain.
+
 @(private)
 post_chain_record_pass :: proc(rec: ^Frame_Recorder) -> bool {
 	if rec.ctx == nil do return true
 	return post_chain_record(rec.cmd, rec.ctx, rec.image_index)
 }
 
-// post_chain_pass_decl declares the post chain pass: HDR/bloom reads, bloom/
-// AO/LDR writes, the exposure compute buffers and the swapchain present target.
 // Declarations are intent only; the chain records its own internal barriers.
 post_chain_pass_decl :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
@@ -2041,7 +1960,7 @@ post_chain_pass_decl :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Fra
 
 	render_declare_image(
 		&pass,
-		POST_CHAIN_STATE.hdr.image,
+		BF_GPU_STATE.vulkan.post_chain.hdr.image,
 		{.COLOR},
 		.SHADER_READ_ONLY_OPTIMAL,
 		{.FRAGMENT_SHADER, .COMPUTE_SHADER},
@@ -2057,7 +1976,7 @@ post_chain_pass_decl :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Fra
 		{.SHADER_READ},
 		false,
 	)
-	for image in ([3]vk.Image {POST_CHAIN_STATE.ao.image, POST_CHAIN_STATE.ao_raw.image, POST_CHAIN_STATE.bloom.image}) {
+	for image in ([3]vk.Image {BF_GPU_STATE.vulkan.post_chain.ao.image, BF_GPU_STATE.vulkan.post_chain.ao_raw.image, BF_GPU_STATE.vulkan.post_chain.bloom.image}) {
 		render_declare_image(
 			&pass,
 			image,
@@ -2068,10 +1987,10 @@ post_chain_pass_decl :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Fra
 			true,
 		)
 	}
-	if POST_CHAIN_STATE.ldr.image != {} {
+	if BF_GPU_STATE.vulkan.post_chain.ldr.image != {} {
 		render_declare_image(
 			&pass,
-			POST_CHAIN_STATE.ldr.image,
+			BF_GPU_STATE.vulkan.post_chain.ldr.image,
 			{.COLOR},
 			.COLOR_ATTACHMENT_OPTIMAL,
 			{.COLOR_ATTACHMENT_OUTPUT, .FRAGMENT_SHADER, .BLIT},
@@ -2079,10 +1998,10 @@ post_chain_pass_decl :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Fra
 			true,
 		)
 	}
-	if int(image_index) < len(VULKAN_STATE.swapchain.images) {
+	if int(image_index) < len(BF_GPU_STATE.vulkan.swapchain.images) {
 		render_declare_image(
 			&pass,
-			VULKAN_STATE.swapchain.images[image_index],
+			BF_GPU_STATE.vulkan.swapchain.images[image_index],
 			{.COLOR},
 			.COLOR_ATTACHMENT_OPTIMAL,
 			{.COLOR_ATTACHMENT_OUTPUT, .BLIT},
@@ -2095,13 +2014,12 @@ post_chain_pass_decl :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Fra
 	return pass
 }
 
-// post_chain_transition_ldr moves the LDR target between attachment, sampled
-// and transfer-source layouts.
+// Moves the LDR target between attachment, sampled and transfer-source layouts.
 post_chain_transition_ldr :: proc(
 	cmd: vk.CommandBuffer,
 	old_layout, new_layout: vk.ImageLayout,
 ) {
-	st := &POST_CHAIN_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
 	if st.ldr.image == {} do return
 
 	src_stage: vk.PipelineStageFlags2 = {.COLOR_ATTACHMENT_OUTPUT}

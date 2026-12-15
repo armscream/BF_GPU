@@ -62,11 +62,11 @@ vulkan_meshlet_init :: proc() -> bool {
 		log.warn("[BF_GPU/Vulkan] meshlet_init called twice; ignoring")
 		return true
 	}
-	if VULKAN_STATE.device == nil {
+	if BF_GPU_STATE.vulkan.device == nil {
 		log.error("[BF_GPU/Vulkan] meshlet_init before Vulkan device creation")
 		return false
 	}
-	if !VULKAN_STATE.mesh_shader_supported {
+	if !BF_GPU_STATE.vulkan.mesh_shader_supported {
 		log.info("[BF_GPU/Vulkan] mesh shaders not supported by physical device; meshlet pipeline disabled")
 		return false
 	}
@@ -74,7 +74,7 @@ vulkan_meshlet_init :: proc() -> bool {
 		log.error("[BF_GPU/Vulkan] meshlet_init before descriptor model init")
 		return false
 	}
-	if VULKAN_STATE.swapchain.handle == {} {
+	if BF_GPU_STATE.vulkan.swapchain.handle == {} {
 		log.error("[BF_GPU/Vulkan] meshlet_init before swapchain exists")
 		return false
 	}
@@ -158,7 +158,7 @@ vulkan_meshlet_build_pipeline :: proc(descriptor: ^Meshlet_Pipeline_Descriptor) 
 	// byte size must match TR_PC_BYTE_SIZE the traditional pass uses.
 	push_constant_size := TR_PC_BYTE_SIZE
 
-	swapchain_format := VULKAN_STATE.swapchain.format
+	swapchain_format := BF_GPU_STATE.vulkan.swapchain.format
 	depth_format := vulkan_traditional_depth_format()
 
 	pipeline_desc := Graphics_Pipeline_Description {
@@ -246,7 +246,7 @@ vulkan_record_meshlet_passes :: proc(
 	// 3. Dynamic rendering scope.
 	color_attachment := vk.RenderingAttachmentInfo {
 		sType       = .RENDERING_ATTACHMENT_INFO,
-		imageView   = VULKAN_STATE.swapchain.image_views[image_index],
+		imageView   = BF_GPU_STATE.vulkan.swapchain.image_views[image_index],
 		imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
 		loadOp      = .LOAD,
 		storeOp     = .STORE,
@@ -311,7 +311,7 @@ vulkan_record_meshlet_passes :: proc(
 		cast([^]u8)&pc,
 	)
 
-	fid := int(VULKAN_STATE.frame_index)
+	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT {
 		vk.CmdEndRendering(cmd_buffer)
 		log.errorf("[BF_GPU/Vulkan] meshlet: invalid frame_index %d", fid)

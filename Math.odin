@@ -1,7 +1,6 @@
 // BF_GPU/Math.odin
-//
-// Renderer-local matrix helpers. Mat4 / Mat3 are column-major; projections are
-// right-handed, looking down -Z, clip depth [0, 1] (Vulkan convention).
+// Renderer-local matrix helpers. Column-major; right-handed projections looking
+// down -Z, clip depth [0, 1] (Vulkan convention).
 
 package BF_GPU
 
@@ -172,7 +171,7 @@ frustum_planes_from_view_proj :: proc(vp: mth.Mat4) -> [6]mth.Vec4 {
 	return planes
 }
 
-// Converts a world-space AABB into the sphere + box pair culling consumes.
+// World-space AABB -> sphere + box culling bounds.
 aabb_to_culling_bounds :: proc(box: mth.AABB) -> Culling_Bounds {
 	centre := mth.Vec3 {
 		(box.min.x + box.max.x) * 0.5,
@@ -190,9 +189,7 @@ aabb_to_culling_bounds :: proc(box: mth.AABB) -> Culling_Bounds {
 	}
 }
 
-// World-space AABB of `box` after `m` (transform-the-8-corners expansion).
-// The eight corners are transformed four at a time per axis; only the min/max
-// survive, so the corner order is irrelevant.
+// World-space AABB of `box` after `m`, via SIMD 8-corner expansion.
 aabb_transform :: proc(box: mth.AABB, m: mth.Mat4) -> mth.AABB {
 	xs := simd.f32x8{box.min.x, box.max.x, box.min.x, box.max.x, box.min.x, box.max.x, box.min.x, box.max.x}
 	ys := simd.f32x8{box.min.y, box.min.y, box.max.y, box.max.y, box.min.y, box.min.y, box.max.y, box.max.y}

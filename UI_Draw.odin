@@ -10,6 +10,7 @@ import "core:log"
 import "core:mem"
 import "../../Core"
 
+import CoreUI "../../Core/UI"
 GPU_UI_Texture :: struct {
 	width:    i32,
 	height:   i32,
@@ -31,9 +32,9 @@ GPU_UI_Pending_Upload :: struct {
 
 GPU_UI_State :: struct {
 	allocator:   mem.Allocator,
-	vertices:    [dynamic]Core.UI_Draw_Vertex,
+	vertices:    [dynamic]CoreUI.UI_Draw_Vertex,
 	indices:     [dynamic]u32,
-	commands:    [dynamic]Core.UI_Draw_Command,
+	commands:    [dynamic]CoreUI.UI_Draw_Command,
 	textures:    map[u32]GPU_UI_Texture,
 	pending:     [dynamic]GPU_UI_Pending_Upload,
 	// Torn-out panels: one per popup window, with its own draw list and
@@ -63,7 +64,7 @@ GPU_UI_State :: struct {
 }
 
 GPU_UI_Service_Block :: struct {
-	vtable: Core.UI_Draw_Service_ABI,
+	vtable: CoreUI.UI_Draw_Service_ABI,
 	state:  GPU_UI_State,
 }
 
@@ -84,7 +85,7 @@ gpu_ui_service_new :: proc(allocator: mem.Allocator = context.allocator) -> ^GPU
 		pending   = make([dynamic]GPU_UI_Pending_Upload, 0, 16, allocator),
 		targets   = make([dynamic]GPU_UI_Target, 0, 4, allocator),
 	}
-	block.vtable = Core.UI_Draw_Service_ABI{
+	block.vtable = CoreUI.UI_Draw_Service_ABI{
 		instance        = cast(rawptr)&block.vtable,
 		destroy         = gpu_ui_service_destroy,
 		texture_create  = gpu_ui_texture_create,
@@ -93,7 +94,7 @@ gpu_ui_service_new :: proc(allocator: mem.Allocator = context.allocator) -> ^GPU
 		submit          = gpu_ui_submit,
 		target_submit   = gpu_ui_target_submit,
 		target_release  = gpu_ui_target_release,
-		api_version     = Core.UI_DRAW_SERVICE_VERSION,
+		api_version     = CoreUI.UI_DRAW_SERVICE_VERSION,
 	}
 	return block
 }
@@ -175,7 +176,7 @@ gpu_ui_texture_create :: proc(instance: rawptr, id: u32, pixels: [^]u8, width, h
 gpu_ui_texture_update :: proc(
 	instance: rawptr,
 	id: u32,
-	regions: [^]Core.UI_Texture_Region,
+	regions: [^]CoreUI.UI_Texture_Region,
 	count: u32,
 ) -> bool {
 	block := cast(^GPU_UI_Service_Block)instance
@@ -232,10 +233,10 @@ gpu_ui_texture_destroy :: proc(instance: rawptr, id: u32) {
 
 @(private)
 ui_copy_frame :: proc(
-	vertices: ^[dynamic]Core.UI_Draw_Vertex,
+	vertices: ^[dynamic]CoreUI.UI_Draw_Vertex,
 	indices: ^[dynamic]u32,
-	commands: ^[dynamic]Core.UI_Draw_Command,
-	frame: ^Core.UI_Draw_Frame,
+	commands: ^[dynamic]CoreUI.UI_Draw_Command,
+	frame: ^CoreUI.UI_Draw_Frame,
 ) {
 	resize(vertices, int(frame.vertex_count))
 	if frame.vertex_count > 0 && frame.vertices != nil {
@@ -251,7 +252,7 @@ ui_copy_frame :: proc(
 	}
 }
 
-gpu_ui_submit :: proc(instance: rawptr, frame: ^Core.UI_Draw_Frame) -> bool {
+gpu_ui_submit :: proc(instance: rawptr, frame: ^CoreUI.UI_Draw_Frame) -> bool {
 	block := cast(^GPU_UI_Service_Block)instance
 	if block == nil || frame == nil do return false
 	state := &block.state
@@ -305,7 +306,7 @@ gpu_ui_frame_valid :: proc() -> bool {
 // gpu_ui_target_submit copies one popup window's draw list. No Vulkan work, so it
 // is safe on the .PreRender worker; the surface/swapchain is created lazily by
 // gpu_ui_present_targets on the render pass.
-gpu_ui_target_submit :: proc(instance: rawptr, window: rawptr, frame: ^Core.UI_Draw_Frame) -> bool {
+gpu_ui_target_submit :: proc(instance: rawptr, window: rawptr, frame: ^CoreUI.UI_Draw_Frame) -> bool {
 	block := cast(^GPU_UI_Service_Block)instance
 	if block == nil || window == nil || frame == nil do return false
 	state := &block.state
@@ -314,9 +315,9 @@ gpu_ui_target_submit :: proc(instance: rawptr, window: rawptr, frame: ^Core.UI_D
 	if t == nil {
 		append(&state.targets, GPU_UI_Target {
 			window   = window,
-			vertices = make([dynamic]Core.UI_Draw_Vertex, 0, int(frame.vertex_count) + 64, state.allocator),
+			vertices = make([dynamic]CoreUI.UI_Draw_Vertex, 0, int(frame.vertex_count) + 64, state.allocator),
 			indices  = make([dynamic]u32, 0, int(frame.index_count) + 128, state.allocator),
-			commands = make([dynamic]Core.UI_Draw_Command, 0, int(frame.command_count) + 16, state.allocator),
+			commands = make([dynamic]CoreUI.UI_Draw_Command, 0, int(frame.command_count) + 16, state.allocator),
 			dirty    = true,
 		})
 		t = &state.targets[len(state.targets) - 1]

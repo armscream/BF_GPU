@@ -1,13 +1,6 @@
-// BF_GPU/Vk_Descriptor_Buffer.odin
-//
-// Optional VK_EXT_descriptor_buffer backend for the bindless descriptor model.
-// When the device exposes the extension (and the profile recommends it, or
-// BF_GPU_DESCRIPTOR_BUFFER forces it), the same three-set model is backed by a
-// host-visible, CPU-mapped buffer: layouts carry the DESCRIPTOR_BUFFER bit,
-// descriptors are written with vkGetDescriptorEXT, and command buffers bind the
-// buffer once with vkCmdBindDescriptorBuffersEXT, eliding repeated binds.
-// The renderer-visible indices / tuples are unchanged; only the lowest layer
-// (write descriptor / bind sets) differs.
+// Optional VK_EXT_descriptor_buffer backend for the bindless descriptor model:
+// the same three-set model backed by a host-visible mapped buffer. Renderer-visible
+// indices / tuples are unchanged; only descriptor write / set bind differ.
 
 package BF_GPU
 
@@ -16,14 +9,12 @@ import "core:log"
 import "core:mem"
 import vk "vendor:vulkan"
 
-// Descriptor_Backend selects the descriptor implementation; sets are the
-// baseline and fallback.
+// Descriptor implementation selector; sets are baseline and fallback.
 Descriptor_Backend :: enum u8 {
 	Set,
 	Buffer,
 }
 
-// Canonical three-set model order. Matches the DESCRIPTOR_SET_* constants.
 DB_SET_FRAME      :: 0
 DB_SET_PERSISTENT :: 1
 DB_SET_PER_PASS   :: 2
@@ -53,8 +44,7 @@ Vulkan_Descriptor_Buffer_State :: struct {
 	sampler_size:         int,
 	combined_image_size:  int,
 
-	// Canonical triple: per-set region size and offset inside one frame block,
-	// plus the whole per-frame block stride.
+	// Per-set region size/offset inside one frame block, plus the block stride.
 	set_size:   [DB_SET_COUNT]vk.DeviceSize,
 	set_offset: [DB_SET_COUNT]vk.DeviceSize,
 	frame_size: vk.DeviceSize,
@@ -69,14 +59,12 @@ VULKAN_DESCRIPTOR_BUFFER_STATE: Vulkan_Descriptor_Buffer_State
 @(private)
 _DESCRIPTOR_BACKEND: Descriptor_Backend = .Set
 
-// vulkan_descriptor_backend reports the active backend. Read-only.
 vulkan_descriptor_backend :: proc() -> Descriptor_Backend {
 	return _DESCRIPTOR_BACKEND
 }
 
-// descriptor_backend_select is the pure capability/environment gate: capable
-// devices prefer the buffer backend unless BF_GPU_DESCRIPTOR_BUFFER overrides
-// ("0"/off forces sets, "1"/on forces the buffer).
+// Pure capability/env gate: capable devices prefer buffer unless
+// BF_GPU_DESCRIPTOR_BUFFER overrides ("0" forces sets, "1" forces buffer).
 descriptor_backend_select :: proc(capable: bool, preferred: bool, env: string) -> Descriptor_Backend {
 	if !capable do return .Set
 	switch env {
@@ -89,16 +77,15 @@ descriptor_backend_select :: proc(capable: bool, preferred: bool, env: string) -
 	return .Set
 }
 
-// descriptor_buffer_frame_offset is the byte offset of frame `frame`'s block
-// inside the canonical descriptor buffer. Pure helper, unit-tested.
+// Byte offset of frame `frame`'s block inside the canonical buffer.
 descriptor_buffer_frame_offset :: proc(frame: int, frame_size: vk.DeviceSize) -> vk.DeviceSize {
 	if frame < 0 do return 0
 	return vk.DeviceSize(frame) * frame_size
 }
 
-// Layout creation. Mirrors Vk_Descriptor.odin's binding tables but adds the
-// DESCRIPTOR_BUFFER bit and omits UPDATE_AFTER_BIND / VARIABLE_DESCRIPTOR_COUNT
-// (VUID 08002): descriptor buffers size every array to its declared maximum.
+// Mirrors Vk_Descriptor's binding tables with DESCRIPTOR_BUFFER and without
+// UPDATE_AFTER_BIND / VARIABLE_DESCRIPTOR_COUNT (VUID 08002): descriptor buffers
+// size every array to its declared maximum.
 
 vulkan_descriptor_buffer_create_layouts :: proc() -> bool {
 	frame_bindings := descriptor_frame_bindings()
@@ -109,7 +96,7 @@ vulkan_descriptor_buffer_create_layouts :: proc() -> bool {
 		pBindings    = &frame_bindings[0],
 	}
 	if vk.CreateDescriptorSetLayout(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		&frame_info,
 		nil,
 		&VULKAN_DESCRIPTOR_STATE.layouts.frame,
@@ -126,13 +113,13 @@ vulkan_descriptor_buffer_create_layouts :: proc() -> bool {
 		pBindings    = &persistent_bindings[0],
 	}
 	if vk.CreateDescriptorSetLayout(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		&persistent_info,
 		nil,
 		&VULKAN_DESCRIPTOR_STATE.layouts.persistent,
 	) != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] CreateDescriptorSetLayout(persistent, descriptor_buffer) failed")
-		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, VULKAN_DESCRIPTOR_STATE.layouts.frame, nil)
+		vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, VULKAN_DESCRIPTOR_STATE.layouts.frame, nil)
 		VULKAN_DESCRIPTOR_STATE.layouts = {}
 		return false
 	}
@@ -145,21 +132,20 @@ vulkan_descriptor_buffer_create_layouts :: proc() -> bool {
 		pBindings    = &per_pass_bindings[0],
 	}
 	if vk.CreateDescriptorSetLayout(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		&per_pass_info,
 		nil,
 		&VULKAN_DESCRIPTOR_STATE.layouts.per_pass,
 	) != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] CreateDescriptorSetLayout(per_pass, descriptor_buffer) failed")
-		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, VULKAN_DESCRIPTOR_STATE.layouts.persistent, nil)
-		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, VULKAN_DESCRIPTOR_STATE.layouts.frame, nil)
+		vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, VULKAN_DESCRIPTOR_STATE.layouts.persistent, nil)
+		vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, VULKAN_DESCRIPTOR_STATE.layouts.frame, nil)
 		VULKAN_DESCRIPTOR_STATE.layouts = {}
 		return false
 	}
 	return true
 }
 
-// Backing buffer lifecycle.
 
 @(private)
 vulkan_descriptor_buffer_align_up :: proc(value, alignment: vk.DeviceSize) -> vk.DeviceSize {
@@ -172,15 +158,15 @@ vulkan_descriptor_buffer_alloc_backing :: proc(
 	backing: ^Descriptor_Buffer_Backing,
 	size: vk.DeviceSize,
 ) -> bool {
-	if VULKAN_STATE.device == nil || VULKAN_STATE.allocator == nil do return false
+	if BF_GPU_STATE.vulkan.device == nil || BF_GPU_STATE.vulkan.allocator == nil do return false
 	if backing == nil || size == 0 do return false
 	vulkan_descriptor_buffer_free_backing(backing)
 
 	alignment := VULKAN_DESCRIPTOR_BUFFER_STATE.offset_alignment
 	if alignment < 64 do alignment = 64
 
-	// The buffer mixes resource and sampler descriptors, so it needs both usage
-	// bits; SHADER_DEVICE_ADDRESS is what vkCmdBindDescriptorBuffersEXT consumes.
+	// Mixes resource and sampler descriptors, so both usage bits are needed;
+	// SHADER_DEVICE_ADDRESS is what vkCmdBindDescriptorBuffersEXT consumes.
 	usage := vk.BufferUsageFlags {
 		.SAMPLER_DESCRIPTOR_BUFFER_EXT,
 		.RESOURCE_DESCRIPTOR_BUFFER_EXT,
@@ -203,7 +189,7 @@ vulkan_descriptor_buffer_alloc_backing :: proc(
 	alloc_info.minAlignment = alignment
 
 	result := vma.CreateBuffer(
-		VULKAN_STATE.allocator,
+		BF_GPU_STATE.vulkan.allocator,
 		create_info,
 		alloc_info,
 		&backing.buffer,
@@ -216,9 +202,9 @@ vulkan_descriptor_buffer_alloc_backing :: proc(
 		return false
 	}
 	if backing.mapped == nil {
-		if vma.MapMemory(VULKAN_STATE.allocator, backing.alloc, &backing.mapped) != .SUCCESS {
+		if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, backing.alloc, &backing.mapped) != .SUCCESS {
 			log.error("[BF_GPU/Vulkan] descriptor buffer backing map failed")
-			vma.DestroyBuffer(VULKAN_STATE.allocator, backing.buffer, backing.alloc)
+			vma.DestroyBuffer(BF_GPU_STATE.vulkan.allocator, backing.buffer, backing.alloc)
 			backing^ = {}
 			return false
 		}
@@ -228,13 +214,12 @@ vulkan_descriptor_buffer_alloc_backing :: proc(
 		sType  = .BUFFER_DEVICE_ADDRESS_INFO,
 		buffer = backing.buffer,
 	}
-	backing.address = vk.GetBufferDeviceAddress(VULKAN_STATE.device, &addr_info)
+	backing.address = vk.GetBufferDeviceAddress(BF_GPU_STATE.vulkan.device, &addr_info)
 	backing.size    = size
 	backing.usage   = usage
 	backing.valid   = true
 
-	// Poisoned descriptors are legal as long as they are never dynamically
-	// used; zeroing keeps the buffer deterministic for captures.
+	// Poisoned descriptors are legal if never used; zeroing keeps captures deterministic.
 	mem.zero(backing.mapped, int(size))
 	return true
 }
@@ -242,18 +227,17 @@ vulkan_descriptor_buffer_alloc_backing :: proc(
 @(private)
 vulkan_descriptor_buffer_free_backing :: proc(backing: ^Descriptor_Buffer_Backing) {
 	if backing == nil do return
-	if backing.buffer != {} && VULKAN_STATE.allocator != nil {
-		vma.DestroyBuffer(VULKAN_STATE.allocator, backing.buffer, backing.alloc)
+	if backing.buffer != {} && BF_GPU_STATE.vulkan.allocator != nil {
+		vma.DestroyBuffer(BF_GPU_STATE.vulkan.allocator, backing.buffer, backing.alloc)
 	}
 	backing^ = {}
 }
 
-// Canonical triple setup.
 
 vulkan_descriptor_buffer_init :: proc() -> bool {
 	state := &VULKAN_DESCRIPTOR_BUFFER_STATE
 	if state.initialized do return true
-	if VULKAN_STATE.device == nil do return false
+	if BF_GPU_STATE.vulkan.device == nil do return false
 	if VULKAN_DESCRIPTOR_STATE.layouts.frame == {} ||
 	   VULKAN_DESCRIPTOR_STATE.layouts.persistent == {} ||
 	   VULKAN_DESCRIPTOR_STATE.layouts.per_pass == {} {
@@ -268,7 +252,7 @@ vulkan_descriptor_buffer_init :: proc() -> bool {
 		sType = .PHYSICAL_DEVICE_PROPERTIES_2,
 		pNext = &props,
 	}
-	vk.GetPhysicalDeviceProperties2(VULKAN_STATE.physical_device, &props2)
+	vk.GetPhysicalDeviceProperties2(BF_GPU_STATE.vulkan.physical_device, &props2)
 	state.properties = props
 
 	state.offset_alignment = props.descriptorBufferOffsetAlignment
@@ -288,7 +272,7 @@ vulkan_descriptor_buffer_init :: proc() -> bool {
 	}
 	for set in 0 ..< DB_SET_COUNT {
 		size: vk.DeviceSize
-		vk.GetDescriptorSetLayoutSizeEXT(VULKAN_STATE.device, layouts[set], &size)
+		vk.GetDescriptorSetLayoutSizeEXT(BF_GPU_STATE.vulkan.device, layouts[set], &size)
 		if size == 0 {
 			log.errorf("[BF_GPU/Vulkan] descriptor buffer layout %d has zero size", set)
 			return false
@@ -329,7 +313,6 @@ vulkan_descriptor_buffer_shutdown :: proc() {
 	db_bind_cache_clear()
 }
 
-// Low-level descriptor writes.
 
 @(private)
 descriptor_buffer_canonical_layouts :: proc() -> [DB_SET_COUNT]vk.DescriptorSetLayout {
@@ -342,11 +325,11 @@ vulkan_descriptor_buffer_binding_offset :: proc(
 	binding: u32,
 ) -> vk.DeviceSize {
 	offset: vk.DeviceSize
-	vk.GetDescriptorSetLayoutBindingOffsetEXT(VULKAN_STATE.device, layout, binding, &offset)
+	vk.GetDescriptorSetLayoutBindingOffsetEXT(BF_GPU_STATE.vulkan.device, layout, binding, &offset)
 	return offset
 }
 
-// db_put writes one descriptor at `region + bindingOffset` in `backing`.
+// Writes one descriptor at `region + bindingOffset` in `backing`.
 @(private)
 db_put :: proc(
 	backing: ^Descriptor_Buffer_Backing,
@@ -368,7 +351,7 @@ db_put :: proc(
 		data  = data,
 	}
 	ptr := rawptr(uintptr(backing.mapped) + uintptr(offset))
-	vk.GetDescriptorEXT(VULKAN_STATE.device, &info, size, ptr)
+	vk.GetDescriptorEXT(BF_GPU_STATE.vulkan.device, &info, size, ptr)
 }
 
 @(private)
@@ -377,7 +360,7 @@ vulkan_descriptor_buffer_region :: proc(frame: int, set: u32) -> vk.DeviceSize {
 	return descriptor_buffer_frame_offset(frame, state.frame_size) + state.set_offset[set]
 }
 
-// Public write helpers used by Vk_Descriptor.odin for the canonical triple.
+
 vulkan_descriptor_buffer_write_sampled_image :: proc(
 	set: u32,
 	frame: int,
@@ -464,7 +447,7 @@ vulkan_descriptor_buffer_write_buffer :: proc(
 		sType  = .BUFFER_DEVICE_ADDRESS_INFO,
 		buffer = buffer,
 	}
-	base := vk.GetBufferDeviceAddress(VULKAN_STATE.device, &addr_info)
+	base := vk.GetBufferDeviceAddress(BF_GPU_STATE.vulkan.device, &addr_info)
 	address := vk.DescriptorAddressInfoEXT {
 		sType   = .DESCRIPTOR_ADDRESS_INFO_EXT,
 		address = base + vk.DeviceAddress(offset),
@@ -488,13 +471,12 @@ vulkan_descriptor_buffer_write_buffer :: proc(
 	db_put(&state.canonical, region, layouts[set], binding, type, data, size)
 }
 
-// Auxiliary (Hi-Z) writes + binding.
 
 vulkan_descriptor_buffer_hiz_backing :: proc() -> ^Descriptor_Buffer_Backing {
 	return &VULKAN_DESCRIPTOR_BUFFER_STATE.hiz
 }
 
-// vulkan_descriptor_buffer_reserve_hiz allocates the Hi-Z descriptor buffer.
+// Allocates the Hi-Z descriptor buffer.
 vulkan_descriptor_buffer_reserve_hiz :: proc(size: vk.DeviceSize) -> bool {
 	state := &VULKAN_DESCRIPTOR_BUFFER_STATE
 	if !state.initialized do return false
@@ -505,8 +487,7 @@ vulkan_descriptor_buffer_release_hiz :: proc() {
 	vulkan_descriptor_buffer_free_backing(&VULKAN_DESCRIPTOR_BUFFER_STATE.hiz)
 }
 
-// vulkan_descriptor_buffer_write_hiz_image writes an image descriptor for the
-// Hi-Z linearize/downsample sets into the auxiliary backing.
+// Writes a Hi-Z image descriptor into the auxiliary backing.
 vulkan_descriptor_buffer_write_hiz_image :: proc(
 	region: vk.DeviceSize,
 	layout: vk.DescriptorSetLayout,
@@ -539,7 +520,6 @@ vulkan_descriptor_buffer_write_hiz_image :: proc(
 	db_put(&state.hiz, region, layout, binding, type, data, size)
 }
 
-// Binding.
 
 @(private)
 db_bind_backing :: proc(cmd: vk.CommandBuffer, backing: ^Descriptor_Buffer_Backing) {
@@ -552,19 +532,17 @@ db_bind_backing :: proc(cmd: vk.CommandBuffer, backing: ^Descriptor_Buffer_Backi
 	vk.CmdBindDescriptorBuffersEXT(cmd, 1, &info)
 }
 
-// Per-command-buffer record of the bound descriptor buffer and last offset
-// selection. vkCmdBindDescriptorBuffersEXT / vkCmdSetDescriptorBufferOffsetsEXT
-// persist until the buffer is reset, so a repeated bind is pure overhead.
-// Entries are invalidated in vulkan_begin_command_buffer.
+// Per-command-buffer record of the bound backing and last offset selection.
+// vkCmdBindDescriptorBuffersEXT / vkCmdSetDescriptorBufferOffsetsEXT persist until
+// the buffer is reset. Entries are invalidated in vulkan_begin_command_buffer.
 DESCRIPTOR_BIND_CACHE_SIZE :: 16
 
 @(private)
 Descriptor_Bind_Cache_Entry :: struct {
 	cmd:             vk.CommandBuffer,
 	backing_address: vk.DeviceAddress,
-	// Offset selection key. `valid` is false when the backing just changed or
-	// a Hi-Z bind used a different buffer, in which case offsets must be
-	// re-recorded.
+	// Offset selection key. `valid` is false when the backing changed or a Hi-Z
+	// bind used a different buffer, so offsets must be re-recorded.
 	valid:           bool,
 	pipeline_layout: vk.PipelineLayout,
 	first_set:       u32,
@@ -594,16 +572,14 @@ db_bind_cache_get :: proc(cmd: vk.CommandBuffer) -> ^Descriptor_Bind_Cache_Entry
 		return free_slot
 	}
 	// No free slot: reuse one round-robin. Evicting a live command buffer only
-	// costs it a redundant bind on its next call, never a missed bind.
+	// costs a redundant bind, never a missed bind.
 	slot := &_DESCRIPTOR_BIND_CACHE[_DESCRIPTOR_BIND_CACHE_CURSOR % DESCRIPTOR_BIND_CACHE_SIZE]
 	_DESCRIPTOR_BIND_CACHE_CURSOR += 1
 	slot^ = { cmd = cmd }
 	return slot
 }
 
-// vulkan_descriptor_buffer_bind_cache_invalidate drops the binding cache entry
-// for a command buffer. Called whenever the command buffer is reset, because
-// reset discards the recorded descriptor buffer binding.
+// Drops the binding cache entry for a command buffer after it is reset.
 vulkan_descriptor_buffer_bind_cache_invalidate :: proc(cmd: vk.CommandBuffer) {
 	for i in 0 ..< DESCRIPTOR_BIND_CACHE_SIZE {
 		if _DESCRIPTOR_BIND_CACHE[i].cmd == cmd {
@@ -618,8 +594,7 @@ db_bind_cache_clear :: proc() {
 	_DESCRIPTOR_BIND_CACHE_CURSOR = 0
 }
 
-// vulkan_descriptor_buffer_bind_sets binds the canonical frame / persistent /
-// per-pass sets for `frame_index`, starting at `first_set`.
+// Binds the canonical sets for `frame_index`, starting at `first_set`.
 vulkan_descriptor_buffer_bind_sets :: proc(
 	cmd: vk.CommandBuffer,
 	bind_point: vk.PipelineBindPoint,
@@ -677,8 +652,7 @@ vulkan_descriptor_buffer_bind_sets :: proc(
 	cache.frame_index = i32(frame_index)
 }
 
-// vulkan_descriptor_buffer_bind_hiz binds one Hi-Z set at `first_set` from the
-// auxiliary descriptor buffer.
+// Binds one Hi-Z set at `first_set` from the auxiliary descriptor buffer.
 vulkan_descriptor_buffer_bind_hiz :: proc(
 	cmd: vk.CommandBuffer,
 	bind_point: vk.PipelineBindPoint,
@@ -712,9 +686,8 @@ vulkan_descriptor_buffer_bind_hiz :: proc(
 	cache.frame_index = -1
 }
 
-// vulkan_descriptor_buffer_barrier makes device-side descriptor-buffer writes
-// visible to shaders (host writes are covered by the queue-submit visibility
-// operation; this exists for a future device-update path).
+// Makes device-side descriptor-buffer writes visible to shaders (host writes are
+// covered by queue-submit visibility; exists for a future device-update path).
 vulkan_descriptor_buffer_barrier :: proc(cmd: vk.CommandBuffer) {
 	if cmd == nil do return
 	barrier := vk.MemoryBarrier2 {

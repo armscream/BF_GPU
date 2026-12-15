@@ -558,7 +558,7 @@ renderer_service_socket_world_transform :: proc(
 	socket: string,
 	out: ^[16]f32,
 ) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil || out == nil do return false
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
@@ -590,7 +590,7 @@ renderer_service_set_entity_world_transform :: proc(
 	world: ^[16]f32,
 	preserve_scale: bool,
 ) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil || world == nil do return false
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false

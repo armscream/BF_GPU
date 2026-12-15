@@ -105,9 +105,9 @@ image_usage_to_vk :: proc(usage: Image_Usage) -> vk.ImageUsageFlags {
 // through the shared clamp sampler).
 @(private)
 vulkan_format_supports_hdr_target :: proc(format: vk.Format) -> bool {
-	if VULKAN_STATE.physical_device == nil do return false
+	if BF_GPU_STATE.vulkan.physical_device == nil do return false
 	props: vk.FormatProperties
-	vk.GetPhysicalDeviceFormatProperties(VULKAN_STATE.physical_device, format, &props)
+	vk.GetPhysicalDeviceFormatProperties(BF_GPU_STATE.vulkan.physical_device, format, &props)
 	feat := props.optimalTilingFeatures
 	return .COLOR_ATTACHMENT in feat && .SAMPLED_IMAGE in feat && .SAMPLED_IMAGE_FILTER_LINEAR in feat
 }
@@ -301,9 +301,9 @@ vulkan_validate_buffer_alignment :: proc(size: u64, stride: u32) -> cstring {
 // pools) when the memory type cannot be resolved or the pool cannot be created.
 @(private)
 vulkan_image_pool_for :: proc(create_info: vk.ImageCreateInfo, alloc_info: vma.AllocationCreateInfo) -> vma.Pool {
-	if VULKAN_STATE.allocator == nil do return nil
+	if BF_GPU_STATE.vulkan.allocator == nil do return nil
 	mem_type: u32
-	if vma.FindMemoryTypeIndexForImageInfo(VULKAN_STATE.allocator, create_info, alloc_info, &mem_type) != .SUCCESS {
+	if vma.FindMemoryTypeIndexForImageInfo(BF_GPU_STATE.vulkan.allocator, create_info, alloc_info, &mem_type) != .SUCCESS {
 		return nil
 	}
 	if int(mem_type) >= len(IMAGE_POOLS) do return nil
@@ -313,7 +313,7 @@ vulkan_image_pool_for :: proc(create_info: vk.ImageCreateInfo, alloc_info: vma.A
 	// allocations for resources that require them.
 	pool_info := vma.PoolCreateInfo {memoryTypeIndex = mem_type}
 	pool: vma.Pool
-	if vma.CreatePool(VULKAN_STATE.allocator, pool_info, &pool) != .SUCCESS {
+	if vma.CreatePool(BF_GPU_STATE.vulkan.allocator, pool_info, &pool) != .SUCCESS {
 		return nil
 	}
 	IMAGE_POOLS[mem_type] = pool
@@ -323,12 +323,12 @@ vulkan_image_pool_for :: proc(create_info: vk.ImageCreateInfo, alloc_info: vma.A
 // vulkan_image_pools_shutdown releases the image pools. Must run after every
 // image has been destroyed and before the VMA allocator goes away.
 vulkan_image_pools_shutdown :: proc() {
-	if VULKAN_STATE.allocator == nil {
+	if BF_GPU_STATE.vulkan.allocator == nil {
 		IMAGE_POOLS = {}
 		return
 	}
 	for pool in IMAGE_POOLS {
-		if pool != nil do vma.DestroyPool(VULKAN_STATE.allocator, pool)
+		if pool != nil do vma.DestroyPool(BF_GPU_STATE.vulkan.allocator, pool)
 	}
 	IMAGE_POOLS = {}
 }
@@ -340,7 +340,7 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 		vulkan_set_last_error(fmt.tprintf("image create rejected: %s", msg))
 		return {}, false
 	}
-	if VULKAN_STATE.allocator == nil {
+	if BF_GPU_STATE.vulkan.allocator == nil {
 		log.error("[BF_GPU/Vulkan] image create before VMA init")
 		vulkan_set_last_error("image create before VMA init")
 		return {}, false
@@ -386,7 +386,7 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 
 	result: Vulkan_Image
 	create_result := vma.CreateImage(
-		VULKAN_STATE.allocator,
+		BF_GPU_STATE.vulkan.allocator,
 		create_info,
 		alloc_info,
 		&result.image,
@@ -466,7 +466,7 @@ vulkan_create_image_view_for_image :: proc(
 	}
 	out: vk.ImageView
 	create_result := vk.CreateImageView(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		cast(^vk.ImageViewCreateInfo)&create_info,
 		nil,
 		&out,
@@ -549,7 +549,7 @@ vulkan_create_sampler :: proc(desc: Sampler_Description) -> (vk.Sampler, bool) {
 		unnormalizedCoordinates = false,
 	}
 	out: vk.Sampler
-	create_result := vk.CreateSampler(VULKAN_STATE.device, &create_info, nil, &out)
+	create_result := vk.CreateSampler(BF_GPU_STATE.vulkan.device, &create_info, nil, &out)
 	if create_result != .SUCCESS {
 		log.errorf("[BF_GPU/Vulkan] CreateSampler failed: %v", create_result)
 		vulkan_set_last_error(fmt.tprintf("CreateSampler failed: %v", create_result))
@@ -573,26 +573,26 @@ vulkan_destroy_image_now :: proc(image: ^Vulkan_Image) {
 		return
 	}
 	if image.view != {} && image.owns_view {
-		vk.DestroyImageView(VULKAN_STATE.device, image.view, nil)
+		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, image.view, nil)
 		image.view = {}
 	}
-	if image.image != {} && VULKAN_STATE.allocator != nil {
-		vma.DestroyImage(VULKAN_STATE.allocator, image.image, image.allocation)
+	if image.image != {} && BF_GPU_STATE.vulkan.allocator != nil {
+		vma.DestroyImage(BF_GPU_STATE.vulkan.allocator, image.image, image.allocation)
 	}
 	image^ = {}
 }
 
 vulkan_destroy_image_view_now :: proc(view: vk.ImageView) {
 	if view == {} do return
-	if VULKAN_STATE.device != nil {
-		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
+	if BF_GPU_STATE.vulkan.device != nil {
+		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, view, nil)
 	}
 }
 
 vulkan_destroy_sampler_now :: proc(sampler: vk.Sampler) {
 	if sampler == {} do return
-	if VULKAN_STATE.device != nil {
-		vk.DestroySampler(VULKAN_STATE.device, sampler, nil)
+	if BF_GPU_STATE.vulkan.device != nil {
+		vk.DestroySampler(BF_GPU_STATE.vulkan.device, sampler, nil)
 	}
 	diag_record_sampler_destroyed()
 }
@@ -779,7 +779,7 @@ vulkan_defer_push :: proc(source_entry: Vulkan_Deferred_Destruction, what: strin
 	// Snapshot the compute timeline at deferral so the release also waits on the
 	// async culling queue, which can still reference the resource after the
 	// graphics timeline has advanced past `entry.tag`.
-	entry.until_compute = VULKAN_STATE.compute_timeline_value
+	entry.until_compute = BF_GPU_STATE.vulkan.compute_timeline_value
 	append(&VULKAN_DEFER_QUEUE, entry)
 }
 

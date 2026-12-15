@@ -76,19 +76,19 @@ capture_enabled :: proc() -> bool {
 // consecutive frames (the camera setup runs after the scene has models).
 capture_should_fire :: proc() -> bool {
 	if !capture_enabled() do return false
-	frame := MODULE_STATE_VALUE.frame_ctx.frame_idx
+	frame := BF_GPU_STATE.module.frame_ctx.frame_idx
 	if forced := capture_forced_frame(); forced > 0 {
 		return u64(frame) >= u64(forced)
 	}
 	if frame < CAPTURE_MIN_FRAME do return false
 
-	settled := asset_loader_has_pending(&MODULE_STATE_VALUE.asset_loader) == false &&
-	           len(MODULE_STATE_VALUE.gpu.pending_asset_uploads) == 0
+	settled := asset_loader_has_pending(&BF_GPU_STATE.module.asset_loader) == false &&
+	           len(BF_GPU_STATE.module.gpu.pending_asset_uploads) == 0
 	// Wait for a frame that actually ran the visibility chain; a
 	// bootstrap-skipped frame records only the clear/sky image.
 	// `frame_model_count == 0` keeps empty scenes capturable.
-	rendered := MODULE_STATE_VALUE.gpu.frame_model_count == 0 ||
-	            MODULE_STATE_VALUE.gpu.frame_culling.model_candidates > 0
+	rendered := BF_GPU_STATE.module.gpu.frame_model_count == 0 ||
+	            BF_GPU_STATE.module.gpu.frame_culling.model_candidates > 0
 	if !settled || !rendered {
 		CAPTURE_SETTLED_FRAMES = 0
 		return frame >= CAPTURE_MAX_FRAME
@@ -99,12 +99,12 @@ capture_should_fire :: proc() -> bool {
 
 @(private)
 capture_width :: proc() -> int {
-	return int(VULKAN_STATE.swapchain.extent.width)
+	return int(BF_GPU_STATE.vulkan.swapchain.extent.width)
 }
 
 @(private)
 capture_height :: proc() -> int {
-	return int(VULKAN_STATE.swapchain.extent.height)
+	return int(BF_GPU_STATE.vulkan.swapchain.extent.height)
 }
 
 @(private)
@@ -125,7 +125,7 @@ capture_ensure_buffer :: proc() -> bool {
 		requiredFlags = {.HOST_VISIBLE, .HOST_COHERENT},
 	}
 	if vma.CreateBuffer(
-		VULKAN_STATE.allocator,
+		BF_GPU_STATE.vulkan.allocator,
 		create_info,
 		alloc_info,
 		&CAPTURE_BUFFER,
@@ -144,7 +144,7 @@ capture_ensure_buffer :: proc() -> bool {
 // before vkEndCommandBuffer.
 capture_record :: proc(cmd: vk.CommandBuffer, image_index: u32) -> bool {
 	if !capture_ensure_buffer() do return false
-	image := VULKAN_STATE.swapchain.images[image_index]
+	image := BF_GPU_STATE.vulkan.swapchain.images[image_index]
 	if image == {} do return false
 
 	vulkan_image_barrier(
@@ -180,7 +180,7 @@ capture_record :: proc(cmd: vk.CommandBuffer, image_index: u32) -> bool {
 		.TRANSFER_SRC_OPTIMAL,
 		.PRESENT_SRC_KHR,
 	)
-	VULKAN_STATE.swapchain.image_layouts[image_index] = .PRESENT_SRC_KHR
+	BF_GPU_STATE.vulkan.swapchain.image_layouts[image_index] = .PRESENT_SRC_KHR
 	return true
 }
 
@@ -198,7 +198,7 @@ capture_finish :: proc(completion_value: u64) {
 	}
 
 	mapped: rawptr
-	if vma.MapMemory(VULKAN_STATE.allocator, CAPTURE_ALLOC, &mapped) != .SUCCESS || mapped == nil {
+	if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, CAPTURE_ALLOC, &mapped) != .SUCCESS || mapped == nil {
 		fmt.eprintln("[BF_GPU] capture: map failed")
 		os.exit(1)
 	}
@@ -210,7 +210,7 @@ capture_finish :: proc(completion_value: u64) {
 
 	// Swapchain formats in practice are B8G8R8A8_* or R8G8B8A8_*.
 	bgra := true
-	#partial switch VULKAN_STATE.swapchain.format {
+	#partial switch BF_GPU_STATE.vulkan.swapchain.format {
 	case .R8G8B8A8_UNORM, .R8G8B8A8_SRGB, .R8G8B8A8_SNORM:
 		bgra = false
 	}
@@ -230,7 +230,7 @@ capture_finish :: proc(completion_value: u64) {
 	}
 
 	written := stbi.write_png(CAPTURE_PATH, c.int(w), c.int(h), 4, raw_data(rgba), c.ptrdiff_t(w * 4))
-	vma.UnmapMemory(VULKAN_STATE.allocator, CAPTURE_ALLOC)
+	vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, CAPTURE_ALLOC)
 	delete(rgba)
 	if written == 0 {
 		fmt.eprintln("[BF_GPU] capture: stbi_write_png failed")

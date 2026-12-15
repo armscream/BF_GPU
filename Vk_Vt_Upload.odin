@@ -30,7 +30,7 @@ vulkan_sparse_bind_tiles :: proc(
 	signal_value: u64,
 ) -> bool {
 	if len(groups) == 0 do return true
-	if !VULKAN_STATE.sparse_binding_queue_available do return false
+	if !BF_GPU_STATE.vulkan.sparse_binding_queue_available do return false
 	if signal_sem == {} || signal_value == 0 do return false
 
 	infos := make([]vk.SparseImageMemoryBindInfo, len(groups), context.temp_allocator)
@@ -61,7 +61,7 @@ vulkan_sparse_bind_tiles :: proc(
 		signalSemaphoreCount = 1,
 		pSignalSemaphores    = &signal_semaphores[0],
 	}
-	if res := vk.QueueBindSparse(VULKAN_STATE.graphics_queue, 1, &bind_info, {}); res != .SUCCESS {
+	if res := vk.QueueBindSparse(BF_GPU_STATE.vulkan.graphics_queue, 1, &bind_info, {}); res != .SUCCESS {
 		fmt.eprintfln("[BF_GPU/VT] QueueBindSparse(batch) failed: %v (images=%d)", res, active)
 		return false
 	}
@@ -107,8 +107,8 @@ vulkan_sparse_upload_tile :: proc(
 		level              = .PRIMARY,
 		commandBufferCount = 1,
 	}
-	if vk.AllocateCommandBuffers(VULKAN_STATE.device, &alloc_info, &cmd) != .SUCCESS do return false
-	defer vk.FreeCommandBuffers(VULKAN_STATE.device, pool, 1, &cmd)
+	if vk.AllocateCommandBuffers(BF_GPU_STATE.vulkan.device, &alloc_info, &cmd) != .SUCCESS do return false
+	defer vk.FreeCommandBuffers(BF_GPU_STATE.vulkan.device, pool, 1, &cmd)
 	if !vulkan_begin_command_buffer(cmd) do return false
 
 	// A streamed mip-0 page lands in a level the loader never transitioned (it

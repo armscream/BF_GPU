@@ -115,18 +115,18 @@ renderer_debug_settings_from_env :: proc() -> Renderer_Debug_Settings {
 }
 
 renderer_debug_settings :: proc(out: ^Renderer_Debug_Settings) {
-	if out != nil do out^ = MODULE_STATE_VALUE.debug
+	if out != nil do out^ = BF_GPU_STATE.module.debug
 }
 
 renderer_set_debug_view :: proc(view: Debug_View) {
 	when ODIN_DEBUG {
 		// Leaving the CullingBounds view releases the snapshot and the frozen
 		// terrain cull, so switching views does not leave the terrain pinned.
-		if view != .CullingBounds && MODULE_STATE_VALUE.debug.view == .CullingBounds {
+		if view != .CullingBounds && BF_GPU_STATE.module.debug.view == .CullingBounds {
 			CULLING_DEBUG_FROZEN = false
 			CULLING_DEBUG_FREEZE_PENDING = false
 		}
-		MODULE_STATE_VALUE.debug.view = view
+		BF_GPU_STATE.module.debug.view = view
 	}
 }
 
@@ -310,8 +310,8 @@ culling_debug_vis_map_fill :: proc(records: [^]Terrain_Cull_Debug_Record) -> (co
 
 @(private)
 culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
-	gpu := &MODULE_STATE_VALUE.gpu
-	scene := &MODULE_STATE_VALUE.scene
+	gpu := &BF_GPU_STATE.module.gpu
+	scene := &BF_GPU_STATE.module.scene
 	snap.count = 0
 	snap.valid = false
 
@@ -341,14 +341,14 @@ culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
 	// descriptors and the GPU stateless build (which keeps no CPU descriptors).
 	if terrain_mesh_active() && snap.count < CULLING_DEBUG_BOX_CAP {
 		st := &DEBUG_STATE
-		frame_slot := int(VULKAN_STATE.frame_index)
+		frame_slot := int(BF_GPU_STATE.vulkan.frame_index)
 		debug_mapped: rawptr
 		if frame_slot >= 0 && frame_slot < MAX_FRAMES_IN_FLIGHT {
 			debug_mapped = st.terrain_cull_debug_mapped[frame_slot]
 			if debug_mapped != nil {
 				// GPU wrote this slot's records; make them visible to the CPU read.
 				_ = vma.InvalidateAllocation(
-					VULKAN_STATE.allocator,
+					BF_GPU_STATE.vulkan.allocator,
 					st.terrain_cull_debug_buffers[frame_slot].allocation,
 					0,
 					vk.DeviceSize(vk.WHOLE_SIZE),
@@ -414,10 +414,10 @@ culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
 			// the GPU keeps leaves the CPU frustum test rejects (a frustum data/flag
 			// bug) versus dropping them (working cull, overlay-only symptom).
 			if terrain_probe_enabled() && inst == 0 &&
-			   (MODULE_STATE_VALUE.frame_ctx.frame_idx % 60) == 0 {
+			   (BF_GPU_STATE.module.frame_ctx.frame_idx % 60) == 0 {
 				fmt.printfln(
 					"[BF_GPU/CULLDBG] frame=%d mapped=%v readback=%d boxes=%d matched=%d outside=%d",
-					MODULE_STATE_VALUE.frame_ctx.frame_idx, debug_mapped != nil,
+					BF_GPU_STATE.module.frame_ctx.frame_idx, debug_mapped != nil,
 					readback_count, n, matched, outside,
 				)
 			}
@@ -428,12 +428,12 @@ culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
 renderer_set_debug_settings :: proc(settings: ^Renderer_Debug_Settings) {
 	if settings == nil do return
 	when ODIN_DEBUG {
-		MODULE_STATE_VALUE.debug = settings^
+		BF_GPU_STATE.module.debug = settings^
 	}
 }
 
 renderer_get_debug_view :: proc() -> Debug_View {
-	return MODULE_STATE_VALUE.debug.view
+	return BF_GPU_STATE.module.debug.view
 }
 
 // View classification (used by the geometry and post passes).
@@ -442,12 +442,12 @@ renderer_get_debug_view :: proc() -> Debug_View {
 // Debug_View ordinal for the fragment-shading views and 0 otherwise.
 debug_view_geometry_code :: proc() -> u32 {
 	when ODIN_DEBUG {
-		#partial switch MODULE_STATE_VALUE.debug.view {
+		#partial switch BF_GPU_STATE.module.debug.view {
 		case .Wireframe:
 			// Degrade to normal shading when the driver lacks fillModeNonSolid.
-			return debug_wireframe_pipeline_available() ? u32(MODULE_STATE_VALUE.debug.view) : 0
+			return debug_wireframe_pipeline_available() ? u32(BF_GPU_STATE.module.debug.view) : 0
 		case .Normals, .Albedo, .Metallic, .Roughness, .LOD, .Unlit:
-			return u32(MODULE_STATE_VALUE.debug.view)
+			return u32(BF_GPU_STATE.module.debug.view)
 		case:
 			return 0
 		}
@@ -459,7 +459,7 @@ debug_view_geometry_code :: proc() -> u32 {
 // the sky is skipped and the composite passes the HDR through.
 debug_view_raw_geometry :: proc() -> bool {
 	when ODIN_DEBUG {
-		#partial switch MODULE_STATE_VALUE.debug.view {
+		#partial switch BF_GPU_STATE.module.debug.view {
 		case .Wireframe:
 			return debug_wireframe_pipeline_available()
 		case .Normals, .Albedo, .Metallic, .Roughness, .LOD, .Unlit:
@@ -483,20 +483,20 @@ debug_wireframe_pipeline_available :: proc() -> bool {
 // (0 = Off, RELEASE always 0).
 debug_view_ordinal :: proc() -> u32 {
 	when ODIN_DEBUG {
-		if MODULE_STATE_VALUE.debug.view == .Wireframe && !debug_wireframe_pipeline_available() {
+		if BF_GPU_STATE.module.debug.view == .Wireframe && !debug_wireframe_pipeline_available() {
 			return 0
 		}
-		if MODULE_STATE_VALUE.debug.view == .Overdraw && !debug_overdraw_available() {
+		if BF_GPU_STATE.module.debug.view == .Overdraw && !debug_overdraw_available() {
 			return 0
 		}
-		return u32(MODULE_STATE_VALUE.debug.view)
+		return u32(BF_GPU_STATE.module.debug.view)
 	}
 	return 0
 }
 
 debug_overdraw_available :: proc() -> bool {
 	when ODIN_DEBUG {
-		return POST_CHAIN_STATE.overdraw.image != {} &&
+		return BF_GPU_STATE.vulkan.post_chain.overdraw.image != {} &&
 			VULKAN_TRADITIONAL_STATE.pipeline_overdraw != nil
 	}
 	return false
@@ -504,7 +504,7 @@ debug_overdraw_available :: proc() -> bool {
 
 debug_overdraw_active :: proc() -> bool {
 	when ODIN_DEBUG {
-		return MODULE_STATE_VALUE.debug.view == .Overdraw && debug_overdraw_available()
+		return BF_GPU_STATE.module.debug.view == .Overdraw && debug_overdraw_available()
 	}
 	return false
 }
@@ -525,11 +525,11 @@ terrain_wireframe_available :: proc() -> bool {
 @(private)
 terrain_debug_code :: proc() -> u32 {
 	when ODIN_DEBUG {
-		#partial switch MODULE_STATE_VALUE.debug.view {
+		#partial switch BF_GPU_STATE.module.debug.view {
 		case .Wireframe:
 			return terrain_wireframe_available() ? 1 : 0
 		case .Normals, .Albedo, .Metallic, .Roughness, .LOD, .Unlit, .Splatmap:
-			return u32(MODULE_STATE_VALUE.debug.view)
+			return u32(BF_GPU_STATE.module.debug.view)
 		case:
 			return 0
 		}
@@ -743,7 +743,7 @@ terrain_rebuild_generated :: proc(source, depth_source: string) -> bool {
 		depth_frag = compile_generated_glsl(depth_source, "fragment", "terrain_depth")
 	}
 
-	formats := [1]vk.Format{POST_CHAIN_STATE.hdr.format}
+	formats := [1]vk.Format{BF_GPU_STATE.vulkan.post_chain.hdr.format}
 	desc := Graphics_Pipeline_Description {
 		name                   = "BF_GPU.Terrain.Generated",
 		vertex_shader          = st.terrain_vertex_shader,
@@ -768,7 +768,7 @@ terrain_rebuild_generated :: proc(source, depth_source: string) -> bool {
 		uses_classic_sets      = false,
 	}
 
-	_ = vk.DeviceWaitIdle(VULKAN_STATE.device)
+	_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 	pipeline := vulkan_create_graphics_pipeline(&desc)
 	if pipeline == nil {
 		vulkan_backend_destroy_shader_impl(frag)
@@ -825,7 +825,7 @@ terrain_consume_generated :: proc() {
 		TERRAIN_GENERATED.reset_pending = false
 		TERRAIN_GENERATED.pending = false
 		if st.terrain_generated {
-			_ = vk.DeviceWaitIdle(VULKAN_STATE.device)
+			_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 			if st.terrain_generated_pipeline != nil {
 				vulkan_backend_destroy_pipeline_impl(st.terrain_generated_pipeline)
 				st.terrain_generated_pipeline = nil
@@ -1270,7 +1270,7 @@ set_scene_clip :: proc(rect: [4]f32) {
 
 	// The 3D pass renders at the clip resolution so the camera aspect and the
 	// post chain targets match the viewport cell instead of the whole window.
-	if extent := VULKAN_STATE.swapchain.extent; extent.width > 0 && extent.height > 0 {
+	if extent := BF_GPU_STATE.vulkan.swapchain.extent; extent.width > 0 && extent.height > 0 {
 		clip := scene_clip_rect(extent)
 		if clip.extent.width > 0 && clip.extent.height > 0 {
 			renderer_set_viewport(f32(clip.extent.width), f32(clip.extent.height))
@@ -1305,7 +1305,7 @@ scene_clip_rect :: proc(extent: vk.Extent2D) -> vk.Rect2D {
 vulkan_debug_init :: proc() -> bool {
 	st := &DEBUG_STATE
 		if st.initialized do return true
-		if VULKAN_STATE.device == nil do return false
+		if BF_GPU_STATE.vulkan.device == nil do return false
 		// Allow a fresh lazy line-buffer allocation after a re-init.
 		DEBUG_LINES_ALLOC_FAILED = false
 
@@ -1327,7 +1327,7 @@ vulkan_debug_init :: proc() -> bool {
 			return false
 		}
 
-		formats := [1]vk.Format{POST_CHAIN_STATE.hdr.format}
+		formats := [1]vk.Format{BF_GPU_STATE.vulkan.post_chain.hdr.format}
 		desc := Graphics_Pipeline_Description {
 			name                   = "BF_GPU.Debug.Lines",
 			vertex_shader          = vert,
@@ -1437,7 +1437,7 @@ vulkan_debug_init :: proc() -> bool {
 				// Wireframe terrain for the viewport Wireframe view. It shares the
 				// prototype shaders and only flips the raster fill mode; it is absent
 				// when the device lacks fillModeNonSolid and the view degrades to lit.
-				if VULKAN_STATE.fill_mode_non_solid_available {
+				if BF_GPU_STATE.vulkan.fill_mode_non_solid_available {
 					wire := tdesc
 					wire.name         = "BF_GPU.Terrain.Wireframe"
 					wire.polygon_mode = .LINE
@@ -1451,8 +1451,8 @@ vulkan_debug_init :: proc() -> bool {
 				// Terrain replay into the additive overdraw target, so the heightfield
 				// shows up in the Overdraw view. Optional: a failure only leaves the
 				// terrain out of the accumulation.
-				overdraw_format := POST_CHAIN_STATE.overdraw.format
-				if overdraw_format != .UNDEFINED && POST_CHAIN_STATE.overdraw.image != {} {
+				overdraw_format := BF_GPU_STATE.vulkan.post_chain.overdraw.format
+				if overdraw_format != .UNDEFINED && BF_GPU_STATE.vulkan.post_chain.overdraw.image != {} {
 					tofrag := vulkan_backend_compile_shader_impl(
 						strings.clone_to_cstring("Passes/Terrain/TerrainOverdraw.frag", context.temp_allocator),
 						strings.clone_to_cstring("fragment", context.temp_allocator),
@@ -1509,7 +1509,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if mesh_created {
 				mesh_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, mesh_buf.allocation, &mesh_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, mesh_buf.allocation, &mesh_mapped) == .SUCCESS {
 					st.mesh_buffers[slot] = mesh_buf
 					st.mesh_mapped[slot] = mesh_mapped
 				} else {
@@ -1527,7 +1527,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if index_created {
 				index_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, index_buf.allocation, &index_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, index_buf.allocation, &index_mapped) == .SUCCESS {
 					st.terrain_index_buffers[slot] = index_buf
 					st.terrain_index_mapped[slot] = index_mapped
 				} else {
@@ -1541,7 +1541,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if args_created {
 				args_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, args_buf.allocation, &args_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, args_buf.allocation, &args_mapped) == .SUCCESS {
 					st.terrain_args_buffers[slot] = args_buf
 					st.terrain_args_mapped[slot] = args_mapped
 				} else {
@@ -1559,7 +1559,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if height_created {
 				height_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, height_buf.allocation, &height_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, height_buf.allocation, &height_mapped) == .SUCCESS {
 					st.terrain_height_buffers[slot] = height_buf
 					st.terrain_height_mapped[slot] = height_mapped
 				} else {
@@ -1573,7 +1573,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if node_created {
 				node_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, node_buf.allocation, &node_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, node_buf.allocation, &node_mapped) == .SUCCESS {
 					st.terrain_node_buffers[slot] = node_buf
 					st.terrain_node_mapped[slot] = node_mapped
 				} else {
@@ -1587,7 +1587,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if root_created {
 				root_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, root_buf.allocation, &root_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, root_buf.allocation, &root_mapped) == .SUCCESS {
 					st.terrain_root_buffers[slot] = root_buf
 					st.terrain_root_mapped[slot] = root_mapped
 				} else {
@@ -1604,7 +1604,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if decal_created {
 				decal_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, decal_buf.allocation, &decal_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, decal_buf.allocation, &decal_mapped) == .SUCCESS {
 					st.terrain_decal_buffers[slot] = decal_buf
 					st.terrain_decal_mapped[slot] = decal_mapped
 				} else {
@@ -1620,7 +1620,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if splat_created {
 				splat_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, splat_buf.allocation, &splat_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, splat_buf.allocation, &splat_mapped) == .SUCCESS {
 					st.terrain_splat_buffers[slot] = splat_buf
 					st.terrain_splat_mapped[slot] = splat_mapped
 				} else {
@@ -1637,7 +1637,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if bounds_created {
 				bounds_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, bounds_buf.allocation, &bounds_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, bounds_buf.allocation, &bounds_mapped) == .SUCCESS {
 					st.terrain_bounds_buffers[slot] = bounds_buf
 					st.terrain_bounds_mapped[slot] = bounds_mapped
 				} else {
@@ -1653,7 +1653,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if cull_debug_created {
 				cull_debug_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, cull_debug_buf.allocation, &cull_debug_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, cull_debug_buf.allocation, &cull_debug_mapped) == .SUCCESS {
 					// Zero so the count slot reads 0 before the first cull frame.
 					mem.zero(cull_debug_mapped, int(TERRAIN_CULL_DEBUG_TOTAL_BYTES))
 					st.terrain_cull_debug_buffers[slot] = cull_debug_buf
@@ -1689,7 +1689,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if chunk_created {
 				chunk_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, chunk_buf.allocation, &chunk_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, chunk_buf.allocation, &chunk_mapped) == .SUCCESS {
 					st.terrain_chunk_buffers[slot] = chunk_buf
 					st.terrain_chunk_mapped[slot] = chunk_mapped
 				} else {
@@ -1756,7 +1756,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if prepass_root_created {
 				prepass_root_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, prepass_root_buf.allocation, &prepass_root_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, prepass_root_buf.allocation, &prepass_root_mapped) == .SUCCESS {
 					st.terrain_prepass_root_buffers[slot] = prepass_root_buf
 					st.terrain_prepass_root_mapped[slot] = prepass_root_mapped
 				} else {
@@ -1773,7 +1773,7 @@ vulkan_debug_init :: proc() -> bool {
 			)
 			if preview_created {
 				preview_mapped: rawptr
-				if vma.MapMemory(VULKAN_STATE.allocator, preview_buf.allocation, &preview_mapped) == .SUCCESS {
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, preview_buf.allocation, &preview_mapped) == .SUCCESS {
 					st.preview_buffers[slot] = preview_buf
 					st.preview_mapped[slot] = preview_mapped
 				} else {
@@ -1792,73 +1792,73 @@ vulkan_debug_shutdown :: proc() {
 	for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		if st.buffers[slot].allocation != nil {
 			if st.mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.buffers[slot])
 		}
 		if st.mesh_buffers[slot].allocation != nil {
 			if st.mesh_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.mesh_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.mesh_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.mesh_buffers[slot])
 		}
 		if st.terrain_height_buffers[slot].allocation != nil {
 			if st.terrain_height_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_height_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_height_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_height_buffers[slot])
 		}
 		if st.terrain_node_buffers[slot].allocation != nil {
 			if st.terrain_node_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_node_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_node_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_node_buffers[slot])
 		}
 		if st.terrain_root_buffers[slot].allocation != nil {
 			if st.terrain_root_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_root_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_root_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_root_buffers[slot])
 		}
 		if st.terrain_decal_buffers[slot].allocation != nil {
 			if st.terrain_decal_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_decal_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_decal_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_decal_buffers[slot])
 		}
 		if st.terrain_splat_buffers[slot].allocation != nil {
 			if st.terrain_splat_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_splat_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_splat_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_splat_buffers[slot])
 		}
 		if st.preview_buffers[slot].allocation != nil {
 			if st.preview_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.preview_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.preview_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.preview_buffers[slot])
 		}
 		if st.terrain_index_buffers[slot].allocation != nil {
 			if st.terrain_index_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_index_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_index_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_index_buffers[slot])
 		}
 		if st.terrain_args_buffers[slot].allocation != nil {
 			if st.terrain_args_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_args_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_args_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_args_buffers[slot])
 		}
 		if st.terrain_bounds_buffers[slot].allocation != nil {
 			if st.terrain_bounds_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_bounds_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_bounds_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_bounds_buffers[slot])
 		}
 		if st.terrain_cull_debug_buffers[slot].allocation != nil {
 			if st.terrain_cull_debug_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_cull_debug_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_cull_debug_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_cull_debug_buffers[slot])
 		}
@@ -1870,7 +1870,7 @@ vulkan_debug_shutdown :: proc() {
 		}
 		if st.terrain_chunk_buffers[slot].allocation != nil {
 			if st.terrain_chunk_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_chunk_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_chunk_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_chunk_buffers[slot])
 		}
@@ -1894,7 +1894,7 @@ vulkan_debug_shutdown :: proc() {
 		}
 		if st.terrain_prepass_root_buffers[slot].allocation != nil {
 			if st.terrain_prepass_root_mapped[slot] != nil {
-				vma.UnmapMemory(VULKAN_STATE.allocator, st.terrain_prepass_root_buffers[slot].allocation)
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_prepass_root_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_prepass_root_buffers[slot])
 		}
@@ -1989,7 +1989,7 @@ debug_lines_ensure :: proc(slot: int) -> bool {
 		return false
 	}
 	mapped: rawptr
-	if vma.MapMemory(VULKAN_STATE.allocator, buf.allocation, &mapped) != .SUCCESS {
+	if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, buf.allocation, &mapped) != .SUCCESS {
 		vulkan_destroy_buffer_now(&buf)
 		DEBUG_LINES_ALLOC_FAILED = true
 		return false
@@ -2019,7 +2019,7 @@ debug_lines_build :: proc(slot: int, view: Debug_View) -> (addr: u64, vertex_cou
 		verts := cast([^]Debug_Line_Vertex)st.mapped[slot]
 		count := 0
 		if view == .ChunkBounds {
-			for chunk, i in MODULE_STATE_VALUE.scene.chunks {
+			for chunk, i in BF_GPU_STATE.module.scene.chunks {
 				if count + len(DEBUG_LINE_EDGES) * 2 > DEBUG_LINE_MAX_VERTICES do break
 
 				mn := chunk.bounds.min
@@ -2126,7 +2126,7 @@ debug_lines_build :: proc(slot: int, view: Debug_View) -> (addr: u64, vertex_cou
 
 		// The mapping is usually coherent (CPU_TO_GPU); the explicit flush keeps
 		// non-coherent heaps correct and is ignored when coherent.
-		_ = vma.FlushAllocation(VULKAN_STATE.allocator, st.buffers[slot].allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE))
+		_ = vma.FlushAllocation(BF_GPU_STATE.vulkan.allocator, st.buffers[slot].allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE))
 		return u64(st.buffers[slot].device_address), u32(count)
 }
 
@@ -2134,18 +2134,18 @@ debug_lines_build :: proc(slot: int, view: Debug_View) -> (addr: u64, vertex_cou
 // traditional HDR scope.
 debug_record_lines :: proc(cmd: vk.CommandBuffer) {
 		if cmd == {} do return
-		view := MODULE_STATE_VALUE.debug.view
+		view := BF_GPU_STATE.module.debug.view
 		include_overlay := view == .ChunkBounds || view == .CullingBounds
 		if !include_overlay && overlay_lines_count() == 0 do return
 		st := &DEBUG_STATE
 		if !st.initialized || st.pipeline == nil do return
 
-		gpu := &MODULE_STATE_VALUE.gpu
+		gpu := &BF_GPU_STATE.module.gpu
 		camera_index := int(gpu.frame_active_camera)
 		if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return
 		view_proj := gpu.cameras.data[camera_index].view_proj_vulkan
 
-		slot := int(VULKAN_STATE.frame_index)
+		slot := int(BF_GPU_STATE.vulkan.frame_index)
 		addr, count := debug_lines_build(slot, view)
 		if addr == 0 || count == 0 do return
 
@@ -2200,10 +2200,10 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
 	// Apply a pending graph-derived fragment before drawing this frame.
 	terrain_consume_generated()
 
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
 
-	gpu := &MODULE_STATE_VALUE.gpu
+	gpu := &BF_GPU_STATE.module.gpu
 	camera_index := int(gpu.frame_active_camera)
 	if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return
 	view_proj := gpu.cameras.data[camera_index].view_proj_vulkan
@@ -2227,7 +2227,7 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
 		n := overlay_mesh_copy_terrain(st.mesh_mapped[slot])
 		if n >= 3 {
 			_ = vma.FlushAllocation(
-				VULKAN_STATE.allocator,
+				BF_GPU_STATE.vulkan.allocator,
 				st.mesh_buffers[slot].allocation,
 				0,
 				vk.DeviceSize(vk.WHOLE_SIZE),
@@ -2256,7 +2256,7 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
 		pn := overlay_preview_mesh_copy(cast([^]Debug_Line_Vertex)st.preview_mapped[slot])
 		if pn >= 3 {
 			_ = vma.FlushAllocation(
-				VULKAN_STATE.allocator,
+				BF_GPU_STATE.vulkan.allocator,
 				st.preview_buffers[slot].allocation,
 				0,
 				vk.DeviceSize(vk.WHOLE_SIZE),

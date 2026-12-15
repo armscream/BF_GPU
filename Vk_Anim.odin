@@ -35,7 +35,7 @@ VULKAN_ANIM_STATE: Vulkan_Anim_State
 vulkan_anim_init :: proc() -> bool {
 	state := &VULKAN_ANIM_STATE
 	if state.initialized do return true
-	if VULKAN_STATE.device == nil do return false
+	if BF_GPU_STATE.vulkan.device == nil do return false
 
 	path := strings.clone_to_cstring(ANIM_BLEND_SHADER_PATH, context.temp_allocator)
 	shader := vulkan_backend_compile_shader_impl(path, "compute")
@@ -198,7 +198,7 @@ vulkan_anim_record :: proc(
 	vulkan_anim_sm_init :: proc() -> bool {
 		state := &VULKAN_ANIM_SM
 		if state.initialized do return true
-		if VULKAN_STATE.device == nil do return false
+		if BF_GPU_STATE.vulkan.device == nil do return false
 
 		path := strings.clone_to_cstring(ANIM_STATE_SHADER_PATH, context.temp_allocator)
 		shader := vulkan_backend_compile_shader_impl(path, "compute")

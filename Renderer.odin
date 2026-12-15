@@ -1,9 +1,5 @@
-// BF_GPU/Renderer.odin
-//
-// Public renderer module surface. Owns host-side state (Frame_Context_State +
-// Render_Scene_State) and exposes the per-frame DAG systems: extraction
-// (Plan -> stripes -> Merge), upload, submit, present. GPU work goes through
-// the GPU_Backend interface; this file never imports Vulkan directly.
+// Public renderer module surface. GPU work goes through GPU_Backend; this file
+// never imports Vulkan directly.
 
 package BF_GPU  
 
@@ -12,6 +8,7 @@ import "core:fmt"
 import "core:log"
 import "core:os"
 import "core:strconv"
+import "core:sync"
 import "core:time"
 import "../../Core"
 import mth "../../Core/BF_Math"
@@ -73,9 +70,7 @@ Module_State :: struct {
 	// True after the first frame in which the GPU-completion gate was armed;
 	// the first frame has no prior submission to wait on.
 	gpu_completion_armed: bool,
-	// Renderer-side pending destruction list (Asset_Sync.odin).
 	pending_destroys: Asset_Sync_Pending,
-	// Runtime asset loader (Asset_Loader.odin).
 	asset_db:        ^Core.Asset_DB,
 	asset_root:      string,
 	asset_loader:    Asset_Loader,
@@ -92,17 +87,20 @@ Module_State :: struct {
 	// Set by the scene-mirror node; the frame-mirror node skips its work when
 	// the GPU scene update failed this frame.
 	upload_scene_ok: bool,
-	// Wall time of the last asset-loader node, read by the submit probe.
+	// Asset-loader node wall time, read by the submit probe.
 	asset_step_ms: f64,
 }
 
+Renderer_Runtime_State :: struct {
+	module:            Module_State,
+	vulkan:            Vulkan_Context,
+	diagnostics:       Renderer_Diagnostics,
+	diagnostics_mutex: sync.Recursive_Mutex,
+}
 @(private)
-MODULE_STATE_VALUE: Module_State
+BF_GPU_STATE: Renderer_Runtime_State
 
-// ===========================================================================
-// Backend abstraction. The Vulkan backend implements this interface and
-// registers it via register_gpu_backend(). All GPU calls go through here.
-// ===========================================================================
+// All GPU calls go through this interface; the Vulkan backend implements it.
 
 GPU_Backend :: struct {
 	name:                string,
@@ -110,74 +108,54 @@ GPU_Backend :: struct {
 	create_pipeline:     proc(shader: rawptr, descriptor: rawptr) -> rawptr,
 	create_buffer:       proc(kind: Gpu_Buffer_Kind, size: u64, stride: u32) -> Gpu_Buffer_Handle,
 	get_device_address:  proc(handle: Gpu_Buffer_Handle) -> u64,
-	// get_arena_offset returns the handle's byte offset inside its arena backing
-	// buffer, so the renderer can turn a model-relative index offset into the
-	// absolute firstIndex a bind of the arena needs. Returns max(u64) when the
-	// handle is not arena-routed (a per-asset allocation), which the caller treats
-	// as "not bindable as arena index data".
+	// Returns the handle's byte offset inside its arena backing buffer, or max(u64)
+	// when the handle is not arena-routed (not bindable as arena index data).
 	get_arena_offset:    proc(handle: Gpu_Buffer_Handle) -> u64,
 	upload_buffer:       proc(handle: Gpu_Buffer_Handle, data: rawptr, size: u64) -> bool,
-	// upload_buffer_immediate performs a staging copy + one-shot submit (no host
-	// wait unless both upload rings are saturated). Used before frame recording.
+	// Staging copy + one-shot submit (no host wait unless both rings saturate).
 	upload_buffer_immediate: proc(handle: Gpu_Buffer_Handle, data: rawptr, size: u64) -> bool,
 	upload_image:          proc(handle: Gpu_Image_Handle, data: rawptr, size: u64, mip_count: u32) -> bool,
-	// begin/update_upload_batch bracket a run of asset uploads into one command
-	// buffer + submit. Optional; nil means one submit per payload.
+	// Bracket a run of uploads into one command buffer + submit; nil means one submit per payload.
 	begin_upload_batch:    proc() -> bool,
 	flush_upload_batch:    proc() -> bool,
 	record_frame:        proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool,
 	destroy_buffer:      proc(handle: Gpu_Buffer_Handle),
 	destroy_pipeline:    proc(p: rawptr),
 	destroy_shader:      proc(s: rawptr),
-	// GPU image / view / sampler creation + destruction. Handles are
-	// backend-defined; consumers never see VkImage.
+	// Handles are backend-defined; consumers never see VkImage.
 	create_image:        proc(desc: Image_Description) -> Gpu_Image_Handle,
-	// create_sparse_image is the virtual-texture path: same contract as
-	// create_image, but the image is sparse-resident with all pages bound.
-	// Optional; nil or an invalid handle falls back to create_image.
+	// Sparse-resident variant of create_image; nil/invalid falls back to create_image.
 	create_sparse_image: proc(desc: Image_Description) -> Gpu_Image_Handle,
 	create_image_view:   proc(desc: Image_View_Description) -> Gpu_Image_View_Handle,
 	create_sampler:      proc(desc: Sampler_Description) -> Gpu_Sampler_Handle,
 	destroy_image:       proc(handle: Gpu_Image_Handle),
 	destroy_image_view:  proc(handle: Gpu_Image_View_Handle),
 	destroy_sampler:     proc(handle: Gpu_Sampler_Handle),
-	// Asset-owned GPU buffer creation. Asset buffers (mesh vertex / index,
-	// optional bone / morph payloads) need different VkBufferUsageFlagBits than
-	// the frame-level persistent pools.
+	// Asset buffers need different usage bits than the frame-level persistent pools.
 	create_asset_buffer:  proc(usage: Gpu_Buffer_Usage, size: u64, stride: u32) -> Gpu_Buffer_Handle,
-	// flush_deferred_destructions retires every backend-queued destruction whose
-	// GPU work has completed (tag <= up_to). Safe when the queue is empty.
+	// Retires backend-queued destructions with tag <= up_to. Safe when the queue is empty.
 	flush_deferred_destructions: proc(up_to: u64),
-	// completed_timeline returns the latest graphics timeline value the GPU has
-	// signalled. Callers pass it as `up_to`; a frame index would free entries
-	// that are still in flight.
+	// Latest graphics timeline value the GPU has signalled; a frame index would
+	// free entries still in flight.
 	completed_timeline: proc() -> u64,
-	// timeline_snapshot returns the last *submitted* graphics / compute timeline
-	// values and the last *completed* ones. Deferred frees tag a resource with the
-	// submitted values at eviction and release it once both completed values pass
-	// those tags, so a free can never race the async compute (culling) queue.
+	// Last submitted and last completed graphics / compute timeline values.
+	// Deferred frees release once both completed values pass the submitted tags.
 	timeline_snapshot: proc() -> (submitted_graphics: u64, submitted_compute: u64, completed_graphics: u64, completed_compute: u64),
-	// last_error describes the most recent backend failure, or "" on success.
+	// Most recent backend failure, or "" on success.
 	last_error: proc() -> string,
 }
 
 register_gpu_backend :: proc(backend: ^GPU_Backend) {
 	if backend == nil do return
-	MODULE_STATE_VALUE.backend = backend
+	BF_GPU_STATE.module.backend = backend
 	log.infof("[BF_GPU] GPU backend registered: %s", backend.name)
 }
 
 unregister_gpu_backend :: proc() {
-	MODULE_STATE_VALUE.backend = nil
+	BF_GPU_STATE.module.backend = nil
 }
 
-// renderer_a_b_overrides applies the BF_GPU_* raster overrides on top of the
-// sanitized settings. Unset entries leave the project settings untouched.
-//
-//   BF_GPU_SHADOW_TAPS=<0|1|4|9>  shadow quality preset (cascades + PCSS taps)
-//   BF_GPU_RENDER_SCALE=<0.25..1> internal render resolution
-//   BF_GPU_BLOOM=0|1              bloom toggle
-//   BF_GPU_AA=0|1                 FXAA toggle
+// Applies BF_GPU_* raster env overrides on top of the sanitized settings.
 @(private)
 renderer_a_b_overrides :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Settings {
 	out := settings
@@ -201,9 +179,8 @@ renderer_a_b_overrides :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Se
 	return out
 }
 
-// Clamps the quality knobs to their supported domains so a hand-edited
-// project.toml cannot push render targets to a degenerate size or a PCF kernel
-// the shader does not implement.
+// Clamps quality knobs to supported domains so hand-edited settings cannot
+// push render targets to a degenerate size or a PCF kernel the shader lacks.
 @(private)
 sanitize_gpu_settings :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Settings {
 	out := settings
@@ -222,19 +199,16 @@ sanitize_gpu_settings :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Set
 	return out
 }
 
-////////////////////////////////////////////////////////////////////////////////////////////
-//* Public lifecycle.
 
 renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.allocator) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 
 	if s.initialized {
 		log.warn("[BF_GPU] renderer_init called twice; ignoring")
 		return true
 	}
 
-	// Diagnostics: allocate the rolling per-frame rings before any subsystem
-	// reads DIAGNOSTICS_STATE.
+	// Diagnostics rings must exist before any subsystem reads BF_GPU_STATE.diagnostics.
 	renderer_diagnostics_init()
 
 	s.allocator = allocator
@@ -293,9 +267,7 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 	s.lights = make([dynamic]ECS.Entity, 0, 16, allocator)
 	s.particles = make([dynamic]ECS.Entity, 0, 16, allocator)
 
-	// Look up the BF_ECS world service so scene extraction has something
-	// to walk. If BF_ECS is not loaded the renderer still initialises
-	// but the extraction system becomes a no-op.
+	// Extraction becomes a no-op when BF_ECS is unavailable.
 	if reg := core_service_registry(); reg != nil {
 		handle, found := Core.service_find(reg, ECS.ECS_WORLD_SERVICE_NAME)
 		if found {
@@ -314,14 +286,9 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 	}
 	extraction_source_init(&s.source, s.world, &s.store)
 
-	// Async compute culling must be decided before the device comes up: the
-	// flag selects per-slot compute pools and buffer sharing families.
-	//
-	// Enabled by default. Per-slot data is single-buffered and the compute
-	// submission is serialised behind the previous graphics submission, so the
-	// streaming upload path is safe (the old double-buffered swap that
-	// device-lost on large_scene_tex is gone). A project may opt out via
-	// async_compute_cull = false, or BF_GPU_ASYNC_COMPUTE=0 at runtime.
+	// Async compute culling must be decided before device creation: the flag
+	// selects per-slot compute pools and buffer sharing families. Enabled by
+	// default; opt out via async_compute_cull or BF_GPU_ASYNC_COMPUTE=0.
 	async_compute_requested := s.settings.async_compute_cull
 	async_compute_auto := false
 	if env := os.get_env_alloc("BF_GPU_ASYNC_COMPUTE", context.temp_allocator); len(env) > 0 {
@@ -336,61 +303,47 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 		return false
 	}
 
-	// The profile may have auto-enabled async compute during device creation;
-	// reflect the effective decision in the runtime settings.
+	// Reflect the profile's effective async-compute decision in runtime settings.
 	s.settings.async_compute_cull = vulkan_async_compute_active()
 
-	// GPU occlusion culling is only meaningful once the Hi-Z pyramid exists
-	// (built by vulkan_init). BF_GPU_HIZ=0/off disables it.
+	// Hi-Z pyramid is built by vulkan_init; BF_GPU_HIZ=0/off disables occlusion.
 	hiz_enabled := vulkan_hiz_initialized()
 	if env := os.get_env_alloc("BF_GPU_HIZ", context.temp_allocator); len(env) > 0 {
 		hiz_enabled = !(env == "0" || env == "off" || env == "false")
 	}
 	s.settings.hiz_occlusion = hiz_enabled
 
-	// Forward+ tile lighting A/B. BF_GPU_LIGHT_TILES=0/off disables the light
-	// culling dispatch and the fragment tile lookups while keeping the
-	// directional / IBL path intact.
+	// BF_GPU_LIGHT_TILES=0 disables tile culling and fragment tile lookups.
 	s.light_tiles = true
 	if env := os.get_env_alloc("BF_GPU_LIGHT_TILES", context.temp_allocator); len(env) > 0 {
 		s.light_tiles = !(env == "0" || env == "off" || env == "false")
 	}
 
-	// Bindless material-texture A/B. Off by default; BF_GPU_BINDLESS_AB=1 makes
-	// shading use neutral constants so a GPU-profile run can attribute the
-	// bindless indirection cost.
+	// BF_GPU_BINDLESS_AB=1 uses neutral material constants to attribute bindless cost.
 	s.bindless_ab_bypass = false
 	if env := os.get_env_alloc("BF_GPU_BINDLESS_AB", context.temp_allocator); len(env) > 0 {
 		s.bindless_ab_bypass = !(env == "0" || env == "off" || env == "false")
 	}
 
-	// Per-stage trace for frame-stall debugging. Read once on the main thread;
-	// the DAG step hooks only check the cached flag.
+	// Per-stage trace for frame-stall debugging; cached flag checked by DAG hooks.
 	s.stage_trace = os.get_env_alloc("BF_GPU_STAGE_TRACE", context.temp_allocator) != ""
 	RENDERER_STAGE_TRACE = s.stage_trace
 
-	// Async compute culling: report which path the session took, including the
-	// disabled case. Requested without a dedicated compute queue family means
-	// the recorder keeps the culling chain on the graphics submission (identical
-	// frames, no overlap) - which is the only outcome a single-family device
-	// like an integrated GPU can produce, so silence here reads as "on".
 	if vulkan_async_compute_active() {
 		log.info("[BF_GPU] async compute culling ON (upload + culling submit on the compute queue)")
 	} else if s.settings.async_compute_cull {
 		log.infof(
 			"[BF_GPU] async compute culling REQUESTED but unavailable (dedicated compute family=%v); culling records on graphics",
-			VULKAN_STATE.dedicated_compute_queue_available,
+			BF_GPU_STATE.vulkan.dedicated_compute_queue_available,
 		)
 	} else {
 		log.infof(
 			"[BF_GPU] async compute culling OFF (dedicated compute family=%v); culling records on graphics",
-			VULKAN_STATE.dedicated_compute_queue_available,
+			BF_GPU_STATE.vulkan.dedicated_compute_queue_available,
 		)
 	}
 
-	// Bake + upload the environment cubemap now that the device and the
-	// bindless descriptor sets exist. Failure is non-fatal: the shading
-	// path falls back to an analytic sky.
+	// Failure is non-fatal: shading falls back to an analytic sky.
 	s.environment = Environment_GPU{bindless = INVALID_INDEX}
 	if s.backend == nil || !gpu_environment_create(s.backend, &s.environment) {
 		log.warn("[BF_GPU] environment cubemap unavailable; using analytic sky")
@@ -398,13 +351,8 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 	}
 	s.frame_ctx.frame_ctx.active_environment_index = s.environment.bindless
 
-	// GPU culling (frustum + Hi-Z occlusion + draw compaction + Morton) is the
-	// default on every adapter because it is the only path that performs depth
-	// (Hi-Z occlusion) culling. The CPU visibility bridge is frustum-only, so
-	// silently choosing it on integrated GPUs disabled depth culling entirely.
-	//
-	// BF_GPU_GPU_CULLING=1 still forces the GPU path. BF_GPU_CPU_VISIBILITY=1
-	// forces the bridge for parity / A-B testing. The bridge is chosen
+	// GPU culling is default (the only path with Hi-Z depth culling).
+	// BF_GPU_CPU_VISIBILITY=1 forces the frustum-only bridge; it is chosen
 	// automatically only when the GPU culling pipeline failed to initialise.
 	gpu_culling_opt_in := os.get_env_alloc("BF_GPU_GPU_CULLING", context.temp_allocator) == "1"
 	cpu_visibility_opt_in := os.get_env_alloc("BF_GPU_CPU_VISIBILITY", context.temp_allocator) == "1"
@@ -416,14 +364,10 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 		log.infof("[BF_GPU] GPU visibility active (Hi-Z depth culling=%v)", s.settings.hiz_occlusion)
 	}
 
-	// Persistent buffer creation is the backend's job. Once the backend
-	// calls create_buffer() for every Gpu_Buffer_Kind, refresh_frame_addresses()
-	// copies the resulting device addresses into the FrameGlobalContext
-	// mirror so the culling shaders can read them.
+	// refresh_frame_addresses() copies buffer device addresses into the
+	// FrameGlobalContext mirror for the culling shaders.
 
-	// Wire the GPU completion external node + pre-frame hook on the
-	// BF_DAG scheduler service. Failure is non-fatal (the renderer
-	// still works; only the GPU completion gate is a no-op).
+	// Wire the GPU completion node on BF_DAG; failure only disables the gate.
 	if reg := core_service_registry(); reg != nil {
 		handle, found := Core.service_find(reg, Core.BF_DAG_SCHEDULER_SERVICE_NAME)
 		if found {
@@ -452,7 +396,7 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 }
 
 renderer_shutdown :: proc() {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return
 
 	// The clipmap builders run on their own threads and execute module code; join
@@ -473,47 +417,30 @@ renderer_shutdown :: proc() {
 	gpu_store_destroy(&s.store)
 	asset_sync_pending_destroy(&s.pending_destroys)
 	frame_context_destroy(&s.frame_ctx)
-	// Diagnostics: tear down only after Vulkan has gone away (so the
-	// Vulkan-side helpers had a chance to release the query pool +
-	// debug messenger). Init was called early; shutdown happens at
-	// the very end so any final-frame dump still sees live data.
+	// Tear down last so final-frame dumps still see live data.
 	renderer_diagnostics_shutdown()
 	s^ = {}
 	log.info("[BF_GPU] renderer shutdown")
 }
 
-// ===========================================================================
-//* GPU completion external node.
-//
-// The pre-frame hook re-attaches a wait on this node for FramePresent every
-// frame. The signal is driven by the Vulkan backend's non-blocking poll of the
-// graphics timeline semaphore (vulkan_poll_graphics_completion), so the node is
-// only released once the GPU actually finished the submission.
+// The GPU completion node is released by the backend's non-blocking timeline poll.
 
-// gpu_completion_pre_frame_hook re-attaches a wait on the GPU completion node
-// to FramePresent at the top of every begin_frame. Package-visible so
-// tests_gpu_completion.odin can simulate a frame's begin_frame.
+// Re-attaches the completion wait at frame begin; package-visible for tests.
 gpu_completion_pre_frame_hook :: proc(runtime_raw: rawptr, user_data: rawptr) {
 	_ = runtime_raw
-	// begin_frame runs after every module is activated, so this is the first
-	// point where the editor UI and renderer pipelines are both ready. Reveal
-	// the window here; the frame about to be recorded is the one the user sees.
+	// First point where UI and renderer pipelines are both ready; reveal the window.
 	window_show_once()
 	state := cast(^Module_State)user_data
 	if state == nil || state.scheduler == nil do return
 	if state.gpu_complete == Core.EXTERNAL_NODE_HANDLE_INVALID do return
 
-	// The gate is an optimisation, not a correctness requirement (the swapchain
-	// acquire already throttles), so leave FramePresent ungated until completion
-	// is signalled from a device-side callback instead of a poll.
+	// The gate is an optimisation; leave FramePresent ungated until completion is signalled.
 	state.gpu_completion_armed = true
 }
 
-// gpu_completion_setup wires the GPU completion node + pre-frame hook on the
-// BF_DAG scheduler. False means "BF_DAG unavailable; the renderer still works
-// but the GPU gate is a no-op". Package-visible for tests.
+// False means BF_DAG is unavailable; the GPU gate becomes a no-op. Package-visible for tests.
 gpu_completion_setup :: proc() -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if s.scheduler == nil do return false
 	if s.scheduler.external_create == nil do return false
 	if s.scheduler.register_pre_frame_hook == nil do return false
@@ -541,10 +468,9 @@ gpu_completion_setup :: proc() -> bool {
 	return true
 }
 
-// gpu_completion_teardown removes the node + pre-frame hook. Package-visible
-// for tests.
+// Removes the node + pre-frame hook. Package-visible for tests.
 gpu_completion_teardown :: proc() {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if s.scheduler == nil do return
 	if s.gpu_complete != Core.EXTERNAL_NODE_HANDLE_INVALID &&
 	   s.scheduler.external_destroy != nil {
@@ -553,11 +479,10 @@ gpu_completion_teardown :: proc() {
 	s.gpu_complete = Core.EXTERNAL_NODE_HANDLE_INVALID
 }
 
-// gpu_completion_signal signals then resets the node so the next pre-frame
-// hook can re-arm. Reset clears the signaled flag and waiter list (a leftover
-// waiter would block the new frame's DAG node). Package-visible for tests.
+// Signals then resets the node so the next pre-frame hook can re-arm; a leftover
+// waiter would block the new frame's DAG node. Package-visible for tests.
 gpu_completion_signal :: proc() {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if s.scheduler == nil do return
 	if s.gpu_complete == Core.EXTERNAL_NODE_HANDLE_INVALID do return
 
@@ -571,16 +496,11 @@ gpu_completion_signal :: proc() {
 
 
 
-// ===========================================================================
-//* Camera registry.
-//
-// Explicit active-camera semantics: the renderer owns the camera set and the
-// designation; extraction never picks "the first camera it found". A
-// registered entity is a Render_Camera only while it carries a Camera
-// component.
+// Renderer-owned camera registry; extraction never guesses the active camera.
+// A registered entity renders only while it carries a Camera component.
 
 renderer_register_camera :: proc(entity: ECS.Entity) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || entity == ECS.ENTITY_INVALID do return false
 	for existing in s.cameras {
 		if existing == entity do return true
@@ -590,7 +510,7 @@ renderer_register_camera :: proc(entity: ECS.Entity) -> bool {
 }
 
 renderer_unregister_camera :: proc(entity: ECS.Entity) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return false
 	for existing, index in s.cameras {
 		if existing == entity {
@@ -603,10 +523,9 @@ renderer_unregister_camera :: proc(entity: ECS.Entity) -> bool {
 	return false
 }
 
-// Lights are renderer-owned like cameras: extracted from this list rather than
-// a chunk walk, so a fixture needs no Render_Model.
+// Renderer-owned like cameras: extracted from this list, so a fixture needs no Render_Model.
 renderer_register_light :: proc(entity: ECS.Entity) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || entity == ECS.ENTITY_INVALID do return false
 	for existing in s.lights {
 		if existing == entity do return true
@@ -616,7 +535,7 @@ renderer_register_light :: proc(entity: ECS.Entity) -> bool {
 }
 
 renderer_unregister_light :: proc(entity: ECS.Entity) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return false
 	for existing, index in s.lights {
 		if existing == entity {
@@ -628,7 +547,7 @@ renderer_unregister_light :: proc(entity: ECS.Entity) -> bool {
 }
 
 renderer_register_particle_emitter :: proc(entity: ECS.Entity) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || entity == ECS.ENTITY_INVALID do return false
 	for existing in s.particles {
 		if existing == entity do return true
@@ -638,7 +557,7 @@ renderer_register_particle_emitter :: proc(entity: ECS.Entity) -> bool {
 }
 
 renderer_unregister_particle_emitter :: proc(entity: ECS.Entity) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return false
 	for existing, index in s.particles {
 		if existing == entity {
@@ -649,9 +568,9 @@ renderer_unregister_particle_emitter :: proc(entity: ECS.Entity) -> bool {
 	return false
 }
 
-// The camera the frame is rendered from. Registers the entity if needed.
+// Registers the entity if needed.
 renderer_set_active_camera :: proc(entity: ECS.Entity) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return false
 	if entity == ECS.ENTITY_INVALID {
 		s.source.active_camera = ECS.ENTITY_INVALID
@@ -662,10 +581,9 @@ renderer_set_active_camera :: proc(entity: ECS.Entity) -> bool {
 	return true
 }
 
-// The camera culling and streaming are driven from. Defaults to the active
-// camera when never set.
+// Defaults to the active camera when never set.
 renderer_set_main_camera :: proc(entity: ECS.Entity) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return false
 	if entity == ECS.ENTITY_INVALID {
 		s.source.main_camera = ECS.ENTITY_INVALID
@@ -677,7 +595,7 @@ renderer_set_main_camera :: proc(entity: ECS.Entity) -> bool {
 }
 
 renderer_active_camera :: proc() -> ECS.Entity {
-	return MODULE_STATE_VALUE.scene.active_camera_entity
+	return BF_GPU_STATE.module.scene.active_camera_entity
 }
 
 @(private)
@@ -696,9 +614,7 @@ bounds_debug_enabled :: proc() -> bool {
 	return BOUNDS_DEBUG_STATE != 0
 }
 
-// bounds_debug_dump prints one early and one settled snapshot of what the scene
-// bounds pass sees, so a camera that frames the wrong extent can be traced to
-// an unresolved instance, a spatial box or a stale store without a debugger.
+// Prints early/settled scene-bounds snapshots for BF_GPU_DEBUG_BOUNDS.
 @(private)
 bounds_debug_dump :: proc(s: ^Module_State, tag: string, lo, hi: mth.Vec3) {
 	live, unresolved: u32
@@ -767,10 +683,8 @@ renderer_update_scene_bounds :: proc(s: ^Module_State) {
 		if int(idx) >= len(s.scene.transforms) do continue
 		world := s.scene.transforms[idx].world
 
-		// Union the world-space spatial bounds the culling chain tests with the
-		// model's own local bounds. A skinned map entity can carry a small or
-		// point spatial box (the armature origin) while its mesh spans the full
-		// character, so neither source alone frames the scene.
+		// Union world-space spatial bounds with model bounds: a skinned entity may
+		// carry a point spatial box while its mesh spans the full character.
 		included := false
 		if int(instance.spatial_index) < len(s.scene.spatial) {
 			box := s.scene.spatial[instance.spatial_index].bounds
@@ -783,9 +697,7 @@ renderer_update_scene_bounds :: proc(s: ^Module_State) {
 			}
 		}
 
-		// Extraction resolves `gpu_model` from the store, but the store can land a
-		// frame after the CPU mirror. Fall back to the source asset id so framing
-		// never depends on that race.
+		// The store can land a frame after the CPU mirror; fall back to source asset id.
 		model_id := instance.gpu_model
 		if model_id == GPU_MODEL_INVALID && int(i) < len(s.scene.origins) {
 			model_id = gpu_model_find(&s.store, s.scene.origins[i].model.id)
@@ -799,12 +711,9 @@ renderer_update_scene_bounds :: proc(s: ^Module_State) {
 				lo[axis] = min(lo[axis], box.min[axis])
 				hi[axis] = max(hi[axis], box.max[axis])
 			}
-			// Skinned payloads bake the node transform into the cooked mesh but keep
-			// the skeleton in its source units, so the palette maps model space back
-			// through the instance transform. The world-transformed AABB can then be
-			// orders of magnitude smaller than the rendered character. Include the
-			// model extent anchored at the instance origin so framing never locks
-			// onto a sliver. Static models trust the world transform alone.
+			// Skinned payloads keep the skeleton in source units, so the transformed
+			// AABB can be far smaller than the rendered character. Include the model
+			// extent at the instance origin; static models trust the world transform.
 			if model.flags & formats.BMODEL_FLAG_SKINNED != 0 {
 				origin := mth.Vec3{world[12], world[13], world[14]}
 				for axis in 0 ..< 3 {
@@ -847,68 +756,60 @@ renderer_update_scene_bounds :: proc(s: ^Module_State) {
 
 // Which chunks extraction walks. Defaults to the visible set.
 renderer_set_extraction_scope :: proc(scope: Extraction_Scope) {
-	MODULE_STATE_VALUE.source.scope = scope
+	BF_GPU_STATE.module.source.scope = scope
 }
 
 // renderer_set_preview_mode makes extraction skip every MapDB entity so an
 // editor tool can publish a map-free preview. Cameras, lights and the post chain
 // still run, so the overlays composite exactly as they do over a level.
 renderer_set_preview_mode :: proc(active: bool) {
-	MODULE_STATE_VALUE.preview_active = active
+	BF_GPU_STATE.module.preview_active = active
 }
 
 renderer_extraction_stats :: proc() -> Extraction_Stats {
-	return MODULE_STATE_VALUE.stats
+	return BF_GPU_STATE.module.stats
 }
 
 renderer_render_scene :: proc() -> ^Render_Scene {
-	return &MODULE_STATE_VALUE.scene
+	return &BF_GPU_STATE.module.scene
 }
 
 renderer_gpu_scene :: proc() -> ^GPU_Scene {
-	return &MODULE_STATE_VALUE.gpu
+	return &BF_GPU_STATE.module.gpu
 }
 
 renderer_resource_store :: proc() -> ^GPU_Resource_Store {
-	return &MODULE_STATE_VALUE.store
+	return &BF_GPU_STATE.module.store
 }
 
-// ===========================================================================
-//* Per-frame hooks (called by the BF_DAG systems below).
-
-// Scene extraction is two DAG systems at .Render_Extract: Plan and Stage. The
-// Stage node work-steals the per-chunk reads across the worker pool via
-// Scheduler_Service.parallel_for; Merge applies the staged records in canonical
-// chunk order, so slot assignment is deterministic regardless of how the workers
-// were scheduled.
-//* DAG STEPS
+// Scene extraction runs as Plan -> Stage -> Merge at .Render_Extract. Stage
+// work-steals via parallel_for; Merge applies records in canonical chunk order,
+// so slot assignment is deterministic regardless of worker scheduling.
 @(private)
 RENDERER_STAGE_TRACE: bool
 
 @(private)
 renderer_trace :: proc(stage: string) {
 	if !RENDERER_STAGE_TRACE do return
-	fmt.printfln("[trace] f=%d %s", MODULE_STATE_VALUE.frame_ctx.frame_idx, stage)
+	fmt.printfln("[trace] f=%d %s", BF_GPU_STATE.module.frame_ctx.frame_idx, stage)
 }
 
 scene_extract_plan_step :: proc(raw_ctx: rawptr) {
 	_ = raw_ctx
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	renderer_trace("extract_plan")
 	s.extract_active = false
 	if !s.initialized do return
 	if s.world == nil do return
 
-	// A project with no authored camera still needs a view to draw
-	// anything; create the renderer-owned default once.
+	// A project with no authored camera still needs a view; create the default once.
 	renderer_ensure_fallback_camera(s)
 
 	frame_begin_ns := diag_begin_frame()
-	// Anchor for the full-frame CPU timer; frame_present_step reads and clears
-	// this so the total-frame delta lands on the SAME frame's ring slot, even
-	// though the frame_context counter has been advanced by then.
-	DIAGNOSTICS_STATE.frames_completion_anchor_ns = frame_begin_ns
-	DIAGNOSTICS_STATE.frames_completion_frame_id = s.frame_ctx.frame_idx
+	// Full-frame CPU timer anchor: frame_present_step reads and clears this so the
+	// delta lands on the same ring slot even after frame_context advances.
+	BF_GPU_STATE.diagnostics.frames_completion_anchor_ns = frame_begin_ns
+	BF_GPU_STATE.diagnostics.frames_completion_frame_id = s.frame_ctx.frame_idx
 
 	s.source.world = s.world
 	s.source.store = &s.store
@@ -918,8 +819,7 @@ scene_extract_plan_step :: proc(raw_ctx: rawptr) {
 	s.source.viewport_w = s.viewport_w
 	s.source.viewport_h = s.viewport_h
 
-	// Preview mode extracts an empty explicit set: no chunk walk, so no MapDB
-	// entity reaches the scene. Leaving preview restores the visible-chunk walk.
+	// Preview extracts an empty explicit set (no chunk walk).
 	if s.preview_active {
 		s.source.scope = .Explicit_Entities
 		s.source.entities = nil
@@ -941,7 +841,7 @@ scene_extract_plan_step :: proc(raw_ctx: rawptr) {
 }
 
 scene_extract_stage_step :: proc(raw_ctx: rawptr) {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || !s.extract_active do return
 	renderer_trace("extract_stage")
 	begin := time.tick_now()
@@ -973,7 +873,7 @@ scene_extract_stage_step :: proc(raw_ctx: rawptr) {
 
 scene_extract_merge_step :: proc(raw_ctx: rawptr) {
 	_ = raw_ctx
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || !s.extract_active do return
 
 	renderer_trace("extract_merge")
@@ -985,11 +885,10 @@ scene_extract_merge_step :: proc(raw_ctx: rawptr) {
 	renderer_update_scene_bounds(s)
 
 	diag_record_extraction(s.frame_ctx.frame_idx, &s.stats)
-	diag_finish_stage(&DIAGNOSTICS_STATE.cpu.scene_extract, s.frame_ctx.frame_idx, s.extract_begin_ns)
+	diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.scene_extract, s.frame_ctx.frame_idx, s.extract_begin_ns)
 	s.extract_active = false
 }
 
-// CULL_TRACE_FRAME is the first frame the one-shot culling summary prints on.
 // Debug builds only; counters are one frame old (sampled from the reused slot).
 @(private)
 CULL_TRACE_FRAME :: u64(50)
@@ -997,9 +896,8 @@ CULL_TRACE_FRAME :: u64(50)
 @(private)
 CULL_TRACE_PRINTED: bool
 
-// render_cull_trace prints the per-level culling counters, mode and Morton gate
-// state. Read it as visible/candidates per level: a level with candidates but
-// no visible entries dropped the geometry.
+// Read as visible/candidates per level: candidates with no visible entries
+// means the geometry was dropped.
 @(private)
 render_cull_trace :: proc(s: ^Module_State) {
 	if CULL_TRACE_PRINTED do return
@@ -1037,28 +935,23 @@ render_cull_trace :: proc(s: ^Module_State) {
 	)
 }
 
-// render_upload_scene_step runs at .Render_Upload and produces the GPU_Scene
-// mirror from the extracted Render_Scene. The frame-context mirror is a
-// separate node so the DAG can order it explicitly instead of serialising one
-// large critical-path node.
+// Produces the GPU_Scene mirror from Render_Scene. The frame-context mirror is a
+// separate node so the DAG can order it explicitly.
 render_upload_scene_step :: proc(raw_ctx: rawptr) {
 	_ = raw_ctx
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return
 
-	// A live AA change rebuilds the multisampled targets and the pipelines that
-	// bake the sample count; do it before the upload stage captures any handle.
+	// Rebuild multisampled targets before the upload stage captures any handle.
 	if s.aa_switch_pending {
 		s.aa_switch_pending = false
 		vulkan_apply_pending_aa_mode()
 	}
 
-	// The scene clip can change the render extent when the viewport cell is
-	// resized. Rebuild the extent-bound targets before the upload captures any
-	// handle for this frame.
-	if POST_CHAIN_STATE.initialized {
+	// Rebuild extent-bound targets when the viewport cell resized.
+	if BF_GPU_STATE.vulkan.post_chain.initialized {
 		target := vulkan_traditional_render_extent()
-		current := POST_CHAIN_STATE.render_extent
+		current := BF_GPU_STATE.vulkan.post_chain.render_extent
 		if target.width != current.width || target.height != current.height {
 			vulkan_traditional_recreate_depth_attachment()
 			vulkan_hiz_recreate()
@@ -1073,62 +966,53 @@ render_upload_scene_step :: proc(raw_ctx: rawptr) {
 	if !gpu_scene_update(&s.gpu, &s.scene, &s.store) {
 		log.warn("[BF_GPU] GPU scene update failed")
 		s.upload_scene_ok = false
-		diag_finish_stage(&DIAGNOSTICS_STATE.cpu.gpu_scene_update, s.frame_ctx.frame_idx, update_begin_ns)
+		diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.gpu_scene_update, s.frame_ctx.frame_idx, update_begin_ns)
 		return
 	}
 	s.upload_scene_ok = true
-	diag_finish_stage(&DIAGNOSTICS_STATE.cpu.gpu_scene_update, s.frame_ctx.frame_idx, update_begin_ns)
+	diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.gpu_scene_update, s.frame_ctx.frame_idx, update_begin_ns)
 
-	// Compact the chunk candidate list from the host octree before the upload
-	// pass records it. The GPU chunk pass reads it this frame.
+	// The GPU chunk pass reads the compacted candidate list this frame.
 	gpu_scene_refresh_chunk_candidates(&s.gpu)
 
-	// Fold any per-asset LOD/cull profiles the editor published into the model
-	// allocations before this frame's buffers are uploaded.
+	// Fold editor-published LOD/cull profiles into model allocations before upload.
 	asset_lod_apply(&s.gpu, &s.store)
 
-	// Refresh material texture slots from the store: materials may have been
-	// packed before their textures uploaded, leaving stale bindless slots.
+	// Refresh stale bindless slots when textures uploaded after their materials.
 	_ = gpu_scene_refresh_material_textures(&s.gpu, &s.store)
 }
 
-// render_upload_frame_step mirrors GPU_Scene counters and addresses into the
-// Frame_Context. It reads what render_upload_scene_step wrote; the private
-// access bit encodes that dependency.
+// Mirrors GPU_Scene counters/addresses into Frame_Context; reads what
+// render_upload_scene_step wrote.
 render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	_ = raw_ctx
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return
 	if !s.upload_scene_ok do return
 
-	// Consumed only by the depth-prepass culling pass; default off until the
-	// Hi-Z state below proves a matched previous-frame pyramid is available.
+	// Default off until the Hi-Z state below proves a matched previous-frame pyramid.
 	renderer_set_temporal_cull_valid(false)
 
 	upload_begin_ns := diag_begin_frame()
 
-	// Prefer GPU culling counters over the CPU frustum mirror when the GPU chain
-	// owns culling. The sample is one slot old, which the rings absorb.
+	// Prefer GPU counters over the CPU frustum mirror when the GPU chain owns culling.
 	if !s.gpu.cpu_visibility && vulkan_gpu_culling_stats_available() {
 		culling_stats_from_gpu(&s.gpu.frame_culling, vulkan_gpu_culling_stats_latest())
 	}
 
-	// Explicit Hi-Z invalidation: a camera cut or projection change makes the
-	// previous depth pyramid an unsound occluder, so occlusion is disabled for
-	// this frame; the pyramid is rebuilt from the new viewpoint.
+	// A camera cut or projection change makes the previous pyramid an unsound
+	// occluder, disabling occlusion for this frame.
 	hiz_camera_valid := true
-	// Separate from hiz_camera_valid: on the depth-prepass path the shading cull
-	// always reads a pyramid built this frame, but the *prepass* cull samples the
-	// resident (previous-frame) pyramid and may only do so when the current camera
-	// still matches the viewpoint that built it.
+	// On the depth-prepass path the shading cull reads a fresh pyramid, but the
+	// *prepass* cull samples the resident previous-frame pyramid and may only do
+	// so when the current camera matches the viewpoint that built it.
 	temporal_cull_valid := false
 	vulkan_hiz_clear_camera_cut_flag()
 	if s.settings.hiz_occlusion && !s.gpu.cpu_visibility && vulkan_hiz_initialized() {
 		camera: ^Gpu_Camera = nil
 		cam_index := int(s.gpu.frame_active_camera)
-		// While frozen, the Hi-Z pyramid is pinned to the culling camera, so the
-		// camera snapshot must track that same frozen view; on unfreeze the live
-		// camera then mismatches and triggers the normal camera-cut invalidation.
+		// While frozen, the pyramid is pinned to the culling camera; on unfreeze the
+		// live camera mismatches and triggers normal camera-cut invalidation.
 		if renderer_get_culling_debug_frozen() {
 			if dense := sparse_map_dense(&s.gpu.sparse.cameras, s.gpu.frame_cull_camera_entity); dense != INVALID_INDEX {
 				cam_index = int(dense)
@@ -1138,11 +1022,8 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 			camera = &s.gpu.cameras.data[cam_index]
 		}
 		if vulkan_traditional_hzb_prepass_available() {
-			// The resident pyramid in this slot was built the last time the slot was
-			// used; compare against that viewpoint (stored before this frame updates
-			// it) so the prepass can temporal-cull against a matched, if old, view.
-			// The shade pass rebuilds from this frame's depth, so shading occlusion
-			// stays valid regardless of the match.
+			// Compare against the viewpoint stored the last time this slot was used;
+			// the shade pass rebuilds from this frame's depth regardless of match.
 			temporal_cull_valid = camera != nil && vulkan_hiz_camera_matches_temporal(camera)
 			if camera != nil do vulkan_hiz_snapshot_camera(camera)
 		} else if camera != nil {
@@ -1157,19 +1038,16 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		temporal_cull_valid && temporal_cull_env_enabled() && !renderer_get_culling_debug_frozen(),
 	)
 
-	// Snapshot the sorted transparent draw list here, on the loader thread,
-	// because the asset pools it reads are mutated by this stage.
+	// Snapshot the sorted transparent draw list before asset pools are mutated.
 	_ = vulkan_traditional_prepare_transparent()
 
-	// Global indirect command counts are RESIDENT commands, not instance counts:
-	// the culling reset pass iterates them and the mesh allocation table indexes
-	// into them.
+	// Resident command counts, not instance counts: the culling reset iterates
+	// them and the mesh allocation table indexes into them.
 	traditional_count := u32(len(s.gpu.indirect_commands))
 	meshlet_count     := u32(len(s.gpu.meshlet_indirect_commands))
 	command_count     := traditional_count + meshlet_count
-	// Forward+ tile grid and screen-space LOD follow the internal render
-	// extent (swapchain x render_scale) because that is the resolution the
-	// geometry pass rasterises at; the swapchain only matters to the composite.
+	// Forward+ tiles and screen-space LOD follow the internal render extent
+	// (swapchain x render_scale), which is what geometry rasterises at.
 	render_extent := vulkan_traditional_render_extent()
 	render_w := f32(max(render_extent.width, 1))
 	render_h := f32(max(render_extent.height, 1))
@@ -1200,15 +1078,13 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		cluster_far,
 	)
 
-	// The geometry culling authored the per-visible-instance meta table this
-	// frame, so the traditional vertex shader can skip the sparse-map lookups.
-	// The CPU visibility bridge writes the instance list on the host without it.
+	// GPU culling authored the per-visible-instance meta table this frame; the
+	// CPU visibility bridge writes the instance list on the host without it.
 	if !s.gpu.cpu_visibility {
 		s.frame_ctx.frame_ctx.instance_meta_valid = 1
 	}
 
-	// Particle simulation inputs. Time is frame-indexed at 60 Hz so a capture at
-	// a fixed frame number is deterministic regardless of wall-clock timing.
+	// Time is frame-indexed at 60 Hz so captures are deterministic.
 	{
 		fc := &s.frame_ctx.frame_ctx
 		fc.particle_emitter_count = u32(len(s.gpu.particle_emitters))
@@ -1226,20 +1102,15 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		vulkan_hiz_note_camera_cut()
 	}
 
-	// A terrain edit invalidates the *previous* pyramid's occluder depths. On the
-	// prepass path the pyramid is rebuilt from this frame's depth before culling,
-	// so the edit is already reflected and no whole-frame occlusion disable is
-	// needed. Only the stale-pyramid fallback must drop it.
+	// On the prepass path the pyramid is rebuilt before culling, so only the
+	// stale-pyramid fallback must drop occlusion after a terrain edit.
 	if terrain_mesh_edited() && !vulkan_traditional_hzb_prepass_available() {
 		hiz_camera_valid = false
 		vulkan_hiz_note_camera_cut()
 	}
 
-	// Terrain-as-occludee culling uses the same camera-match validity as the
-	// geometry cull (hiz_camera_valid is false on a camera cut), so the pyramid is
-	// only sampled when the viewpoint still matches. It uses the fresh prepass
-	// pyramid (tight test) when available and the end-of-frame pyramid otherwise
-	// (conservative test, chosen in terrain_mesh_record_hzb_cull).
+	// Terrain-as-occludee shares the geometry cull's camera-match validity; it
+	// picks the tight prepass pyramid when available, else the conservative one.
 	TERRAIN_HZB_ALLOWED = terrain_hzb_gate(
 		occlusion_enabled = s.settings.hiz_occlusion,
 		camera_valid      = hiz_camera_valid,
@@ -1251,14 +1122,13 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	)
 	terrain_mesh_prepare_frame()
 
-	// Point / spot lighting needs the tile lists the Forward+ compute pass
-	// publishes. Without them, directional lights still shade.
+	// Without tile lists, point / spot lighting is disabled; directional still shades.
 	if !s.light_tiles || !vulkan_light_culling_initialized() {
 		s.frame_ctx.frame_ctx.enable_forward_plus_point_lights = 0
 		s.frame_ctx.frame_ctx.enable_forward_plus_spot_lights  = 0
 	}
 
-	// Light culling counters come from the same host-visible array; one frame old.
+	// Light culling counters come from the same array; one frame old.
 	s.gpu.frame_light_culling = {}
 	if vulkan_gpu_culling_stats_available() {
 		s.gpu.frame_light_culling = light_culling_stats_from_gpu(
@@ -1269,7 +1139,6 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	}
 
 	refresh_frame_addresses(&s.frame_ctx)
-	// Publish the environment cube handle the fragment shader samples.
 	s.frame_ctx.frame_ctx.active_environment_index = s.environment.bindless
 	s.frame_ctx.frame_ctx.sun_dir_x = s.environment.sun_direction[0]
 	s.frame_ctx.frame_ctx.sun_dir_y = s.environment.sun_direction[1]
@@ -1297,16 +1166,14 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	}
 	diag_record_pipeline_audit(&s.scene, &s.gpu, &s.store)
 	diag_record_scene_memory(s.frame_ctx.frame_idx, &s.scene, &s.gpu)
-	diag_finish_stage(&DIAGNOSTICS_STATE.cpu.upload, s.frame_ctx.frame_idx, upload_begin_ns)
+	diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.upload, s.frame_ctx.frame_idx, upload_begin_ns)
 }
 
-// Asset_Load runs in .Render_Upload, after the scene/frame mirror and before
-// the .Render_Submit stage barrier. File I/O, decode and buffer creation no
-// longer extend the submit critical path, and the copies it queues are consumed
-// by this frame's record pass (upload latency improves by one frame).
+// Runs after the upload mirrors and before the submit barrier; its queued
+// copies are consumed by this frame's record pass.
 asset_load_step :: proc(raw_ctx: rawptr) {
 	_ = raw_ctx
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return
 	if s.backend == nil do return
 
@@ -1315,13 +1182,11 @@ asset_load_step :: proc(raw_ctx: rawptr) {
 	s.asset_step_ms = time.duration_milliseconds(time.tick_since(asset_begin))
 }
 
-// MAX_BOOTSTRAP_SKIPS bounds how many consecutive submit frames may be skipped
-// while the first asset batch drains.
+// Bounds how many consecutive submit frames may be skipped while the first asset
+// batch drains.
 MAX_BOOTSTRAP_SKIPS :: u32(64)
 
-// render_skip_pause sleeps on a skipped frame instead of spinning. A configured
-// frame cap is the target; an uncapped project pauses 1 ms so the loop stops
-// burning a core without throttling asset streaming.
+// Sleeps on a skipped frame instead of spinning; uncapped projects pause 1 ms.
 @(private)
 render_skip_pause :: proc(s: ^Module_State) {
 	pause_ns: i64 = 1_000_000
@@ -1331,41 +1196,33 @@ render_skip_pause :: proc(s: ^Module_State) {
 	if pause_ns > 0 do time.sleep(time.Duration(pause_ns))
 }
 
-// render_submit_step runs at .Render_Submit: hands the staged GPU_Scene to the
-// backend, then advances the frame counter. The GPU-completion node is signalled
-// by the backend's timeline poll, not here.
+// Hands the staged GPU_Scene to the backend, then advances the frame counter.
 render_submit_step :: proc(raw_ctx: rawptr) {
 	_ = raw_ctx
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return
 
 	renderer_trace("submit")
 	submit_begin_ns := diag_begin_frame()
 	s.frame_skipped = false
-	//* The editor hides the viewport whenever a graph or another tool covers
-	//* its tab. The scene passes are skipped for the frame; the clear and the
-	//* retained UI overlay still record.
+	// The clear and retained UI overlay still record while the viewport is hidden.
 	SCENE_HIDDEN = !scene_visible()
 
 	if s.backend == nil {
 		s.frame_skipped = true
-		diag_finish_stage(&DIAGNOSTICS_STATE.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
+		diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
 		return
 	}
 
-	// The loader already ran as its own .Render_Upload node this frame.
 	asset_ms := s.asset_step_ms
 
-	// A user-triggered HDR swap rebakes here, before the frame graph records.
-	// gpu_environment_reload_step makes the device idle first, so the cubemaps
-	// it destroys are not still sampled by an in-flight frame slot.
+	// gpu_environment_reload_step idles the device first so destroyed cubemaps
+	// are not still sampled by an in-flight frame slot.
 	gpu_environment_reload_step(s.backend, &s.environment)
 
-	// An occluded/throttled swapchain can block present for seconds, capping
-	// streaming at one texture per stall. Skip GPU submission while the first
-	// batch drains so the loop spins and the map reaches the GPU immediately.
-	// Capture mode skips too (it never presents, but fullscreen post passes while
-	// textures stream on the same queue wedge this GPU).
+	// An occluded/throttled swapchain can block present for seconds. Skip GPU
+	// submission while the first batch drains; capture also skips because
+	// fullscreen post while textures stream on the same queue wedges this GPU.
 	if !capture_enabled() && !render_probe_force_render() && window_is_occluded() {
 		if render_probe_enabled() {
 			fmt.printfln("[PROBE] f=%d occluded asset=%.2fms pending=%v",
@@ -1374,7 +1231,7 @@ render_submit_step :: proc(raw_ctx: rawptr) {
 		s.frame_skipped = true
 		render_skip_pause(s)
 		frame_context_advance(&s.frame_ctx)
-		diag_finish_stage(&DIAGNOSTICS_STATE.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
+		diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
 		return
 	}
 	if asset_loader_has_pending(&s.asset_loader) && s.bootstrap_skips < MAX_BOOTSTRAP_SKIPS {
@@ -1382,7 +1239,7 @@ render_submit_step :: proc(raw_ctx: rawptr) {
 		s.frame_skipped = true
 		render_skip_pause(s)
 		frame_context_advance(&s.frame_ctx)
-		diag_finish_stage(&DIAGNOSTICS_STATE.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
+		diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
 		return
 	}
 	s.bootstrap_skips = 0
@@ -1397,8 +1254,7 @@ render_submit_step :: proc(raw_ctx: rawptr) {
 	}
 
 	if !record_ok {
-		// Drop the frame instead of retrying forever (a failing acquire would
-		// otherwise spin without advancing and block the message pump).
+		// Drop the frame instead of retrying forever (a failing acquire would block the message pump).
 		if RECORD_FAIL_LOG_COUNT < 8 {
 			RECORD_FAIL_LOG_COUNT += 1
 			reason := vulkan_last_record_fail()
@@ -1414,25 +1270,25 @@ render_submit_step :: proc(raw_ctx: rawptr) {
 		}
 		s.frame_skipped = true
 		frame_context_advance(&s.frame_ctx)
-		diag_finish_stage(&DIAGNOSTICS_STATE.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
+		diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
 		time.sleep(time.Millisecond)
 		return
 	}
 
 	frame_context_advance(&s.frame_ctx)
 
-	// Retire asset-side pending destructions. `up_to` must be the last
-	// *completed* timeline value; a frame index would free entries still in use.
+	// `up_to` must be the last completed timeline value; a frame index would free
+	// entries still in use.
 	up_to := s.frame_ctx.frame_idx
 	if s.backend != nil && s.backend.completed_timeline != nil {
 		up_to = s.backend.completed_timeline()
 	}
 	gpu_asset_sync_tick(&s.pending_destroys, s.backend, up_to)
 
-	diag_finish_stage(&DIAGNOSTICS_STATE.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
+	diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
 }
 
-//* PROBE (temporary): env-gated per-frame timing / pass-skip flags.
+// Env-gated per-frame timing / pass-skip flags.
 @(private)
 RENDER_PROBE_ENABLED: bool
 @(private)
@@ -1472,12 +1328,11 @@ SKIP_SKY: bool
 @(private)
 SKIP_SKY_INIT: bool
 
-// SCENE_HIDDEN is sampled once per frame in render_submit_step. While the
-// editor's viewport is covered, the viewport passes do no work.
+// Sampled once per frame in render_submit_step; viewport passes no-op while hidden.
 @(private)
 SCENE_HIDDEN: bool
 
-// env_flag caches whether `name` is set (non-empty) on first use.
+// Caches whether `name` is set (non-empty) on first use.
 @(private)
 env_flag :: #force_inline proc(cached: ^bool, initialized: ^bool, name: string) -> bool {
 	if !initialized^ {
@@ -1506,15 +1361,12 @@ render_probe_skip_shadow :: #force_inline proc() -> bool { return SCENE_HIDDEN |
 @(private)
 render_probe_skip_sky :: #force_inline proc() -> bool { return SCENE_HIDDEN || env_flag(&SKIP_SKY, &SKIP_SKY_INIT, "BF_GPU_SKIP_SKY") }
 
-// renderer_deferred_pipelines_step builds optional pipeline groups after the
-// first frame has been presented. Morphological sort, particle and traditional
-// debug/selection variants are expensive driver compiles and are unused in most
-// editor scenes, so paying for them during module activation only delays the
-// window. One group is built per call: a cold compile can take seconds and
-// should not stall two unrelated subsystems in the same frame.
+// Builds optional pipeline groups after the first presented frame. One group per
+// call: a cold driver compile can take seconds and should not stall two
+// unrelated subsystems in the same frame.
 @(private)
 renderer_deferred_pipelines_step :: proc() {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return
 
 	if !vulkan_particles_initialized() && s.settings.particles_enabled &&
@@ -1551,7 +1403,7 @@ renderer_deferred_pipelines_step :: proc() {
 	}
 
 	when ODIN_DEBUG {
-		if MODULE_STATE_VALUE.debug.view == .Wireframe &&
+		if BF_GPU_STATE.module.debug.view == .Wireframe &&
 		   !debug_wireframe_pipeline_available() &&
 		   !VULKAN_TRADITIONAL_STATE.wireframe_failed {
 			if !vulkan_traditional_build_wireframe_pipelines() {
@@ -1559,7 +1411,7 @@ renderer_deferred_pipelines_step :: proc() {
 			}
 			return
 		}
-		if MODULE_STATE_VALUE.debug.view == .Overdraw &&
+		if BF_GPU_STATE.module.debug.view == .Overdraw &&
 		   VULKAN_TRADITIONAL_STATE.pipeline_overdraw == nil &&
 		   !VULKAN_TRADITIONAL_STATE.overdraw_failed {
 			if !vulkan_traditional_build_overdraw_pipeline() {
@@ -1570,44 +1422,40 @@ renderer_deferred_pipelines_step :: proc() {
 	}
 }
 
-// frame_present_step runs at .PostRender and closes the CPU-side frame timer.
-// The actual GPU work was already submitted by .Render_Submit.
+// Closes the CPU-side frame timer; GPU work was already submitted by .Render_Submit.
 frame_present_step :: proc(raw_ctx: rawptr) {
 	_ = raw_ctx
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized do return
-	// The first presented frame is on screen: build any optional pipeline
-	// groups the scene now needs without delaying startup.
+	// First presented frame is on screen: build optional pipeline groups now.
 	if !s.frame_skipped do renderer_deferred_pipelines_step()
 	renderer_trace("present")
 	if RENDERER_STAGE_TRACE {
 		fmt.printfln(
 			"[trace] f=%d extract=%.2f upload=%.2f submit=%.2f present=%.2f total=%.2f gpuwait=%.2f",
-			DIAGNOSTICS_STATE.frames_completion_frame_id,
-			ms_at(DIAGNOSTICS_STATE.cpu.scene_extract),
-			ms_at(DIAGNOSTICS_STATE.cpu.upload),
-			ms_at(DIAGNOSTICS_STATE.cpu.submit),
-			ms_at(DIAGNOSTICS_STATE.cpu.frame_present),
-			ms_at(DIAGNOSTICS_STATE.cpu.total_frame),
-			ms_at(DIAGNOSTICS_STATE.cpu.gpu_wait),
+			BF_GPU_STATE.diagnostics.frames_completion_frame_id,
+			ms_at(BF_GPU_STATE.diagnostics.cpu.scene_extract),
+			ms_at(BF_GPU_STATE.diagnostics.cpu.upload),
+			ms_at(BF_GPU_STATE.diagnostics.cpu.submit),
+			ms_at(BF_GPU_STATE.diagnostics.cpu.frame_present),
+			ms_at(BF_GPU_STATE.diagnostics.cpu.total_frame),
+			ms_at(BF_GPU_STATE.diagnostics.cpu.gpu_wait),
 		)
 	}
-	frame_begin := DIAGNOSTICS_STATE.frames_completion_anchor_ns
-	frame_id    := DIAGNOSTICS_STATE.frames_completion_frame_id
+	frame_begin := BF_GPU_STATE.diagnostics.frames_completion_anchor_ns
+	frame_id    := BF_GPU_STATE.diagnostics.frames_completion_frame_id
 	if frame_begin != 0 && frame_id != 0 {
-		// A skipped frame did no GPU work; carry the last presented frame into
-		// the ring so fps/p50 report real throughput instead of a near-empty
-		// frame's thousands of fps. The skip path already paced itself.
+		// A skipped frame did no GPU work; carry the last presented frame into the
+		// ring so fps/p50 report real throughput.
 		if s.frame_skipped {
 			diag_record_frame_skipped(frame_id)
 		} else {
 			diag_record_frame_finish(frame_id, frame_begin)
 		}
-		DIAGNOSTICS_STATE.frames_completion_anchor_ns = 0
+		BF_GPU_STATE.diagnostics.frames_completion_anchor_ns = 0
 
-		// Optional frame-rate cap: sleep after present, before the next DAG frame,
-		// so it paces the loop without touching measured CPU work. Capture mode
-		// ignores it so frame numbering stays deterministic.
+		// Frame-rate cap: sleep after present without touching measured CPU work;
+		// capture ignores it so frame numbering stays deterministic.
 		limit := s.settings.frame_rate_limit
 		if !s.frame_skipped && limit > 0 && !capture_enabled() {
 			target_ns := i64(1_000_000_000) / i64(limit)
@@ -1620,13 +1468,8 @@ frame_present_step :: proc(raw_ctx: rawptr) {
 	}
 }
 
-// ===========================================================================
-// System registration. Called from module_register once the component
-// registration interface is available.
-// ===========================================================================
 
-// Access-mask bit indices private to BF_GPU's extraction systems. They only
-// need to be unique within the systems that share a stage.
+// Access-mask bit indices unique within the systems that share a stage.
 @(private = "file")
 EXTRACT_ACCESS_PLAN :: u32(40)
 @(private = "file")
@@ -1634,23 +1477,19 @@ EXTRACT_ACCESS_SCENE :: u32(41)
 @(private = "file")
 EXTRACT_ACCESS_STAGE :: u32(42)
 
-// Render_Upload is split into a scene-mirror node, a frame-mirror node and an
-// asset-loader node. The scene node writes this bit; the frame and asset nodes
-// read it. The frame node also writes FRAME, which the asset node reads, so the
-// loader is ordered last and never races the frame mirror's GPU_Scene reads.
+// Render_Upload: scene-mirror writes SCENE; frame-mirror writes FRAME and reads
+// SCENE; asset-loader reads both and is ordered last.
 @(private = "file")
 UPLOAD_ACCESS_SCENE :: u32(50)
 @(private = "file")
 UPLOAD_ACCESS_FRAME :: u32(51)
 
-// Four gather partitions run in Render_Extract with disjoint write masks so the
-// DAG schedules them concurrently. Each partition owns one prefetch buffer.
+// Gather partitions get disjoint write masks so the DAG schedules them concurrently.
 @(private = "file")
 GATHER_ACCESS_BASE :: u32(60)
 
 renderer_register_systems :: proc(ctx: ^Core.Lib_Context) -> bool {
-	// Systems register through the component registration API so the engine's
-	// scheduler merges them from module.registration.systems.
+	// System registration goes through the component registration API.
 	api_raw := Core.lib_context_query(
 		ctx,
 		Core.CORE_LIB_INTERFACE_COMPONENT_REGISTRATION,
@@ -1662,11 +1501,7 @@ renderer_register_systems :: proc(ctx: ^Core.Lib_Context) -> bool {
 	}
 	api := cast(^Core.Component_Registration_API)api_raw
 
-	// Stage barriers order Render_Extract -> Render_Upload -> Render_Submit ->
-	// FramePresent. Within Render_Extract the access masks add Plan -> Stage ->
-	// Merge; the Stage node itself fans out across workers with parallel_for.
-	//
-	// Bit layout (private to BF_GPU):
+	// Access masks add Plan -> Stage -> Merge within Render_Extract:
 	//   PLAN   Plan writes; Stage and Merge read.
 	//   SCENE  Plan and Merge write; Stage reads (previous frame state).
 	//   STAGE  Stage writes; Merge reads.
@@ -1674,7 +1509,6 @@ renderer_register_systems :: proc(ctx: ^Core.Lib_Context) -> bool {
 	Core.access_mask_or(&plan_write, Core.access_mask_from_bit(EXTRACT_ACCESS_SCENE))
 	scene_bit := Core.access_mask_from_bit(EXTRACT_ACCESS_SCENE)
 
-	// Asset_Load must run after both upload-mirror nodes (see the stage comment).
 	upload_loader_read := Core.access_mask_from_bit(UPLOAD_ACCESS_SCENE)
 	Core.access_mask_or(&upload_loader_read, Core.access_mask_from_bit(UPLOAD_ACCESS_FRAME))
 
@@ -1726,10 +1560,8 @@ renderer_register_systems :: proc(ctx: ^Core.Lib_Context) -> bool {
 		asset_gather_step_2,
 		asset_gather_step_3,
 	}
-	// Earlier-stage file-read gather: one system per partition, disjoint by source
-	// hash, fills the prefetch buffers the Asset_Load step drains. Distinct write
-	// masks let the DAG schedule the copies concurrently; the stage barrier orders
-	// them before Render_Upload.
+	// File-read gather: one system per partition, disjoint by source hash, fills
+	// the prefetch buffers Asset_Load drains before Render_Upload.
 	for i in 0 ..< GATHER_PARTITIONS {
 		append(&registrations, Core.System_Registration {
 			name    = gather_names[i],
@@ -1790,20 +1622,18 @@ renderer_register_systems :: proc(ctx: ^Core.Lib_Context) -> bool {
 	return ok
 }
 
-//* Settings accessor for the editor / project-settings panel.
 
 renderer_get_settings :: proc() -> ^GPU_Runtime_Settings {
-	return &MODULE_STATE_VALUE.settings
+	return &BF_GPU_STATE.module.settings
 }
 
 renderer_apply_settings :: proc(settings: GPU_Runtime_Settings) {
-	// MeshShaders cannot be flipped at runtime (meshlet pipeline objects either
-	// exist or don't); the editor must trigger a renderer_recreate().
-	was_mesh := MODULE_STATE_VALUE.settings.mesh_shaders
-	// Async compute culling owns per-slot compute pools fixed at device creation.
-	was_async := MODULE_STATE_VALUE.settings.async_compute_cull
-	// The MSAA sample count is rebuilt live at the next upload stage.
-	was_aa_samples := anti_aliasing_samples(MODULE_STATE_VALUE.settings.post.aa)
+	// MeshShaders cannot be flipped at runtime; the editor must recreate the renderer.
+	was_mesh := BF_GPU_STATE.module.settings.mesh_shaders
+	// Async compute owns per-slot compute pools fixed at device creation.
+	was_async := BF_GPU_STATE.module.settings.async_compute_cull
+	// MSAA sample count is rebuilt live at the next upload stage.
+	was_aa_samples := anti_aliasing_samples(BF_GPU_STATE.module.settings.post.aa)
 
 	sanitized := sanitize_gpu_settings(settings)
 	if env := os.get_env_alloc("BF_GPU_DEPTH_PREPASS", context.temp_allocator); len(env) > 0 {
@@ -1825,11 +1655,9 @@ renderer_apply_settings :: proc(settings: GPU_Runtime_Settings) {
 	}
 	sanitized = renderer_a_b_overrides(sanitized)
 
-	MODULE_STATE_VALUE.settings = sanitized
-	// Activation feeds the project settings in before the renderer exists, so
-	// skip the restart warnings on that first call: nothing has been built yet
-	// for the change to invalidate.
-	if !MODULE_STATE_VALUE.initialized do return
+	BF_GPU_STATE.module.settings = sanitized
+	// Activation feeds settings before the renderer exists; skip restart warnings then.
+	if !BF_GPU_STATE.module.initialized do return
 	if was_mesh != settings.mesh_shaders {
 		log.warnf(
 			"[BF_GPU] MeshShaders changed (%v -> %v); restart renderer to take effect",
@@ -1845,18 +1673,16 @@ renderer_apply_settings :: proc(settings: GPU_Runtime_Settings) {
 		)
 	}
 	if anti_aliasing_samples(sanitized.post.aa) != was_aa_samples {
-		// The sample count is rebuilt at the start of the next upload stage.
-		MODULE_STATE_VALUE.aa_switch_pending = true
+		BF_GPU_STATE.module.aa_switch_pending = true
 	}
 }
 
 renderer_set_viewport :: proc(w, h: f32) {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	s.viewport_w = max(w, 1.0)
 	s.viewport_h = max(h, 1.0)
 }
 
-//* Internal helpers.
 
 @(private = "file")
 CORE_SERVICE_REGISTRY_PTR: ^Core.Service_Registry

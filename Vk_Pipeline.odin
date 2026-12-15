@@ -1,12 +1,6 @@
-// BF_GPU/Vk_Pipeline.odin
-//
-// Graphics + compute pipeline creation. Unwraps Vulkan_Shader handles,
-// assembles the shader stages and dynamic-rendering state, and builds through a
-// shared VkPipelineCache. Descriptor set layouts are owned by the descriptor
-// model; this file only stitches them into VkPipelineLayout objects.
-//
-// All entry points return an opaque rawptr compatible with GPU_Backend;
-// Vulkan_Pipeline tracks the VkPipeline + VkPipelineLayout pair.
+// Graphics + compute pipeline creation; descriptor set layouts are owned by the
+// descriptor model and only stitched into VkPipelineLayouts here. Entry points
+// return opaque rawptr compatible with GPU_Backend.
 
 package BF_GPU
 
@@ -25,7 +19,7 @@ PIPELINE_STAGE_ALL_GRAPHICS: Pipeline_Stage_Flags = {.Vertex, .Fragment, .Task, 
 @(private)
 PIPELINE_STAGE_COMPUTE:     Pipeline_Stage_Flags = {.Compute}
 
-// Pipeline_Handle is the opaque identity the renderer uses. 0 is invalid.
+// Opaque identity the renderer uses; 0 is invalid.
 Pipeline_Handle :: distinct u64
 PIPELINE_HANDLE_INVALID :: Pipeline_Handle(0)
 
@@ -38,17 +32,13 @@ Vulkan_Pipeline_Map :: map[u64]^Vulkan_Pipeline
 @(private)
 VULKAN_PIPELINE_MAP: Vulkan_Pipeline_Map
 
-// Pipeline creation runs on worker threads during init, so every mutation of
-// the map, the id counter and the audit counters is guarded. The (expensive)
-// vkCreate*Pipelines call itself stays outside the lock; each worker uses a
-// private cache (see Vk_Shader.odin) so the driver is never asked to share one.
+// Pipeline creation runs on worker threads during init, so map, id counter and
+// audit mutations are guarded. The expensive vkCreate*Pipelines stays outside
+// the lock; each worker uses a private cache (see Vk_Shader.odin).
 @(private)
 VULKAN_PIPELINE_MUTEX: sync.Mutex
 
-// Pipeline audit: the renderer's identity is (domain, pipeline,
-// material_class, cull_mode), so a scene builds a handful of pipelines. These
-// counters prove it: built / hit / destroyed totals plus distinct raster-state
-// and shader-stage variants.
+// Audit totals plus distinct raster-state and shader-stage variants.
 Pipeline_Audit_Stats :: struct {
 	active:              u32,
 	active_graphics:     u32,
@@ -82,8 +72,7 @@ Pipeline_Audit_State :: struct {
 @(private)
 PIPELINE_AUDIT: Pipeline_Audit_State
 
-// pipeline_audit_raster_key folds the static raster/blend/depth state into a
-// hash. Dynamic state (viewport, scissor, blend constants) is excluded.
+// Static raster/blend/depth state only; dynamic state is excluded.
 pipeline_audit_raster_key :: proc(d: ^Graphics_Pipeline_Description) -> u64 {
 	h := PIPELINE_KEY_HASHER_SEED
 	h = hash_combine_u64(h, u64(d.depth_test))
@@ -102,8 +91,7 @@ pipeline_audit_raster_key :: proc(d: ^Graphics_Pipeline_Description) -> u64 {
 	return h
 }
 
-// pipeline_audit_shader_mask returns a bit mask over the declared stages; the
-// count of distinct masks is the shader-variant count.
+// Bit mask of declared stages; distinct masks count shader variants.
 pipeline_audit_shader_mask :: proc(d: ^Graphics_Pipeline_Description) -> u32 {
 	mask: u32 = 0
 	if d.vertex_shader != nil do mask |= 1 << 0
@@ -140,8 +128,7 @@ pipeline_audit_reset :: proc() {
 	PIPELINE_AUDIT = {}
 }
 
-// vulkan_pipeline_audit_stats returns the audit snapshot (zeros when Vulkan
-// never initialised; the active count still derives from the empty map).
+
 PIPELINE_AUDIT_STATS_EMPTY :: Pipeline_Audit_Stats{}
 
 vulkan_pipeline_audit_stats :: proc() -> Pipeline_Audit_Stats {
@@ -159,8 +146,7 @@ vulkan_pipeline_audit_stats :: proc() -> Pipeline_Audit_Stats {
 	}
 }
 
-// Vulkan_Pipeline is the heap-allocated record tracked through
-// VULKAN_PIPELINE_MAP so destroy_pipeline releases the layout too.
+// Heap record tracked through VULKAN_PIPELINE_MAP so destroy releases the layout too.
 Vulkan_Pipeline :: struct {
 	handle:        Pipeline_Handle,
 	pipeline:      vk.Pipeline,
@@ -173,71 +159,56 @@ Vulkan_Pipeline :: struct {
 	compute_shader: rawptr,
 }
 
-// Graphics_Pipeline_Description configures a graphics pipeline. When
-// task_shader + mesh_shader are set the builder omits the vertex shader. All
-// rawptr fields are opaque Vulkan_Shader handles from compile_shader.
+// When task_shader + mesh_shader are set the builder omits the vertex shader.
+// All rawptr fields are opaque Vulkan_Shader handles from compile_shader.
 Graphics_Pipeline_Description :: struct {
 	name:               string,
 	vertex_shader:      rawptr,
 	fragment_shader:    rawptr,
 	task_shader:        rawptr,
 	mesh_shader:        rawptr,
-	// Push constants shared across the bound stages.
+	// Push constants shared across bound stages.
 	push_constant_size:  u32,
-	// Descriptor set layouts for the pipeline layout. Owned by the
-	// caller; the pipeline only borrows references.
+	// Owned by the caller; the pipeline only borrows references.
 	descriptor_set_layouts: []vk.DescriptorSetLayout,
-	// Colour attachments the dynamic-rendering pass targets; empty means no
-	// colour output (depth-only pre-passes).
+	// Empty means no colour output (depth-only pre-passes).
 	color_formats: []vk.Format,
 	depth_format:  vk.Format,
-	// Dynamic state is always enabled; the frame loop requires at least the
-	// standard viewport / scissor / depth-bias / blend-constant set.
+	// Always enabled; the frame loop requires the standard viewport / scissor /
+	// depth-bias / blend-constant set.
 	depth_test:        bool,
 	depth_write:       bool,
-	// depth_compare overrides the compare op while depth_test is on. The zero
-	// value means LESS_OR_EQUAL (the default every material pipeline uses). The
-	// editor terrain surface sets LESS so a model drawn before it wins depth ties
-	// instead of flickering where the two surfaces meet or quantize together.
+	// Zero means LESS_OR_EQUAL. Terrain sets LESS so a model drawn before it wins
+	// depth ties instead of flickering where surfaces meet or quantize together.
 	depth_compare:     vk.CompareOp,
-	// depth_bias_constant/depth_bias_slope push fragments along the view depth
-	// (positive is farther). Non-zero enables depthBiasEnable. The editor terrain
-	// surface biases itself behind scene geometry so models resting on it win.
+	// Positive is farther; non-zero enables depthBiasEnable. Terrain biases behind
+	// scene geometry so models resting on it win.
 	depth_bias_constant: f32,
 	depth_bias_slope:    f32,
 	cull_mode:         vk.CullModeFlags,
 	front_face:        vk.FrontFace,
 	samples:           u32,
-	// alpha_to_coverage turns the fragment's output alpha into a per-sample
-	// coverage mask when rasterizing multisampled. Ignored at samples == 1.
+	// Fragment alpha becomes a per-sample coverage mask; ignored at samples == 1.
 	alpha_to_coverage: bool,
-	// blend_enable turns on straight alpha blending for the colour
-	// attachment. Material-driven passes that carry transparent materials
-	// use it; opaque materials render identically because their alpha is 1.
+	// Straight alpha blending for the colour attachment.
 	blend_enable:      bool,
-	// blend_additive switches the blend equation to ONE / ONE for additive
-	// accumulation (the debug overdraw target). Ignored unless blend_enable.
+	// ONE / ONE additive accumulation; ignored unless blend_enable.
 	blend_additive:    bool,
-	// polygon_mode is FILL by default; LINE is the wireframe debug pipeline.
-	// Only valid when the device reports fillModeNonSolid.
+	// LINE for wireframe debug; only valid with fillModeNonSolid.
 	polygon_mode:      vk.PolygonMode,
-	// line_list selects LINE_LIST input assembly (chunk-bounds debug pass);
-	// the default is TRIANGLE_LIST.
+	// LINE_LIST assembly; default is TRIANGLE_LIST.
 	line_list:         bool,
-	// Optional classic vertex input. Empty (default) keeps the device-address /
-	// storage-buffer pipelines that read gl_VertexIndex; the UI overlay is the
-	// first pipeline to consume vertex attributes.
+	// Empty keeps device-address / storage-buffer pipelines reading gl_VertexIndex;
+	// set for classic vertex buffers (UI pass).
 	vertex_bindings:   []vk.VertexInputBindingDescription,
 	vertex_attributes: []vk.VertexInputAttributeDescription,
-	// uses_classic_sets marks pipelines whose descriptor set layouts are NOT the
-	// descriptor-buffer layouts (post static sets, debug line pass); they must
-	// not be created with DESCRIPTOR_BUFFER_EXT.
+	// Layouts are NOT descriptor-buffer layouts (post static sets, debug line
+	// pass); must not be created with DESCRIPTOR_BUFFER_EXT.
 	uses_classic_sets: bool,
-	// no_color_write keeps the colour attachment bound but masks every channel;
-	// the selection-outline stencil mark passes use it.
+	// Keeps the colour attachment bound but masks every channel; selection-
+	// outline stencil marks use it.
 	no_color_write: bool,
-	// Stencil state, disabled by default. Stencil formats are reflected into
-	// pipelineRenderingCreateInfo automatically.
+	// Stencil formats are reflected into pipelineRenderingCreateInfo automatically.
 	stencil_test:         bool,
 	stencil_compare:      vk.CompareOp,
 	stencil_pass_op:      vk.StencilOp,
@@ -247,25 +218,21 @@ Graphics_Pipeline_Description :: struct {
 	stencil_write_mask:   u32,
 }
 
-// Compute_Pipeline_Description configures a compute pipeline; its shader must
-// have been compiled with Shader_Stage.Compute.
+// Shader must have been compiled with Shader_Stage.Compute.
 Compute_Pipeline_Description :: struct {
 	name:                  string,
 	compute_shader:        rawptr,
 	push_constant_size:    u32,
 	descriptor_set_layouts: []vk.DescriptorSetLayout,
-	// Optional specialization constants. `entries` maps IDs to byte offsets in
-	// `data`, which must stay alive for the duration of the create call.
+	// `data` must stay alive for the duration of the create call.
 	specialization_entries: []vk.SpecializationMapEntry,
 	specialization_data:    rawptr,
 	specialization_size:    int,
 }
 
-// Hashing for the pipeline map.
 
-// pipeline_key derives a stable u64 key from a graphics descriptor so duplicate
-// create calls return the existing entry. Dynamic state (which can change per
-// frame) is excluded; sharing a pipeline keeps it per-bind.
+// Stable u64 key so duplicate creates return the existing entry. Dynamic state
+// (per-frame changes) is excluded.
 pipeline_key :: proc(d: ^Graphics_Pipeline_Description) -> u64 {
 	h := PIPELINE_KEY_HASHER_SEED
 	h = hash_combine_u64(h, u64(cast(uintptr)d.vertex_shader))
@@ -325,8 +292,7 @@ pipeline_key_compute :: proc(d: ^Compute_Pipeline_Description) -> u64 {
 	for layout in d.descriptor_set_layouts {
 		h = hash_combine_u64(h, u64(cast(uintptr)layout))
 	}
-	// Specialization constants materially change the compiled pipeline, so a
-	// different spec must not collide on the cache key.
+	// Specialization constants materially change the compiled pipeline.
 	h = hash_combine_u64(h, u64(len(d.specialization_entries)))
 	for entry in d.specialization_entries {
 		h = hash_combine_u64(h, u64(entry.constantID))
@@ -352,10 +318,8 @@ hash_combine_u64 :: proc(h, v_in: u64) -> u64 {
 	return h ~ v
 }
 
-// Validation helpers.
 
-// vulkan_validate_graphics_descriptor rejects malformed descriptors: missing
-// vertex / mesh stages, orphan task/mesh stages, or wrong-stage shaders.
+// Rejects missing vertex/mesh stages, orphan task/mesh stages, wrong-stage shaders.
 vulkan_validate_graphics_descriptor :: proc(d: ^Graphics_Pipeline_Description) -> cstring {
 	if d == nil {
 		return "graphics descriptor is nil"
@@ -413,11 +377,8 @@ vulkan_validate_compute_descriptor :: proc(d: ^Compute_Pipeline_Description) -> 
 	return ""
 }
 
-// Pipeline layout creation.
 
-// vulkan_create_pipeline_layout wraps vkCreatePipelineLayout. The caller owns
-// the descriptor set layouts; push constants are declared for every sharing
-// stage.
+// Push constants are declared for every sharing stage.
 vulkan_create_pipeline_layout :: proc(
 	set_layouts: []vk.DescriptorSetLayout,
 	push_constant_size: u32,
@@ -444,7 +405,7 @@ vulkan_create_pipeline_layout :: proc(
 	}
 
 	layout: vk.PipelineLayout
-	result := vk.CreatePipelineLayout(VULKAN_STATE.device, &create_info, nil, &layout)
+	result := vk.CreatePipelineLayout(BF_GPU_STATE.vulkan.device, &create_info, nil, &layout)
 	if result != .SUCCESS {
 		log.errorf("[BF_GPU/Vulkan] vkCreatePipelineLayout failed: %v", result)
 		return {}, false
@@ -452,13 +413,11 @@ vulkan_create_pipeline_layout :: proc(
 	return layout, true
 }
 
-// Graphics pipeline creation.
 
-// vulkan_create_graphics_pipeline builds the VkPipeline + layout pair and
-// inserts it into the cache keyed by the descriptor hash.
+// Builds the VkPipeline + layout pair and inserts it keyed by descriptor hash.
 vulkan_create_graphics_pipeline :: proc(d: ^Graphics_Pipeline_Description) -> rawptr {
 	if d == nil do return nil
-	if VULKAN_STATE.device == nil {
+	if BF_GPU_STATE.vulkan.device == nil {
 		log.error("[BF_GPU/Vulkan] create_graphics_pipeline before Vulkan device creation")
 		return nil
 	}
@@ -489,8 +448,7 @@ vulkan_create_graphics_pipeline :: proc(d: ^Graphics_Pipeline_Description) -> ra
 	}
 	if d.task_shader != nil {
 		stages += {.Task}
-		// Vulkan 1.3 exposes mesh / task stages under EXT names; NV is the
-		// fallback and both are declared when the extension is enabled.
+		// Vulkan 1.3 exposes mesh/task stages under EXT names; NV is the fallback.
 		push_stages += {.TASK_EXT}
 		push_stages += {.TASK_NV}
 	}
@@ -511,7 +469,7 @@ vulkan_create_graphics_pipeline :: proc(d: ^Graphics_Pipeline_Description) -> ra
 
 	pipeline, pipeline_ok := vulkan_build_graphics_pipeline(d, layout, stages)
 	if !pipeline_ok {
-		vk.DestroyPipelineLayout(VULKAN_STATE.device, layout, nil)
+		vk.DestroyPipelineLayout(BF_GPU_STATE.vulkan.device, layout, nil)
 		return nil
 	}
 
@@ -552,9 +510,8 @@ vulkan_create_graphics_pipeline :: proc(d: ^Graphics_Pipeline_Description) -> ra
 	return rawptr(entry)
 }
 
-// vulkan_build_graphics_pipeline assembles VkGraphicsPipelineCreateInfo with
-// every dynamic state the renderer needs (viewport, scissor, depth bias, blend
-// constants, stencil masks/reference).
+// Assembles VkGraphicsPipelineCreateInfo with the dynamic state the renderer
+// needs (viewport, scissor, depth bias, blend constants, stencil).
 vulkan_build_graphics_pipeline :: proc(
 	d: ^Graphics_Pipeline_Description,
 	layout: vk.PipelineLayout,
@@ -579,7 +536,7 @@ vulkan_build_graphics_pipeline :: proc(
 		pDynamicStates    = raw_data(dynamic_states),
 	}
 
-	// Shader stages.
+
 	stage_infos: [4]vk.PipelineShaderStageCreateInfo
 	stage_count: u32 = 0
 	if d.vertex_shader != nil {
@@ -599,9 +556,8 @@ vulkan_build_graphics_pipeline :: proc(
 		stage_count += 1
 	}
 
-	// Vertex input. Empty by default: the culling shaders read gl_VertexIndex and
-	// take per-mesh data through buffer device address; supplying
-	// vertex_bindings / attributes opts into classic vertex buffers (the UI pass).
+	// Empty by default: culling shaders read gl_VertexIndex and use buffer device
+	// address; vertex_bindings / attributes opt into classic vertex buffers (UI).
 	vertex_input_info := vk.PipelineVertexInputStateCreateInfo {
 		sType                          = .PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
 		vertexBindingDescriptionCount  = u32(len(d.vertex_bindings)),
@@ -699,8 +655,7 @@ vulkan_build_graphics_pipeline :: proc(
 		blendConstants    = {0, 0, 0, 0},
 	}
 
-	// Dynamic rendering state. VUID 07878 requires pColorAttachmentFormats;
-	// UNDEFINED signals "not used for colour".
+	// VUID 07878 requires pColorAttachmentFormats; UNDEFINED means not used.
 	rendering_formats: [16]vk.Format
 	rendering_format_count := u32(len(d.color_formats))
 	if rendering_format_count > u32(len(rendering_formats)) {
@@ -711,9 +666,8 @@ vulkan_build_graphics_pipeline :: proc(
 		rendering_formats[i] = fmt
 	}
 
-	// A combined depth/stencil format must be named in both attachments so the
-	// dynamic-rendering pipeline matches the render scope. Depth-only and
-	// colour-only pipelines keep the stencil format UNDEFINED.
+	// Combined depth/stencil must be named in both attachments to match the
+	// render scope; depth-only/colour-only keep stencil UNDEFINED.
 	stencil_attachment_format := vk.Format.UNDEFINED
 	#partial switch d.depth_format {
 	case .D24_UNORM_S8_UINT, .D32_SFLOAT_S8_UINT:
@@ -728,9 +682,8 @@ vulkan_build_graphics_pipeline :: proc(
 		stencilAttachmentFormat      = stencil_attachment_format,
 	}
 
-	// A pipeline that consumes descriptor buffers must carry
-	// DESCRIPTOR_BUFFER_EXT, else every statically used set reads as unbound
-	// (VUID-vkCmdDraw*-None-08600). Classic-set pipelines must not.
+	// Descriptor-buffer pipelines must carry DESCRIPTOR_BUFFER_EXT or statically
+	// used sets read unbound (VUID-vkCmdDraw*-None-08600). Classic sets must not.
 	pipeline_flags: vk.PipelineCreateFlags
 	if vulkan_descriptor_backend() == .Buffer && !d.uses_classic_sets {
 		pipeline_flags += {.DESCRIPTOR_BUFFER_EXT}
@@ -761,7 +714,7 @@ vulkan_build_graphics_pipeline :: proc(
 	cache := vulkan_pipeline_cache_get()
 	pipeline: vk.Pipeline
 	result := vk.CreateGraphicsPipelines(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		cache,
 		1,
 		&create_info,
@@ -779,9 +732,7 @@ vulkan_build_graphics_pipeline :: proc(
 	return pipeline, true
 }
 
-// vulkan_make_shader_stage builds the stage info for one shader module. The
-// entry point "main" matches the GLSL convention. `specialization` is optional
-// and must stay alive until the pipeline is created.
+// Entry point "main"; `specialization` must outlive pipeline creation.
 vulkan_make_shader_stage :: proc(
 	stage: Shader_Stage,
 	shader: rawptr,
@@ -810,13 +761,11 @@ vulkan_shader_stage_to_vk :: proc(s: Shader_Stage) -> vk.ShaderStageFlags {
 	return {.VERTEX}
 }
 
-// Compute pipeline creation.
 
-// vulkan_create_compute_pipeline builds the VkPipeline + layout pair for a
-// single compute shader and inserts it into the cache.
+// Single compute shader; inserts into the cache.
 vulkan_create_compute_pipeline :: proc(d: ^Compute_Pipeline_Description) -> rawptr {
 	if d == nil do return nil
-	if VULKAN_STATE.device == nil {
+	if BF_GPU_STATE.vulkan.device == nil {
 		log.error("[BF_GPU/Vulkan] create_compute_pipeline before Vulkan device creation")
 		return nil
 	}
@@ -858,7 +807,7 @@ vulkan_create_compute_pipeline :: proc(d: ^Compute_Pipeline_Description) -> rawp
 	}
 	pipeline, pipeline_ok := vulkan_build_compute_pipeline(d, layout, &stage)
 	if !pipeline_ok {
-		vk.DestroyPipelineLayout(VULKAN_STATE.device, layout, nil)
+		vk.DestroyPipelineLayout(BF_GPU_STATE.vulkan.device, layout, nil)
 		return nil
 	}
 
@@ -917,7 +866,7 @@ vulkan_build_compute_pipeline :: proc(
 	cache := vulkan_pipeline_cache_get()
 	pipeline: vk.Pipeline
 	result := vk.CreateComputePipelines(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		cache,
 		1,
 		&create_info,
@@ -935,16 +884,11 @@ vulkan_build_compute_pipeline :: proc(
 	return pipeline, true
 }
 
-// Backend hook + destruction.
 
-// vulkan_backend_create_pipeline_impl dispatches on the descriptor header tag
-// to the graphics or compute builder.
+// Dispatches on the descriptor header tag to the graphics or compute builder.
 vulkan_backend_create_pipeline_impl :: proc(shader: rawptr, descriptor: rawptr) -> rawptr {
-	// The renderer's pipeline_descriptors struct is a tagged union of
-	// (graphics_descriptor, compute_descriptor) followed by a tag.
-	// We read the tag through the descriptor pointer rather than
-	// from `shader`; shader is the legacy single-shader input that
-	// the existing GPU_Backend surface accepts.
+	// pipeline_descriptors is a tagged union; read the tag through the descriptor
+	// pointer, not `shader` (the legacy single-shader input).
 	if descriptor == nil do return nil
 	desc_tag := vulkan_pipeline_descriptor_tag(descriptor)
 	switch desc_tag {
@@ -954,9 +898,8 @@ vulkan_backend_create_pipeline_impl :: proc(shader: rawptr, descriptor: rawptr) 
 			log.error("[BF_GPU/Vulkan] create_pipeline: graphics descriptor is nil")
 			return nil
 		}
-		// The legacy single-shader argument supplies the fragment
-		// shader for callers that pass only one. The descriptor's
-		// fragment_shader field takes precedence when non-nil.
+		// Legacy single-shader argument supplies the fragment shader when the
+		// descriptor field is nil.
 		if gd.fragment_shader == nil && shader != nil &&
 		   vulkan_shader_stage(shader) == .Fragment {
 			gd.fragment_shader = shader
@@ -978,14 +921,13 @@ vulkan_backend_create_pipeline_impl :: proc(shader: rawptr, descriptor: rawptr) 
 	return nil
 }
 
-// vulkan_backend_destroy_pipeline_impl tears down the VkPipeline +
-// VkPipelineLayout and drops the cache slot. Shader modules are owned by the
-// caller and are not destroyed here.
+// Tears down VkPipeline + VkPipelineLayout and drops the cache slot. Shader
+// modules are owned by the caller.
 vulkan_backend_destroy_pipeline_impl :: proc(p: rawptr) {
 	if p == nil do return
 	entry := cast(^Vulkan_Pipeline)p
 
-	// The map is keyed by descriptor hash, so walk it to find this entry.
+	// Map is keyed by descriptor hash, so walk it to find this entry.
 	removed_key: u64
 	removed := false
 	sync.mutex_lock(&VULKAN_PIPELINE_MUTEX)
@@ -1007,18 +949,17 @@ vulkan_backend_destroy_pipeline_impl :: proc(p: rawptr) {
 	}
 	sync.mutex_unlock(&VULKAN_PIPELINE_MUTEX)
 
-	if VULKAN_STATE.device != nil {
+	if BF_GPU_STATE.vulkan.device != nil {
 		vulkan_destroy_pipeline_native(entry)
 	}
 	free(entry)
 }
 
-// vulkan_pipeline_map_clear empties the map and destroys every entry after the
-// device is idle.
+// Empties the map and destroys every entry after the device is idle.
 vulkan_pipeline_map_clear :: proc() {
 	for _, entry in VULKAN_PIPELINE_MAP {
 		if entry == nil do continue
-		if VULKAN_STATE.device != nil {
+		if BF_GPU_STATE.vulkan.device != nil {
 			vulkan_destroy_pipeline_native(entry)
 		}
 		free(entry)
@@ -1028,28 +969,26 @@ vulkan_pipeline_map_clear :: proc() {
 	pipeline_audit_reset()
 }
 
-// vulkan_destroy_pipeline_native releases the VkPipeline + layout handles.
+// Releases the VkPipeline + layout handles.
 @(private)
 vulkan_destroy_pipeline_native :: proc(entry: ^Vulkan_Pipeline) {
 	if entry.pipeline != {} {
-		vk.DestroyPipeline(VULKAN_STATE.device, entry.pipeline, nil)
+		vk.DestroyPipeline(BF_GPU_STATE.vulkan.device, entry.pipeline, nil)
 	}
 	if entry.layout != {} {
-		vk.DestroyPipelineLayout(VULKAN_STATE.device, entry.layout, nil)
+		vk.DestroyPipelineLayout(BF_GPU_STATE.vulkan.device, entry.layout, nil)
 	}
 }
 
-// Pipeline lookup helpers.
 
-// vulkan_pipeline_handle returns the pipeline's identity handle.
+
 vulkan_pipeline_handle :: proc(p: rawptr) -> Pipeline_Handle {
 	if p == nil do return PIPELINE_HANDLE_INVALID
 	entry := cast(^Vulkan_Pipeline)p
 	return entry.handle
 }
 
-// vulkan_pipeline_vk returns the VkPipeline + VkPipelineLayout pair for
-// binding; (zero, zero) when p is nil.
+// (zero, zero) when p is nil.
 vulkan_pipeline_vk :: proc(p: rawptr) -> (vk.Pipeline, vk.PipelineLayout) {
 	if p == nil do return {}, {}
 	entry := cast(^Vulkan_Pipeline)p
@@ -1061,11 +1000,8 @@ vulkan_pipeline_map_len :: proc() -> int {
 	return len(VULKAN_PIPELINE_MAP)
 }
 
-// Descriptor tagging.
-//
-// The create_pipeline contract is (shader, descriptor) -> rawptr. Because the
-// descriptor can be graphics or compute, the pointer embeds a small header the
-// backend reads to dispatch to the right builder.
+// The descriptor pointer embeds a small header the backend reads to dispatch
+// to the right builder.
 
 Pipeline_Descriptor_Tag :: enum u8 {
 	Graphics,
@@ -1074,8 +1010,7 @@ Pipeline_Descriptor_Tag :: enum u8 {
 
 Pipeline_Descriptor_Header :: struct {
 	tag:    Pipeline_Descriptor_Tag,
-	// Total byte length of the descriptor block (including this header), so
-	// vulkan_free_pipeline_descriptor can recover the slice without a side table.
+	// Total block length including header; free recovers the slice without a side table.
 	total_size: int,
 }
 
@@ -1098,10 +1033,9 @@ vulkan_pipeline_descriptor_compute :: proc(descriptor: rawptr) -> ^Compute_Pipel
 	return cast(^Compute_Pipeline_Description)ptr
 }
 
-// vulkan_make_pipeline_descriptor copies a typed descriptor behind a header.
-// The returned block must be freed with vulkan_free_pipeline_descriptor.
+// Returned block must be freed with vulkan_free_pipeline_descriptor.
 vulkan_make_graphics_descriptor :: proc(d: Graphics_Pipeline_Description) -> rawptr {
-	// copy `d` into a local so the address-of expression is valid.
+
 	local := d
 	return vulkan_make_pipeline_descriptor(.Graphics, &local, size_of(Graphics_Pipeline_Description))
 }
@@ -1126,14 +1060,13 @@ vulkan_make_pipeline_descriptor :: proc(
 	return raw_data(block)
 }
 
-// vulkan_free_pipeline_descriptor releases a wrapper from
-// vulkan_make_pipeline_descriptor. Safe to pass nil; the size is in the header.
+// Safe to pass nil; the size is in the header.
 vulkan_free_pipeline_descriptor :: proc(descriptor: rawptr) {
 	if descriptor == nil do return
 	header := cast(^Pipeline_Descriptor_Header)descriptor
 	total := header.total_size
 	if total <= 0 {
-		// Unknown / already freed; nothing to do.
+
 		return
 	}
 	block := ([^]byte)(descriptor)[:total]

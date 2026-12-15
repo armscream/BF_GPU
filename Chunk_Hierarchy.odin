@@ -1,11 +1,6 @@
-// BF_GPU/Chunk_Hierarchy.odin
-//
-// Host-side octree over the static chunk AABBs. It is rebuilt only when the
-// chunk layout changes; each frame the renderer compacts the chunks whose
-// octree subtrees can intersect the frustum into a candidate id list, so the
-// GPU static-chunk pass dispatches workgroups only for candidate chunks
-// instead of one per resident chunk. The per-chunk frustum and Hi-Z tests still
-// run on the GPU; this only skips chunks those tests would reject anyway.
+// Host-side octree over static chunk AABBs, rebuilt on layout changes. Each
+// frame it compacts chunks in frustum-intersecting subtrees as candidates;
+// per-chunk frustum/Hi-Z tests still run on the GPU.
 //
 // Rejection is conservative: a node is dropped only when the sphere that
 // circumscribes its bounds is outside the frustum, which is the same margin the
@@ -24,12 +19,16 @@ CHUNK_HIERARCHY_MIN_CHUNKS  :: 512
 CHUNK_HIERARCHY_LEAF_MAX    :: 8
 CHUNK_HIERARCHY_MAX_DEPTH   :: 10
 CHUNK_HIERARCHY_FANOUT      :: 8
-// Depth-first traversal touches at most depth * fanout nodes at once.
 CHUNK_HIERARCHY_STACK       :: 128
+// Depth-first traversal pushes at most (fanout - 1) siblings per level, so the
+// stack cannot overflow; no runtime bounds check is needed.
+#assert(
+	CHUNK_HIERARCHY_MAX_DEPTH * (CHUNK_HIERARCHY_FANOUT - 1) + 1 <= CHUNK_HIERARCHY_STACK
+)
 
 Chunk_Hierarchy_Node :: struct {
-	min_bounds:  mth.Vec3,
-	max_bounds:  mth.Vec3,
+	centre:      mth.Vec3,
+	radius:      f32,
 	// Leaf (child_count == 0): order[first .. first + count) holds chunk ids.
 	first:       u32,
 	count:       u32,
@@ -119,17 +118,7 @@ chunk_hierarchy_compact :: proc(
 	for sp > 0 {
 		sp -= 1
 		node := &h.nodes[int(stack[sp])]
-
-		centre := mth.Vec3 {
-			(node.min_bounds.x + node.max_bounds.x) * 0.5,
-			(node.min_bounds.y + node.max_bounds.y) * 0.5,
-			(node.min_bounds.z + node.max_bounds.z) * 0.5,
-		}
-		hx := (node.max_bounds.x - node.min_bounds.x) * 0.5
-		hy := (node.max_bounds.y - node.min_bounds.y) * 0.5
-		hz := (node.max_bounds.z - node.min_bounds.z) * 0.5
-		radius := math.sqrt(hx * hx + hy * hy + hz * hz)
-		if sphere_outside_frustum_cpu(centre, radius, frustum) do continue
+		if sphere_outside_frustum_cpu(node.centre, node.radius, frustum) do continue
 
 		if node.child_count == 0 {
 			if out != nil {
@@ -141,10 +130,8 @@ chunk_hierarchy_compact :: proc(
 			continue
 		}
 		for k in 0 ..< int(node.child_count) {
-			if sp < len(stack) {
-				stack[sp] = node.children[k]
-				sp += 1
-			}
+			stack[sp] = node.children[k]
+			sp += 1
 		}
 	}
 	return count
@@ -179,7 +166,18 @@ chunk_hierarchy_build_node :: proc(
 		max_b.y = max(max_b.y, chunk.max_bounds.y)
 		max_b.z = max(max_b.z, chunk.max_bounds.z)
 	}
-	node := Chunk_Hierarchy_Node{min_bounds = min_b, max_bounds = max_b}
+	cs: f32 = 0.5
+	node := Chunk_Hierarchy_Node{
+		centre = {
+			(min_b.x + max_b.x) * cs,
+			(min_b.y + max_b.y) * cs,
+			(min_b.z + max_b.z) * cs,
+		},
+	}
+	hx := (max_b.x - min_b.x) * cs
+	hy := (max_b.y - min_b.y) * cs
+	hz := (max_b.z - min_b.z) * cs
+	node.radius = math.sqrt(hx * hx + hy * hy + hz * hz)
 
 	if hi - lo <= CHUNK_HIERARCHY_LEAF_MAX || depth >= CHUNK_HIERARCHY_MAX_DEPTH {
 		node.first = u32(len(h.order))

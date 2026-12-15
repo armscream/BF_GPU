@@ -61,8 +61,8 @@ vulkan_imposter_initialized :: #force_inline proc() -> bool {
 vulkan_imposter_init :: proc() -> bool {
 	st := &VULKAN_IMPOSTER
 	if st.initialized do return true
-	if VULKAN_STATE.device == nil do return false
-	if POST_CHAIN_STATE.hdr.format == .UNDEFINED do return false
+	if BF_GPU_STATE.vulkan.device == nil do return false
+	if BF_GPU_STATE.vulkan.post_chain.hdr.format == .UNDEFINED do return false
 
 	st.shader_vert = vulkan_backend_compile_shader_impl(
 		"Passes/Imposter/Billboard.vert", "vertex",
@@ -76,7 +76,7 @@ vulkan_imposter_init :: proc() -> bool {
 		return false
 	}
 
-	formats := [1]vk.Format{POST_CHAIN_STATE.hdr.format}
+	formats := [1]vk.Format{BF_GPU_STATE.vulkan.post_chain.hdr.format}
 	st.samples = vulkan_traditional_msaa_samples()
 	desc := Graphics_Pipeline_Description {
 		name                   = "BF_GPU.Imposter.Billboard",
@@ -112,7 +112,7 @@ vulkan_imposter_init :: proc() -> bool {
 			return false
 		}
 		mapped: rawptr
-		if vma.MapMemory(VULKAN_STATE.allocator, buf.allocation, &mapped) != .SUCCESS {
+		if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, buf.allocation, &mapped) != .SUCCESS {
 			vulkan_destroy_buffer_now(&buf)
 			vulkan_imposter_shutdown()
 			return false
@@ -247,10 +247,10 @@ vulkan_imposter_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_
 	// not rebuilt us yet (the AA switch tears the pass down for a lazy re-init).
 	if vulkan_traditional_msaa_samples() != st.samples do return
 
-	gpu := &MODULE_STATE_VALUE.gpu
+	gpu := &BF_GPU_STATE.module.gpu
 	if !gpu_scene_is_valid(gpu) do return
 
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
 	if st.mapped[slot] == nil || st.buffers[slot].buffer == {} do return
 
@@ -259,7 +259,7 @@ vulkan_imposter_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_
 	if count <= 0 do return
 
 	_ = vma.FlushAllocation(
-		VULKAN_STATE.allocator,
+		BF_GPU_STATE.vulkan.allocator,
 		st.buffers[slot].allocation,
 		0,
 		vk.DeviceSize(count * size_of(Gpu_Billboard_Instance)),

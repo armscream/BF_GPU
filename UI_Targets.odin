@@ -111,7 +111,7 @@ ui_target_ensure_sync :: proc(t: ^GPU_UI_Target) -> bool {
 	if t.surface == {} {
 		window := win_popup_sdl_window(t.window)
 		if window == nil do return false
-		if !sdl.Vulkan_CreateSurface(window, VULKAN_STATE.instance, nil, &t.surface) {
+		if !sdl.Vulkan_CreateSurface(window, BF_GPU_STATE.vulkan.instance, nil, &t.surface) {
 			log.warnf("[BF_GPU] popup: SDL_Vulkan_CreateSurface failed: %s", sdl.GetError())
 			return false
 		}
@@ -119,7 +119,7 @@ ui_target_ensure_sync :: proc(t: ^GPU_UI_Target) -> bool {
 
 	if t.acquire == {} {
 		info := vk.SemaphoreCreateInfo{sType = .SEMAPHORE_CREATE_INFO}
-		if vk.CreateSemaphore(VULKAN_STATE.device, &info, nil, &t.acquire) != .SUCCESS {
+		if vk.CreateSemaphore(BF_GPU_STATE.vulkan.device, &info, nil, &t.acquire) != .SUCCESS {
 			return false
 		}
 	}
@@ -129,7 +129,7 @@ ui_target_ensure_sync :: proc(t: ^GPU_UI_Target) -> bool {
 			sType = .FENCE_CREATE_INFO,
 			flags = {.SIGNALED},
 		}
-		if vk.CreateFence(VULKAN_STATE.device, &info, nil, &t.fence) != .SUCCESS {
+		if vk.CreateFence(BF_GPU_STATE.vulkan.device, &info, nil, &t.fence) != .SUCCESS {
 			return false
 		}
 	}
@@ -138,9 +138,9 @@ ui_target_ensure_sync :: proc(t: ^GPU_UI_Target) -> bool {
 		info := vk.CommandPoolCreateInfo {
 			sType            = .COMMAND_POOL_CREATE_INFO,
 			flags            = {.TRANSIENT, .RESET_COMMAND_BUFFER},
-			queueFamilyIndex = VULKAN_STATE.queues.graphics,
+			queueFamilyIndex = BF_GPU_STATE.vulkan.queues.graphics,
 		}
-		if vk.CreateCommandPool(VULKAN_STATE.device, &info, nil, &t.command_pool) != .SUCCESS {
+		if vk.CreateCommandPool(BF_GPU_STATE.vulkan.device, &info, nil, &t.command_pool) != .SUCCESS {
 			return false
 		}
 	}
@@ -152,7 +152,7 @@ ui_target_ensure_sync :: proc(t: ^GPU_UI_Target) -> bool {
 			level              = .PRIMARY,
 			commandBufferCount = 1,
 		}
-		if vk.AllocateCommandBuffers(VULKAN_STATE.device, &info, &t.command_buffer) != .SUCCESS {
+		if vk.AllocateCommandBuffers(BF_GPU_STATE.vulkan.device, &info, &t.command_buffer) != .SUCCESS {
 			return false
 		}
 	}
@@ -162,15 +162,15 @@ ui_target_ensure_sync :: proc(t: ^GPU_UI_Target) -> bool {
 
 @(private)
 ui_target_destroy_swapchain :: proc(t: ^GPU_UI_Target) {
-	if VULKAN_STATE.device == nil {
+	if BF_GPU_STATE.vulkan.device == nil {
 		t.swapchain = {}
 		return
 	}
 	for view in t.views {
-		if view != {} do vk.DestroyImageView(VULKAN_STATE.device, view, nil)
+		if view != {} do vk.DestroyImageView(BF_GPU_STATE.vulkan.device, view, nil)
 	}
 	for semaphore in t.render_finished {
-		if semaphore != {} do vk.DestroySemaphore(VULKAN_STATE.device, semaphore, nil)
+		if semaphore != {} do vk.DestroySemaphore(BF_GPU_STATE.vulkan.device, semaphore, nil)
 	}
 	delete(t.views)
 	t.views = nil
@@ -179,7 +179,7 @@ ui_target_destroy_swapchain :: proc(t: ^GPU_UI_Target) {
 	delete(t.images)
 	t.images = nil
 	if t.swapchain != {} {
-		vk.DestroySwapchainKHR(VULKAN_STATE.device, t.swapchain, nil)
+		vk.DestroySwapchainKHR(BF_GPU_STATE.vulkan.device, t.swapchain, nil)
 		t.swapchain = {}
 	}
 	t.extent = {}
@@ -187,7 +187,7 @@ ui_target_destroy_swapchain :: proc(t: ^GPU_UI_Target) {
 
 @(private)
 ui_target_create_swapchain :: proc(t: ^GPU_UI_Target) -> bool {
-	device := VULKAN_STATE.physical_device
+	device := BF_GPU_STATE.vulkan.physical_device
 	capabilities, caps_ok := vulkan_query_surface_capabilities(device, t.surface)
 	if !caps_ok {
 		log.warn("[BF_GPU] popup: surface capabilities query failed")
@@ -207,14 +207,14 @@ ui_target_create_swapchain :: proc(t: ^GPU_UI_Target) -> bool {
 	chosen := vk.SurfaceFormatKHR{}
 	found := false
 	for format in formats {
-		if format.format == VULKAN_STATE.swapchain.format {
+		if format.format == BF_GPU_STATE.vulkan.swapchain.format {
 			chosen = format
 			found = true
 			break
 		}
 	}
 	if !found {
-		log.warnf("[BF_GPU] popup: surface does not support the main format %v", VULKAN_STATE.swapchain.format)
+		log.warnf("[BF_GPU] popup: surface does not support the main format %v", BF_GPU_STATE.vulkan.swapchain.format)
 		return false
 	}
 
@@ -251,7 +251,7 @@ ui_target_create_swapchain :: proc(t: ^GPU_UI_Target) -> bool {
 		}
 	}
 
-	queue_indices := [2]u32{VULKAN_STATE.queues.graphics, VULKAN_STATE.queues.present}
+	queue_indices := [2]u32{BF_GPU_STATE.vulkan.queues.graphics, BF_GPU_STATE.vulkan.queues.present}
 	create_info := vk.SwapchainCreateInfoKHR {
 		sType            = .SWAPCHAIN_CREATE_INFO_KHR,
 		surface          = t.surface,
@@ -266,7 +266,7 @@ ui_target_create_swapchain :: proc(t: ^GPU_UI_Target) -> bool {
 		presentMode      = .FIFO,
 		clipped          = true,
 	}
-	if VULKAN_STATE.queues.graphics != VULKAN_STATE.queues.present {
+	if BF_GPU_STATE.vulkan.queues.graphics != BF_GPU_STATE.vulkan.queues.present {
 		create_info.imageSharingMode      = .CONCURRENT
 		create_info.queueFamilyIndexCount = 2
 		create_info.pQueueFamilyIndices   = &queue_indices[0]
@@ -275,16 +275,16 @@ ui_target_create_swapchain :: proc(t: ^GPU_UI_Target) -> bool {
 	}
 
 	if cast(rawptr)vk.CreateSwapchainKHR == nil {
-		vk.load_proc_addresses_instance(VULKAN_STATE.instance)
+		vk.load_proc_addresses_instance(BF_GPU_STATE.vulkan.instance)
 	}
-	if vk.CreateSwapchainKHR(VULKAN_STATE.device, &create_info, nil, &t.swapchain) != .SUCCESS {
+	if vk.CreateSwapchainKHR(BF_GPU_STATE.vulkan.device, &create_info, nil, &t.swapchain) != .SUCCESS {
 		log.warn("[BF_GPU] popup: vkCreateSwapchainKHR failed")
 		t.swapchain = {}
 		return false
 	}
 
 	images := make([]vk.Image, image_count)
-	if vk.GetSwapchainImagesKHR(VULKAN_STATE.device, t.swapchain, &image_count, nil) != .SUCCESS ||
+	if vk.GetSwapchainImagesKHR(BF_GPU_STATE.vulkan.device, t.swapchain, &image_count, nil) != .SUCCESS ||
 	   image_count == 0 {
 		delete(images)
 		ui_target_destroy_swapchain(t)
@@ -292,7 +292,7 @@ ui_target_create_swapchain :: proc(t: ^GPU_UI_Target) -> bool {
 	}
 	images = images[:int(image_count)]
 	if vk.GetSwapchainImagesKHR(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		t.swapchain,
 		&image_count,
 		raw_data(images),
@@ -326,7 +326,7 @@ ui_target_create_swapchain :: proc(t: ^GPU_UI_Target) -> bool {
 				layerCount     = 1,
 			},
 		}
-		if vk.CreateImageView(VULKAN_STATE.device, &view_info, nil, &t.views[i]) != .SUCCESS {
+		if vk.CreateImageView(BF_GPU_STATE.vulkan.device, &view_info, nil, &t.views[i]) != .SUCCESS {
 			log.warn("[BF_GPU] popup: image view creation failed")
 			ui_target_destroy_swapchain(t)
 			return false
@@ -338,7 +338,7 @@ ui_target_create_swapchain :: proc(t: ^GPU_UI_Target) -> bool {
 	t.render_finished = make([]vk.Semaphore, image_count)
 	semaphore_info := vk.SemaphoreCreateInfo{sType = .SEMAPHORE_CREATE_INFO}
 	for i in 0 ..< image_count {
-		if vk.CreateSemaphore(VULKAN_STATE.device, &semaphore_info, nil, &t.render_finished[i]) != .SUCCESS {
+		if vk.CreateSemaphore(BF_GPU_STATE.vulkan.device, &semaphore_info, nil, &t.render_finished[i]) != .SUCCESS {
 			ui_target_destroy_swapchain(t)
 			return false
 		}
@@ -352,10 +352,10 @@ ui_target_create_swapchain :: proc(t: ^GPU_UI_Target) -> bool {
 
 @(private)
 ui_target_recreate_swapchain :: proc(t: ^GPU_UI_Target) -> bool {
-	if VULKAN_STATE.device == nil do return false
+	if BF_GPU_STATE.vulkan.device == nil do return false
 	// Destroying a swapchain while either queue may still reference it is
 	// invalid; popup resizes are user-driven, so an idle device is fine.
-	_ = vk.DeviceWaitIdle(VULKAN_STATE.device)
+	_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 	ui_target_destroy_swapchain(t)
 	return ui_target_create_swapchain(t)
 }
@@ -366,8 +366,8 @@ ui_target_recreate_swapchain :: proc(t: ^GPU_UI_Target) -> bool {
 ui_target_gpu_destroy :: proc(t: ^GPU_UI_Target) {
 	if t == nil do return
 
-	if VULKAN_STATE.device != nil {
-		_ = vk.DeviceWaitIdle(VULKAN_STATE.device)
+	if BF_GPU_STATE.vulkan.device != nil {
+		_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 
 		ui_destroy_buffer(&t.vertex_buffer)
 		ui_destroy_buffer(&t.index_buffer)
@@ -375,16 +375,16 @@ ui_target_gpu_destroy :: proc(t: ^GPU_UI_Target) {
 		ui_target_destroy_swapchain(t)
 
 		if t.command_pool != {} {
-			vk.DestroyCommandPool(VULKAN_STATE.device, t.command_pool, nil)
+			vk.DestroyCommandPool(BF_GPU_STATE.vulkan.device, t.command_pool, nil)
 		}
 		if t.fence != {} {
-			vk.DestroyFence(VULKAN_STATE.device, t.fence, nil)
+			vk.DestroyFence(BF_GPU_STATE.vulkan.device, t.fence, nil)
 		}
 		if t.acquire != {} {
-			vk.DestroySemaphore(VULKAN_STATE.device, t.acquire, nil)
+			vk.DestroySemaphore(BF_GPU_STATE.vulkan.device, t.acquire, nil)
 		}
 		if t.surface != {} {
-			vk.DestroySurfaceKHR(VULKAN_STATE.instance, t.surface, nil)
+			vk.DestroySurfaceKHR(BF_GPU_STATE.vulkan.instance, t.surface, nil)
 		}
 	}
 
@@ -414,7 +414,7 @@ ui_target_upload :: proc(t: ^GPU_UI_Target) -> bool {
 		if t.vertex_buffer.revision != t.revision {
 			mem.copy(t.vertex_buffer.mapped, raw_data(t.vertices), bytes)
 			_ = vma.FlushAllocation(
-				VULKAN_STATE.allocator,
+				BF_GPU_STATE.vulkan.allocator,
 				t.vertex_buffer.buffer.allocation,
 				0,
 				vk.DeviceSize(bytes),
@@ -428,7 +428,7 @@ ui_target_upload :: proc(t: ^GPU_UI_Target) -> bool {
 		if t.index_buffer.revision != t.revision {
 			mem.copy(t.index_buffer.mapped, raw_data(t.indices), bytes)
 			_ = vma.FlushAllocation(
-				VULKAN_STATE.allocator,
+				BF_GPU_STATE.vulkan.allocator,
 				t.index_buffer.buffer.allocation,
 				0,
 				vk.DeviceSize(bytes),
@@ -478,7 +478,7 @@ ui_target_record :: proc(t: ^GPU_UI_Target, image_index: u32) -> bool {
 	vk.CmdBeginRendering(cmd, &info)
 
 	pipeline, layout := vulkan_pipeline_vk(UI_RENDER.pipeline)
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	// A popup must never sample the main window's backdrop; it binds the
 	// placeholder instead and the zero mip count makes the shader take the
 	// flat-tint branch.
@@ -554,7 +554,7 @@ ui_target_record :: proc(t: ^GPU_UI_Target, image_index: u32) -> bool {
 
 @(private)
 ui_target_render :: proc(t: ^GPU_UI_Target) {
-	if t.window == nil || VULKAN_STATE.device == nil do return
+	if t.window == nil || BF_GPU_STATE.vulkan.device == nil do return
 	if !t.dirty do return
 
 	if !t.initialized {
@@ -575,13 +575,13 @@ ui_target_render :: proc(t: ^GPU_UI_Target) {
 	if t.swapchain == {} do return
 
 	// The frame-wide wait already ran, but a target can be new this frame.
-	if vk.GetFenceStatus(VULKAN_STATE.device, t.fence) == .NOT_READY {
-		_ = vk.WaitForFences(VULKAN_STATE.device, 1, &t.fence, true, ~u64(0))
+	if vk.GetFenceStatus(BF_GPU_STATE.vulkan.device, t.fence) == .NOT_READY {
+		_ = vk.WaitForFences(BF_GPU_STATE.vulkan.device, 1, &t.fence, true, ~u64(0))
 	}
 
 	image_index: u32
 	acquire := vk.AcquireNextImageKHR(
-		VULKAN_STATE.device,
+		BF_GPU_STATE.vulkan.device,
 		t.swapchain,
 		0,
 		t.acquire,
@@ -619,10 +619,10 @@ ui_target_render :: proc(t: ^GPU_UI_Target) {
 		pSignalSemaphores    = &signal_semaphores[0],
 	}
 
-	if vk.ResetFences(VULKAN_STATE.device, 1, &t.fence) != .SUCCESS {
+	if vk.ResetFences(BF_GPU_STATE.vulkan.device, 1, &t.fence) != .SUCCESS {
 		return
 	}
-	if vk.QueueSubmit(VULKAN_STATE.graphics_queue, 1, &submit, t.fence) != .SUCCESS {
+	if vk.QueueSubmit(BF_GPU_STATE.vulkan.graphics_queue, 1, &submit, t.fence) != .SUCCESS {
 		log.warn("[BF_GPU] popup: vkQueueSubmit failed")
 		ui_target_gpu_destroy(t)
 		return
@@ -636,7 +636,7 @@ ui_target_render :: proc(t: ^GPU_UI_Target) {
 		pSwapchains        = &t.swapchain,
 		pImageIndices      = &image_index,
 	}
-	result := vk.QueuePresentKHR(VULKAN_STATE.present_queue, &present)
+	result := vk.QueuePresentKHR(BF_GPU_STATE.vulkan.present_queue, &present)
 	if result == .ERROR_OUT_OF_DATE_KHR || result == .SUBOPTIMAL_KHR {
 		// Recreate next frame, after the fence retires this submission.
 		t.extent = {}
@@ -653,11 +653,11 @@ ui_target_render :: proc(t: ^GPU_UI_Target) {
 // The main frame calls it before uploading atlas textures and recreating the
 // backdrop, so a popup draw can never sample a texture being rewritten.
 gpu_ui_targets_wait :: proc() {
-	if GPU_UI_BLOCK == nil || VULKAN_STATE.device == nil do return
+	if GPU_UI_BLOCK == nil || BF_GPU_STATE.vulkan.device == nil do return
 	for &t in GPU_UI_BLOCK.state.targets {
 		if t.fence == {} do continue
-		if vk.GetFenceStatus(VULKAN_STATE.device, t.fence) == .NOT_READY {
-			_ = vk.WaitForFences(VULKAN_STATE.device, 1, &t.fence, true, ~u64(0))
+		if vk.GetFenceStatus(BF_GPU_STATE.vulkan.device, t.fence) == .NOT_READY {
+			_ = vk.WaitForFences(BF_GPU_STATE.vulkan.device, 1, &t.fence, true, ~u64(0))
 		}
 	}
 }
@@ -665,7 +665,7 @@ gpu_ui_targets_wait :: proc() {
 // gpu_ui_present_targets draws and presents each torn-out panel after the
 // main frame. No-op in capture / no-present probes.
 gpu_ui_present_targets :: proc() {
-	if GPU_UI_BLOCK == nil || VULKAN_STATE.device == nil do return
+	if GPU_UI_BLOCK == nil || BF_GPU_STATE.vulkan.device == nil do return
 	if !UI_RENDER.initialized || UI_RENDER.pipeline == nil do return
 	if capture_enabled() || render_probe_no_present() do return
 

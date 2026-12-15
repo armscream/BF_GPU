@@ -79,8 +79,6 @@ gpu_buffer_duplication_policy :: proc(t: ^testing.T) {
 
 @(test)
 frame_context_refresh_maps_skin_model_address :: proc(t: ^testing.T) {
-	// The address mirror is index-driven; inserting a kind mid-table would
-	// silently shift every later field. Pin the material and skin slots.
 	ctx := Frame_Context_State{}
 	ctx.buffers[Gpu_Buffer_Kind.Material_Pool] = Gpu_Buffer_Entry{device_addr = 0x1111}
 	ctx.buffers[Gpu_Buffer_Kind.Skin_Model] = Gpu_Buffer_Entry{device_addr = 0x2222}
@@ -98,10 +96,10 @@ hiz_pyramids_are_per_frame_slot :: proc(t: ^testing.T) {
 	testing.expect(t, vulkan_hiz_slot_at(-1) == nil)
 	testing.expect(t, vulkan_hiz_slot_at(MAX_FRAMES_IN_FLIGHT) == nil)
 
-	previous := VULKAN_STATE.frame_index
-	defer VULKAN_STATE.frame_index = previous
-	VULKAN_STATE.frame_index = 0
+	previous := BF_GPU_STATE.vulkan.frame_index
+	defer BF_GPU_STATE.vulkan.frame_index = previous
+	BF_GPU_STATE.vulkan.frame_index = 0
 	testing.expect(t, vulkan_hiz_slot() == slot0)
-	VULKAN_STATE.frame_index = 1 % MAX_FRAMES_IN_FLIGHT
+	BF_GPU_STATE.vulkan.frame_index = 1 % MAX_FRAMES_IN_FLIGHT
 	testing.expect(t, vulkan_hiz_slot() == slot1)
 }

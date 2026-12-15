@@ -214,7 +214,7 @@ terrain_decals_upload_slot :: proc(slot: int, root: ^Terrain_Root) {
 	copy(dst[:len(TERRAIN_DECALS.texels)], TERRAIN_DECALS.texels)
 	st.terrain_slot_decal_revision[slot] = TERRAIN_DECALS.revision
 	_ = vma.FlushAllocation(
-		VULKAN_STATE.allocator,
+		BF_GPU_STATE.vulkan.allocator,
 		st.terrain_decal_buffers[slot].allocation,
 		0,
 		vk.DeviceSize(len(TERRAIN_DECALS.texels) * size_of(u32)),

@@ -1,14 +1,6 @@
-// BF_GPU/Vk_Culling.odin
-//
-// GPU-driven culling: the geometry chain (reset -> static chunk -> static model
-// -> mesh, plus the chunkless / Morton variants) and the Forward+ light culling
-// pass.
-//
-// All passes read the Gpu_Frame_Global_Context SSBO through a buffer_reference
-// passed in the push constant and bind only the per-pass descriptor set (set 2,
-// binding 0 = Hi-Z depth pyramid). Visibility stays GPU-side: the shaders
-// atomicAdd into the indirect-command slots and nothing here reads the result
-// back.
+// GPU-driven geometry culling chain and Forward+ light culling. Passes read the
+// Gpu_Frame_Global_Context SSBO via push-constant buffer_reference and bind set 2
+// (binding 0 = Hi-Z pyramid); visibility stays GPU-side.
 
 package BF_GPU
 
@@ -40,25 +32,21 @@ Culling_Pipeline_Entry :: struct {
 
 Vulkan_Culling_State :: struct {
 	pipelines:      [Culling_Pass.COUNT]Culling_Pipeline_Entry,
-	// 1x1 R32_SFLOAT placeholder bound at set 2 binding 0 so the culling
-	// dispatches always have a valid sampler. A real Hi-Z pyramid replaces it
-	// via vulkan_descriptor_update_per_pass_depth_pyramid.
+	// 1x1 R32_SFLOAT placeholder at set 2 binding 0 so dispatches always have a
+	// valid sampler; a real pyramid replaces it per frame.
 	hiz_image:      vk.Image,
 	hiz_image_view: vk.ImageView,
 	hiz_sampler:    vk.Sampler,
 	hiz_allocation: vma.Allocation,
 	hiz_handle:     Gpu_Image_Handle,
 	hiz_initialized: bool,
-	// Terrain-as-occludee compaction. Separate pipeline (own push constant) built
-	// with the same per-pass descriptor layout as the culling passes.
+	// Terrain-as-occludee compaction (own push constant, shared per-pass layout).
 	terrain_hzb_pipeline: rawptr,
 	terrain_hzb_shader:   rawptr,
-	// Terrain chunk cull / LOD selection. One workgroup builds the candidate list
-	// from ctx.cullCameraEntity. Also uses the per-pass descriptor layout.
+	// Terrain chunk cull / LOD selection from ctx.cullCameraEntity.
 	terrain_cull_pipeline: rawptr,
 	terrain_cull_shader:   rawptr,
-	// GPU CDLOD leaf builder. Emits Terrain_Cull_Chunk descriptors that the cull
-	// consumes; uses only push constants (no descriptor set access).
+	// GPU CDLOD leaf builder; emits Terrain_Cull_Chunk descriptors.
 	terrain_build_pipeline: rawptr,
 	terrain_build_shader:   rawptr,
 	initialized:    bool,
@@ -67,9 +55,7 @@ Vulkan_Culling_State :: struct {
 @(private)
 VULKAN_CULLING_STATE: Vulkan_Culling_State
 
-// BF_GPU_NO_CHUNKS forces the chunkless path. Morton must respect it too: with
-// the BF_ECS chunk pass disabled, Morton is the only owner of the static
-// instances.
+// BF_GPU_NO_CHUNKS forces the chunkless path; Morton must respect it too.
 @(private)
 CULLING_NO_CHUNKS_READ: bool
 @(private)
@@ -94,32 +80,27 @@ CULLING_SHADER_PATHS := [Culling_Pass.COUNT]string {
 	6 = "Passes/Culling/Geometry/GeometryMortonModelCulling.comp",
 }
 
-// Fallback local_size_x for the culling shaders; the actual size comes from the
-// GPU profile through the `local_size_x_id` specialization constant.
+// Fallback local_size_x; the GPU profile supplies the real size via specialization.
 CULLING_WORKGROUP_SIZE :: 32
 
-// Terrain-as-occludee compaction shader. Built alongside the culling passes but
-// with its own push-constant block; it shares the per-pass Hi-Z descriptor set.
+// Terrain-as-occludee compaction shader (own push-constant block).
 TERRAIN_HZB_SHADER :: "Passes/Terrain/TerrainHzbCulling.comp"
 
-// Terrain chunk cull / LOD selection shader. Same descriptor layout; the cull
-// camera comes from ctx.cullCameraEntity.
+// Terrain chunk cull / LOD selection shader.
 TERRAIN_CULL_SHADER :: "Passes/Terrain/TerrainCull.comp"
 
-// GPU CDLOD leaf builder. Writes the per-level distance-selected leaf set that the
-// cull then frustum-culls.
+// GPU CDLOD leaf builder shader.
 TERRAIN_BUILD_SHADER :: "Passes/Terrain/TerrainBuild.comp"
 
-// vulkan_culling_init compiles the seven culling shaders, builds the matching
-// compute pipelines against the per-pass descriptor set, and creates the
-// placeholder Hi-Z image. Called from vulkan_init, so the guard checks the
-// device handle rather than VULKAN_STATE.initialized.
+// Compiles the seven culling shaders, builds compute pipelines against the
+// per-pass layout, and creates the placeholder Hi-Z image. Called from
+// vulkan_init, so the guard checks the device handle, not BF_GPU_STATE.vulkan.initialized.
 vulkan_culling_init :: proc() -> bool {
 	if VULKAN_CULLING_STATE.initialized {
 		log.warn("[BF_GPU/Vulkan] culling_init called twice; ignoring")
 		return true
 	}
-	if VULKAN_STATE.device == nil {
+	if BF_GPU_STATE.vulkan.device == nil {
 		log.error("[BF_GPU/Vulkan] culling_init before Vulkan device creation")
 		return false
 	}
@@ -206,9 +187,8 @@ vulkan_culling_initialized :: proc() -> bool {
 
 @(private)
 vulkan_culling_build_pipelines :: proc() -> bool {
-	// Set indices are absolute: the shaders declare `set = 2`, so the pipeline
-	// layout must include sets 0, 1, and 2 even though the culling shaders only
-	// read set 2.
+	// Set indices are absolute: shaders declare `set = 2`, so the layout includes
+	// sets 0, 1, and 2 even though culling only reads set 2.
 	set_layouts := vulkan_descriptor_pipeline_layouts()[:]
 	push_constant_size := u32(size_of(PC_ModelMeshCulling))
 
@@ -263,9 +243,7 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		}
 	}
 
-	// Terrain-as-occludee compaction: same per-pass descriptor set (set 2 = Hi-Z)
-	// but its own, larger push-constant block, so it cannot share the culling
-	// batch's push-constant size.
+	// Terrain-as-occludee compaction: same per-pass Hi-Z set, own larger push-constant block.
 	{
 		cpath := strings.clone_to_cstring(TERRAIN_HZB_SHADER, context.temp_allocator)
 		shader := vulkan_backend_compile_shader_impl(cpath, "compute")
@@ -302,8 +280,8 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		VULKAN_CULLING_STATE.terrain_hzb_shader = shader
 	}
 
-	// GPU CDLOD leaf builder: emits Terrain_Cull_Chunk descriptors. Uses only push
-	// constants, so the per-pass descriptor set is unused but kept for the shared layout.
+	// GPU CDLOD leaf builder: all inputs are push-constant buffer addresses; the
+	// per-pass layout is kept for consistency.
 	{
 		cpath := strings.clone_to_cstring(TERRAIN_BUILD_SHADER, context.temp_allocator)
 		shader := vulkan_backend_compile_shader_impl(cpath, "compute")
@@ -340,8 +318,7 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		VULKAN_CULLING_STATE.terrain_build_shader = shader
 	}
 
-	// Terrain chunk cull / LOD selection: same per-pass descriptor set, its own
-	// (larger) push-constant block.
+	// Terrain chunk cull / LOD selection: same per-pass set, own larger push-constant block.
 	{
 		cpath := strings.clone_to_cstring(TERRAIN_CULL_SHADER, context.temp_allocator)
 		shader := vulkan_backend_compile_shader_impl(cpath, "compute")
@@ -378,8 +355,8 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		VULKAN_CULLING_STATE.terrain_cull_shader = shader
 	}
 
-	// Store the culling batch only after every pipeline built, so a failure
-	// above cannot leave the state pointing at freed handles.
+	// Store the batch only after every pipeline built, so a failure cannot leave
+	// state pointing at freed handles.
 	for pass in Culling_Pass {
 		if pass == .COUNT do break
 		VULKAN_CULLING_STATE.pipelines[pass] = Culling_Pipeline_Entry {
@@ -393,8 +370,7 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 	return true
 }
 
-// vulkan_culling_build_cleanup releases the partial batch after a failed
-// parallel build. Pipelines and shaders are not yet in VULKAN_CULLING_STATE.
+// Releases the partial batch after a failed parallel build (not yet stored in state).
 @(private)
 vulkan_culling_build_cleanup :: proc(shaders: []rawptr, pipelines: []rawptr) {
 	for i in 0 ..< len(pipelines) {
@@ -407,8 +383,8 @@ vulkan_culling_build_cleanup :: proc(shaders: []rawptr, pipelines: []rawptr) {
 
 @(private)
 vulkan_culling_create_hiz_placeholder :: proc() -> bool {
-	// Use the handle-registering backend path so the view validation and the
-	// VMA-tracked destruction can resolve the image.
+	// Use the handle-registering backend path so view validation and VMA-tracked
+	// destruction can resolve the image.
 	img_handle := vulkan_backend_create_image(image_description_default(
 		.R32_Sfloat,
 		{width = 1, height = 1},
@@ -450,8 +426,7 @@ vulkan_culling_create_hiz_placeholder :: proc() -> bool {
 	}
 	VULKAN_CULLING_STATE.hiz_sampler = sampler
 
-	// Route through GENERAL: a direct UNDEFINED -> read-only transition is a
-	// discarding layout change.
+	// Route through GENERAL: direct UNDEFINED -> read-only is a discarding layout change.
 	if !vulkan_culling_init_hiz_layout() {
 		log.warn("[BF_GPU/Vulkan] culling: HiZ placeholder layout transition failed")
 	}
@@ -479,8 +454,7 @@ vulkan_culling_init_hiz_layout :: proc() -> bool {
 		.GENERAL,
 	)
 
-	// Second step: GENERAL -> SHADER_READ_ONLY_OPTIMAL, the layout the culling
-	// descriptors declare.
+	// Second step: GENERAL -> SHADER_READ_ONLY_OPTIMAL, the layout descriptors declare.
 	vulkan_image_barrier(
 		cmd,
 		VULKAN_CULLING_STATE.hiz_image,
@@ -497,11 +471,11 @@ vulkan_culling_init_hiz_layout :: proc() -> bool {
 @(private)
 vulkan_culling_destroy_hiz_placeholder :: proc() {
 	state := &VULKAN_CULLING_STATE
-	if state.hiz_sampler != {} && VULKAN_STATE.device != nil {
-		vk.DestroySampler(VULKAN_STATE.device, state.hiz_sampler, nil)
+	if state.hiz_sampler != {} && BF_GPU_STATE.vulkan.device != nil {
+		vk.DestroySampler(BF_GPU_STATE.vulkan.device, state.hiz_sampler, nil)
 	}
-	if state.hiz_image_view != {} && VULKAN_STATE.device != nil {
-		vk.DestroyImageView(VULKAN_STATE.device, state.hiz_image_view, nil)
+	if state.hiz_image_view != {} && BF_GPU_STATE.vulkan.device != nil {
+		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, state.hiz_image_view, nil)
 	}
 	if state.hiz_handle != Gpu_Image_Handle(0) {
 		vulkan_backend_destroy_image(state.hiz_handle)
@@ -514,33 +488,22 @@ vulkan_culling_destroy_hiz_placeholder :: proc() {
 	state.hiz_initialized = false
 }
 
-// culling_dynamic_fallback reports whether the direct model pass must own the
-// dynamic subset because chunks own the statics and Morton cannot cover it
-// (too large for the sort buffers, or clustering disabled). Without this the
-// dynamic instances would have no culling owner and never draw.
+// Reports whether the direct model pass must own the dynamic subset because
+// chunks own statics and Morton cannot cover it. Otherwise dynamics never draw.
 culling_dynamic_fallback :: proc(morton_active: bool, chunk_count, dynamic_count: u32) -> bool {
 	return !morton_active && chunk_count > 0 && dynamic_count > 0
 }
 
-// Temporal (N-1) culling. The depth-prepass cull normally runs with occlusion off
-// to build the full frustum-visible list the prepass renders. When the resident
-// (previous-frame) Hi-Z pyramid was built from a viewpoint close to the current
-// one, that pass may instead cull *conservatively* against it, producing an
-// overlap subset: geometry that was clearly hidden last frame and has not been
-// revealed by camera motion is skipped, cutting prepass raster work. The shading
-// cull still refines against this frame's freshly built pyramid, so a temporal
-// omission only drops a potential occluder from the pyramid (more overdraw, never
-// a missing visible object).
-//
-// Set once per frame from render_upload_frame_step; read when the prepass cull is
-// recorded.
+// Temporal (N-1) culling: when the resident previous-frame pyramid was built
+// from a near viewpoint, the prepass may cull conservatively against it, cutting
+// prepass raster work. The shade cull refines against this frame's fresh pyramid,
+// so a temporal omission only drops a potential occluder (more overdraw, never a
+// missing visible object). Set once per frame from render_upload_frame_step.
 @(private)
 TEMPORAL_CULL_VALID: bool
 
-// renderer_temporal_cull_valid reports whether this frame's depth-prepass cull
-// may sample the previous-frame pyramid. False on camera cuts / cut-like changes
-// (teleport, projection change, large turn), when Hi-Z is off, and while the
-// CullingBounds snapshot is frozen.
+// Whether this frame's depth-prepass cull may sample the previous-frame pyramid.
+// False on camera cuts, when Hi-Z is off, and while CullingBounds is frozen.
 renderer_temporal_cull_valid :: proc() -> bool {
 	return TEMPORAL_CULL_VALID
 }
@@ -549,15 +512,13 @@ renderer_set_temporal_cull_valid :: proc(valid: bool) {
 	TEMPORAL_CULL_VALID = valid
 }
 
-// BF_GPU_TEMPORAL_CULL=0 disables the temporal prepass overlap cull for A/B
-// measurement (default on). Cached on first read like the other culling knobs.
+// BF_GPU_TEMPORAL_CULL=0 disables the temporal prepass overlap cull (default on).
 @(private)
 TEMPORAL_CULL_READ: bool
 @(private)
 TEMPORAL_CULL_ENABLED: bool
 
-// temporal_cull_parse maps the BF_GPU_TEMPORAL_CULL value to on/off; only an
-// explicit "0" disables it (unset / any other value keeps it on).
+// Only an explicit "0" disables temporal culling; unset or any other value keeps it on.
 temporal_cull_parse :: proc(value: string) -> bool {
 	return value != "0"
 }
@@ -571,11 +532,10 @@ temporal_cull_env_enabled :: proc() -> bool {
 	return TEMPORAL_CULL_ENABLED
 }
 
-// culling_occlusion_mode chooses the occlusion test for one culling dispatch.
+// Chooses the occlusion test for one culling dispatch.
 //   0 = this frame's fresh pyramid (tight test, shade pass)
 //   1 = occlusion off (prepass before any usable pyramid exists)
-//   2 = conservative stale-pyramid test (fallback shade pass, or the temporal
-//       prepass overlap cull)
+//   2 = conservative stale-pyramid test (fallback shade, or temporal prepass)
 // `disable_occlusion` marks the prepass cull; `temporal` says a matched previous
 // pyramid is available for it; `fresh_pyramid` says the shade pass has one.
 culling_occlusion_mode :: proc(disable_occlusion, temporal, fresh_pyramid: bool) -> u32 {
@@ -585,27 +545,15 @@ culling_occlusion_mode :: proc(disable_occlusion, temporal, fresh_pyramid: bool)
 	return fresh_pyramid ? 0 : 2
 }
 
-// vulkan_record_culling_passes issues the reset + culling dispatches into the
-// current frame's command buffer. Frame ordering (Vulkan 1.3 synchronization2):
-//
-//   1. reset dispatch (writable: indirect commands, count buffers)
-//   2. barrier: COMPUTE write -> COMPUTE shader read
-//   3. static chunk dispatch, then static model dispatch
-//   4. Morton chunk / model dispatches (or the direct model pass, which
-//      covers either a chunkless scene or the split-off dynamic subset)
-//   5. mesh dispatch
-//
-// Zero counts early-out without recording the dispatch so idle frames stay
-// cheap.
+// Issues the reset + culling dispatches: reset, static chunk/model, Morton or
+// direct model, mesh, then terrain. Zero counts early-out without dispatch.
 vulkan_record_culling_passes :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
 	gpu: ^GPU_Scene,
-	// Depth-prepass mode: run frustum + LOD, producing the list the prepass
-	// renders. When a matched previous-frame pyramid exists (temporal culling)
-	// this rejects conservative occlusions against it; otherwise occlusion is off
-	// and the list is the full frustum-visible set. The shade pass re-runs with
-	// occlusion enabled against the freshly built pyramid.
+	// Depth-prepass mode: frustum + LOD, producing the prepass list. A matched
+	// previous-frame pyramid enables conservative temporal occlusion; otherwise
+	// occlusion is off. The shade pass re-runs against the fresh pyramid.
 	disable_occlusion: bool = false,
 ) -> bool {
 	if cmd_buffer == nil do return false
@@ -613,10 +561,8 @@ vulkan_record_culling_passes :: proc(
 	if frame == nil || gpu == nil do return false
 
 	if gpu.cpu_visibility {
-		// The CPU bridge owns the geometry indirect buffers, so there is no reset /
-		// geometry pass here; still GPU-cull terrain so the heightfield draws. Its
-		// counters are not sampled in this mode. A prepass pass fills the prepass
-		// output set; everything else fills the shade set.
+		// CPU bridge owns geometry indirect buffers; still GPU-cull terrain so the
+		// heightfield draws. Prepass fills the prepass output set, else shade set.
 		_ = terrain_mesh_record_gpu_cull(cmd_buffer, frame, gpu, disable_occlusion)
 		return true
 	}
@@ -628,21 +574,17 @@ vulkan_record_culling_passes :: proc(
 	model_count := gpu.frame_model_count
 	morton_active := vulkan_morton_active()
 	dynamic_fallback := culling_dynamic_fallback(morton_active, chunk_count, vulkan_morton_cluster_count())
-	// The static/dynamic split keeps every instance in exactly one system: the
-	// BF_ECS chunk pass emits only statics, the Morton or direct model pass only
-	// dynamics. A chunkless scene has no chunk owner, so nothing is split.
+	// Static/dynamic split: BF_ECS chunks emit only statics; Morton or direct
+	// model pass emits only dynamics. A chunkless scene has no chunk owner.
 	dynamic_split := (morton_active || dynamic_fallback) && chunk_count > 0
 
-	// BF_GPU_FORCE_LOD0 pins the GPU selector to LOD0 so the CPU visibility
-	// bridge (which does not select LOD) and the GPU path can be compared.
+	// BF_GPU_FORCE_LOD0 pins the GPU selector to LOD0 for CPU/GPU comparison.
 	lod_count := lod_select_threshold_count(gpu.settings.lod_count)
 	if force_lod0_enabled() do lod_count = 1
 
-	// Occlusion mode for the whole chain. Off during the prepass cull; otherwise
-	// aggressive when the depth prepass rebuilt this frame's pyramid (so the box
-	// test can be tight), conservative when the fallback reads an
-	// MAX_FRAMES_IN_FLIGHT-old pyramid. While frozen the pyramid was pinned on the
-	// freeze frame for the same camera, so the tight test still applies.
+	// Off during prepass; aggressive when the depth prepass rebuilt this frame's
+	// pyramid; conservative when the fallback reads an old pyramid. While frozen
+	// the pinned pyramid came from the same camera, so the tight test still applies.
 	frozen := renderer_get_culling_debug_frozen()
 	fresh_pyramid := vulkan_traditional_hzb_prepass_available()
 	temporal := disable_occlusion && !frozen && renderer_temporal_cull_valid()
@@ -660,18 +602,16 @@ vulkan_record_culling_passes :: proc(
 	pc_bytes := transmute([^]u8)&pc
 	pc_size := u32(size_of(PC_ModelMeshCulling))
 
-	fid := int(VULKAN_STATE.frame_index)
+	fid := int(BF_GPU_STATE.vulkan.frame_index)
 
-	// 1. Reset indirect commands. Even with zero visible objects the reset must
-	//    run so a stale count from the previous frame cannot leak through.
+	// 1. Reset indirect commands: must run even with zero visible objects so a stale
+	//    count from the previous frame cannot leak through.
 	if !vulkan_culling_dispatch_reset(cmd_buffer, pc_bytes, pc_size, fid) {
 		return false
 	}
 	culling_stage_barrier(cmd_buffer, frame)
 
-	// 2. BF_ECS chunk path: static chunk -> static model. Runs alongside Morton
-	//    when the split is active, emitting only static models from the chunk
-	//    membership.
+	// 2. BF_ECS chunk path: static chunk -> static model (statics only).
 	if chunk_count > 0 {
 		if !vulkan_culling_dispatch_static_chunk(cmd_buffer, chunk_count, pc_bytes, pc_size, fid) {
 			return false
@@ -686,10 +626,8 @@ vulkan_record_culling_passes :: proc(
 		}
 	}
 
-	// 3. GPU-built Morton chunks: the key / sort / chunk-builder chain was
-	//    recorded immediately before this pass. The model dispatch is bounded by
-	//    the chunk count and the shader guards against the visible count the
-	//    chunk pass published.
+	// 3. GPU-built Morton chunks: the sort/builder chain ran immediately before.
+	//    The model dispatch is bounded by chunk count; the shader guards on visible count.
 	if morton_active {
 		if !vulkan_culling_dispatch_morton_chunk(cmd_buffer, pc_bytes, pc_size, fid) {
 			return false
@@ -700,15 +638,13 @@ vulkan_record_culling_passes :: proc(
 		}
 		culling_stage_barrier(cmd_buffer, frame)
 	} else if dynamic_fallback && model_count > 0 {
-		// No Morton coverage for the dynamic subset: walk it directly so the
-		// instances still get culled and drawn. The shader skips statics.
+		// No Morton coverage for dynamics: walk them directly. The shader skips statics.
 		if !vulkan_culling_dispatch_model(cmd_buffer, pc_bytes, pc_size, fid) {
 			return false
 		}
 		culling_stage_barrier(cmd_buffer, frame)
 	} else if chunk_count == 0 && model_count > 0 {
-		// Chunkless, non-Morton scene: build the visible-model list directly
-		// from the transform->model link table.
+		// Chunkless, non-Morton scene: build the visible-model list from the link table.
 		if !vulkan_culling_dispatch_model(cmd_buffer, pc_bytes, pc_size, fid) {
 			return false
 		}
@@ -723,15 +659,12 @@ vulkan_record_culling_passes :: proc(
 		culling_stage_barrier(cmd_buffer, frame)
 	}
 
-	// 5. Terrain: build the candidate list on the GPU from ctx.cullCameraEntity
-	//    (after the reset so its counters survive this pass's zeroing). The builder
-	//    is frustum-only, so every pass emits the same complete candidate set. The
-	//    depth prepass must draw that *whole* set: testing it against the previous
-	//    frame's pyramid (the temporal overlap cull) can reject a visible chunk, and
-	//    because the prepass is what fills the pyramid, the shade pass then sees no
-	//    depth for that chunk and confirms the false rejection - a one-frame hole
-	//    under camera motion. Terrain-as-occludee therefore only compacts the shade
-	//    pass, against this frame's pyramid, and only when the prepass is available.
+	// 5. Terrain: build the candidate list on GPU after the reset so counters
+	//    survive. The builder is frustum-only and the prepass must draw the whole
+	//    set: temporal overlap culling would reject a visible chunk, the prepass
+	//    would omit it from the pyramid, and the shade pass would confirm the false
+	//    rejection (a one-frame hole under camera motion). Terrain-as-occludee
+	//    therefore compacts only the shade pass, against this frame's pyramid.
 	_ = terrain_mesh_record_gpu_cull(cmd_buffer, frame, gpu, disable_occlusion)
 	if !disable_occlusion {
 		_ = terrain_mesh_record_hzb_cull(cmd_buffer, frame)
@@ -740,8 +673,7 @@ vulkan_record_culling_passes :: proc(
 	return true
 }
 
-// vulkan_culling_dispatch binds a culling pass, publishes the push constant and
-// dispatches `groups` workgroups (a zero count skips the dispatch only).
+// Binds a culling pass, publishes the push constant and dispatches `groups` workgroups.
 @(private)
 vulkan_culling_dispatch :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -762,8 +694,7 @@ vulkan_culling_dispatch :: proc(
 	return true
 }
 
-// vulkan_culling_dispatch_terrain_hzb runs the terrain-as-occludee compaction
-// dispatch against the per-pass Hi-Z descriptor set (set 2).
+// Runs the terrain-as-occludee compaction dispatch against set 2.
 @(private)
 vulkan_culling_dispatch_terrain_hzb :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -782,9 +713,7 @@ vulkan_culling_dispatch_terrain_hzb :: proc(
 	return true
 }
 
-// vulkan_culling_dispatch_terrain_build runs one TerrainBuild.comp level dispatch.
-// It needs no descriptor set (all inputs are push-constant buffer addresses), but the
-// pipeline was built with the per-pass layout so bind it for consistency.
+// Runs one TerrainBuild.comp level dispatch (push constants only).
 @(private)
 vulkan_culling_dispatch_terrain_build :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -820,14 +749,12 @@ vulkan_culling_dispatch_terrain_cull :: proc(
 	return true
 }
 
-// culling_reset_dispatch_count is the number of active command rows the reset
-// pass must clear. The table already excludes evicted / inactive allocations,
-// so the pass scales with the live command set instead of every resident slot.
+// Active command rows the reset must clear. The table excludes evicted / inactive
+// allocations, so the pass scales with the live command set.
 @(private)
 culling_reset_dispatch_count :: proc(gpu: ^GPU_Scene) -> u32 {
 	if gpu == nil do return 1
-	// The reset pass also clears the multi-cell claim table, so it must cover
-	// every render slot as well as the active command rows.
+	// Also clears the multi-cell claim table, so cover every render slot too.
 	return max(max(u32(len(gpu.draw_groups.table)), gpu.frame_instance_slots), 1)
 }
 
@@ -838,9 +765,8 @@ vulkan_culling_dispatch_reset :: proc(
 	pc_size: u32,
 	frame_index: int,
 ) -> bool {
-	// Always issued: a stale count from the previous frame must be cleared to
-	// instanceCount == 0 even when this frame has no visible objects.
-	count := culling_reset_dispatch_count(&MODULE_STATE_VALUE.gpu)
+	// Always issued: a stale previous-frame count must be cleared to 0.
+	count := culling_reset_dispatch_count(&BF_GPU_STATE.module.gpu)
 	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
 	groups := (count + workgroup - 1) / workgroup
 	if groups == 0 do groups = 1 // id 0 still resets the counts / stats
@@ -855,22 +781,18 @@ vulkan_culling_dispatch_static_chunk :: proc(
 	pc_size: u32,
 	frame_index: int,
 ) -> bool {
-	// When the host octree published a candidate list, only those chunks can be
-	// visible, so the dispatch is bounded by the candidate count. The shader uses
-	// the same flag to read chunk ids from the candidate buffer.
+	// A host octree candidate list bounds the dispatch; the shader reads ids from it.
 	count := chunk_count
-	if MODULE_STATE_VALUE.gpu.frame_chunk_hierarchy {
-		count = MODULE_STATE_VALUE.gpu.frame_chunk_candidates
+	if BF_GPU_STATE.module.gpu.frame_chunk_hierarchy {
+		count = BF_GPU_STATE.module.gpu.frame_chunk_candidates
 	}
 	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
 	groups := (count + workgroup - 1) / workgroup
 	return vulkan_culling_dispatch(cmd_buffer, .StaticChunk, pc_bytes, pc_size, frame_index, groups)
 }
 
-// vulkan_culling_dispatch_static_model runs one workgroup per chunk. The number
-// of *visible* chunks is only known GPU-side, so frame_static_chunk_count is a
-// conservative upper bound and the shader returns for workgroups past the
-// published count.
+// Runs one workgroup per chunk. frame_static_chunk_count is a conservative upper
+// bound; the shader returns for workgroups past the published visible count.
 @(private)
 vulkan_culling_dispatch_static_model :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -878,13 +800,11 @@ vulkan_culling_dispatch_static_model :: proc(
 	pc_size: u32,
 	frame_index: int,
 ) -> bool {
-	count := u32(MODULE_STATE_VALUE.gpu.frame_static_chunk_count)
+	count := u32(BF_GPU_STATE.module.gpu.frame_static_chunk_count)
 	return vulkan_culling_dispatch(cmd_buffer, .StaticModel, pc_bytes, pc_size, frame_index, count)
 }
 
-// vulkan_culling_dispatch_mesh runs one workgroup per deferred model;
-// frame_model_count upper-bounds the visible-model list written by the
-// static/direct pass.
+// Runs one workgroup per deferred model; frame_model_count upper-bounds the visible list.
 @(private)
 vulkan_culling_dispatch_mesh :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -892,13 +812,11 @@ vulkan_culling_dispatch_mesh :: proc(
 	pc_size: u32,
 	frame_index: int,
 ) -> bool {
-	count := u32(MODULE_STATE_VALUE.gpu.frame_model_count)
+	count := u32(BF_GPU_STATE.module.gpu.frame_model_count)
 	return vulkan_culling_dispatch(cmd_buffer, .Mesh, pc_bytes, pc_size, frame_index, count)
 }
 
-// vulkan_culling_dispatch_model runs the direct (chunkless) model pass, walking
-// the dense transform->model link table into the same visible-model list the
-// static-model pass uses.
+// Direct (chunkless) model pass, walking the transform->model link table.
 @(private)
 vulkan_culling_dispatch_model :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -906,14 +824,13 @@ vulkan_culling_dispatch_model :: proc(
 	pc_size: u32,
 	frame_index: int,
 ) -> bool {
-	count := u32(MODULE_STATE_VALUE.gpu.frame_model_count)
+	count := u32(BF_GPU_STATE.module.gpu.frame_model_count)
 	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
 	groups := (count + workgroup - 1) / workgroup
 	return vulkan_culling_dispatch(cmd_buffer, .Model, pc_bytes, pc_size, frame_index, groups)
 }
 
-// The Morton dispatches cover every possible chunk; the shaders bound themselves
-// against the counts the chunk builder / chunk pass published.
+// Covers every possible chunk; shaders bound themselves against published counts.
 @(private)
 vulkan_culling_dispatch_morton_chunk :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -938,8 +855,7 @@ vulkan_culling_dispatch_morton_model :: proc(
 	return vulkan_culling_dispatch(cmd_buffer, .MortonModel, pc_bytes, pc_size, frame_index, count)
 }
 
-// vulkan_frame_buffer_vk resolves a frame-owned persistent buffer to its
-// VkBuffer. Returns {} when the kind is not backed by the backend.
+// Resolves a frame-owned persistent buffer to its VkBuffer ({} if not backed).
 @(private)
 vulkan_frame_buffer_vk :: proc(frame: ^Frame_Context_State, kind: Gpu_Buffer_Kind) -> vk.Buffer {
 	entry := frame.buffers[kind]
@@ -949,9 +865,8 @@ vulkan_frame_buffer_vk :: proc(frame: ^Frame_Context_State, kind: Gpu_Buffer_Kin
 	return vk_entry.buffer
 }
 
-// Coarse COMPUTE -> COMPUTE write -> read barrier between the culling stages.
-// The chain is short (4 dispatches) so naming every individual buffer is not
-// worth it; everything it writes is read by the next dispatch.
+// Coarse COMPUTE -> COMPUTE barrier between culling stages. Everything a stage
+// writes is read by the next dispatch.
 vulkan_culling_barrier_compute_to_compute :: proc(cmd_buffer: vk.CommandBuffer) {
 	barrier := vk.MemoryBarrier2 {
 		sType         = .MEMORY_BARRIER_2,
@@ -968,11 +883,9 @@ vulkan_culling_barrier_compute_to_compute :: proc(cmd_buffer: vk.CommandBuffer) 
 	vk.CmdPipelineBarrier2(cmd_buffer, &dep)
 }
 
-// Geometry-chain barrier between culling dispatches. The default is the coarse
-// global barrier above (proven safe). BF_GPU_CULL_SCOPED_BARRIERS=1 barriers
-// only the buffers the chain writes, avoiding a device-wide memory flush per
-// stage on UMA / tiled GPUs. Both forms publish writes to the next compute
-// dispatch; the frame recorder still inserts the compute -> graphics edge.
+// Geometry-chain barrier between dispatches. Default is the coarse global barrier;
+// BF_GPU_CULL_SCOPED_BARRIERS=1 barriers only the chain's written buffers, avoiding
+// a device-wide memory flush per stage on UMA / tiled GPUs.
 @(private)
 CULLING_SCOPED_BARRIER_INIT: bool
 @(private)
@@ -988,9 +901,7 @@ culling_scoped_barrier_enabled :: proc() -> bool {
 	return CULLING_SCOPED_BARRIER
 }
 
-// Buffers the geometry chain produces and the next stage consumes. This is a
-// superset of every stage's writes, so barriering all of them after each
-// dispatch is correct regardless of which dispatch just ran.
+// Superset of every stage's writes, so barriering all after each dispatch is correct.
 CULLING_WRITE_KINDS :: []Gpu_Buffer_Kind {
 	.Global_Instance_Index,
 	.Global_Indirect_Command,
@@ -1044,13 +955,12 @@ culling_stage_barrier :: proc(cmd_buffer: vk.CommandBuffer, frame: ^Frame_Contex
 	vk.CmdPipelineBarrier2(cmd_buffer, &dep)
 }
 
-// The HiZ placeholder needs one layout transition at init. Reuse the current
-// frame's graphics command buffer: we only begin it here, and the owning frame
-// loop ends + submits it as usual.
+// HiZ placeholder needs one layout transition at init; reuse the current frame's
+// graphics command buffer, which the frame loop ends and submits as usual.
 @(private)
 vulkan_culling_acquire_one_shot_command_buffer :: proc() -> vk.CommandBuffer {
-	frame := &VULKAN_STATE.frames[VULKAN_STATE.frame_index]
-	if frame.command_buffer == {} || VULKAN_STATE.device == nil do return {}
+	frame := &BF_GPU_STATE.vulkan.frames[BF_GPU_STATE.vulkan.frame_index]
+	if frame.command_buffer == {} || BF_GPU_STATE.vulkan.device == nil do return {}
 	if !vulkan_begin_command_buffer(frame.command_buffer) do return {}
 	return frame.command_buffer
 }
@@ -1060,22 +970,10 @@ vulkan_culling_release_one_shot_command_buffer :: proc(cmd: vk.CommandBuffer) {
 	// Deliberately empty: ending / submitting is the frame loop's job.
 }
 
-// Forward+ light culling.
-//
-// One workgroup owns one 16x16 screen tile and appends the point / spot lights
-// intersecting its tile frustum to fixed-capacity per-tile index lists, which
-// the traditional fragment shader then resolves from gl_FragCoord. The upload
-// pass sizes the tile buffers and zeroes the overflow counter; the per-tile
-// counts need no reset because each workgroup overwrites its own entry.
-
-// Two-level Forward+ light culling (Stage 9c).
-//
-// The tile pass admits point/spot lights once per 16x16 screen column into a
-// module-owned per-frame list; the cluster pass refines that list per depth
-// slice and flattens it into the global per-type pools. The buffers live here
-// (not in the global frame context) so the reportable buffer schema is
-// unchanged. Each frame-in-flight owns its set; the counts buffer is
-// host-visible and CPU-zeroed before recording.
+// Forward+ light culling: one workgroup per 16x16 tile admits point/spot lights
+// into a per-frame list, then the cluster pass refines per depth slice into the
+// global pools. Each frame-in-flight owns its buffers; counts are host-visible
+// and CPU-zeroed before recording.
 
 @(private)
 Light_Culling_Tile_Slot :: struct {
@@ -1101,18 +999,14 @@ VULKAN_LIGHT_CULLING_STATE: Vulkan_Light_Culling_State
 @(private)
 LIGHT_CULLING_SHADER_PATH :: "Passes/Culling/Lights/ForwardPlusLightCulling.comp"
 
-// Matches the fallback local_size_x in the light culling shader; the actual
-// size comes from the GPU profile.
+// Matches the fallback local_size_x; the GPU profile supplies the real size.
 LIGHT_CULLING_WORKGROUP_SIZE :: u32(64)
 
-// Specialization constant 1 in ForwardPlusLightCulling.comp keeps the workgroup
-// cache-sized declaration stable; the tile-list path no longer uses shared
-// memory.
+// Spec constant 1 keeps the cache-sized declaration stable.
 LIGHT_CULLING_CACHE_SPEC_ID :: u32(1)
 
-// Per-tile admitted-light cap. A column that exceeds it writes an overflow
-// sentinel and its clusters fall back to the full pool scan, so this is a
-// memory/throughput knob, not a correctness limit.
+// Per-tile admitted-light cap. Exceeding it writes an overflow sentinel and the
+// clusters fall back to the full pool scan (a memory/throughput knob only).
 LIGHT_CULLING_TILE_LIGHT_CAP_MAX :: u32(64)
 LIGHT_CULLING_MODE_TILE          :: u32(0)
 LIGHT_CULLING_MODE_CLUSTER       :: u32(1)
@@ -1120,7 +1014,7 @@ LIGHT_CULLING_MODE_CLUSTER       :: u32(1)
 vulkan_light_culling_init :: proc() -> bool {
 	st := &VULKAN_LIGHT_CULLING_STATE
 	if st.initialized do return true
-	if VULKAN_STATE.device == nil {
+	if BF_GPU_STATE.vulkan.device == nil {
 		log.error("[BF_GPU/Vulkan] light culling init before Vulkan device creation")
 		return false
 	}
@@ -1136,8 +1030,7 @@ vulkan_light_culling_init :: proc() -> bool {
 		return false
 	}
 
-	// Wavefront-sized workgroup (the shader declares local_size_x_id = 0). The
-	// same value sizes the shared cache (constant_id = 1).
+	// Wavefront-sized workgroup (local_size_x_id = 0); also sizes the shared cache.
 	workgroup := vulkan_compute_workgroup(LIGHT_CULLING_WORKGROUP_SIZE)
 	spec_data := [2]u32{ workgroup, workgroup }
 	workgroup_entry := [2]vk.SpecializationMapEntry {
@@ -1186,15 +1079,14 @@ vulkan_light_culling_destroy_slot :: proc(slot: ^Light_Culling_Tile_Slot) {
 	slot^ = {}
 }
 
-// Retire a replaced slot buffer through the deferred queue. The old buffer is
-// still referenced by the slot's previous submission, so it must not be freed
-// until the GPU reaches the current graphics timeline value.
+// Retires a replaced slot buffer via the deferred queue: the slot's previous
+// submission may still reference it.
 @(private)
 vulkan_light_culling_retire_buffer :: proc(buf: ^Vulkan_Buffer) {
 	if buf.buffer == {} do return
 	old := new(Vulkan_Buffer)
 	old^ = buf^
-	vulkan_defer_buffer_destruction(old, VULKAN_STATE.graphics_timeline_value)
+	vulkan_defer_buffer_destruction(old, BF_GPU_STATE.vulkan.graphics_timeline_value)
 	buf^ = {}
 }
 
@@ -1246,7 +1138,7 @@ vulkan_light_culling_ensure_tile_buffers :: proc(
 	}
 
 	mapped: rawptr
-	if vma.MapMemory(VULKAN_STATE.allocator, counts.allocation, &mapped) != .SUCCESS ||
+	if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, counts.allocation, &mapped) != .SUCCESS ||
 	   mapped == nil {
 		vulkan_destroy_buffer_now(&point)
 		vulkan_destroy_buffer_now(&spot)
@@ -1255,7 +1147,7 @@ vulkan_light_culling_ensure_tile_buffers :: proc(
 	}
 	mem.set(mapped, 0, int(counts_bytes))
 	_ = vma.FlushAllocation(
-		VULKAN_STATE.allocator, counts.allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE),
+		BF_GPU_STATE.vulkan.allocator, counts.allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE),
 	)
 
 	vulkan_light_culling_retire_buffer(&slot.point_indices)
@@ -1275,9 +1167,8 @@ vulkan_light_culling_initialized :: proc() -> bool {
 	return VULKAN_LIGHT_CULLING_STATE.initialized
 }
 
-// Validation/AB switch: force every cluster onto the full-pool fallback by
-// skipping the tile pass and seeding every tile counter with the overflow
-// sentinel. Used to prove the fallback image matches the normal path.
+// Validation/A-B switch: skip the tile pass and seed every tile counter with the
+// overflow sentinel to prove the fallback matches the normal path.
 @(private)
 LIGHT_CULLING_TILE_FALLBACK_READ: bool
 @(private)
@@ -1293,9 +1184,8 @@ light_culling_tile_fallback :: proc() -> bool {
 	return LIGHT_CULLING_TILE_FALLBACK
 }
 
-// Validation switch: cap the admitted list per tile column. A cap below the
-// light count forces the overflow sentinel and exercises the fallback without a
-// dense scene. 0 (the default) uses the full light count up to the hard cap.
+// Validation switch: cap the admitted list per tile column to force overflow.
+// 0 (default) uses the full light count up to the hard cap.
 @(private)
 LIGHT_CULLING_TILE_CAP_OVERRIDE_READ: bool
 @(private)
@@ -1315,10 +1205,8 @@ light_culling_tile_cap_override :: proc() -> u32 {
 	return LIGHT_CULLING_TILE_CAP_OVERRIDE
 }
 
-// vulkan_record_light_culling runs after the upload pass (which sized the tile
-// buffers) and before the traditional geometry pass (which consumes the tile
-// lists). It records the column prefilter and the per-cluster refine as two
-// dispatches of one pipeline, with a compute→compute barrier between them.
+// Records the column prefilter and per-cluster refine as two dispatches of one
+// pipeline, with a compute->compute barrier between them.
 vulkan_record_light_culling :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
@@ -1341,7 +1229,7 @@ vulkan_record_light_culling :: proc(
 	cluster_count := forward_plus_cluster_count(tile_x, tile_y, slices)
 	if cluster_count == 0 do return true
 
-	slot_index := int(VULKAN_STATE.frame_index)
+	slot_index := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot_index < 0 || slot_index >= MAX_FRAMES_IN_FLIGHT do return false
 
 	light_cap := max(frame.frame_ctx.point_light_count, frame.frame_ctx.spot_light_count)
@@ -1355,8 +1243,7 @@ vulkan_record_light_culling :: proc(
 	}
 	slot := &st.slots[slot_index]
 
-	// Zero this slot's tile counters; the tile pass is the only writer. The
-	// fallback switch seeds the overflow sentinel instead of zero.
+	// Zero this slot's tile counters; fallback mode seeds the 0xFF sentinel instead.
 	force_fallback := light_culling_tile_fallback()
 	counts_bytes := u64(tile_count) * 2 * 4
 	if force_fallback {
@@ -1365,14 +1252,14 @@ vulkan_record_light_culling :: proc(
 		mem.set(rawptr(slot.counts_mapped), 0, int(counts_bytes))
 	}
 	_ = vma.FlushAllocation(
-		VULKAN_STATE.allocator, slot.counts.allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE),
+		BF_GPU_STATE.vulkan.allocator, slot.counts.allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE),
 	)
 
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline)
 	if pipeline == {} || layout == {} do return true
 
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
-	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, int(VULKAN_STATE.frame_index))
+	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, int(BF_GPU_STATE.vulkan.frame_index))
 
 	pc := PC_Light_Culling {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
@@ -1414,9 +1301,8 @@ vulkan_record_light_culling :: proc(
 	vk.CmdDispatch(cmd_buffer, cluster_groups, 1, 1)
 	return true
 }
-// Host-visible GPU culling counters: one small array per frame in flight. The
-// reset pass zeroes it, the other passes atomically bump it, and the host samples
-// a slot only after that slot's submission completed (so it reads frame N-1).
+// Host-visible GPU culling counters: one array per frame in flight, zeroed by the
+// reset pass and sampled one frame later after that slot's submission completes.
 CULLING_STATS_BYTES :: u32(size_of(Culling_Gpu_Stats))
 
 Vulkan_Culling_Stats_Slot :: struct {
@@ -1432,8 +1318,7 @@ Vulkan_Culling_Stats_State :: struct {
 @(private)
 VULKAN_CULLING_STATS_STATE: Vulkan_Culling_Stats_State
 
-// Most recent sample copied out of the mapped slot, read by the renderer after
-// gpu_scene_update to replace the CPU frustum mirror.
+// Most recent sample, read by the renderer after gpu_scene_update.
 @(private)
 LATEST_GPU_CULLING_STATS: Culling_Gpu_Stats
 
@@ -1452,13 +1337,12 @@ vulkan_gpu_culling_stats_latest :: proc() -> Culling_Gpu_Stats {
 	return LATEST_GPU_CULLING_STATS
 }
 
-// Failure is non-fatal: the shaders skip the bumps (the address stays 0) and
-// the diagnostics keep the CPU mirror.
+// Failure is non-fatal: shaders skip the bumps and diagnostics keep the CPU mirror.
 vulkan_culling_stats_init :: proc() -> bool {
 	state := &VULKAN_CULLING_STATS_STATE
 	if state.initialized do return true
-	if VULKAN_STATE.device == nil do return false
-	if VULKAN_STATE.allocator == nil do return false
+	if BF_GPU_STATE.vulkan.device == nil do return false
+	if BF_GPU_STATE.vulkan.allocator == nil do return false
 
 	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		buf, ok := vulkan_create_buffer(
@@ -1473,7 +1357,7 @@ vulkan_culling_stats_init :: proc() -> bool {
 		}
 
 		mapped: rawptr
-		if vma.MapMemory(VULKAN_STATE.allocator, buf.allocation, &mapped) != .SUCCESS ||
+		if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, buf.allocation, &mapped) != .SUCCESS ||
 		   mapped == nil {
 			log.errorf("[BF_GPU/Vulkan] culling stats buffer %d map failed", i)
 			vulkan_destroy_buffer_now(&buf)
@@ -1496,8 +1380,8 @@ vulkan_culling_stats_init :: proc() -> bool {
 vulkan_culling_stats_shutdown :: proc() {
 	state := &VULKAN_CULLING_STATS_STATE
 	for &slot, i in state.slots {
-		if slot.mapped != nil && slot.buffer.allocation != nil && VULKAN_STATE.allocator != nil {
-			vma.UnmapMemory(VULKAN_STATE.allocator, slot.buffer.allocation)
+		if slot.mapped != nil && slot.buffer.allocation != nil && BF_GPU_STATE.vulkan.allocator != nil {
+			vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, slot.buffer.allocation)
 		}
 		if slot.buffer.buffer != {} {
 			vulkan_destroy_buffer_now(&slot.buffer)
@@ -1525,9 +1409,8 @@ vulkan_culling_stats_sample :: proc(slot: int) {
 	LATEST_GPU_CULLING_STATS_VALID = true
 }
 
-// The geometry reset shader also clears the array on the GPU path; this host
-// clear keeps the Forward+ light slots at zero on the CPU visibility bridge,
-// where the geometry reset does not run.
+// The geometry reset shader clears this on GPU; host clear covers the CPU bridge
+// path where the geometry reset does not run.
 vulkan_culling_stats_clear :: proc(slot: int) {
 	state := &VULKAN_CULLING_STATS_STATE
 	if !state.initialized || slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return

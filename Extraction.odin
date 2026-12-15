@@ -878,6 +878,65 @@ merge_pull_skipped_spills :: proc(
 	}
 }
 
+// spill_visit_targets lists the target chunk indices `staged` spills into, in
+// visit order. Returns false when the bounds are non-finite.
+@(private = "file")
+spill_visit_targets :: proc(
+	plan: ^Extraction_Plan,
+	source_id: ECS.Chunk_ID,
+	staged: ^Staged_Entity,
+	chunk_size: f32,
+	user: rawptr,
+	visit: proc(user: rawptr, target_index: int),
+) -> (finite: bool) {
+	lo, hi, ok := spill_cell_range(staged.bounds, chunk_size)
+	if ok {
+		for cz in lo[2] ..= hi[2] {
+			for cy in lo[1] ..= hi[1] {
+				for cx in lo[0] ..= hi[0] {
+					target_id := ECS.chunk_calculate_from_coords(cx, cy, cz)
+					if target_id == source_id do continue
+					target, found := plan.chunk_by_id[target_id]
+					if !found do continue
+					visit(user, target)
+				}
+			}
+		}
+		return true
+	}
+	_, _, finite = spill_cell_range_finite(staged.bounds, chunk_size)
+	if !finite do return false
+	for target_idx in 0 ..< len(plan.chunks) {
+		target := &plan.chunks[target_idx]
+		if !target.emit || target.id == source_id do continue
+		cell := ECS.chunk_calculate_bounds(target.id, chunk_size)
+		if aabb_overlaps_inclusive(cell, staged.bounds) {
+			visit(user, target_idx)
+		}
+	}
+	return true
+}
+
+@(private = "file")
+spill_count_visit :: proc(user: rawptr, target_index: int) {
+	plan := cast(^Extraction_Plan)user
+	plan.chunks[target_index].spill_count += 1
+}
+
+@(private = "file")
+Spill_Fill_Ctx :: struct {
+	plan: ^Extraction_Plan,
+	slot: u32,
+}
+
+@(private = "file")
+spill_fill_visit :: proc(user: rawptr, target_index: int) {
+	ctx := cast(^Spill_Fill_Ctx)user
+	target := &ctx.plan.chunks[target_index]
+	ctx.plan.spill_slots[target.spill_fill] = ctx.slot
+	target.spill_fill += 1
+}
+
 // extraction_merge applies staged records in canonical chunk order, making slot
 // assignment deterministic regardless of how the parallel pass was scheduled.
 //
@@ -898,8 +957,7 @@ extraction_merge :: proc(
 		chunk_size = index.settings.chunk_size
 	}
 
-	// Chunk id -> plan index for every emitted chunk. Spill targets and the
-	// skipped-source tests resolve through this map.
+	// Spill targets and skipped-source tests resolve chunk ids through this map.
 	clear(&plan.chunk_by_id)
 	for &chunk, i in plan.chunks {
 		if chunk.emit do plan.chunk_by_id[chunk.id] = i
@@ -930,43 +988,16 @@ extraction_merge :: proc(
 		}
 	}
 
-	// Phase 2: count fresh cross-cell spills. Normal instances iterate their cell
-	// range directly; a finite instance spanning more cells than the cap is
-	// listed by testing every emitted chunk's exact cell bounds, so the home
-	// chunk's bounds never have to widen. Only a non-finite instance still
-	// expands the home chunk (bounded merge work).
+	// Phase 2: count fresh cross-cell spills. Only a non-finite instance
+	// expands its home chunk's bounds.
 	if chunk_size > 0 {
 		for &chunk in plan.chunks {
 			if chunk.skip || !chunk.emit do continue
 			for k in 0 ..< chunk.accepted {
-				staged := plan.staging[chunk.first + k]
-				lo, hi, ok := spill_cell_range(staged.bounds, chunk_size)
-				if ok {
-					for cz in lo[2] ..= hi[2] {
-						for cy in lo[1] ..= hi[1] {
-							for cx in lo[0] ..= hi[0] {
-								target_id := ECS.chunk_calculate_from_coords(cx, cy, cz)
-								if target_id == chunk.id do continue
-								target, found := plan.chunk_by_id[target_id]
-								if !found do continue
-								plan.chunks[target].spill_count += 1
-							}
-						}
-					}
-					continue
-				}
-				_, _, finite := spill_cell_range_finite(staged.bounds, chunk_size)
+				staged := &plan.staging[chunk.first + k]
+				finite := spill_visit_targets(plan, chunk.id, staged, chunk_size, plan, spill_count_visit)
 				if !finite {
 					chunk.render_bounds = aabb_union(chunk.render_bounds, staged.bounds)
-					continue
-				}
-				for target_idx in 0 ..< len(plan.chunks) {
-					target := &plan.chunks[target_idx]
-					if !target.emit || target.id == chunk.id do continue
-					cell := ECS.chunk_calculate_bounds(target.id, chunk_size)
-					if aabb_overlaps_inclusive(cell, staged.bounds) {
-						target.spill_count += 1
-					}
 				}
 			}
 		}
@@ -986,36 +1017,12 @@ extraction_merge :: proc(
 		for &chunk in plan.chunks {
 			if chunk.skip || !chunk.emit do continue
 			for k in 0 ..< chunk.accepted {
-				staged := plan.staging[chunk.first + k]
-				lo, hi, ok := spill_cell_range(staged.bounds, chunk_size)
-				if ok {
-					slot := plan.slot_of[chunk.first + k]
-					for cz in lo[2] ..= hi[2] {
-						for cy in lo[1] ..= hi[1] {
-							for cx in lo[0] ..= hi[0] {
-								target_id := ECS.chunk_calculate_from_coords(cx, cy, cz)
-								if target_id == chunk.id do continue
-								target, found := plan.chunk_by_id[target_id]
-								if !found do continue
-								plan.spill_slots[plan.chunks[target].spill_fill] = slot
-								plan.chunks[target].spill_fill += 1
-							}
-						}
-					}
-					continue
+				staged := &plan.staging[chunk.first + k]
+				ctx := Spill_Fill_Ctx {
+					plan = plan,
+					slot = plan.slot_of[chunk.first + k],
 				}
-				_, _, finite := spill_cell_range_finite(staged.bounds, chunk_size)
-				if !finite do continue
-				slot := plan.slot_of[chunk.first + k]
-				for target_idx in 0 ..< len(plan.chunks) {
-					target := &plan.chunks[target_idx]
-					if !target.emit || target.id == chunk.id do continue
-					cell := ECS.chunk_calculate_bounds(target.id, chunk_size)
-					if aabb_overlaps_inclusive(cell, staged.bounds) {
-						plan.spill_slots[target.spill_fill] = slot
-						target.spill_fill += 1
-					}
-				}
+				_ = spill_visit_targets(plan, chunk.id, staged, chunk_size, &ctx, spill_fill_visit)
 			}
 		}
 	}
@@ -1026,9 +1033,9 @@ extraction_merge :: proc(
 	// spills from skipped sources, whose content is unchanged.
 	for &chunk in plan.chunks {
 		if chunk.skip {
-			// Unchanged: replay the previous instance list so every slot stays live
-			// without re-reading the ECS. The own (base) entries are copied verbatim;
-			// only the spill tail can reference a source that changed this frame.
+			// Replay the previous list so every slot stays live without re-reading the
+			// ECS. Base entries copy verbatim; only the spill tail can reference a
+			// source that changed this frame.
 			first := u32(len(scene.chunk_instances))
 			prev_spill := min(chunk.prev_spill_count, chunk.reuse_count)
 			base_count := chunk.reuse_count - prev_spill
@@ -1215,8 +1222,7 @@ extract_render_light :: proc(
 	stats.lights += 1
 }
 
-// extract_entity_stage reads one entity into the staged record merge applies. It
-// runs on parallel stripes, so it only reads the ECS and Render_Scene: never
+// Runs on parallel stripes, so it only reads the ECS and Render_Scene: never
 // acquires a slot or appends to a change set.
 @(private = "file")
 extract_entity_stage :: proc(
@@ -1272,7 +1278,6 @@ extract_entity_stage :: proc(
 	}
 	out.chunk = chunk
 
-	//* FAST PATH
 	// A clean transform and unchanged model / override / chunk / bounds means
 	// nothing a draw key reads moved; merge only refreshes last_seen_frame.
 	if !is_new && !transform.dirty {
@@ -1287,7 +1292,6 @@ extract_entity_stage :: proc(
 		}
 	}
 
-	//* FULL PATH
 	// Compose the world matrix once; streamed entities arrive with a local
 	// transform only.
 	world := transform.world
@@ -1309,7 +1313,6 @@ extract_entity_stage :: proc(
 
 	flags := render_instance_flags_from_model(model)
 
-	//* ASSET RESOLUTION
 	// Re-resolve when the slot is new, the Asset_Ref changed, or the asset is still
 	// unresolved (the upload may have landed since).
 	gpu_model := GPU_MODEL_INVALID
@@ -1324,7 +1327,6 @@ extract_entity_stage :: proc(
 	out.model = model.model
 	out.gpu_model = gpu_model
 
-	//* MATERIAL OVERRIDE
 	gpu_override := GPU_MATERIAL_INVALID
 	override_ref: Asset_Ref
 	override_slot: u16
@@ -1361,7 +1363,6 @@ extract_entity_stage :: proc(
 	out.material_override_slot = override_slot
 	out.material_override_index = override_index
 
-	//* TRANSFORM
 	if is_new ||
 	   (previous != nil && scene.transforms[slot].world != world) ||
 	   transform_was_dirty {
@@ -1369,7 +1370,6 @@ extract_entity_stage :: proc(
 	}
 	out.world = world
 
-	//* SPATIAL METADATA
 	// A degenerate point bound makes the GPU culling chain (zero-pixel / frustum /
 	// Hi-Z) drop an instance unpredictably as it moves, so a model part can blink
 	// out. Fall back to the model's local AABB transformed by the instance world.
@@ -1382,7 +1382,7 @@ extract_entity_stage :: proc(
 		bounds = spatial_bounds.world
 	} else if id := u32(gpu_model);
 	   src.store != nil && id != 0 && int(id) < len(src.store.models) {
-		bounds = extract_aabb_transform(src.store.models[id].bounds, world)
+		bounds = aabb_transform(src.store.models[id].bounds, world)
 	} else {
 		origin := mth.Vec3{world[12], world[13], world[14]}
 		bounds = mth.AABB {
@@ -1405,32 +1405,6 @@ extract_entity_stage :: proc(
 		out.class = .Retained
 	}
 	return
-}
-
-// extract_aabb_transform returns the world-space AABB of a local box under `m`.
-// The eight corners are the exact bounds for any rotation.
-@(private = "file")
-extract_aabb_transform :: proc(local: mth.AABB, m: mth.Mat4) -> mth.AABB {
-	corners := [8]mth.Vec3 {
-		mth.mat4_transform_point(m, {local.min.x, local.min.y, local.min.z}),
-		mth.mat4_transform_point(m, {local.max.x, local.min.y, local.min.z}),
-		mth.mat4_transform_point(m, {local.min.x, local.max.y, local.min.z}),
-		mth.mat4_transform_point(m, {local.max.x, local.max.y, local.min.z}),
-		mth.mat4_transform_point(m, {local.min.x, local.min.y, local.max.z}),
-		mth.mat4_transform_point(m, {local.max.x, local.min.y, local.max.z}),
-		mth.mat4_transform_point(m, {local.min.x, local.max.y, local.max.z}),
-		mth.mat4_transform_point(m, {local.max.x, local.max.y, local.max.z}),
-	}
-	out := mth.AABB{min = corners[0], max = corners[0]}
-	for c in corners[1:] {
-		out.min.x = min(out.min.x, c.x)
-		out.min.y = min(out.min.y, c.y)
-		out.min.z = min(out.min.z, c.z)
-		out.max.x = max(out.max.x, c.x)
-		out.max.y = max(out.max.y, c.y)
-		out.max.z = max(out.max.z, c.z)
-	}
-	return out
 }
 
 // extract_entity_unchanged is the read-only fast path. It re-reads the optional
@@ -1485,7 +1459,7 @@ extract_entity_unchanged :: proc(
 		derived: mth.AABB
 		if id := u32(previous.gpu_model);
 		   store != nil && id != 0 && int(id) < len(store.models) {
-			derived = extract_aabb_transform(store.models[id].bounds, world)
+			derived = aabb_transform(store.models[id].bounds, world)
 		} else {
 			o := mth.Vec3{world[12], world[13], world[14]}
 			derived = mth.AABB{min = o, max = o}

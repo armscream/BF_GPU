@@ -102,8 +102,8 @@ smaa_create_lut_target :: proc(
 	}
 
 	if !vulkan_backend_upload_image(handle, data, u64(size), 1) {
-		if VULKAN_STATE.device != nil {
-			vk.DestroyImageView(VULKAN_STATE.device, view, nil)
+		if BF_GPU_STATE.vulkan.device != nil {
+			vk.DestroyImageView(BF_GPU_STATE.vulkan.device, view, nil)
 		}
 		vulkan_backend_destroy_image(handle)
 		return {}, false
@@ -152,7 +152,7 @@ smaa_create_resolution_targets :: proc() -> bool {
 @(private)
 smaa_write_descriptors :: proc() -> bool {
 	st := &SMAA_STATE
-	chain := &POST_CHAIN_STATE
+	chain := &BF_GPU_STATE.vulkan.post_chain
 	if st.set == {} do return false
 	if chain.ldr.view == {} || st.edges.view == {} || st.weights.view == {} ||
 	   st.area.view == {} || st.search.view == {} {
@@ -198,7 +198,7 @@ smaa_write_descriptors :: proc() -> bool {
 			pImageInfo      = &infos[i],
 		}
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, SMAA_BINDING_COUNT, &writes[0], 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, SMAA_BINDING_COUNT, &writes[0], 0, nil)
 	return true
 }
 
@@ -211,13 +211,13 @@ smaa_build_pipeline :: proc(
 	color_format: vk.Format,
 ) -> rawptr {
 	st := &SMAA_STATE
-	if POST_CHAIN_STATE.post_vertex_shader == nil || fragment_shader == nil do return nil
+	if BF_GPU_STATE.vulkan.post_chain.post_vertex_shader == nil || fragment_shader == nil do return nil
 
 	formats := [1]vk.Format{color_format}
 	layouts := [1]vk.DescriptorSetLayout{st.layout}
 	desc := Graphics_Pipeline_Description {
 		name                   = name,
-		vertex_shader          = POST_CHAIN_STATE.post_vertex_shader,
+		vertex_shader          = BF_GPU_STATE.vulkan.post_chain.post_vertex_shader,
 		fragment_shader        = fragment_shader,
 		push_constant_size     = u32(size_of(PC_Post_Pass)),
 		descriptor_set_layouts = layouts[:],
@@ -286,7 +286,7 @@ smaa_build_pipelines :: proc() -> bool {
 	st.pipeline_blend = smaa_build_pipeline(
 		"BF_GPU.Post.SMAA.NeighborhoodBlending",
 		st.shader_blend,
-		VULKAN_STATE.swapchain.format,
+		BF_GPU_STATE.vulkan.swapchain.format,
 	)
 	if st.pipeline_edge == nil || st.pipeline_weights == nil || st.pipeline_blend == nil {
 		log.error("[BF_GPU/Vulkan] SMAA: pipeline creation failed")
@@ -304,8 +304,8 @@ smaa_build_pipelines :: proc() -> bool {
 vulkan_smaa_init :: proc() -> bool {
 	st := &SMAA_STATE
 	if st.initialized do return true
-	if VULKAN_STATE.device == nil do return false
-	if POST_CHAIN_STATE.post_vertex_shader == nil || POST_CHAIN_STATE.ldr.view == {} {
+	if BF_GPU_STATE.vulkan.device == nil do return false
+	if BF_GPU_STATE.vulkan.post_chain.post_vertex_shader == nil || BF_GPU_STATE.vulkan.post_chain.ldr.view == {} {
 		return false
 	}
 
@@ -355,7 +355,7 @@ vulkan_smaa_init :: proc() -> bool {
 		bindingCount = SMAA_BINDING_COUNT,
 		pBindings    = &bindings[0],
 	}
-	if vk.CreateDescriptorSetLayout(VULKAN_STATE.device, &layout_info, nil, &st.layout) != .SUCCESS {
+	if vk.CreateDescriptorSetLayout(BF_GPU_STATE.vulkan.device, &layout_info, nil, &st.layout) != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] SMAA: descriptor set layout failed")
 		vulkan_smaa_shutdown()
 		return false
@@ -370,7 +370,7 @@ vulkan_smaa_init :: proc() -> bool {
 		poolSizeCount = 1,
 		pPoolSizes    = &pool_size[0],
 	}
-	if vk.CreateDescriptorPool(VULKAN_STATE.device, &pool_info, nil, &st.pool) != .SUCCESS {
+	if vk.CreateDescriptorPool(BF_GPU_STATE.vulkan.device, &pool_info, nil, &st.pool) != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] SMAA: descriptor pool failed")
 		vulkan_smaa_shutdown()
 		return false
@@ -383,7 +383,7 @@ vulkan_smaa_init :: proc() -> bool {
 		descriptorSetCount = 1,
 		pSetLayouts        = &alloc_layouts[0],
 	}
-	if vk.AllocateDescriptorSets(VULKAN_STATE.device, &alloc_info, &st.set) != .SUCCESS {
+	if vk.AllocateDescriptorSets(BF_GPU_STATE.vulkan.device, &alloc_info, &st.set) != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] SMAA: descriptor set allocation failed")
 		vulkan_smaa_shutdown()
 		return false
@@ -432,15 +432,15 @@ vulkan_smaa_recreate :: proc() {
 
 vulkan_smaa_shutdown :: proc() {
 	st := &SMAA_STATE
-	if VULKAN_STATE.device != nil {
+	if BF_GPU_STATE.vulkan.device != nil {
 		for p in ([]rawptr{st.pipeline_edge, st.pipeline_edge_depth, st.pipeline_weights, st.pipeline_blend}) {
 			if p != nil do vulkan_backend_destroy_pipeline_impl(p)
 		}
 		for s in ([]rawptr{st.shader_edge, st.shader_edge_depth, st.shader_weights, st.shader_blend}) {
 			if s != nil do vulkan_backend_destroy_shader_impl(s)
 		}
-		if st.pool != {} do vk.DestroyDescriptorPool(VULKAN_STATE.device, st.pool, nil)
-		if st.layout != {} do vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, st.layout, nil)
+		if st.pool != {} do vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, st.pool, nil)
+		if st.layout != {} do vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, st.layout, nil)
 	}
 	post_chain_destroy_target(&st.edges)
 	post_chain_destroy_target(&st.weights)
@@ -466,7 +466,7 @@ smaa_begin_pass :: proc(cmd: vk.CommandBuffer, target: ^Post_Target, extent: vk.
 // it falls back to colour-only SMAA if depth is not bound.
 vulkan_smaa_record :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: u64, depth_edges: bool) -> bool {
 	st := &SMAA_STATE
-	chain := &POST_CHAIN_STATE
+	chain := &BF_GPU_STATE.vulkan.post_chain
 	if !vulkan_smaa_ready() do return false
 	if chain.ldr.image == {} || st.set == {} do return false
 
@@ -513,12 +513,12 @@ vulkan_smaa_record :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: 
 	// 3. Neighborhood blending: LDR + weights -> swapchain.
 	blend_pipeline, blend_layout := vulkan_pipeline_vk(st.pipeline_blend)
 	if blend_pipeline == {} || blend_layout == {} do return false
-	swap_extent := VULKAN_STATE.swapchain.extent
+	swap_extent := BF_GPU_STATE.vulkan.swapchain.extent
 	clip := scene_clip_rect(swap_extent)
 	vulkan_transition_swapchain_to_color_attachment(cmd, image_index)
 	post_chain_begin_rendering_rect(
 		cmd,
-		VULKAN_STATE.swapchain.image_views[image_index],
+		BF_GPU_STATE.vulkan.swapchain.image_views[image_index],
 		.COLOR_ATTACHMENT_OPTIMAL,
 		clip,
 		{0, 0, 0, 0},

@@ -44,13 +44,13 @@ Sparse_Image :: struct {
 // vulkan_sparse_vt_supported is true only when the device exposes sparse
 // residency features AND the graphics queue can host vkQueueBindSparse.
 vulkan_sparse_vt_supported :: #force_inline proc() -> bool {
-	return VULKAN_STATE.sparse_residency_available && VULKAN_STATE.sparse_binding_queue_available
+	return BF_GPU_STATE.vulkan.sparse_residency_available && BF_GPU_STATE.vulkan.sparse_binding_queue_available
 }
 
 @(private)
 vulkan_sparse_memory_type :: proc(bits: u32, want: vk.MemoryPropertyFlags) -> (index: u32, ok: bool) {
 	mem: vk.PhysicalDeviceMemoryProperties
-	vk.GetPhysicalDeviceMemoryProperties(VULKAN_STATE.physical_device, &mem)
+	vk.GetPhysicalDeviceMemoryProperties(BF_GPU_STATE.vulkan.physical_device, &mem)
 	for i in 0 ..< mem.memoryTypeCount {
 		if (bits & (u32(1) << i)) == 0 do continue
 		if (mem.memoryTypes[i].propertyFlags & want) == want {
@@ -92,23 +92,23 @@ vulkan_sparse_image_create :: proc(desc: Image_Description) -> (out: Sparse_Imag
 	}
 
 	image: vk.Image
-	if res := vk.CreateImage(VULKAN_STATE.device, &create_info, nil, &image); res != .SUCCESS {
+	if res := vk.CreateImage(BF_GPU_STATE.vulkan.device, &create_info, nil, &image); res != .SUCCESS {
 		log.errorf("[BF_GPU/VT] CreateImage(sparse) failed: %v", res)
 		return {}, false
 	}
 
 	mem_req: vk.MemoryRequirements
-	vk.GetImageMemoryRequirements(VULKAN_STATE.device, image, &mem_req)
+	vk.GetImageMemoryRequirements(BF_GPU_STATE.vulkan.device, image, &mem_req)
 
 	count: u32
-	vk.GetImageSparseMemoryRequirements(VULKAN_STATE.device, image, &count, nil)
+	vk.GetImageSparseMemoryRequirements(BF_GPU_STATE.vulkan.device, image, &count, nil)
 	if count == 0 {
 		log.error("[BF_GPU/VT] sparse image reports no memory requirements")
-		vk.DestroyImage(VULKAN_STATE.device, image, nil)
+		vk.DestroyImage(BF_GPU_STATE.vulkan.device, image, nil)
 		return {}, false
 	}
 	reqs := make([]vk.SparseImageMemoryRequirements, count, context.temp_allocator)
-	vk.GetImageSparseMemoryRequirements(VULKAN_STATE.device, image, &count, raw_data(reqs))
+	vk.GetImageSparseMemoryRequirements(BF_GPU_STATE.vulkan.device, image, &count, raw_data(reqs))
 	req := reqs[0]
 
 	memory_type, type_ok := vulkan_sparse_memory_type(mem_req.memoryTypeBits, {.DEVICE_LOCAL})
@@ -117,7 +117,7 @@ vulkan_sparse_image_create :: proc(desc: Image_Description) -> (out: Sparse_Imag
 	}
 	if !type_ok {
 		log.error("[BF_GPU/VT] no memory type for sparse image")
-		vk.DestroyImage(VULKAN_STATE.device, image, nil)
+		vk.DestroyImage(BF_GPU_STATE.vulkan.device, image, nil)
 		return {}, false
 	}
 
@@ -127,9 +127,9 @@ vulkan_sparse_image_create :: proc(desc: Image_Description) -> (out: Sparse_Imag
 		memoryTypeIndex = memory_type,
 	}
 	memory: vk.DeviceMemory
-	if res := vk.AllocateMemory(VULKAN_STATE.device, &alloc, nil, &memory); res != .SUCCESS {
+	if res := vk.AllocateMemory(BF_GPU_STATE.vulkan.device, &alloc, nil, &memory); res != .SUCCESS {
 		log.errorf("[BF_GPU/VT] AllocateMemory(sparse) failed: %v", res)
-		vk.DestroyImage(VULKAN_STATE.device, image, nil)
+		vk.DestroyImage(BF_GPU_STATE.vulkan.device, image, nil)
 		return {}, false
 	}
 
@@ -148,10 +148,10 @@ vulkan_sparse_image_create :: proc(desc: Image_Description) -> (out: Sparse_Imag
 		},
 	}
 	view: vk.ImageView
-	if res := vk.CreateImageView(VULKAN_STATE.device, &view_info, nil, &view); res != .SUCCESS {
+	if res := vk.CreateImageView(BF_GPU_STATE.vulkan.device, &view_info, nil, &view); res != .SUCCESS {
 		log.errorf("[BF_GPU/VT] CreateImageView(sparse) failed: %v", res)
-		vk.FreeMemory(VULKAN_STATE.device, memory, nil)
-		vk.DestroyImage(VULKAN_STATE.device, image, nil)
+		vk.FreeMemory(BF_GPU_STATE.vulkan.device, memory, nil)
+		vk.DestroyImage(BF_GPU_STATE.vulkan.device, image, nil)
 		return {}, false
 	}
 
@@ -176,9 +176,9 @@ vulkan_sparse_image_create :: proc(desc: Image_Description) -> (out: Sparse_Imag
 
 vulkan_sparse_image_destroy :: proc(img: ^Sparse_Image) {
 	if img == nil || !img.valid do return
-	if img.view != 0 do vk.DestroyImageView(VULKAN_STATE.device, img.view, nil)
-	if img.memory != 0 do vk.FreeMemory(VULKAN_STATE.device, img.memory, nil)
-	if img.image != 0 do vk.DestroyImage(VULKAN_STATE.device, img.image, nil)
+	if img.view != 0 do vk.DestroyImageView(BF_GPU_STATE.vulkan.device, img.view, nil)
+	if img.memory != 0 do vk.FreeMemory(BF_GPU_STATE.vulkan.device, img.memory, nil)
+	if img.image != 0 do vk.DestroyImage(BF_GPU_STATE.vulkan.device, img.image, nil)
 	img^ = {}
 }
 
@@ -187,7 +187,7 @@ vulkan_sparse_image_destroy :: proc(img: ^Sparse_Image) {
 @(private)
 vulkan_sparse_submit_binds :: proc(img: ^Sparse_Image, binds: []vk.SparseImageMemoryBind) -> bool {
 	if img == nil || !img.valid || len(binds) == 0 do return true
-	if !VULKAN_STATE.sparse_binding_queue_available {
+	if !BF_GPU_STATE.vulkan.sparse_binding_queue_available {
 		return false
 	}
 
@@ -203,17 +203,17 @@ vulkan_sparse_submit_binds :: proc(img: ^Sparse_Image, binds: []vk.SparseImageMe
 	}
 	fence_info := vk.FenceCreateInfo {sType = .FENCE_CREATE_INFO}
 	fence: vk.Fence
-	if res := vk.CreateFence(VULKAN_STATE.device, &fence_info, nil, &fence); res != .SUCCESS {
+	if res := vk.CreateFence(BF_GPU_STATE.vulkan.device, &fence_info, nil, &fence); res != .SUCCESS {
 		fmt.eprintfln("[BF_GPU/VT] CreateFence(bind sparse) failed: %v", res)
 		return false
 	}
-	defer vk.DestroyFence(VULKAN_STATE.device, fence, nil)
+	defer vk.DestroyFence(BF_GPU_STATE.vulkan.device, fence, nil)
 
-	if res := vk.QueueBindSparse(VULKAN_STATE.graphics_queue, 1, &bind_info, fence); res != .SUCCESS {
+	if res := vk.QueueBindSparse(BF_GPU_STATE.vulkan.graphics_queue, 1, &bind_info, fence); res != .SUCCESS {
 		fmt.eprintfln("[BF_GPU/VT] QueueBindSparse failed: %v (bindCount=%d)", res, len(binds))
 		return false
 	}
-	if res := vk.WaitForFences(VULKAN_STATE.device, 1, &fence, true, ~u64(0)); res != .SUCCESS {
+	if res := vk.WaitForFences(BF_GPU_STATE.vulkan.device, 1, &fence, true, ~u64(0)); res != .SUCCESS {
 		fmt.eprintfln("[BF_GPU/VT] WaitForFences(bind sparse) failed: %v (bindCount=%d)", res, len(binds))
 		return false
 	}
@@ -322,7 +322,7 @@ vulkan_sparse_bind_all :: proc(img: ^Sparse_Image) -> bool {
 // creates the sparse image, binds all pages, and registers it under the same
 // handle contract as create_image.
 vulkan_backend_create_sparse_image :: proc(desc: Image_Description) -> Gpu_Image_Handle {
-	if VULKAN_STATE.device == nil do return GPU_IMAGE_INVALID
+	if BF_GPU_STATE.vulkan.device == nil do return GPU_IMAGE_INVALID
 	if !vulkan_sparse_vt_supported() do return GPU_IMAGE_INVALID
 
 	sparse, ok := vulkan_sparse_image_create(desc)
@@ -360,7 +360,7 @@ vulkan_backend_create_sparse_image :: proc(desc: Image_Description) -> Gpu_Image
 		sparse       = sparse_ptr,
 	}
 	VULKAN_IMAGE_MAP[handle] = entry
-	diag_record_image_created(MODULE_STATE_VALUE.frame_ctx.frame_idx)
+	diag_record_image_created(BF_GPU_STATE.module.frame_ctx.frame_idx)
 	fmt.printfln(
 		"[BF_GPU/VT] sparse image ready: %dx%d mips=%d gran=%dx%d streaming=%v mip0_tiles=%d handle=%v",
 		sparse.width, sparse.height, sparse.mip_count,

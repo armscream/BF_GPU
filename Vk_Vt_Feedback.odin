@@ -38,7 +38,7 @@ VT_FB_ADDR_LOGGED: bool
 vulkan_vt_feedback_init :: proc() -> bool {
 	state := &VULKAN_VT_FEEDBACK_STATE
 	if state.initialized do return true
-	if VULKAN_STATE.device == nil || VULKAN_STATE.allocator == nil do return false
+	if BF_GPU_STATE.vulkan.device == nil || BF_GPU_STATE.vulkan.allocator == nil do return false
 
 	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		buf, ok := vulkan_create_buffer(
@@ -52,7 +52,7 @@ vulkan_vt_feedback_init :: proc() -> bool {
 			return false
 		}
 		mapped: rawptr
-		if vma.MapMemory(VULKAN_STATE.allocator, buf.allocation, &mapped) != .SUCCESS || mapped == nil {
+		if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, buf.allocation, &mapped) != .SUCCESS || mapped == nil {
 			log.errorf("[BF_GPU/VT] feedback buffer %d map failed", i)
 			vulkan_destroy_buffer_now(&buf)
 			vulkan_vt_feedback_shutdown()
@@ -75,8 +75,8 @@ vulkan_vt_feedback_init :: proc() -> bool {
 vulkan_vt_feedback_shutdown :: proc() {
 	state := &VULKAN_VT_FEEDBACK_STATE
 	for &slot in state.slots {
-		if slot.mapped != nil && slot.buffer.allocation != nil && VULKAN_STATE.allocator != nil {
-			vma.UnmapMemory(VULKAN_STATE.allocator, slot.buffer.allocation)
+		if slot.mapped != nil && slot.buffer.allocation != nil && BF_GPU_STATE.vulkan.allocator != nil {
+			vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, slot.buffer.allocation)
 		}
 		if slot.buffer.buffer != {} {
 			vulkan_destroy_buffer_now(&slot.buffer)

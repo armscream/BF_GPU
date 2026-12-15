@@ -453,7 +453,7 @@ shadow_cascade_cull_parse_and_pc_layout :: proc(t: ^testing.T) {
 
 @(test)
 morton_split_clusters_dynamic_or_everything :: proc(t: ^testing.T) {
-	gpu := &MODULE_STATE_VALUE.gpu
+	gpu := &BF_GPU_STATE.module.gpu
 	old_all := gpu.frame_all_transforms
 	old_static := gpu.frame_static_transforms
 	old_chunks := gpu.frame_static_chunk_count
@@ -485,16 +485,16 @@ morton_split_clusters_dynamic_or_everything :: proc(t: ^testing.T) {
 	testing.expect_value(t, vulkan_morton_cluster_count(), u32(100))
 
 	old_init := VULKAN_MORTON_STATE.initialized
-	old_morton := MODULE_STATE_VALUE.settings.morton_clustering
+	old_morton := BF_GPU_STATE.module.settings.morton_clustering
 	VULKAN_MORTON_STATE.initialized = true
-	MODULE_STATE_VALUE.settings.morton_clustering = true
+	BF_GPU_STATE.module.settings.morton_clustering = true
 	testing.expect(t, vulkan_morton_active())
 	// A chunkless scene over the cap cannot be covered and stays inactive.
 	gpu.frame_static_chunk_count = 0
 	gpu.frame_static_transforms = 0
 	testing.expect(t, !vulkan_morton_active())
 	VULKAN_MORTON_STATE.initialized = old_init
-	MODULE_STATE_VALUE.settings.morton_clustering = old_morton
+	BF_GPU_STATE.module.settings.morton_clustering = old_morton
 }
 
 @(test)

@@ -212,7 +212,7 @@ vulkan_vt_stream_init :: proc() -> bool {
 	if !vulkan_vt_stream_enabled() do return false
 	state := &VULKAN_VT_STREAM
 	if state.initialized do return true
-	if VULKAN_STATE.device == nil || VULKAN_STATE.allocator == nil do return false
+	if BF_GPU_STATE.vulkan.device == nil || BF_GPU_STATE.vulkan.allocator == nil do return false
 
 	vt_streamer_init(&state.streamer, VT_FEEDBACK_CAPACITY)
 	state.owned_sources = make([dynamic]Vt_Texture_Source)
@@ -232,7 +232,7 @@ vulkan_vt_stream_init :: proc() -> bool {
 		sType = .SEMAPHORE_CREATE_INFO,
 		pNext = &sem_type,
 	}
-	if vk.CreateSemaphore(VULKAN_STATE.device, &sem_info, nil, &state.bind_timeline) != .SUCCESS {
+	if vk.CreateSemaphore(BF_GPU_STATE.vulkan.device, &sem_info, nil, &state.bind_timeline) != .SUCCESS {
 		log.error("[BF_GPU/VT] bind timeline creation failed")
 		vulkan_vt_stream_shutdown()
 		return false
@@ -284,7 +284,7 @@ vulkan_vt_stream_init :: proc() -> bool {
 			return false
 		}
 		mapped: rawptr
-		if vma.MapMemory(VULKAN_STATE.allocator, stage_buf.allocation, &mapped) != .SUCCESS || mapped == nil {
+		if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, stage_buf.allocation, &mapped) != .SUCCESS || mapped == nil {
 			log.errorf("[BF_GPU/VT] staging %d map failed", i)
 			vulkan_destroy_buffer_now(&stage_buf)
 			vulkan_vt_stream_shutdown()
@@ -335,8 +335,8 @@ vulkan_vt_stream_shutdown :: proc() {
 		bits = {}
 	}
 	for &stage in state.staging {
-		if stage.mapped != nil && stage.buffer.allocation != nil && VULKAN_STATE.allocator != nil {
-			vma.UnmapMemory(VULKAN_STATE.allocator, stage.buffer.allocation)
+		if stage.mapped != nil && stage.buffer.allocation != nil && BF_GPU_STATE.vulkan.allocator != nil {
+			vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, stage.buffer.allocation)
 		}
 		if stage.buffer.buffer != {} do vulkan_destroy_buffer_now(&stage.buffer)
 		stage = {}
@@ -345,8 +345,8 @@ vulkan_vt_stream_shutdown :: proc() {
 	delete(state.pending.tile_copies)
 	delete(state.pending.transitions)
 	delete(state.pending.dirty_keys)
-	if state.bind_timeline != {} && VULKAN_STATE.device != nil {
-		vk.DestroySemaphore(VULKAN_STATE.device, state.bind_timeline, nil)
+	if state.bind_timeline != {} && BF_GPU_STATE.vulkan.device != nil {
+		vk.DestroySemaphore(BF_GPU_STATE.vulkan.device, state.bind_timeline, nil)
 	}
 	for src in state.owned_sources {
 		delete(src.mip_chain)
@@ -389,8 +389,8 @@ vulkan_vt_sync_copies :: proc(copies: []Vt_Sync_Copy) -> bool {
 		level              = .PRIMARY,
 		commandBufferCount = 1,
 	}
-	if vk.AllocateCommandBuffers(VULKAN_STATE.device, &alloc_info, &cmd) != .SUCCESS do return false
-	defer vk.FreeCommandBuffers(VULKAN_STATE.device, pool, 1, &cmd)
+	if vk.AllocateCommandBuffers(BF_GPU_STATE.vulkan.device, &alloc_info, &cmd) != .SUCCESS do return false
+	defer vk.FreeCommandBuffers(BF_GPU_STATE.vulkan.device, pool, 1, &cmd)
 	if !vulkan_begin_command_buffer(cmd) do return false
 
 	offset = 0
@@ -542,7 +542,7 @@ vulkan_vt_stream_pump :: proc() -> int {
 	defer delete(uploads)
 	planned := vt_streamer_plan(&state.streamer, VT_STREAM_UPLOAD_CAP, &uploads)
 
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	slot_bit := u32(1) << u32(slot)
 	stage := &state.staging[slot]
 
@@ -740,7 +740,7 @@ vulkan_vt_record_frame_uploads :: proc(cmd: vk.CommandBuffer) {
 	}
 	sync.mutex_lock(&state.mutex)
 	defer sync.mutex_unlock(&state.mutex)
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	stage := state.staging[slot].buffer.buffer
 
 	for tr in pending.transitions {

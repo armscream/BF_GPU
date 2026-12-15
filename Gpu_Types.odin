@@ -613,7 +613,16 @@ material_render_type :: #force_inline proc(packed_flags: u32) -> u32 {
 	case transparent:                  return double_sided ? 5 : 4
 	case alpha_tested:                 return double_sided ? 3 : 2
 	case:                              return double_sided ? 1 : 0
-	}
+}
+}
+
+material_render_attributes :: #force_inline proc(flags: u32) -> (
+material_class: Render_Material_Class,
+cull_mode:      Render_Cull_Mode,
+) {
+material_class = (flags & MATERIAL_FLAG_TRANSPARENT) != 0 ? .Transparent : .Opaque
+cull_mode = (flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0 ? .None : .Back
+return
 }
 
 // Lights. Mirrors Light.glsl. Every struct is 64 bytes so its std430 array

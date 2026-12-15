@@ -142,7 +142,7 @@ ui_descriptor_pool_create :: proc(capacity: u32) -> (pool: vk.DescriptorPool, ok
 		poolSizeCount = 1,
 		pPoolSizes    = &pool_sizes[0],
 	}
-	if vk.CreateDescriptorPool(VULKAN_STATE.device, &info, nil, &pool) != .SUCCESS {
+	if vk.CreateDescriptorPool(BF_GPU_STATE.vulkan.device, &info, nil, &pool) != .SUCCESS {
 		return {}, false
 	}
 	return pool, true
@@ -160,7 +160,7 @@ ui_descriptor_set_allocate :: proc(
 		descriptorSetCount = 1,
 		pSetLayouts        = &layouts[0],
 	}
-	if vk.AllocateDescriptorSets(VULKAN_STATE.device, &info, &set) != .SUCCESS {
+	if vk.AllocateDescriptorSets(BF_GPU_STATE.vulkan.device, &info, &set) != .SUCCESS {
 		return {}, false
 	}
 	return set, true
@@ -195,7 +195,7 @@ ui_descriptor_set_write_sampler :: proc(set: vk.DescriptorSet, sampler: vk.Sampl
 		descriptorCount = 1,
 		pImageInfo      = &info,
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, 1, &write, 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, 1, &write, 0, nil)
 }
 
 UI_Texture_Pool_Entry :: struct {
@@ -223,7 +223,7 @@ ui_descriptor_pool_grow :: proc() -> bool {
 	if st.layer.view != {} {
 		set, ok := ui_descriptor_set_allocate(pool, st.texture_layout)
 		if !ok {
-			vk.DestroyDescriptorPool(VULKAN_STATE.device, pool, nil)
+			vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, pool, nil)
 			return false
 		}
 		ui_descriptor_set_write_sampler(set, st.sampler, st.layer.view)
@@ -235,7 +235,7 @@ ui_descriptor_pool_grow :: proc() -> bool {
 		for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
 			set, ok := ui_descriptor_set_allocate(pool, st.backdrop_layout)
 			if !ok {
-				vk.DestroyDescriptorPool(VULKAN_STATE.device, pool, nil)
+				vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, pool, nil)
 				return false
 			}
 			ui_descriptor_set_write_sampler(set, st.backdrop.sampler, st.backdrop.view)
@@ -247,7 +247,7 @@ ui_descriptor_pool_grow :: proc() -> bool {
 	if st.placeholder_view != {} {
 		set, ok := ui_descriptor_set_allocate(pool, st.backdrop_layout)
 		if !ok {
-			vk.DestroyDescriptorPool(VULKAN_STATE.device, pool, nil)
+			vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, pool, nil)
 			return false
 		}
 		ui_descriptor_set_write_sampler(set, st.sampler, st.placeholder_view)
@@ -259,14 +259,14 @@ ui_descriptor_pool_grow :: proc() -> bool {
 	for id, &tex in st.textures {
 		set, ok := ui_descriptor_set_allocate(pool, st.texture_layout)
 		if !ok {
-			vk.DestroyDescriptorPool(VULKAN_STATE.device, pool, nil)
+			vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, pool, nil)
 			return false
 		}
 		ui_descriptor_set_write_sampler(set, st.sampler, tex.view)
 		append(&entries, UI_Texture_Pool_Entry{id = id, set = set})
 	}
 
-	_ = vk.DeviceWaitIdle(VULKAN_STATE.device)
+	_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 	old_pool := st.descriptor_pool
 	st.descriptor_pool = pool
 	st.descriptor_pool_capacity = capacity
@@ -279,7 +279,7 @@ ui_descriptor_pool_grow :: proc() -> bool {
 			st.textures[entry.id] = tex
 		}
 	}
-	vk.DestroyDescriptorPool(VULKAN_STATE.device, old_pool, nil)
+	vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, old_pool, nil)
 	return true
 }
 
@@ -296,7 +296,7 @@ ui_allocate_descriptor_sets :: proc(
 	if ui_descriptor_sets_fill(st.descriptor_pool, layout, out) do return true
 	for i in 0 ..< len(out) {
 		if out[i] != {} {
-			vk.FreeDescriptorSets(VULKAN_STATE.device, st.descriptor_pool, 1, &out[i])
+			vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, st.descriptor_pool, 1, &out[i])
 			out[i] = {}
 		}
 	}
@@ -311,10 +311,10 @@ ui_layer_destroy :: proc(st: ^UI_Render_State) {
 	l := &st.layer
 	if l.set != {} {
 		sets := [1]vk.DescriptorSet{l.set}
-		vk.FreeDescriptorSets(VULKAN_STATE.device, st.descriptor_pool, 1, &sets[0])
+		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, st.descriptor_pool, 1, &sets[0])
 		l.set = {}
 	}
-	if l.view != {} do vk.DestroyImageView(VULKAN_STATE.device, l.view, nil)
+	if l.view != {} do vk.DestroyImageView(BF_GPU_STATE.vulkan.device, l.view, nil)
 	if l.image.image != {} do vulkan_destroy_image_now(&l.image)
 	l^ = {}
 }
@@ -324,7 +324,7 @@ ui_layer_destroy :: proc(st: ^UI_Render_State) {
 // paint is a full repaint.
 @(private)
 ui_layer_ensure :: proc(st: ^UI_Render_State) -> bool {
-	swap := &VULKAN_STATE.swapchain
+	swap := &BF_GPU_STATE.vulkan.swapchain
 	if swap.extent.width == 0 || swap.extent.height == 0 do return false
 	if st.layer.image.image != {} && st.layer.width == swap.extent.width && st.layer.height == swap.extent.height {
 		return true
@@ -354,7 +354,7 @@ ui_layer_ensure :: proc(st: ^UI_Render_State) -> bool {
 	sets: [1]vk.DescriptorSet
 	if !ui_allocate_descriptor_sets(st.texture_layout, sets[:]) {
 		log.warn("[BF_GPU/Vulkan] UI layer: descriptor set allocation failed")
-		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
+		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, view, nil)
 		vulkan_destroy_image_now(&image)
 		return false
 	}
@@ -372,7 +372,7 @@ ui_layer_ensure :: proc(st: ^UI_Render_State) -> bool {
 		descriptorCount = 1,
 		pImageInfo      = &image_info,
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, 1, &write, 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, 1, &write, 0, nil)
 
 	st.layer = UI_Layer {
 		image  = image,
@@ -508,7 +508,7 @@ ui_layer_paint :: proc(cmd: vk.CommandBuffer, st: ^UI_Render_State, cpu: ^GPU_UI
 		}
 		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(pc)), &pc)
 
-		slot := int(VULKAN_STATE.frame_index)
+		slot := int(BF_GPU_STATE.vulkan.frame_index)
 		vb := &st.vertex_buffers[slot]
 		ib := &st.index_buffers[slot]
 		if vb.buffer.buffer != {} && ib.buffer.buffer != {} {
@@ -566,10 +566,10 @@ ui_layer_composite :: proc(cmd: vk.CommandBuffer, image_index: u32, st: ^UI_Rend
 	pipeline, layout := vulkan_pipeline_vk(st.layer_pipeline)
 	if pipeline == {} || layout == {} do return
 
-	extent := VULKAN_STATE.swapchain.extent
+	extent := BF_GPU_STATE.vulkan.swapchain.extent
 	attachment := vk.RenderingAttachmentInfo {
 		sType       = .RENDERING_ATTACHMENT_INFO,
-		imageView   = VULKAN_STATE.swapchain.image_views[image_index],
+		imageView   = BF_GPU_STATE.vulkan.swapchain.image_views[image_index],
 		imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
 		loadOp      = .LOAD,
 		storeOp     = .STORE,
@@ -618,11 +618,11 @@ ui_backdrop_destroy :: proc(st: ^UI_Render_State) {
 	bd := &st.backdrop
 	if st.backdrop_sets[0] != {} {
 		sets := st.backdrop_sets
-		vk.FreeDescriptorSets(VULKAN_STATE.device, st.descriptor_pool, MAX_FRAMES_IN_FLIGHT, &sets[0])
+		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, st.descriptor_pool, MAX_FRAMES_IN_FLIGHT, &sets[0])
 		st.backdrop_sets = {}
 	}
-	if bd.sampler != {} do vk.DestroySampler(VULKAN_STATE.device, bd.sampler, nil)
-	if bd.view != {} do vk.DestroyImageView(VULKAN_STATE.device, bd.view, nil)
+	if bd.sampler != {} do vk.DestroySampler(BF_GPU_STATE.vulkan.device, bd.sampler, nil)
+	if bd.view != {} do vk.DestroyImageView(BF_GPU_STATE.vulkan.device, bd.view, nil)
 	if bd.image.image != {} do vulkan_destroy_image_now(&bd.image)
 	bd^ = {}
 }
@@ -641,10 +641,10 @@ ui_backdrop_init_layout :: proc(image: ^Vulkan_Image, mips: u32) -> bool {
 		level              = .PRIMARY,
 		commandBufferCount = 1,
 	}
-	if vk.AllocateCommandBuffers(VULKAN_STATE.device, &alloc_info, &cmd) != .SUCCESS {
+	if vk.AllocateCommandBuffers(BF_GPU_STATE.vulkan.device, &alloc_info, &cmd) != .SUCCESS {
 		return false
 	}
-	defer vk.FreeCommandBuffers(VULKAN_STATE.device, pool, 1, &cmd)
+	defer vk.FreeCommandBuffers(BF_GPU_STATE.vulkan.device, pool, 1, &cmd)
 
 	if !vulkan_begin_command_buffer(cmd) do return false
 	frame_recorder_image_barrier(
@@ -663,7 +663,7 @@ ui_backdrop_init_layout :: proc(image: ^Vulkan_Image, mips: u32) -> bool {
 // (which idles the device first).
 @(private)
 ui_backdrop_ensure :: proc(st: ^UI_Render_State) -> bool {
-	swap := &VULKAN_STATE.swapchain
+	swap := &BF_GPU_STATE.vulkan.swapchain
 	if swap.extent.width == 0 || swap.extent.height == 0 do return false
 
 	width := max(swap.extent.width / 2, 1)
@@ -708,9 +708,9 @@ ui_backdrop_ensure :: proc(st: ^UI_Render_State) -> bool {
 		maxLod       = f32(mips - 1),
 	}
 	sampler: vk.Sampler
-	if vk.CreateSampler(VULKAN_STATE.device, &sampler_info, nil, &sampler) != .SUCCESS {
+	if vk.CreateSampler(BF_GPU_STATE.vulkan.device, &sampler_info, nil, &sampler) != .SUCCESS {
 		log.warn("[BF_GPU/Vulkan] UI backdrop: sampler creation failed")
-		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
+		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, view, nil)
 		vulkan_destroy_image_now(&image)
 		return false
 	}
@@ -718,8 +718,8 @@ ui_backdrop_ensure :: proc(st: ^UI_Render_State) -> bool {
 	sets: [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet
 	if !ui_allocate_descriptor_sets(st.backdrop_layout, sets[:]) {
 		log.warn("[BF_GPU/Vulkan] UI backdrop: descriptor set allocation failed")
-		vk.DestroySampler(VULKAN_STATE.device, sampler, nil)
-		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
+		vk.DestroySampler(BF_GPU_STATE.vulkan.device, sampler, nil)
+		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, view, nil)
 		vulkan_destroy_image_now(&image)
 		return false
 	}
@@ -740,7 +740,7 @@ ui_backdrop_ensure :: proc(st: ^UI_Render_State) -> bool {
 			pImageInfo      = &image_info,
 		}
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, MAX_FRAMES_IN_FLIGHT, &writes[0], 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, MAX_FRAMES_IN_FLIGHT, &writes[0], 0, nil)
 
 	st.backdrop_sets = sets
 	st.backdrop = UI_Backdrop {
@@ -770,10 +770,10 @@ ui_backdrop_ensure :: proc(st: ^UI_Render_State) -> bool {
 ui_placeholder_destroy :: proc(st: ^UI_Render_State) {
 	if st.placeholder_set != {} {
 		sets := [1]vk.DescriptorSet{st.placeholder_set}
-		vk.FreeDescriptorSets(VULKAN_STATE.device, st.descriptor_pool, 1, &sets[0])
+		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, st.descriptor_pool, 1, &sets[0])
 		st.placeholder_set = {}
 	}
-	if st.placeholder_view != {} do vk.DestroyImageView(VULKAN_STATE.device, st.placeholder_view, nil)
+	if st.placeholder_view != {} do vk.DestroyImageView(BF_GPU_STATE.vulkan.device, st.placeholder_view, nil)
 	if st.placeholder_image.image != {} do vulkan_destroy_image_now(&st.placeholder_image)
 	st.placeholder_view = {}
 }
@@ -784,9 +784,9 @@ ui_placeholder_destroy :: proc(st: ^UI_Render_State) {
 @(private)
 ui_placeholder_ensure :: proc(st: ^UI_Render_State) -> bool {
 	if st.placeholder_set != {} do return true
-	if VULKAN_STATE.device == nil do return false
+	if BF_GPU_STATE.vulkan.device == nil do return false
 
-	format := vk_to_image_format(VULKAN_STATE.swapchain.format)
+	format := vk_to_image_format(BF_GPU_STATE.vulkan.swapchain.format)
 	desc := image_description_default(format, {width = 1, height = 1}, {.Sampled, .Transfer_Dst})
 	image, image_ok := vulkan_create_image(desc)
 	if !image_ok do return false
@@ -800,7 +800,7 @@ ui_placeholder_ensure :: proc(st: ^UI_Render_State) -> bool {
 
 	sets: [1]vk.DescriptorSet
 	if !ui_allocate_descriptor_sets(st.backdrop_layout, sets[:]) {
-		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
+		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, view, nil)
 		vulkan_destroy_image_now(&image)
 		return false
 	}
@@ -819,12 +819,12 @@ ui_placeholder_ensure :: proc(st: ^UI_Render_State) -> bool {
 		descriptorCount = 1,
 		pImageInfo      = &image_info,
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, 1, &write, 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, 1, &write, 0, nil)
 
 	if !ui_backdrop_init_layout(&image, 1) {
 		sets := [1]vk.DescriptorSet{set}
-		vk.FreeDescriptorSets(VULKAN_STATE.device, st.descriptor_pool, 1, &sets[0])
-		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
+		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, st.descriptor_pool, 1, &sets[0])
+		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, view, nil)
 		vulkan_destroy_image_now(&image)
 		return false
 	}
@@ -840,7 +840,7 @@ ui_placeholder_ensure :: proc(st: ^UI_Render_State) -> bool {
 vulkan_ui_init :: proc() -> bool {
 	st := &UI_RENDER
 	if st.initialized do return true
-	if VULKAN_STATE.device == nil || !vulkan_traditional_initialized() do return false
+	if BF_GPU_STATE.vulkan.device == nil || !vulkan_traditional_initialized() do return false
 
 	vert := vulkan_backend_compile_shader_impl(
 		strings.clone_to_cstring("Passes/UI/ui.vert", context.temp_allocator),
@@ -871,7 +871,7 @@ vulkan_ui_init :: proc() -> bool {
 		bindingCount = 1,
 		pBindings    = &binding,
 	}
-	if vk.CreateDescriptorSetLayout(VULKAN_STATE.device, &layout_info, nil, &st.texture_layout) != .SUCCESS {
+	if vk.CreateDescriptorSetLayout(BF_GPU_STATE.vulkan.device, &layout_info, nil, &st.texture_layout) != .SUCCESS {
 		log.warn("[BF_GPU/Vulkan] UI overlay: descriptor set layout failed")
 		vulkan_backend_destroy_shader_impl(frag)
 		vulkan_backend_destroy_shader_impl(vert)
@@ -890,9 +890,9 @@ vulkan_ui_init :: proc() -> bool {
 		bindingCount = 1,
 		pBindings    = &backdrop_binding,
 	}
-	if vk.CreateDescriptorSetLayout(VULKAN_STATE.device, &backdrop_layout_info, nil, &st.backdrop_layout) != .SUCCESS {
+	if vk.CreateDescriptorSetLayout(BF_GPU_STATE.vulkan.device, &backdrop_layout_info, nil, &st.backdrop_layout) != .SUCCESS {
 		log.warn("[BF_GPU/Vulkan] UI overlay: backdrop layout failed")
-		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, st.texture_layout, nil)
+		vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, st.texture_layout, nil)
 		vulkan_backend_destroy_shader_impl(frag)
 		vulkan_backend_destroy_shader_impl(vert)
 		return false
@@ -904,7 +904,7 @@ vulkan_ui_init :: proc() -> bool {
 	pool, pool_ok := ui_descriptor_pool_create(UI_TEXTURE_POOL_INITIAL_SETS)
 	if !pool_ok {
 		log.warn("[BF_GPU/Vulkan] UI overlay: descriptor pool failed")
-		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, st.texture_layout, nil)
+		vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, st.texture_layout, nil)
 		vulkan_backend_destroy_shader_impl(frag)
 		vulkan_backend_destroy_shader_impl(vert)
 		return false
@@ -922,10 +922,10 @@ vulkan_ui_init :: proc() -> bool {
 		addressModeW = .CLAMP_TO_EDGE,
 		maxLod       = 0,
 	}
-	if vk.CreateSampler(VULKAN_STATE.device, &sampler_info, nil, &st.sampler) != .SUCCESS {
+	if vk.CreateSampler(BF_GPU_STATE.vulkan.device, &sampler_info, nil, &st.sampler) != .SUCCESS {
 		log.warn("[BF_GPU/Vulkan] UI overlay: sampler failed")
-		vk.DestroyDescriptorPool(VULKAN_STATE.device, st.descriptor_pool, nil)
-		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, st.texture_layout, nil)
+		vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, st.descriptor_pool, nil)
+		vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, st.texture_layout, nil)
 		vulkan_backend_destroy_shader_impl(frag)
 		vulkan_backend_destroy_shader_impl(vert)
 		return false
@@ -946,7 +946,7 @@ vulkan_ui_init :: proc() -> bool {
 	}
 
 	set_layouts := [2]vk.DescriptorSetLayout {st.texture_layout, st.backdrop_layout}
-	formats := [1]vk.Format {VULKAN_STATE.swapchain.format}
+	formats := [1]vk.Format {BF_GPU_STATE.vulkan.swapchain.format}
 	desc := Graphics_Pipeline_Description {
 		name                   = "BF_GPU.UI",
 		vertex_shader          = vert,
@@ -968,9 +968,9 @@ vulkan_ui_init :: proc() -> bool {
 	st.pipeline = vulkan_create_graphics_pipeline(&desc)
 	if st.pipeline == nil {
 		log.warn("[BF_GPU/Vulkan] UI overlay: pipeline creation failed")
-		vk.DestroySampler(VULKAN_STATE.device, st.sampler, nil)
-		vk.DestroyDescriptorPool(VULKAN_STATE.device, st.descriptor_pool, nil)
-		vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, st.texture_layout, nil)
+		vk.DestroySampler(BF_GPU_STATE.vulkan.device, st.sampler, nil)
+		vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, st.descriptor_pool, nil)
+		vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, st.texture_layout, nil)
 		vulkan_backend_destroy_shader_impl(frag)
 		vulkan_backend_destroy_shader_impl(vert)
 		st.sampler = {}
@@ -1005,7 +1005,7 @@ vulkan_ui_init :: proc() -> bool {
 			if layer_vert != nil do vulkan_backend_destroy_shader_impl(layer_vert)
 			if layer_frag != nil do vulkan_backend_destroy_shader_impl(layer_frag)
 		} else {
-			layer_formats := [1]vk.Format {VULKAN_STATE.swapchain.format}
+			layer_formats := [1]vk.Format {BF_GPU_STATE.vulkan.swapchain.format}
 			layer_layouts := [1]vk.DescriptorSetLayout {st.texture_layout}
 			layer_desc := Graphics_Pipeline_Description {
 				name                   = "BF_GPU.UI.Layer",
@@ -1069,10 +1069,10 @@ vulkan_ui_shutdown :: proc() {
 	ui_layer_destroy(st)
 	ui_backdrop_destroy(st)
 	ui_placeholder_destroy(st)
-	if st.sampler != {} do vk.DestroySampler(VULKAN_STATE.device, st.sampler, nil)
-	if st.backdrop_layout != {} do vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, st.backdrop_layout, nil)
-	if st.descriptor_pool != {} do vk.DestroyDescriptorPool(VULKAN_STATE.device, st.descriptor_pool, nil)
-	if st.texture_layout != {} do vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, st.texture_layout, nil)
+	if st.sampler != {} do vk.DestroySampler(BF_GPU_STATE.vulkan.device, st.sampler, nil)
+	if st.backdrop_layout != {} do vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, st.backdrop_layout, nil)
+	if st.descriptor_pool != {} do vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, st.descriptor_pool, nil)
+	if st.texture_layout != {} do vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, st.texture_layout, nil)
 
 	st^ = {}
 }
@@ -1082,10 +1082,10 @@ vulkan_ui_shutdown :: proc() {
 ui_destroy_gpu_texture :: proc(tex: ^UI_GPU_Texture) {
 	if tex == nil do return
 	if tex.set != {} {
-		vk.FreeDescriptorSets(VULKAN_STATE.device, UI_RENDER.descriptor_pool, 1, &tex.set)
+		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, UI_RENDER.descriptor_pool, 1, &tex.set)
 	}
 	if tex.view != {} {
-		vk.DestroyImageView(VULKAN_STATE.device, tex.view, nil)
+		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, tex.view, nil)
 	}
 	vulkan_destroy_image_now(&tex.image)
 	tex^ = {}
@@ -1094,7 +1094,7 @@ ui_destroy_gpu_texture :: proc(tex: ^UI_GPU_Texture) {
 ui_destroy_buffer :: proc(buf: ^UI_GPU_Buffer) {
 	if buf == nil do return
 	if buf.mapped != nil && buf.buffer.allocation != nil {
-		vma.UnmapMemory(VULKAN_STATE.allocator, buf.buffer.allocation)
+		vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, buf.buffer.allocation)
 	}
 	vulkan_destroy_buffer_now(&buf.buffer)
 	buf^ = {}
@@ -1112,7 +1112,7 @@ ui_ensure_buffer :: proc(buf: ^UI_GPU_Buffer, required: int, usage: vk.BufferUsa
 	if !ok do return false
 
 	mapped: rawptr
-	if vma.MapMemory(VULKAN_STATE.allocator, created.allocation, &mapped) != .SUCCESS {
+	if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, created.allocation, &mapped) != .SUCCESS {
 		vulkan_destroy_buffer_now(&created)
 		return false
 	}
@@ -1158,7 +1158,7 @@ ui_ensure_texture :: proc(id: u32, width, height: i32) -> (gpu: UI_GPU_Texture, 
 	sets: [1]vk.DescriptorSet
 	if !ui_allocate_descriptor_sets(st.texture_layout, sets[:]) {
 		log.warn("[BF_GPU/Vulkan] UI texture: descriptor set allocation failed")
-		vk.DestroyImageView(VULKAN_STATE.device, view, nil)
+		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, view, nil)
 		vulkan_destroy_image_now(&image)
 		return {}, false
 	}
@@ -1178,7 +1178,7 @@ ui_ensure_texture :: proc(id: u32, width, height: i32) -> (gpu: UI_GPU_Texture, 
 		descriptorCount = 1,
 		pImageInfo      = &image_info,
 	}
-	vk.UpdateDescriptorSets(VULKAN_STATE.device, 1, &write, 0, nil)
+	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, 1, &write, 0, nil)
 
 	gpu = UI_GPU_Texture {
 		image    = image,
@@ -1342,10 +1342,10 @@ vulkan_ui_prepare_blocking :: proc(cpu: ^GPU_UI_State) -> bool {
 		level              = .PRIMARY,
 		commandBufferCount = 1,
 	}
-	if vk.AllocateCommandBuffers(VULKAN_STATE.device, &alloc_info, &cmd) != .SUCCESS {
+	if vk.AllocateCommandBuffers(BF_GPU_STATE.vulkan.device, &alloc_info, &cmd) != .SUCCESS {
 		return false
 	}
-	defer vk.FreeCommandBuffers(VULKAN_STATE.device, pool, 1, &cmd)
+	defer vk.FreeCommandBuffers(BF_GPU_STATE.vulkan.device, pool, 1, &cmd)
 
 	if !vulkan_begin_command_buffer(cmd) do return false
 
@@ -1425,7 +1425,7 @@ vulkan_ui_upload_frame :: proc() {
 	st := &UI_RENDER
 	if !st.initialized || GPU_UI_BLOCK == nil do return
 	cpu := &GPU_UI_BLOCK.state
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 
 	vb := &st.vertex_buffers[slot]
 	ib := &st.index_buffers[slot]
@@ -1435,7 +1435,7 @@ vulkan_ui_upload_frame :: proc() {
 		if !ui_ensure_buffer(vb, bytes, {.VERTEX_BUFFER}) do return
 		if vb.revision != cpu.frame_revision {
 			mem.copy(vb.mapped, raw_data(cpu.vertices), bytes)
-			_ = vma.FlushAllocation(VULKAN_STATE.allocator, vb.buffer.allocation, 0, vk.DeviceSize(bytes))
+			_ = vma.FlushAllocation(BF_GPU_STATE.vulkan.allocator, vb.buffer.allocation, 0, vk.DeviceSize(bytes))
 			vb.revision = cpu.frame_revision
 		}
 	}
@@ -1445,7 +1445,7 @@ vulkan_ui_upload_frame :: proc() {
 		if !ui_ensure_buffer(ib, bytes, {.INDEX_BUFFER}) do return
 		if ib.revision != cpu.frame_revision {
 			mem.copy(ib.mapped, raw_data(cpu.indices), bytes)
-			_ = vma.FlushAllocation(VULKAN_STATE.allocator, ib.buffer.allocation, 0, vk.DeviceSize(bytes))
+			_ = vma.FlushAllocation(BF_GPU_STATE.vulkan.allocator, ib.buffer.allocation, 0, vk.DeviceSize(bytes))
 			ib.revision = cpu.frame_revision
 		}
 	}
@@ -1458,7 +1458,7 @@ vulkan_ui_upload_frame :: proc() {
 ui_record_backdrop_capture :: proc(cmd: vk.CommandBuffer, image_index: u32) {
 	bd := &UI_RENDER.backdrop
 	if bd.image.image == {} || bd.mips == 0 do return
-	swap := &VULKAN_STATE.swapchain
+	swap := &BF_GPU_STATE.vulkan.swapchain
 	if int(image_index) >= len(swap.images) do return
 
 	src := swap.images[image_index]
@@ -1566,12 +1566,12 @@ vulkan_ui_record :: proc(cmd: vk.CommandBuffer, image_index: u32) -> bool {
 		return true
 	}
 
-	if VULKAN_STATE.swapchain.image_layouts[image_index] != .COLOR_ATTACHMENT_OPTIMAL {
+	if BF_GPU_STATE.vulkan.swapchain.image_layouts[image_index] != .COLOR_ATTACHMENT_OPTIMAL {
 		vulkan_transition_swapchain_to_color_attachment(cmd, image_index)
 	}
 	if !vulkan_ui_draw(cmd, image_index) do return false
 
-	if VULKAN_STATE.swapchain.image_layouts[image_index] != .PRESENT_SRC_KHR {
+	if BF_GPU_STATE.vulkan.swapchain.image_layouts[image_index] != .PRESENT_SRC_KHR {
 		vulkan_transition_swapchain_to_present(cmd, image_index)
 	}
 	return true
@@ -1601,7 +1601,7 @@ vulkan_ui_draw :: proc(cmd: vk.CommandBuffer, image_index: u32) -> bool {
 		)
 	}
 
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	vb := &st.vertex_buffers[slot]
 	ib := &st.index_buffers[slot]
 	if vb.buffer.buffer == {} || ib.buffer.buffer == {} do return true
@@ -1625,10 +1625,10 @@ vulkan_ui_draw :: proc(cmd: vk.CommandBuffer, image_index: u32) -> bool {
 		ui_record_backdrop_capture(cmd, image_index)
 	}
 
-	extent := VULKAN_STATE.swapchain.extent
+	extent := BF_GPU_STATE.vulkan.swapchain.extent
 	attachment := vk.RenderingAttachmentInfo {
 		sType       = .RENDERING_ATTACHMENT_INFO,
-		imageView   = VULKAN_STATE.swapchain.image_views[image_index],
+		imageView   = BF_GPU_STATE.vulkan.swapchain.image_views[image_index],
 		imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
 		loadOp      = .LOAD,
 		storeOp     = .STORE,

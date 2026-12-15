@@ -38,7 +38,7 @@ VULKAN_SKIN_STATE: Vulkan_Skin_State
 vulkan_skin_init :: proc() -> bool {
 	state := &VULKAN_SKIN_STATE
 	if state.initialized do return true
-	if VULKAN_STATE.device == nil do return false
+	if BF_GPU_STATE.vulkan.device == nil do return false
 	if !vulkan_descriptor_initialized() do return false
 
 	path := strings.clone_to_cstring(SKIN_PALETTE_SHADER_PATH, context.temp_allocator)
@@ -104,7 +104,7 @@ vulkan_skin_record :: proc(
 
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
 
-	fid := int(VULKAN_STATE.frame_index)
+	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
 		vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 0, 3, fid)
 	}

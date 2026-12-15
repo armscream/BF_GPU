@@ -82,8 +82,8 @@ gpu_environment_reload_step :: proc(backend: ^GPU_Backend, env: ^Environment_GPU
 	ENV_REBAKE_REQUESTED = false
 	if backend == nil do return
 
-	if VULKAN_STATE.device != nil {
-		_ = vk.DeviceWaitIdle(VULKAN_STATE.device)
+	if BF_GPU_STATE.vulkan.device != nil {
+		_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 	}
 	if env.image != GPU_IMAGE_INVALID {
 		vulkan_descriptor_unbind_cube_texture(env.image)

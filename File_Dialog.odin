@@ -15,6 +15,7 @@ import "core:sync"
 import sdl "vendor:sdl3"
 import "../../Core"
 
+import CoreEditor "../../Core/Editor"
 FILE_DIALOG_QUEUE_CAP    :: 4
 FILE_DIALOG_RESULT_CAP   :: 8
 FILE_DIALOG_MAX_FILTERS  :: 8
@@ -28,7 +29,7 @@ FILE_DIALOG_LOCATION_CAP :: 512
 GPU_File_Dialog_Slot :: struct {
 	in_use:     bool,
 	started:    bool,
-	kind:       Core.File_Dialog_Kind,
+	kind:       CoreEditor.File_Dialog_Kind,
 	completion: u64,
 	filter_count:    int,
 	filter_names:    [FILE_DIALOG_MAX_FILTERS][FILE_DIALOG_NAME_CAP]u8,
@@ -43,14 +44,14 @@ GPU_File_Dialog_Slot :: struct {
 File_Dialog_State :: struct {
 	lock:    sync.Mutex,
 	slots:   [FILE_DIALOG_QUEUE_CAP]GPU_File_Dialog_Slot,
-	results: [FILE_DIALOG_RESULT_CAP]Core.File_Dialog_Result,
+	results: [FILE_DIALOG_RESULT_CAP]CoreEditor.File_Dialog_Result,
 	result_read:  int,
 	result_write: int,
 	result_count: int,
 }
 
 @(private)
-GPU_FILE_DIALOG_SERVICE: Core.File_Dialog_Service_ABI
+GPU_FILE_DIALOG_SERVICE: CoreEditor.File_Dialog_Service_ABI
 
 @(private)
 register_file_dialog_service :: proc(ctx: ^Core.Lib_Context) {
@@ -65,15 +66,15 @@ register_file_dialog_service :: proc(ctx: ^Core.Lib_Context) {
 	}
 	api := cast(^Core.Component_Registration_API)api_raw
 
-	GPU_FILE_DIALOG_SERVICE = Core.File_Dialog_Service_ABI {
+	GPU_FILE_DIALOG_SERVICE = CoreEditor.File_Dialog_Service_ABI {
 		instance    = cast(rawptr)&WINDOW_STATE_VALUE.file_dialogs,
 		destroy     = nil,
 		request     = file_dialog_request,
 		poll        = file_dialog_poll,
-		api_version = Core.FILE_DIALOG_SERVICE_VERSION,
+		api_version = CoreEditor.FILE_DIALOG_SERVICE_VERSION,
 	}
 	if !api.add_service(ctx, Core.Service_Registration {
-		name     = Core.FILE_DIALOG_SERVICE_NAME,
+		name     = CoreEditor.FILE_DIALOG_SERVICE_NAME,
 		instance = cast(rawptr)&GPU_FILE_DIALOG_SERVICE,
 		destroy  = nil,
 	}) {
@@ -89,7 +90,7 @@ file_dialog_copy :: proc(dst: []u8, src: cstring) {
 }
 
 @(private)
-file_dialog_request :: proc(instance: rawptr, req: ^Core.File_Dialog_Request) -> bool {
+file_dialog_request :: proc(instance: rawptr, req: ^CoreEditor.File_Dialog_Request) -> bool {
 	st := cast(^File_Dialog_State)instance
 	if st == nil || req == nil do return false
 	if !WINDOW_STATE_VALUE.initialized do return false
@@ -232,7 +233,7 @@ file_dialog_callback :: proc "c" (userdata: rawptr, filelist: [^]cstring, filter
 }
 
 @(private)
-file_dialog_poll :: proc(instance: rawptr, out: ^Core.File_Dialog_Result) -> bool {
+file_dialog_poll :: proc(instance: rawptr, out: ^CoreEditor.File_Dialog_Result) -> bool {
 	st := cast(^File_Dialog_State)instance
 	if st == nil || out == nil do return false
 

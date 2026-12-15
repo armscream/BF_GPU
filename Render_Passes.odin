@@ -1,15 +1,8 @@
-// BF_GPU/Render_Passes.odin
-//
-// Pass descriptors and their recording bodies. Builders declare a pass's
-// frame position, queue, debug label / timer and the resources it reads / writes;
-// the record bodies are thin adapters over the Vk_* modules. Barrier ownership
-// stays with the recorder at frame boundaries and with the pass body inside it.
-//
-// The frame's leading compute passes (upload, Morton, culling, compaction) may
-// run on the dedicated compute queue; later passes are graphics. Light culling
-// stays on graphics (it runs between shadow and shading in the same submission).
-// The recorder resolves the queue, so a .Compute builder still records on
-// graphics when no compute target exists.
+// Pass descriptors and recording bodies. Builders declare a pass's frame
+// position, queue, debug label / timer and resources; record bodies adapt Vk_*.
+// Barrier ownership stays with the recorder at frame boundaries and the pass
+// body inside it. Leading compute passes may run on the compute queue; the
+// recorder falls back to graphics when no compute target exists.
 
 package BF_GPU
 
@@ -22,15 +15,12 @@ import "core:strings"
 import vma "../../dependencies/odin-vma"
 import vk "vendor:vulkan"
 
-// -------------------------------
-//* Recording bodies
-// -------------------------------
 
 @(private)
 render_record_upload :: proc(rec: ^Frame_Recorder) -> bool {
 	if rec.gpu == nil || rec.ctx == nil do return true
-	// Upload copies run on whichever queue the recorder picked; on the compute
-	// queue the destination barriers must not name graphics-only stages.
+	// Upload copies use the recorder's queue; on compute, destination barriers
+	// must not name graphics-only stages.
 	vulkan_upload_scene(
 		frame_recorder_command_buffer(rec),
 		rec.ctx,
@@ -171,9 +161,6 @@ render_record_capture :: proc(rec: ^Frame_Recorder) -> bool {
 	return capture_record(frame_recorder_command_buffer(rec), rec.image_index)
 }
 
-// -------------------------------
-//* Declaration helpers
-// -------------------------------
 
 @(private)
 render_declare_buffer :: proc(
@@ -214,13 +201,9 @@ render_declare_image :: proc(
 	}
 }
 
-// -------------------------------
-//* Pass builders
-// -------------------------------
 
-// render_pass_upload is the per-frame Render_Scene -> GPU buffer upload. It is
-// the first pass, so the recorder may run it on the compute queue with the
-// culling chain; without one it records on graphics.
+// Per-frame Render_Scene -> GPU buffer upload; the first pass, so it may run on
+// the compute queue with the culling chain.
 render_pass_upload :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name        = "BF_GPU.Upload",
@@ -244,8 +227,8 @@ render_pass_upload :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		.Pipeline_Lookup,
 		.Global_Draw_Group,
 		.Frame_Global_Context,
-		// Forward+ light pools are host-uploaded every frame; declaring them keeps
-		// the DAG writer tracking in step with the upload helper's self-barriers.
+		// Host-uploaded every frame; declared so DAG writer tracking stays in step
+		// with the upload helper's self-barriers.
 		.Direction_Light_Pool,
 		.Point_Light_Pool,
 		.Spot_Light_Pool,
@@ -256,8 +239,7 @@ render_pass_upload :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		.Forward_Plus_Cluster_Spot_Indices,
 		.Forward_Plus_Cluster_Total_Count,
 		.Forward_Plus_Overflow_Count,
-		// Skin tables are rebuilt and uploaded per frame; the palette pass and the
-		// vertex shader read them after this copy stage.
+		// Rebuilt and uploaded per frame; read by the palette pass and vertex shader.
 		.Skin_Clip,
 		.Skin_Model,
 		.Skin_Instance,
@@ -272,7 +254,6 @@ render_pass_upload :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	return pass
 }
 
-// render_pass_morton builds the GPU chunk set from live transforms.
 render_pass_morton :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name  = "BF_GPU.Morton",
@@ -305,8 +286,8 @@ render_pass_morton :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	return pass
 }
 
-// render_pass_culling runs the reset + chunk / model / mesh culling chain.
-// The recorder owns the compute -> indirect-draw edge that follows it.
+// Runs the reset + chunk / model / mesh culling chain; the recorder owns the
+// compute -> indirect-draw edge that follows it.
 render_pass_culling :: proc(ctx: ^Frame_Context_State, disable_occlusion: bool = false) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name        = "BF_GPU.Culling",
@@ -320,9 +301,8 @@ render_pass_culling :: proc(ctx: ^Frame_Context_State, disable_occlusion: bool =
 	if disable_occlusion {
 		pass.name   = "BF_GPU.Culling.Prepass"
 		pass.record = render_record_culling_prepass
-		// The prepass cull feeds the graphics depth prepass, so this pass keeps the
-		// Compute_To_Graphics edge (applied whenever the pass records on graphics).
-		// With async compute the cross-queue semaphore carries it instead.
+		// The prepass cull feeds the graphics depth prepass; with async compute the
+		// cross-queue semaphore carries the edge instead.
 		pass.timer_valid = false
 	}
 
@@ -357,11 +337,9 @@ render_pass_culling :: proc(ctx: ^Frame_Context_State, disable_occlusion: bool =
 	return pass
 }
 
-// render_pass_depth_prepass renders the opaque bucket into the depth attachment
-// before the Hi-Z pyramid is rebuilt, so culling can run against a pile built
-// from the current frame rather than a MAX_FRAMES_IN_FLIGHT-old one. It uses the
-// prepass cull's (frustum-only) compact list. The traditional pass re-clears and
-// re-renders depth; this image is only consumed by Hi-Z.
+// Renders the opaque bucket into depth before Hi-Z is rebuilt, so culling can
+// run against current-frame depth. Consumes the prepass cull's compact list;
+// the traditional pass re-clears and re-renders depth.
 render_pass_depth_prepass :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name       = "BF_GPU.DepthPrepass.HZB",
@@ -404,9 +382,8 @@ render_pass_depth_prepass :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc 
 	return pass
 }
 
-// render_pass_compaction builds the dense draw list from the non-empty
-// candidate commands (Stage 4). Runs after culling, before shadow /
-// traditional.
+// Builds the dense draw list from the non-empty candidate commands. Runs after
+// culling, before shadow / traditional.
 render_pass_compaction :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name        = "BF_GPU.Compaction",
@@ -436,9 +413,7 @@ render_pass_compaction :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	return pass
 }
 
-// render_pass_anim_blend resolves each slot's authored blend program into the
-// packed clip slots the palette pass reads. Declared compute so it shares the
-// leading compute segment; the pass publishes its writes before returning.
+// Resolves each slot's authored blend program into packed clip slots.
 render_pass_anim_blend :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name   = "BF_GPU.AnimBlend",
@@ -453,9 +428,8 @@ render_pass_anim_blend :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	return pass
 }
 
-// render_pass_anim_state advances the persisted state machine and resolves its
-// crossfaded clip slots. Runs after the blend pass so a state slot's direct
-// fallback is overwritten; the pass publishes its writes before returning.
+// Advances the persisted state machine and resolves crossfaded clip slots;
+// runs after the blend pass so a direct fallback is overwritten.
 render_pass_anim_state :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name   = "BF_GPU.AnimState",
@@ -473,10 +447,7 @@ render_pass_anim_state :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	return pass
 }
 
-// render_pass_skin builds the skinning palettes. Declared as a compute pass so
-// it can run in the leading compute segment; the recorder falls back to the
-// graphics buffer when no compute target exists. The Compute_To_Graphics edge
-// publishes the palette writes to the vertex shader.
+// Builds the skinning palettes in the leading compute segment.
 render_pass_skin :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name       = "BF_GPU.SkinPalette",
@@ -494,9 +465,7 @@ render_pass_skin :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	return pass
 }
 
-// render_pass_particles resets the two buckets and runs the emitter simulation
-// in the leading compute segment. The Traditional pass consumes the compacted
-// instances and indirect commands it publishes.
+// Resets the two buckets and runs the emitter simulation.
 render_pass_particles :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name       = "BF_GPU.Particles",
@@ -514,8 +483,6 @@ render_pass_particles :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	return pass
 }
 
-// render_pass_shadow renders the directional shadow map before the shading
-// pass samples it.
 render_pass_shadow :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name   = "BF_GPU.Shadow",
@@ -534,17 +501,15 @@ render_pass_shadow :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		true,
 	)
 	reads := []Gpu_Buffer_Kind {
-		// The shadow pass reuses Traditional.vert, which resolves the draw
-		// descriptor then reads the per-instance entity id; declaring both orders
-		// the culling pass before the shadow pass.
+		// Shadow reuses Traditional.vert, which resolves the draw descriptor then the
+		// per-instance entity id; declaring both orders culling before shadow.
 		.Global_Instance_Index,
 		.Global_Indirect_Command,
 		.Global_Indirect_Command_Descriptor,
 		.Global_Compact_Indirect_Command,
 		.Global_Compact_Indirect_Command_Descriptor,
 		.Global_Compact_Draw_Count,
-		// Traditional.vert is shared by the shadow pass, so the skin tables it
-		// samples must be visible before recording.
+		// Traditional.vert samples the skin tables, so they must be visible first.
 		.Skin_Model,
 		.Skin_Instance,
 		.Skin_Instance_Sparse_Map,
@@ -563,8 +528,8 @@ render_pass_shadow :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	return pass
 }
 
-// render_pass_light_culling runs the Forward+ tile culling compute pass after
-// the shadow map and before the traditional shading pass.
+// Runs the Forward+ tile culling compute pass after the shadow map and before
+// traditional shading.
 render_pass_light_culling :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name       = "BF_GPU.LightCulling",
@@ -596,8 +561,7 @@ render_pass_light_culling :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc 
 	return pass
 }
 
-// render_pass_traditional is the opaque + transparent geometry pass. The
-// post chain records in the following pass.
+// Opaque + transparent geometry pass. The post chain records in the next pass.
 render_pass_traditional :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name        = "BF_GPU.Traditional",
@@ -618,12 +582,11 @@ render_pass_traditional :: proc(ctx: ^Frame_Context_State, image_index: u32) -> 
 		.Forward_Plus_Cluster_Range,
 		.Forward_Plus_Cluster_Point_Indices,
 		.Forward_Plus_Cluster_Spot_Indices,
-		// Particle simulation output: the draw reads the instance buffer through
-		// the frame context and the indirect commands through CmdDrawIndirect.
+		// Particle output: instance buffer via the frame context, indirect commands
+		// via CmdDrawIndirect.
 		.Particle_Instance,
 		.Particle_Indirect,
-		// Traditional.vert resolves the per-entity skin instance, model and
-		// blended palette written by the compute pass.
+		// Traditional.vert resolves per-entity skin instance, model and palette.
 		.Skin_Model,
 		.Skin_Instance,
 		.Skin_Instance_Sparse_Map,
@@ -659,7 +622,7 @@ render_pass_traditional :: proc(ctx: ^Frame_Context_State, image_index: u32) -> 
 	)
 	render_declare_image(
 		&pass,
-		POST_CHAIN_STATE.hdr.image,
+		BF_GPU_STATE.vulkan.post_chain.hdr.image,
 		{.COLOR},
 		.COLOR_ATTACHMENT_OPTIMAL,
 		{.COLOR_ATTACHMENT_OUTPUT},
@@ -670,8 +633,6 @@ render_pass_traditional :: proc(ctx: ^Frame_Context_State, image_index: u32) -> 
 	return pass
 }
 
-// render_pass_hiz rebuilds the depth pyramid from the depth the traditional
-// pass wrote.
 render_pass_hiz :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name   = "BF_GPU.HiZ",
@@ -716,7 +677,6 @@ render_pass_hiz :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	return pass
 }
 
-// render_pass_meshlet is the task / mesh shader geometry pass.
 render_pass_meshlet :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name        = "BF_GPU.Meshlet",
@@ -730,10 +690,10 @@ render_pass_meshlet :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Fram
 	for kind in reads {
 		render_declare_buffer(&pass, ctx, kind, false, {.DRAW_INDIRECT}, {.INDIRECT_COMMAND_READ})
 	}
-	if int(image_index) < len(VULKAN_STATE.swapchain.images) {
+	if int(image_index) < len(BF_GPU_STATE.vulkan.swapchain.images) {
 		render_declare_image(
 			&pass,
-			VULKAN_STATE.swapchain.images[image_index],
+			BF_GPU_STATE.vulkan.swapchain.images[image_index],
 			{.COLOR},
 			.COLOR_ATTACHMENT_OPTIMAL,
 			{.COLOR_ATTACHMENT_OUTPUT},
@@ -744,9 +704,8 @@ render_pass_meshlet :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Fram
 	return pass
 }
 
-// render_pass_ui draws the retained CalcUI frame over the composited swapchain
-// image. It is the last frame pass: the post chain has already written the
-// swapchain, so the UI loads the pixels and only blends its own quads on top.
+// Draws the retained CalcUI frame over the composited swapchain image; the UI
+// loads existing pixels and blends its own quads on top.
 render_pass_ui :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name   = "BF_GPU.UI",
@@ -754,10 +713,10 @@ render_pass_ui :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Frame_Pas
 		record = render_record_ui,
 	}
 	_ = ctx
-	if int(image_index) < len(VULKAN_STATE.swapchain.images) {
+	if int(image_index) < len(BF_GPU_STATE.vulkan.swapchain.images) {
 		render_declare_image(
 			&pass,
-			VULKAN_STATE.swapchain.images[image_index],
+			BF_GPU_STATE.vulkan.swapchain.images[image_index],
 			{.COLOR},
 			.COLOR_ATTACHMENT_OPTIMAL,
 			{.COLOR_ATTACHMENT_OUTPUT},
@@ -779,8 +738,8 @@ render_record_readback :: proc(rec: ^Frame_Recorder) -> bool {
 	return readback_record(frame_recorder_command_buffer(rec))
 }
 
-// render_pass_readback copies the parity-investigation resources into host
-// memory. Runs after Submit_End so the frame timing path is unaffected.
+// Copies the parity-investigation resources into host memory. Runs after
+// Submit_End so frame timing is unaffected.
 render_pass_readback :: proc() -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name   = "BF_GPU.Readback",
@@ -805,7 +764,7 @@ render_pass_readback :: proc() -> Frame_Pass_Desc {
 	return pass
 }
 
-// render_pass_capture is the one-shot diagnostic readback (after Submit_End).
+// One-shot diagnostic readback (after Submit_End).
 render_pass_capture :: proc(image_index: u32) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
 		name   = "BF_GPU.Capture",
@@ -813,10 +772,10 @@ render_pass_capture :: proc(image_index: u32) -> Frame_Pass_Desc {
 		record = render_record_capture,
 	}
 
-	if int(image_index) < len(VULKAN_STATE.swapchain.images) {
+	if int(image_index) < len(BF_GPU_STATE.vulkan.swapchain.images) {
 		render_declare_image(
 			&pass,
-			VULKAN_STATE.swapchain.images[image_index],
+			BF_GPU_STATE.vulkan.swapchain.images[image_index],
 			{.COLOR},
 			.TRANSFER_SRC_OPTIMAL,
 			{.COPY},
@@ -830,9 +789,6 @@ render_pass_capture :: proc(image_index: u32) -> Frame_Pass_Desc {
 	return pass
 }
 
-// ---------------------------------------------------------------------------
-// Readback harness (one-shot GPU -> host parity investigation).
-// ---------------------------------------------------------------------------
 
 READBACK_ENV       :: "BF_GPU_READBACK"
 READBACK_FRAME_ENV :: "BF_GPU_READBACK_FRAME"
@@ -943,15 +899,14 @@ readback_armed :: proc() -> bool {
 	return READBACK_STATE.armed
 }
 
-// Allocates the staging buffer and lays out the copies. Runs before the frame
-// command buffer begins recording, so the sizes are what the upload pass
-// settled.
+// Allocates the staging buffer and lays out the copies before recording, so
+// sizes match what the upload pass settled.
 readback_prepare :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) {
 	st := &READBACK_STATE
 	readback_parse()
 	if !st.enabled || st.armed || st.done do return
 	if gpu == nil || ctx == nil do return
-	if MODULE_STATE_VALUE.frame_ctx.frame_idx < st.frame do return
+	if BF_GPU_STATE.module.frame_ctx.frame_idx < st.frame do return
 
 	st.copy_count = 0
 	st.backend = gpu.cpu_visibility ? "cpu" : "gpu"
@@ -1029,15 +984,14 @@ readback_prepare :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) {
 	}
 
 	mapped: rawptr
-	if vma.MapMemory(VULKAN_STATE.allocator, buffer.allocation, &mapped) != .SUCCESS || mapped == nil {
+	if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, buffer.allocation, &mapped) != .SUCCESS || mapped == nil {
 		log.error("[BF_GPU] readback: staging buffer map failed")
 		vulkan_destroy_buffer_now(&buffer)
 		st.enabled = false
 		st.done = true
 		return
 	}
-	// A skipped shadow copy must be deterministic rather than uninitialised
-	// device memory.
+	// A skipped shadow copy must be deterministic rather than uninitialised memory.
 	bytes := cast([^]u8)mapped
 	for i in 0 ..< int(offset) do bytes[i] = 0
 
@@ -1047,7 +1001,7 @@ readback_prepare :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) {
 	st.armed = true
 	fmt.printfln(
 		"[BF_GPU] readback armed: frame=%d backend=%s bytes=%d copies=%d",
-		MODULE_STATE_VALUE.frame_ctx.frame_idx,
+		BF_GPU_STATE.module.frame_ctx.frame_idx,
 		st.backend,
 		offset,
 		st.copy_count,
@@ -1057,8 +1011,8 @@ readback_prepare :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) {
 @(private)
 readback_release :: proc() {
 	st := &READBACK_STATE
-	if st.mapped != nil && st.slot.allocation != nil && VULKAN_STATE.allocator != nil {
-		vma.UnmapMemory(VULKAN_STATE.allocator, st.slot.allocation)
+	if st.mapped != nil && st.slot.allocation != nil && BF_GPU_STATE.vulkan.allocator != nil {
+		vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.slot.allocation)
 	}
 	st.mapped = nil
 	if st.slot.buffer != {} do vulkan_destroy_buffer_now(&st.slot)
@@ -1069,14 +1023,12 @@ readback_release :: proc() {
 	st.done = true
 }
 
-// Copies the selected resources into the staging buffer. Runs as a POST pass,
-// after Submit_End, so frame timings are not polluted by a debug-only transfer.
+// Copies the selected resources into the staging buffer as a POST pass.
 readback_record :: proc(cmd: vk.CommandBuffer) -> bool {
 	st := &READBACK_STATE
 	if !st.armed || cmd == {} || st.mapped == nil do return true
 
-	// Culling and compaction wrote these buffers earlier in the submission; one
-	// broad compute/copy -> transfer barrier makes them visible to the copy.
+	// One broad barrier makes culling/compaction writes visible to the copy.
 	mem := vk.MemoryBarrier2 {
 		sType         = .MEMORY_BARRIER_2,
 		srcStageMask  = {.COMPUTE_SHADER, .COPY},
@@ -1156,8 +1108,8 @@ readback_hash :: proc(data: []u8) -> u64 {
 	return hash
 }
 
-// Waits for the submission, writes one binary file per copy plus a metadata
-// block, then releases the staging buffer. One-shot debug path.
+// Waits for the submission, writes one binary file per copy plus metadata, then
+// releases the staging buffer. One-shot debug path.
 readback_finish :: proc(completion_value: u64) {
 	st := &READBACK_STATE
 	if !st.armed do return
@@ -1175,18 +1127,18 @@ readback_finish :: proc(completion_value: u64) {
 
 	base := cast([^]u8)st.mapped
 	sb := strings.builder_make(context.temp_allocator)
-	scene := &MODULE_STATE_VALUE.scene
+	scene := &BF_GPU_STATE.module.scene
 	fmt.sbprintf(
 		&sb,
 		"frame=%d\nbackend=%s\ncpu_visibility=%d\nscene_instances=%d\nscene_chunks=%d\n",
-		MODULE_STATE_VALUE.frame_ctx.frame_idx,
+		BF_GPU_STATE.module.frame_ctx.frame_idx,
 		st.backend,
-		int(MODULE_STATE_VALUE.gpu.cpu_visibility),
+		int(BF_GPU_STATE.module.gpu.cpu_visibility),
 		len(scene.instances),
 		len(scene.chunks),
 	)
 
-	stats := MODULE_STATE_VALUE.gpu.frame_culling
+	stats := BF_GPU_STATE.module.gpu.frame_culling
 	fmt.sbprintf(
 		&sb,
 		"culling.chunk=%d/%d\nculling.model=%d/%d\nculling.mesh=%d/%d\nculling.meshlet=%d/%d\n",
@@ -1227,8 +1179,7 @@ readback_finish :: proc(completion_value: u64) {
 	readback_release()
 }
 
-// readback_shutdown releases a buffer armed but never finished (frame failure /
-// shutdown between recording and submission).
+// Releases a buffer armed but never finished (frame failure / shutdown).
 readback_shutdown :: proc() {
 	if READBACK_STATE.armed || READBACK_STATE.mapped != nil do readback_release()
 }

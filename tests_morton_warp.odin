@@ -1,5 +1,5 @@
 // CPU-only tests for the Morton warp-sort selection gates. These are pure and
-// do not touch VULKAN_STATE, so they need no mutex under the parallel runner.
+// do not touch BF_GPU_STATE.vulkan, so they need no mutex under the parallel runner.
 
 package BF_GPU
 

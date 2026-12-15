@@ -114,7 +114,7 @@ terrain_splat_upload_slot :: proc(slot: int, root: ^Terrain_Root) {
 	copy(dst[:len(TERRAIN_SPLAT.texels)], TERRAIN_SPLAT.texels)
 	st.terrain_slot_splat_revision[slot] = TERRAIN_SPLAT.revision
 	_ = vma.FlushAllocation(
-		VULKAN_STATE.allocator,
+		BF_GPU_STATE.vulkan.allocator,
 		st.terrain_splat_buffers[slot].allocation,
 		0,
 		vk.DeviceSize(len(TERRAIN_SPLAT.texels)),

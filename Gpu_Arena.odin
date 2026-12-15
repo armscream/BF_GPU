@@ -124,7 +124,7 @@ GPU_ARENAS_INITIALIZED: bool
 @(private)
 gpu_arena_init_all :: proc() -> bool {
 	if GPU_ARENAS_INITIALIZED do return true
-	if VULKAN_STATE.allocator == nil || VULKAN_STATE.device == nil {
+	if BF_GPU_STATE.vulkan.allocator == nil || BF_GPU_STATE.vulkan.device == nil {
 		log.error("[BF_GPU/Arena] init_all called before Vulkan ready")
 		return false
 	}
@@ -170,7 +170,7 @@ gpu_arena_create_backing :: proc(
 	alloc_info.usage = .GPU_ONLY
 
 	result = vma.CreateBuffer(
-		VULKAN_STATE.allocator,
+		BF_GPU_STATE.vulkan.allocator,
 		create,
 		alloc_info,
 		&buffer,
@@ -183,7 +183,7 @@ gpu_arena_create_backing :: proc(
 		sType  = .BUFFER_DEVICE_ADDRESS_INFO,
 		buffer = buffer,
 	}
-	address = vk.GetBufferDeviceAddress(VULKAN_STATE.device, &addr_info)
+	address = vk.GetBufferDeviceAddress(BF_GPU_STATE.vulkan.device, &addr_info)
 	return
 }
 
@@ -192,7 +192,7 @@ gpu_arena_create_backing :: proc(
 gpu_arena_init :: proc(arena: ^GPU_Arena, class: GPU_Resource_Class, capacity: u64) -> bool {
 	if arena == nil do return false
 	if arena.initialized do return true
-	if VULKAN_STATE.allocator == nil || VULKAN_STATE.device == nil do return false
+	if BF_GPU_STATE.vulkan.allocator == nil || BF_GPU_STATE.vulkan.device == nil do return false
 
 	arena.class = class
 	arena.capacity = capacity
@@ -223,8 +223,8 @@ gpu_arena_init :: proc(arena: ^GPU_Arena, class: GPU_Resource_Class, capacity: u
 // Releases the backing buffer and the free list. No-op when uninitialised.
 gpu_arena_destroy :: proc(arena: ^GPU_Arena) {
 	if arena == nil || !arena.initialized do return
-	if arena.buffer != {} && VULKAN_STATE.allocator != nil {
-		vma.DestroyBuffer(VULKAN_STATE.allocator, arena.buffer, arena.allocation)
+	if arena.buffer != {} && BF_GPU_STATE.vulkan.allocator != nil {
+		vma.DestroyBuffer(BF_GPU_STATE.vulkan.allocator, arena.buffer, arena.allocation)
 	}
 	delete(arena.free_list)
 	arena.buffer = vk.Buffer{}
@@ -398,11 +398,11 @@ gpu_arena_grow :: proc(arena: ^GPU_Arena, new_capacity: u64) -> bool {
 	if old_buf != {} && old_capacity > 0 {
 		// No in-flight frame may be reading the old backing while we copy and
 		// destroy it; grow is rare enough that a full idle is acceptable.
-		vk.DeviceWaitIdle(VULKAN_STATE.device)
+		vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 
 		pool := vulkan_asset_upload_pool()
 		if pool == {} {
-			vma.DestroyBuffer(VULKAN_STATE.allocator, new_buf, new_alloc)
+			vma.DestroyBuffer(BF_GPU_STATE.vulkan.allocator, new_buf, new_alloc)
 			return false
 		}
 		cmd: vk.CommandBuffer
@@ -412,8 +412,8 @@ gpu_arena_grow :: proc(arena: ^GPU_Arena, new_capacity: u64) -> bool {
 			level              = .PRIMARY,
 			commandBufferCount = 1,
 		}
-		if vk.AllocateCommandBuffers(VULKAN_STATE.device, &alloc_info, &cmd) != .SUCCESS {
-			vma.DestroyBuffer(VULKAN_STATE.allocator, new_buf, new_alloc)
+		if vk.AllocateCommandBuffers(BF_GPU_STATE.vulkan.device, &alloc_info, &cmd) != .SUCCESS {
+			vma.DestroyBuffer(BF_GPU_STATE.vulkan.allocator, new_buf, new_alloc)
 			return false
 		}
 		copied := false
@@ -425,12 +425,12 @@ gpu_arena_grow :: proc(arena: ^GPU_Arena, new_capacity: u64) -> bool {
 				copied = vulkan_submit_graphics_and_wait(cmd)
 			}
 		}
-		vk.FreeCommandBuffers(VULKAN_STATE.device, pool, 1, &cmd)
+		vk.FreeCommandBuffers(BF_GPU_STATE.vulkan.device, pool, 1, &cmd)
 		if !copied {
-			vma.DestroyBuffer(VULKAN_STATE.allocator, new_buf, new_alloc)
+			vma.DestroyBuffer(BF_GPU_STATE.vulkan.allocator, new_buf, new_alloc)
 			return false
 		}
-		vma.DestroyBuffer(VULKAN_STATE.allocator, old_buf, old_alloc)
+		vma.DestroyBuffer(BF_GPU_STATE.vulkan.allocator, old_buf, old_alloc)
 	}
 
 	arena.buffer         = new_buf

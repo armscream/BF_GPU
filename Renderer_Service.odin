@@ -1,8 +1,5 @@
-// Engine/src/Modules/BF_GPU/Renderer_Service.odin
-//
-// Renderer SDK service. Applications create and drive cameras, query scene
-// bounds, and read stats through Core.SDK only; they never import BF_GPU or
-// BF_ECS.
+// Renderer SDK service: applications drive cameras, query scene bounds, and
+// read stats through Core.SDK; they never import BF_GPU or BF_ECS.
 
 package BF_GPU
 
@@ -51,9 +48,8 @@ camera_world_from_desc :: proc(desc: ^Core.Camera_Desc) -> mth.Mat4 {
 }
 
 camera_component_from_desc :: proc(desc: ^Core.Camera_Desc) -> ECS.Camera {
-	// aspect 0 means "track the live viewport". Baking the viewport ratio here
-	// would freeze it until the next camera update, so a window resize would
-	// stretch the scene until the camera moved.
+	// aspect 0 means "track the live viewport". Baking the ratio here would freeze
+	// it across window resizes until the next camera update.
 	out := ECS.Camera {
 		projection   = .Perspective,
 		fov_y        = desc.fov_y > 0 ? desc.fov_y : 1.0471976,
@@ -88,8 +84,8 @@ light_component_from_desc :: proc(desc: ^Core.Light_Desc) -> ECS.Light {
 	}
 }
 
-// Extraction reads the light's forward axis from the entity matrix (-Z), so
-// the world basis must point its -Z column along the requested direction.
+// Extraction reads the light's forward axis from the entity matrix (-Z), so the
+// world basis's -Z column points along the requested direction.
 light_world_from_desc :: proc(desc: ^Core.Light_Desc) -> mth.Mat4 {
 	pos := mth.Vec3{desc.position[0], desc.position[1], desc.position[2]}
 	dir := normalize_or(
@@ -114,7 +110,7 @@ light_world_from_desc :: proc(desc: ^Core.Light_Desc) -> mth.Mat4 {
 }
 
 renderer_service_camera_create :: proc(desc: ^Core.Camera_Desc) -> Core.Entity_Handle {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil || desc == nil do return Core.ENTITY_HANDLE_INVALID
 
 	entity := ECS.entity_create(&s.world.entities)
@@ -145,7 +141,7 @@ renderer_service_camera_create :: proc(desc: ^Core.Camera_Desc) -> Core.Entity_H
 }
 
 renderer_service_camera_destroy :: proc(handle: Core.Entity_Handle) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil do return false
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
@@ -155,7 +151,7 @@ renderer_service_camera_destroy :: proc(handle: Core.Entity_Handle) -> bool {
 }
 
 renderer_service_camera_update :: proc(handle: Core.Entity_Handle, desc: ^Core.Camera_Desc) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil || desc == nil do return false
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
@@ -180,8 +176,8 @@ renderer_service_camera_set_main :: proc(handle: Core.Entity_Handle) -> bool {
 	return renderer_set_main_camera(entity_from_handle(handle))
 }
 
-// Creates the renderer-owned default camera when no camera exists yet. Runs once;
-// authored cameras always win. Idempotent.
+// Creates the renderer-owned default camera when none exists; authored cameras
+// always win. Idempotent.
 renderer_ensure_fallback_camera :: proc(state: ^Module_State) {
 	if state == nil || state.world == nil || len(state.cameras) > 0 do return
 	if os.get_env_alloc("BF_GPU_NO_FALLBACK_CAMERA", context.temp_allocator) == "1" do return
@@ -229,7 +225,7 @@ renderer_ensure_fallback_camera :: proc(state: ^Module_State) {
 }
 
 renderer_service_light_create :: proc(desc: ^Core.Light_Desc) -> Core.Entity_Handle {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil || desc == nil do return Core.ENTITY_HANDLE_INVALID
 
 	entity := ECS.entity_create(&s.world.entities)
@@ -252,7 +248,7 @@ renderer_service_light_create :: proc(desc: ^Core.Light_Desc) -> Core.Entity_Han
 }
 
 renderer_service_light_destroy :: proc(handle: Core.Entity_Handle) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil do return false
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
@@ -262,7 +258,7 @@ renderer_service_light_destroy :: proc(handle: Core.Entity_Handle) -> bool {
 }
 
 renderer_service_light_update :: proc(handle: Core.Entity_Handle, desc: ^Core.Light_Desc) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil || desc == nil do return false
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
@@ -302,7 +298,7 @@ particle_component_from_desc :: proc(desc: ^Core.Particle_Desc) -> ECS.Particle_
 }
 
 renderer_service_particle_create :: proc(desc: ^Core.Particle_Desc) -> Core.Entity_Handle {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil || desc == nil do return Core.ENTITY_HANDLE_INVALID
 
 	entity := ECS.entity_create(&s.world.entities)
@@ -326,7 +322,7 @@ renderer_service_particle_create :: proc(desc: ^Core.Particle_Desc) -> Core.Enti
 }
 
 renderer_service_particle_destroy :: proc(handle: Core.Entity_Handle) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil do return false
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
@@ -336,7 +332,7 @@ renderer_service_particle_destroy :: proc(handle: Core.Entity_Handle) -> bool {
 }
 
 renderer_service_particle_update :: proc(handle: Core.Entity_Handle, desc: ^Core.Particle_Desc) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil || desc == nil do return false
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
@@ -355,24 +351,22 @@ renderer_service_particle_update :: proc(handle: Core.Entity_Handle, desc: ^Core
 
 renderer_service_post_settings :: proc(out: ^Core.Renderer_Post_Settings) {
 	if out == nil do return
-	out^ = post_settings_to_core(MODULE_STATE_VALUE.settings.post)
+	out^ = post_settings_to_core(BF_GPU_STATE.module.settings.post)
 }
 
 renderer_service_set_post_settings :: proc(settings: ^Core.Renderer_Post_Settings) {
 	if settings == nil do return
-	prev := MODULE_STATE_VALUE.settings.post
+	prev := BF_GPU_STATE.module.settings.post
 	next := post_settings_sanitize(post_settings_from_core(settings^))
-	MODULE_STATE_VALUE.settings.post = next
+	BF_GPU_STATE.module.settings.post = next
 
-	// A sample-count change cannot be applied mid-recording: the multisampled
-	// targets and every geometry pipeline bake the count. Flag it and let the
-	// upload stage rebuild with the GPU drained.
+	// A sample-count change cannot be applied mid-recording: targets and geometry
+	// pipelines bake the count. Flag it so the upload stage rebuilds with GPU drained.
 	if anti_aliasing_samples(prev.aa) != anti_aliasing_samples(next.aa) {
-		MODULE_STATE_VALUE.aa_switch_pending = true
+		BF_GPU_STATE.module.aa_switch_pending = true
 	}
 }
 
-// Graphics settings (user-facing mirror).
 
 vsync_mode_to_core :: #force_inline proc(mode: Vsync_Mode) -> Core.Vsync_Mode {
 	switch mode {
@@ -392,8 +386,7 @@ vsync_mode_from_core :: #force_inline proc(mode: Core.Vsync_Mode) -> Vsync_Mode 
 	return .Mailbox
 }
 
-// Builds the SDK view from the live renderer settings. Pure: tests exercise it
-// without touching module state.
+// Builds the SDK view from live renderer settings. Pure.
 graphics_settings_from_runtime :: proc(
 	rt: GPU_Runtime_Settings,
 	light_tiles: bool,
@@ -438,9 +431,7 @@ graphics_settings_from_runtime :: proc(
 	}
 }
 
-// Folds the SDK view back into GPU_Runtime_Settings, preserving fields the
-// user-facing surface does not expose. The caller runs it through
-// renderer_apply_settings, which also sanitizes.
+// Folds the SDK view back into GPU_Runtime_Settings, preserving unexposed fields.
 graphics_settings_to_runtime :: proc(
 	gs: Core.Graphics_Settings,
 	base: GPU_Runtime_Settings,
@@ -472,8 +463,7 @@ graphics_settings_to_runtime :: proc(
 	rt.terrain_lod_subdivide = gs.terrain_lod_subdivide
 	rt.terrain_chunk_cells   = u32(max(gs.terrain_chunk_cells, 0))
 	rt.terrain_lod_bias      = gs.terrain_lod_bias
-	// Preserve the per-level post look; only user-facing graphics fields are
-	// taken from the graphics surface.
+	// Preserve the per-level post look; only user-facing graphics fields are taken.
 	rt.post = base.post
 	rt.post.gtao_slices    = gs.gtao_slices
 	rt.post.gtao_steps     = gs.gtao_steps
@@ -488,14 +478,14 @@ graphics_settings_to_runtime :: proc(
 renderer_service_graphics_settings :: proc(out: ^Core.Graphics_Settings) {
 	if out == nil do return
 	out^ = graphics_settings_from_runtime(
-		MODULE_STATE_VALUE.settings,
-		MODULE_STATE_VALUE.light_tiles,
+		BF_GPU_STATE.module.settings,
+		BF_GPU_STATE.module.light_tiles,
 	)
 }
 
 renderer_service_set_graphics_settings :: proc(settings: ^Core.Graphics_Settings) {
 	if settings == nil do return
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 
 	if settings.upscaling != .Off {
 		log.warnf(
@@ -509,16 +499,14 @@ renderer_service_set_graphics_settings :: proc(settings: ^Core.Graphics_Settings
 	s.light_tiles = settings.light_tiles
 	renderer_apply_settings(updated)
 
-	// Present mode is fixed into the swapchain at creation, so a vsync change
-	// recreates it. This is a rare, user-driven event (the same path window
-	// resize already takes).
+	// Present mode is fixed at swapchain creation, so a vsync change recreates it.
 	if was_vsync != s.settings.vsync {
 		_ = vulkan_recreate_swapchain()
 	}
 }
 
 renderer_service_scene_bounds :: proc(min_out, max_out: ^[3]f32) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || !s.scene_bounds_valid do return false
 	if min_out != nil do min_out^ = {s.scene_bounds_min.x, s.scene_bounds_min.y, s.scene_bounds_min.z}
 	if max_out != nil do max_out^ = {s.scene_bounds_max.x, s.scene_bounds_max.y, s.scene_bounds_max.z}
@@ -529,7 +517,7 @@ renderer_service_active_camera_view_proj :: proc(
 	out_view_proj: ^[16]f32,
 	out_position: ^[3]f32,
 ) -> bool {
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	if !s.initialized || s.world == nil do return false
 
 	entity := s.scene.active_camera_entity
@@ -563,7 +551,7 @@ renderer_service_active_camera_view_proj :: proc(
 
 renderer_service_stats :: proc(out: ^Core.Renderer_Stats) {
 	if out == nil do return
-	s := &MODULE_STATE_VALUE
+	s := &BF_GPU_STATE.module
 	terrain: Core.Terrain_Stats
 	terrain_mesh_stats(&terrain)
 	out^ = Core.Renderer_Stats {
@@ -748,16 +736,15 @@ renderer_service_terrain_use_prototype :: proc() {
 	terrain_use_prototype()
 }
 
-// renderer_service_texture_bindless_index resolves a texture source through the
-// shared asset DB and the GPU store. It queues the texture when it is not yet
-// resident, so the caller can retry after the loader catches up.
+// Resolves a texture source via the shared asset DB and GPU store, queueing it
+// when not yet resident so the caller can retry after the loader catches up.
 renderer_service_texture_bindless_index :: proc(
 	path: [^]u8,
 	len: u32,
 	out_index: ^u32,
 ) -> bool {
 	if path == nil || len == 0 || out_index == nil do return false
-	db := MODULE_STATE_VALUE.asset_db
+	db := BF_GPU_STATE.module.asset_db
 	if !Core.asset_db_is_valid(db) do return false
 
 	source := string(path[:len])
@@ -768,16 +755,15 @@ renderer_service_texture_bindless_index :: proc(
 	}
 
 	// Terrain material textures are not referenced by a GPU material, so pin them
-	// or the residency scan evicts them before the editor can bind them.
-	asset_loader_pin_texture(&MODULE_STATE_VALUE.asset_loader, asset)
+	// or the residency scan evicts them.
+	asset_loader_pin_texture(&BF_GPU_STATE.module.asset_loader, asset)
 	_ = Core.asset_request(db, asset)
 
 	store := renderer_resource_store()
 	id := gpu_texture_find(store, asset)
 	texture := gpu_texture_get(store, id)
 	if texture == nil || texture.bindless_index == 0 {
-		// A record can claim Ready after its GPU copy was evicted; requeue it so
-		// the next loader pass reloads it instead of stalling forever.
+		// A record can claim Ready after its GPU copy was evicted; requeue it.
 		if record := Core.asset_get(db, asset); record != nil && record.state == .Ready {
 			_ = Core.asset_mark_unloaded(db, asset)
 			_ = Core.asset_request(db, asset)
@@ -789,8 +775,7 @@ renderer_service_texture_bindless_index :: proc(
 	return true
 }
 
-// model_source_basename returns the final path component of an asset source,
-// accepting both separators.
+// Returns the final path component of an asset source, accepting both separators.
 @(private)
 model_source_basename :: proc(source: string) -> string {
 	for i := len(source) - 1; i >= 0; i -= 1 {
@@ -799,10 +784,8 @@ model_source_basename :: proc(source: string) -> string {
 	return source
 }
 
-// renderer_resolve_model_asset finds the interned model record for `source`.
-// An exact normalized match is preferred; a unique basename match then covers
-// maps that stored a root-prefixed or absolute path. Ambiguous matches fail so
-// a profile never lands on the wrong model.
+// Finds the interned model record for `source`: exact normalized match first,
+// then a unique basename match. Ambiguous matches fail.
 @(private)
 renderer_resolve_model_asset :: proc(db: ^Core.Asset_DB, source: string) -> Core.Asset_ID {
 	asset := Core.asset_find(db, .Model, source)
@@ -820,17 +803,15 @@ renderer_resolve_model_asset :: proc(db: ^Core.Asset_DB, source: string) -> Core
 	return found
 }
 
-// renderer_service_set_asset_lod stores a per-model LOD/cull profile. It
-// resolves the model source through the shared asset DB, so the profile covers
-// every instance of that asset rather than one entity. The render stage folds
-// it into the model allocations on the next upload.
+// Stores a per-model LOD/cull profile resolved through the asset DB, covering
+// every instance of the asset. Folded in on the next upload.
 renderer_service_set_asset_lod :: proc(
 	path: [^]u8,
 	len: u32,
 	settings: ^Core.Asset_LOD_Settings,
 ) -> bool {
 	if path == nil || len == 0 || settings == nil do return false
-	db := MODULE_STATE_VALUE.asset_db
+	db := BF_GPU_STATE.module.asset_db
 	if !Core.asset_db_is_valid(db) do return false
 
 	source := string(path[:len])
@@ -843,10 +824,8 @@ renderer_service_set_asset_lod :: proc(
 	return true
 }
 
-// renderer_service_set_asset_lod_texture binds a billboard or imposter proxy
-// texture to a model's LOD profile. A zero-length texture path clears the slot.
-// The texture is interned and pinned so the proxy pass can resolve its bindless
-// slot without the residency scan evicting it.
+// Binds a billboard/imposter proxy texture to a model's LOD profile; zero-length
+// path clears it. The texture is pinned so the residency scan cannot evict it.
 renderer_service_set_asset_lod_texture :: proc(
 	model_path: [^]u8,
 	model_len: u32,
@@ -855,7 +834,7 @@ renderer_service_set_asset_lod_texture :: proc(
 	texture_len: u32,
 ) -> bool {
 	if model_path == nil || model_len == 0 do return false
-	db := MODULE_STATE_VALUE.asset_db
+	db := BF_GPU_STATE.module.asset_db
 	if !Core.asset_db_is_valid(db) do return false
 
 	model_source := string(model_path[:model_len])
@@ -876,34 +855,30 @@ renderer_service_set_asset_lod_texture :: proc(
 		tex_asset = Core.asset_intern(db, .Texture, tex_source)
 		if tex_asset == Core.ASSET_INVALID do return false
 	}
-	asset_loader_pin_texture(&MODULE_STATE_VALUE.asset_loader, tex_asset)
+	asset_loader_pin_texture(&BF_GPU_STATE.module.asset_loader, tex_asset)
 	_ = Core.asset_request(db, tex_asset)
 	set_asset_lod_texture_settings(model_asset, kind, tex_asset)
 	return true
 }
 
-// renderer_service_reload_asset evicts a cooked model's GPU payload and
-// requeues it so a re-cook is picked up without a restart. The eviction runs on
-// the render thread; the call only stages the request.
+// Evicts a cooked model's GPU payload and requeues it so a re-cook is picked up
+// without restart. The eviction runs on the render thread.
 renderer_service_reload_asset :: proc(path: [^]u8, len: u32) -> bool {
 	if path == nil || len == 0 do return false
-	db := MODULE_STATE_VALUE.asset_db
+	db := BF_GPU_STATE.module.asset_db
 	if !Core.asset_db_is_valid(db) do return false
 
-	// Resolve only: a reload of a model that was never interned has nothing to
-	// refresh, and interning here would create a record that never loads.
+	// Resolve only: interning here would create a record that never loads.
 	asset := renderer_resolve_model_asset(db, string(path[:len]))
 	if asset == Core.ASSET_INVALID do return false
-	asset_loader_request_reload(&MODULE_STATE_VALUE.asset_loader, asset)
+	asset_loader_request_reload(&BF_GPU_STATE.module.asset_loader, asset)
 	return true
 }
 
-// renderer_service_model_lod_levels reports how many LOD levels the model
-// actually baked. The loader publishes the count on the render thread; this
-// reads the thread-safe table so the editor can size its View LOD menu.
+// Reports how many LOD levels the model baked (reads the thread-safe table).
 renderer_service_model_lod_levels :: proc(path: [^]u8, len: u32) -> u32 {
 	if path == nil || len == 0 do return 0
-	db := MODULE_STATE_VALUE.asset_db
+	db := BF_GPU_STATE.module.asset_db
 	if !Core.asset_db_is_valid(db) do return 0
 	asset := renderer_resolve_model_asset(db, string(path[:len]))
 	if asset == Core.ASSET_INVALID do return 0

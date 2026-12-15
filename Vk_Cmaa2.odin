@@ -197,7 +197,7 @@ cmaa2_create_buffers :: proc() -> bool {
 @(private)
 cmaa2_write_descriptors :: proc() -> bool {
 	st := &CMAA2_STATE
-	chain := &POST_CHAIN_STATE
+	chain := &BF_GPU_STATE.vulkan.post_chain
 	if chain.ldr.view == {} do return false
 
 	sampler: vk.Sampler
@@ -271,7 +271,7 @@ cmaa2_write_descriptors :: proc() -> bool {
 			descriptorType  = .COMBINED_IMAGE_SAMPLER,
 			pImageInfo      = &depth_info,
 		}
-		vk.UpdateDescriptorSets(VULKAN_STATE.device, CMAA2_BINDING_COUNT, &writes[0], 0, nil)
+		vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, CMAA2_BINDING_COUNT, &writes[0], 0, nil)
 	}
 	return true
 }
@@ -313,10 +313,10 @@ cmaa2_build_pipelines :: proc() -> bool {
 	shapes_desc.compute_shader = st.shader_shapes
 	st.pipeline_shapes = vulkan_create_compute_pipeline(&shapes_desc)
 
-	formats := [1]vk.Format{VULKAN_STATE.swapchain.format}
+	formats := [1]vk.Format{BF_GPU_STATE.vulkan.swapchain.format}
 	resolve_desc := Graphics_Pipeline_Description {
 		name                   = "BF_GPU.Post.CMAA2.Resolve",
-		vertex_shader          = POST_CHAIN_STATE.post_vertex_shader,
+		vertex_shader          = BF_GPU_STATE.vulkan.post_chain.post_vertex_shader,
 		fragment_shader        = st.shader_resolve,
 		push_constant_size     = u32(size_of(PC_CMAA2)),
 		descriptor_set_layouts = layouts[:],
@@ -347,8 +347,8 @@ cmaa2_build_pipelines :: proc() -> bool {
 vulkan_cmaa2_init :: proc() -> bool {
 	st := &CMAA2_STATE
 	if st.initialized do return true
-	if VULKAN_STATE.device == nil do return false
-	if POST_CHAIN_STATE.post_vertex_shader == nil || POST_CHAIN_STATE.ldr.view == {} {
+	if BF_GPU_STATE.vulkan.device == nil do return false
+	if BF_GPU_STATE.vulkan.post_chain.post_vertex_shader == nil || BF_GPU_STATE.vulkan.post_chain.ldr.view == {} {
 		return false
 	}
 
@@ -366,7 +366,7 @@ vulkan_cmaa2_init :: proc() -> bool {
 		bindingCount = CMAA2_BINDING_COUNT,
 		pBindings    = &bindings[0],
 	}
-	if vk.CreateDescriptorSetLayout(VULKAN_STATE.device, &layout_info, nil, &st.layout) != .SUCCESS {
+	if vk.CreateDescriptorSetLayout(BF_GPU_STATE.vulkan.device, &layout_info, nil, &st.layout) != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] CMAA2: descriptor set layout failed")
 		vulkan_cmaa2_shutdown()
 		return false
@@ -382,7 +382,7 @@ vulkan_cmaa2_init :: proc() -> bool {
 		poolSizeCount = 2,
 		pPoolSizes    = &pool_sizes[0],
 	}
-	if vk.CreateDescriptorPool(VULKAN_STATE.device, &pool_info, nil, &st.pool) != .SUCCESS {
+	if vk.CreateDescriptorPool(BF_GPU_STATE.vulkan.device, &pool_info, nil, &st.pool) != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] CMAA2: descriptor pool failed")
 		vulkan_cmaa2_shutdown()
 		return false
@@ -397,7 +397,7 @@ vulkan_cmaa2_init :: proc() -> bool {
 		pSetLayouts        = &alloc_layouts[0],
 	}
 	sets: [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet
-	if vk.AllocateDescriptorSets(VULKAN_STATE.device, &alloc_info, &sets[0]) != .SUCCESS {
+	if vk.AllocateDescriptorSets(BF_GPU_STATE.vulkan.device, &alloc_info, &sets[0]) != .SUCCESS {
 		log.error("[BF_GPU/Vulkan] CMAA2: descriptor set allocation failed")
 		vulkan_cmaa2_shutdown()
 		return false
@@ -421,8 +421,8 @@ vulkan_cmaa2_init :: proc() -> bool {
 	st.initialized = true
 	log.infof(
 		"[BF_GPU/Vulkan] CMAA2 ready (%dx%d, items=%d candidates=%d)",
-		POST_CHAIN_STATE.render_extent.width,
-		POST_CHAIN_STATE.render_extent.height,
+		BF_GPU_STATE.vulkan.post_chain.render_extent.width,
+		BF_GPU_STATE.vulkan.post_chain.render_extent.height,
 		st.item_capacity,
 		st.candidate_capacity,
 	)
@@ -448,15 +448,15 @@ vulkan_cmaa2_recreate :: proc() {
 
 vulkan_cmaa2_shutdown :: proc() {
 	st := &CMAA2_STATE
-	if VULKAN_STATE.device != nil {
+	if BF_GPU_STATE.vulkan.device != nil {
 		for p in ([]rawptr{st.pipeline_edges, st.pipeline_shapes, st.pipeline_resolve}) {
 			if p != nil do vulkan_backend_destroy_pipeline_impl(p)
 		}
 		for s in ([]rawptr{st.shader_edges, st.shader_shapes, st.shader_resolve}) {
 			if s != nil do vulkan_backend_destroy_shader_impl(s)
 		}
-		if st.pool != {} do vk.DestroyDescriptorPool(VULKAN_STATE.device, st.pool, nil)
-		if st.layout != {} do vk.DestroyDescriptorSetLayout(VULKAN_STATE.device, st.layout, nil)
+		if st.pool != {} do vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, st.pool, nil)
+		if st.layout != {} do vk.DestroyDescriptorSetLayout(BF_GPU_STATE.vulkan.device, st.layout, nil)
 	}
 	cmaa2_destroy_buffers()
 	st^ = {}
@@ -505,11 +505,11 @@ cmaa2_dispatch :: proc(cmd: vk.CommandBuffer, pipeline: rawptr, set: vk.Descript
 // SHADER_READ_ONLY_OPTIMAL; returns false without presenting if not ready.
 vulkan_cmaa2_record :: proc(cmd: vk.CommandBuffer, image_index: u32, _frame_addr: u64) -> bool {
 	st := &CMAA2_STATE
-	chain := &POST_CHAIN_STATE
+	chain := &BF_GPU_STATE.vulkan.post_chain
 	if !vulkan_cmaa2_ready() do return false
 	if chain.ldr.image == {} do return false
 
-	slot := int(VULKAN_STATE.frame_index)
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
 	sl := &st.slots[slot]
 	if sl.set == {} do return false
@@ -523,7 +523,7 @@ vulkan_cmaa2_record :: proc(cmd: vk.CommandBuffer, image_index: u32, _frame_addr
 		// Runtime-tunable: the panel slider writes Renderer_Post_Settings via the
 		// project; clamp defensively in case a raw value bypassed sanitize.
 		edge_threshold     = clamp(
-			MODULE_STATE_VALUE.settings.post.cmaa2_edge_threshold,
+			BF_GPU_STATE.module.settings.post.cmaa2_edge_threshold,
 			CMAA2_EDGE_THRESHOLD_MIN,
 			CMAA2_EDGE_THRESHOLD_MAX,
 		),
@@ -532,10 +532,10 @@ vulkan_cmaa2_record :: proc(cmd: vk.CommandBuffer, image_index: u32, _frame_addr
 		item_capacity      = st.item_capacity,
 		max_line_length    = CMAA2_MAX_LINE_LENGTH,
 		candidate_capacity = st.candidate_capacity,
-		geometry_threshold = MODULE_STATE_VALUE.settings.post.cmaa2_geometry_threshold,
+		geometry_threshold = BF_GPU_STATE.module.settings.post.cmaa2_geometry_threshold,
 	}
-	if MODULE_STATE_VALUE.settings.post.cmaa2_extra_sharpness do pc.extra_sharpness = 1
-	if MODULE_STATE_VALUE.settings.post.cmaa2_geometry_edges && st.depth_bound do pc.geometry_edges = 1
+	if BF_GPU_STATE.module.settings.post.cmaa2_extra_sharpness do pc.extra_sharpness = 1
+	if BF_GPU_STATE.module.settings.post.cmaa2_geometry_edges && st.depth_bound do pc.geometry_edges = 1
 
 	// Reset the candidate and deferred-proposal counters. A transfer fill cannot
 	// race a dispatch.
@@ -567,12 +567,12 @@ vulkan_cmaa2_record :: proc(cmd: vk.CommandBuffer, image_index: u32, _frame_addr
 	resolve_pipeline, resolve_layout := vulkan_pipeline_vk(st.pipeline_resolve)
 	if resolve_pipeline == {} || resolve_layout == {} do return false
 
-	swap_extent := VULKAN_STATE.swapchain.extent
+	swap_extent := BF_GPU_STATE.vulkan.swapchain.extent
 	clip := scene_clip_rect(swap_extent)
 	vulkan_transition_swapchain_to_color_attachment(cmd, image_index)
 	post_chain_begin_rendering_rect(
 		cmd,
-		VULKAN_STATE.swapchain.image_views[image_index],
+		BF_GPU_STATE.vulkan.swapchain.image_views[image_index],
 		.COLOR_ATTACHMENT_OPTIMAL,
 		clip,
 		{0, 0, 0, 0},

@@ -205,7 +205,7 @@ gpu_profile_resolve :: proc(
 
 // Returns the profile resolved at device creation.
 vulkan_gpu_profile :: proc() -> Gpu_Profile {
-	return VULKAN_STATE.profile
+	return BF_GPU_STATE.vulkan.profile
 }
 
 // Specialization-constant ID the compute shaders expose as
@@ -216,7 +216,7 @@ COMPUTE_WORKGROUP_SPEC_ID :: u32(0)
 // Derives a compute pass's x workgroup size from the GPU profile, falling back
 // to the shader's pre-profile default when no profile was resolved.
 vulkan_compute_workgroup :: proc(fallback: u32) -> u32 {
-	wg := VULKAN_STATE.profile.preferred_compute_workgroup
+	wg := BF_GPU_STATE.vulkan.profile.preferred_compute_workgroup
 	if wg == 0 do wg = fallback
 	if wg < 1 do wg = 1
 	if wg > 1024 do wg = 1024
@@ -254,7 +254,7 @@ gpu_family_name :: proc(f: Gpu_Family) -> string {
 
 // Emits the one-line classification summary from vulkan_create_device.
 vulkan_gpu_profile_log :: proc() {
-	p := VULKAN_STATE.profile
+	p := BF_GPU_STATE.vulkan.profile
 	log.infof(
 		"[BF_GPU/Vulkan] GPU profile: vendor=%v family=%v discrete=%v descriptorBuffer=%v bigSharedSort=%v asyncCompute=%v workgroup=%d subgroup=%d sharedMem=%dKiB",
 		p.vendor,

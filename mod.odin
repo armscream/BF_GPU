@@ -9,6 +9,7 @@ import "core:log"
 import "core:os"
 import "../../Core"
 
+import CoreUI "../../Core/UI"
 // Window dimensions come from the engine-owned Project_Settings through
 // lib_context_query; Core globals are per-DLL zero copies.
 
@@ -305,10 +306,10 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		Core.CORE_LIB_INTERFACE_ASSET_DB,
 		Core.ASSET_DB_API_VERSION,
 	); raw != nil {
-		MODULE_STATE_VALUE.asset_db = cast(^Core.Asset_DB)raw
+		BF_GPU_STATE.module.asset_db = cast(^Core.Asset_DB)raw
 	}
 	if settings := Core.project_settings_from_lib(ctx); settings != nil {
-		MODULE_STATE_VALUE.asset_root = settings.asset_root_absolute
+		BF_GPU_STATE.module.asset_root = settings.asset_root_absolute
 	}
 
 	// Register the extension point service extensions attach to.
@@ -364,7 +365,7 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 	if ui == nil {
 		log.error("[Renderer] Failed to allocate UI draw service.")
 	} else if !api.add_service(ctx, Core.Service_Registration {
-		name     = Core.UI_DRAW_SERVICE_NAME,
+		name     = CoreUI.UI_DRAW_SERVICE_NAME,
 		instance = cast(rawptr)&ui.vtable,
 		destroy  = gpu_ui_service_destroy,
 	}) {
@@ -552,7 +553,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	)
 	// Normally window_show_once runs from the first frame's pre-frame hook. If
 	// BF_DAG is unavailable that hook never fires, so reveal here instead.
-	if MODULE_STATE_VALUE.gpu_complete == Core.EXTERNAL_NODE_HANDLE_INVALID {
+	if BF_GPU_STATE.module.gpu_complete == Core.EXTERNAL_NODE_HANDLE_INVALID {
 		window_show_once()
 	}
 	return true

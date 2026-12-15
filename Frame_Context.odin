@@ -1,8 +1,6 @@
 // BF_GPU/Frame_Context.odin
-//
-// Host-side registry for every persistent GPU buffer the culling pipeline
-// reads. It owns u64 device addresses, counts and flags only; the backend owns
-// the VkBuffer / VkImage handles and keeps them alive.
+// Host-side registry for persistent GPU buffers the culling pipeline reads.
+// Owns device addresses/counts/flags; the backend owns VkBuffer/VkImage handles.
 
 package BF_GPU
 
@@ -17,8 +15,7 @@ GPU_IMAGE_INVALID    :: Gpu_Image_Handle(0)
 GPU_IMAGE_VIEW_INVALID :: Gpu_Image_View_Handle(0)
 GPU_SAMPLER_INVALID  :: Gpu_Sampler_Handle(0)
 
-// Intended image usages; the backend translates them into VkImageUsageFlags and
-// rejects combinations the device cannot honor.
+// Backend translates to VkImageUsageFlags and rejects unsupported combinations.
 Image_Usage :: bit_set[Image_Usage_Flag]
 Image_Usage_Flag :: enum {
 	Color_Attachment,
@@ -40,8 +37,7 @@ Image_Extent_3D :: struct {
 	depth:  u32,
 }
 
-// Subset of vk.Format the renderer uses. BC7 / BC5 support the .btex format's
-// BC compression path; the backend rejects formats the device cannot honor.
+// Subset of vk.Format the renderer uses; BC formats support .btex compression.
 Image_Format :: enum {
 	Undefined,
 	R8G8B8A8_Unorm,
@@ -65,7 +61,6 @@ Image_Format :: enum {
 	BC1_Srgb,
 }
 
-// Maps onto vk.ImageViewType.
 Image_View_Kind :: enum {
 	View_2D,
 	View_2D_Array,
@@ -74,7 +69,6 @@ Image_View_Kind :: enum {
 	View_3D,
 }
 
-// Host-side view descriptor; the backend fills in VkImageViewCreateInfo.
 Image_View_Description :: struct {
 	image:      Gpu_Image_Handle,
 	kind:       Image_View_Kind,
@@ -83,8 +77,7 @@ Image_View_Description :: struct {
 	mip_count:  u32,
 	base_layer: u32,
 	layer_count:u32,
-	// samples must match the source image's sample count for multisampled
-	// images; 0 (the zero value) behaves as single-sample.
+	// Must match the source image's sample count; 0 behaves as single-sample.
 	samples:    u32,
 }
 
@@ -151,9 +144,7 @@ Image_Description :: struct {
 	usage:       Image_Usage,
 	array_layers:u32,
 	samples:     u32, // MSAA; 1 disables
-	// cube marks the image as cube-compatible (array_layers must be 6).
-	// The backend sets VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT so a
-	// View_Cube view can be created from it.
+	// Cube-compatible (array_layers must be 6); backend sets CUBE_COMPATIBLE_BIT.
 	cube:        bool,
 }
 
@@ -180,17 +171,13 @@ Gpu_Buffer_Kind :: enum {
 	Global_Model_Allocation,
 	Global_Mesh_Allocation,
 
-	// Compaction outputs (Stage 4). The compaction pass turns the sparse
-	// loader-built command slots into a dense list: one
-	// VkDrawIndexedIndirectCommand per non-empty draw group plus the
-	// matching draw-descriptor index. The count buffer holds the dense
-	// draw count the indirect-count draw reads.
+	// Compaction outputs: dense command list, matching descriptor indices, and
+	// the dense draw count read by the indirect-count draw.
 	Global_Compact_Indirect_Command,
 	Global_Compact_Indirect_Command_Descriptor,
 	Global_Compact_Draw_Count,
 
-	// Host-built draw group table. The per-scene-slot group mapping stays on the
-	// host; no shader reads it, so it has no GPU buffer.
+	// Host-built draw group table; no shader reads it.
 	Global_Draw_Group,
 
 	Camera_Visible_Index,
@@ -215,11 +202,8 @@ Gpu_Buffer_Kind :: enum {
 	Animation_Pool,
 	Animation_Sparse_Map,
 
-	// Skinned-model contract (Gpu_Skin.odin). Skin_Model is the per-asset
-	// table the palette compute pass reads and the vertex shader resolves
-	// through the model address; Skin_Palette holds one mat3x4 block per
-	// skinned asset, written by the compute pass and read by the vertex
-	// shader.
+	// Skinned-model contract (Gpu_Skin.odin): per-asset model table and one
+	// mat3x4 palette block per skinned asset, written by compute, read by vertex.
 	Skin_Model,
 	Skin_Palette,
 	Skin_Clip,
@@ -234,15 +218,12 @@ Gpu_Buffer_Kind :: enum {
 	Material_Lookup,
 	Pipeline_Lookup,
 
-	// Forward+ lights (Stage 6, clustered in Stage 9b). Pools are dense per
-	// light type; the sparse map is entity -> packed Gpu_Light_Ref. The
-	// cluster buffers are written by the light culling compute pass and read
-	// by the shading pass.
+	// Forward+ light pools (dense per type), sparse map (entity -> packed
+	// Gpu_Light_Ref), and cluster buffers written by light culling.
 	Direction_Light_Pool,
 	Point_Light_Pool,
 	Spot_Light_Pool,
-	// GPU particles (Stage 22): the host-written emitter pool and the
-	// GPU-written instance/indirect buffers the simulation owns.
+	// GPU particles: host-written emitter pool and GPU-written instance/indirect.
 	Particle_Emitter_Pool,
 	Particle_Instance,
 	Particle_Indirect,
@@ -263,41 +244,28 @@ Gpu_Buffer_Kind :: enum {
 	Morton_Chunk_Visible_Index,
 	Morton_Chunk_Transforms_Index,
 
-	// The single SSBO the culling / HiZ / Morton / shading shaders read
-	// every frame. Holds the Gpu_Frame_Global_Context struct; pushed
-	// each frame from the host-side mirror.
+	// Gpu_Frame_Global_Context SSBO pushed each frame from the host mirror.
 	Frame_Global_Context,
 
-	// Post-processing chain (Stage 7). The histogram accumulates luminance bins
-	// from the HDR target; the state buffer holds the adapted exposure the
-	// composite reads. Both are GPU-only and seeded by the post chain.
+	// Post-processing: luminance histogram and adapted exposure state (GPU-only).
 	Exposure_Histogram,
 	Exposure_State,
 
-	// Host-written chunk-local -> render-slot mapping. Static_Chunk_Data's
-	// first_entity_index indexes this list, so a chunk that reuses render slots
-	// out of order still resolves the right transform / model / link.
+	// Host-written chunk-local -> render-slot mapping indexed by
+	// Static_Chunk_Data.first_entity_index.
 	Static_Chunk_Instance_Index,
 
-	// Per-render-slot claim tokens for multi-cell membership. The reset pass
-	// clears it and the static-model cull atomically claims each slot so an
-	// instance listed in several cells draws once.
+	// Atomics claimed per slot so an instance listed in several cells draws once.
 	Static_Chunk_Claim,
 
-	// Host-written candidate chunk ids for one frame. The static-chunk culling
-	// pass reads these instead of indexing every chunk when the host octree
-	// compaction is active (see Chunk_Hierarchy.odin).
+	// Host-written candidate chunk ids (see Chunk_Hierarchy.odin).
 	Static_Chunk_Candidate_Index,
 
-	// Meshlet command + draw-descriptor lists (one per (mesh, lod) cluster
-	// range). Kept apart from the traditional lists so the mesh task shader's
-	// gl_DrawID names a dense meshlet command.
+	// Meshlet command + draw-descriptor lists; separate so gl_DrawID names a dense command.
 	Global_Meshlet_Indirect_Command,
 	Global_Meshlet_Draw_Descriptor,
 
-	// Per-visible-instance resolved indices (Gpu_Instance_Meta), written by the
-	// geometry culling alongside Global_Instance_Index and read by the
-	// traditional vertex shader.
+	// Per-visible-instance Gpu_Instance_Meta read by the traditional vertex shader.
 	Global_Instance_Meta,
 
 	COUNT,
@@ -311,28 +279,20 @@ Gpu_Buffer_Entry :: struct {
 	stride:    u32,               // sizeof(struct), used by shader-side indexing
 }
 
-// Owns the buffer registry and the per-frame FrameGlobalContext snapshot that
-// is pushed to the GPU at renderer_record_frame start.
+// Owns the buffer registry and the FrameGlobalContext snapshot pushed at
+// renderer_record_frame start.
 Frame_Context_State :: struct {
 	allocator:  runtime.Allocator,
 	buffers:    [Gpu_Buffer_Kind.COUNT]Gpu_Buffer_Entry,
-	// Second physical set of the per-frame buffers. The two arrays are swapped
-	// at the start of every frame (frame_context_swap_slot_buffers), so frame
-	// N records against its own set while frame N-1's GPU work still reads the
-	// other one. Without this, the async compute submission of frame N would
-	// overwrite the transform / visibility / command data frame N-1 is drawing
-	// from, and the overlap would be impossible.
+	// Second physical set of per-frame buffers, swapped each frame so frame N's
+	// async compute cannot overwrite data frame N-1 is still drawing from.
 	buffers_other: [Gpu_Buffer_Kind.COUNT]Gpu_Buffer_Entry,
 	frame_ctx:  Gpu_Frame_Global_Context, // mirrored host state, uploaded each frame
 	frame_idx:  u64,
 }
 
-// gpu_buffer_is_per_slot reports whether a persistent buffer is duplicated per
-// frame slot. Everything the upload pass or the culling chain writes is
-// duplicated so the compute submission of frame N cannot clobber what frame
-// N-1 is reading. The exposure pair is written and read only by the graphics
-// queue's post chain, so it stays single-buffered and keeps its cross-frame
-// adaptation state (duplicating it would make each slot adapt independently).
+// Whether a persistent buffer is duplicated per frame slot. The exposure pair is
+// graphics-queue only, so it stays single-buffered to keep cross-frame adaptation.
 gpu_buffer_is_per_slot :: proc(kind: Gpu_Buffer_Kind) -> bool {
 	#partial switch kind {
 	case .Exposure_Histogram, .Exposure_State, .COUNT:
@@ -341,10 +301,7 @@ gpu_buffer_is_per_slot :: proc(kind: Gpu_Buffer_Kind) -> bool {
 	return true
 }
 
-// Set by vulkan_init. Only async compute overlaps the culling chain with the
-// previous frame's draw, and only that overlap needs a second physical copy of
-// every persistent buffer; a single queue serialises submissions, so one copy
-// is enough.
+// Set by vulkan_init; only async compute overlap needs a second physical copy.
 @(private)
 PERSISTENT_BUFFERS_DOUBLE_BUFFERED: bool = true
 
@@ -353,9 +310,8 @@ persistent_buffers_double_buffered :: #force_inline proc() -> bool {
 	return PERSISTENT_BUFFERS_DOUBLE_BUFFERED
 }
 
-// Exchanges the active and other physical buffer set once per frame, after the
-// slot-completion wait. refresh_frame_addresses must run afterwards so the
-// mirror carries this frame's addresses.
+// Exchanges active/other buffer sets once per frame after the slot-completion
+// wait; refresh_frame_addresses must run afterwards.
 frame_context_swap_slot_buffers :: proc(state: ^Frame_Context_State) {
 	if state == nil do return
 	for kind in Gpu_Buffer_Kind {
@@ -368,10 +324,10 @@ frame_context_swap_slot_buffers :: proc(state: ^Frame_Context_State) {
 
 // Initializes host-side state; backend hooks run later during module_register.
 frame_context_init :: proc(state: ^Frame_Context_State, allocator := context.allocator) {
+	validate_gctx_address_fields()
 	state.allocator = allocator
 	state.frame_idx = 0
-	// 0xFFFFFFFF means "no environment cube"; the shader then uses its
-	// analytic sky. Zero would alias bindless cube slot 0.
+	// INVALID_INDEX means no environment cube (shader uses analytic sky); zero aliases slot 0.
 	state.frame_ctx.active_environment_index = INVALID_INDEX
 	for &b in state.buffers {
 		b = {}
@@ -381,143 +337,100 @@ frame_context_init :: proc(state: ^Frame_Context_State, allocator := context.all
 	}
 }
 
-// Frees host-side bookkeeping; the backend tears down its own resources.
+// Frees host-side bookkeeping; backend tears down its own resources.
 frame_context_destroy :: proc(state: ^Frame_Context_State) {
 	state^ = {}
 }
 
 @(private)
-gctx_buffer_addrs := []Gpu_Buffer_Kind {
-	.Global_Instance_Index,
-	.Global_Indirect_Command,
-	.Global_Indirect_Command_Descriptor,
-	.Global_Draw_Count,
-	.Global_Model_Allocation,
-	.Global_Mesh_Allocation,
-	.Camera_Visible_Index,
-	.Camera_Pool,
-	.Camera_Sparse_Map,
-	.Transform_Pool,
-	.Transform_Sparse_Map,
-	.Transform_Model_Link,
-	.Static_Chunk_Data,
-	.Static_Chunk_Visible_Index,
-	.Static_Chunk_Count,
-	.Model_Address,
-	.Model_Pool,
-	.Model_Sparse_Map,
-	.Model_Count,
-	.Model_Visible_Index,
-	.Animation_Address,
-	.Animation_Pool,
-	.Animation_Sparse_Map,
-	.Material_Pool,
-	.Material_Lookup,
-	.Pipeline_Lookup,
-	.Scene_AABB,
-	.Morton_Keys,
-	.Morton_Values,
-	.Morton_Chunk_Data,
-	.Morton_Chunk_Indirect_Dispatch,
-	.Morton_Chunk_Indirect_Draw,
-	.Morton_Chunk_Visible_Indirect_Dispatch,
-	.Morton_Chunk_Visible_Index,
-	.Morton_Chunk_Transforms_Index,
-	.Direction_Light_Pool,
-	.Point_Light_Pool,
-	.Spot_Light_Pool,
-	.Light_Sparse_Map,
-	.Forward_Plus_Cluster_Range,
-	.Forward_Plus_Cluster_Point_Indices,
-	.Forward_Plus_Cluster_Spot_Indices,
-	.Forward_Plus_Overflow_Count,
-	.Forward_Plus_Cluster_Total_Count,
-	.Skin_Model,
-	.Skin_Instance,
-	.Skin_Instance_Sparse_Map,
-	.Skin_Palette,
-	.Particle_Emitter_Pool,
-	.Particle_Instance,
-	.Particle_Indirect,
-	.Static_Chunk_Instance_Index,
-	.Static_Chunk_Claim,
-	.Static_Chunk_Candidate_Index,
-	.Global_Meshlet_Indirect_Command,
-	.Global_Meshlet_Draw_Descriptor,
-	.Global_Instance_Meta,
+Gctx_Address_Field :: struct {
+	kind:   Gpu_Buffer_Kind,
+	offset: uintptr,
 }
 
-// Copies every buffer device address into the matching
-// Gpu_Frame_Global_Context field. Call after the backend creates its buffers
-// or swaps an allocation.
-refresh_frame_addresses :: proc(state: ^Frame_Context_State) {
-	fc := &state.frame_ctx
-	for kind, idx in gctx_buffer_addrs {
-		addr := state.buffers[kind].device_addr
-		switch idx {
-		case 0:  fc.global_instance_index_buffer_addr = addr
-		case 1:  fc.global_indirect_command_buffer_addr = addr
-		case 2:  fc.global_indirect_command_desc_buffer_addr = addr
-		case 3:  fc.global_draw_count_buffer_addr = addr
-		case 4:  fc.global_model_allocation_buffer_addr = addr
-		case 5:  fc.global_mesh_allocation_buffer_addr = addr
-		case 6:  fc.camera_visible_index_buffer_addr = addr
-		case 7:  fc.camera_buffer_addr = addr
-		case 8:  fc.camera_sparse_map_buffer_addr = addr
-		case 9:  fc.transform_buffer_addr = addr
-		case 10: fc.transform_sparse_map_buffer_addr = addr
-		case 11: fc.transform_model_link_buffer_addr = addr
-		case 12: fc.static_chunk_data_buffer_addr = addr
-		case 13: fc.static_chunk_visible_index_buffer_addr = addr
-		case 14: fc.static_chunk_count_buffer_addr = addr
-		case 15: fc.model_address_buffer_addr = addr
-		case 16: fc.model_buffer_addr = addr
-		case 17: fc.model_sparse_map_buffer_addr = addr
-		case 18: fc.model_count_buffer_addr = addr
-		case 19: fc.model_visible_index_buffer_addr = addr
-		case 20: fc.animation_address_buffer_addr = addr
-		case 21: fc.animation_buffer_addr = addr
-		case 22: fc.animation_sparse_map_buffer_addr = addr
-		case 23: fc.material_buffer_addr = addr
-		case 24: fc.material_lookup_buffer_addr = addr
-		case 25: fc.pipeline_lookup_buffer_addr = addr
-		case 26: fc.scene_aabb_buffer_addr = addr
-		case 27: fc.morton_keys_buffer_addr = addr
-		case 28: fc.morton_values_buffer_addr = addr
-		case 29: fc.morton_chunk_data_buffer_addr = addr
-		case 30: fc.morton_chunk_indirect_dispatch_addr = addr
-		case 31: fc.morton_chunk_indirect_draw_addr = addr
-		case 32: fc.morton_chunk_visible_indirect_dispatch_addr = addr
-		case 33: fc.morton_chunk_visible_index_buffer_addr = addr
-		case 34: fc.morton_chunk_transforms_index_buffer_addr = addr
-		case 35: fc.direction_light_data_buffer_addr = addr
-		case 36: fc.point_light_data_buffer_addr = addr
-		case 37: fc.spot_light_data_buffer_addr = addr
-		case 38: fc.light_sparse_map_buffer_addr = addr
-		case 39: fc.forward_plus_cluster_range_buffer_addr = addr
-		case 40: fc.forward_plus_cluster_point_index_list_buffer_addr = addr
-		case 41: fc.forward_plus_cluster_spot_index_list_buffer_addr = addr
-		case 42: fc.forward_plus_overflow_count_buffer_addr = addr
-		case 43: fc.forward_plus_cluster_total_count_buffer_addr = addr
-		case 44: fc.skin_model_buffer_addr = addr
-		case 45: fc.skin_instance_buffer_addr = addr
-		case 46: fc.skin_instance_sparse_map_buffer_addr = addr
-		case 47: fc.skin_palette_buffer_addr = addr
-		case 48: fc.particle_emitter_buffer_addr = addr
-		case 49: fc.particle_instance_buffer_addr = addr
-		case 50: fc.particle_indirect_buffer_addr = addr
-		case 51: fc.static_chunk_instance_index_buffer_addr = addr
-		case 52: fc.static_chunk_claim_buffer_addr = addr
-		case 53: fc.static_chunk_candidate_index_buffer_addr = addr
-		case 54: fc.global_meshlet_command_buffer_addr = addr
-		case 55: fc.global_meshlet_draw_desc_buffer_addr = addr
-		case 56: fc.global_instance_meta_buffer_addr = addr
-		}
+// Maps each buffer kind to the Gpu_Frame_Global_Context address field it feeds.
+@(private)
+GCTX_ADDRESS_FIELDS := []Gctx_Address_Field {
+	{.Global_Instance_Index, offset_of(Gpu_Frame_Global_Context, global_instance_index_buffer_addr)},
+	{.Global_Indirect_Command, offset_of(Gpu_Frame_Global_Context, global_indirect_command_buffer_addr)},
+	{.Global_Indirect_Command_Descriptor, offset_of(Gpu_Frame_Global_Context, global_indirect_command_desc_buffer_addr)},
+	{.Global_Draw_Count, offset_of(Gpu_Frame_Global_Context, global_draw_count_buffer_addr)},
+	{.Global_Model_Allocation, offset_of(Gpu_Frame_Global_Context, global_model_allocation_buffer_addr)},
+	{.Global_Mesh_Allocation, offset_of(Gpu_Frame_Global_Context, global_mesh_allocation_buffer_addr)},
+	{.Camera_Visible_Index, offset_of(Gpu_Frame_Global_Context, camera_visible_index_buffer_addr)},
+	{.Camera_Pool, offset_of(Gpu_Frame_Global_Context, camera_buffer_addr)},
+	{.Camera_Sparse_Map, offset_of(Gpu_Frame_Global_Context, camera_sparse_map_buffer_addr)},
+	{.Transform_Pool, offset_of(Gpu_Frame_Global_Context, transform_buffer_addr)},
+	{.Transform_Sparse_Map, offset_of(Gpu_Frame_Global_Context, transform_sparse_map_buffer_addr)},
+	{.Transform_Model_Link, offset_of(Gpu_Frame_Global_Context, transform_model_link_buffer_addr)},
+	{.Static_Chunk_Data, offset_of(Gpu_Frame_Global_Context, static_chunk_data_buffer_addr)},
+	{.Static_Chunk_Visible_Index, offset_of(Gpu_Frame_Global_Context, static_chunk_visible_index_buffer_addr)},
+	{.Static_Chunk_Count, offset_of(Gpu_Frame_Global_Context, static_chunk_count_buffer_addr)},
+	{.Model_Address, offset_of(Gpu_Frame_Global_Context, model_address_buffer_addr)},
+	{.Model_Pool, offset_of(Gpu_Frame_Global_Context, model_buffer_addr)},
+	{.Model_Sparse_Map, offset_of(Gpu_Frame_Global_Context, model_sparse_map_buffer_addr)},
+	{.Model_Count, offset_of(Gpu_Frame_Global_Context, model_count_buffer_addr)},
+	{.Model_Visible_Index, offset_of(Gpu_Frame_Global_Context, model_visible_index_buffer_addr)},
+	{.Animation_Address, offset_of(Gpu_Frame_Global_Context, animation_address_buffer_addr)},
+	{.Animation_Pool, offset_of(Gpu_Frame_Global_Context, animation_buffer_addr)},
+	{.Animation_Sparse_Map, offset_of(Gpu_Frame_Global_Context, animation_sparse_map_buffer_addr)},
+	{.Material_Pool, offset_of(Gpu_Frame_Global_Context, material_buffer_addr)},
+	{.Material_Lookup, offset_of(Gpu_Frame_Global_Context, material_lookup_buffer_addr)},
+	{.Pipeline_Lookup, offset_of(Gpu_Frame_Global_Context, pipeline_lookup_buffer_addr)},
+	{.Scene_AABB, offset_of(Gpu_Frame_Global_Context, scene_aabb_buffer_addr)},
+	{.Morton_Keys, offset_of(Gpu_Frame_Global_Context, morton_keys_buffer_addr)},
+	{.Morton_Values, offset_of(Gpu_Frame_Global_Context, morton_values_buffer_addr)},
+	{.Morton_Chunk_Data, offset_of(Gpu_Frame_Global_Context, morton_chunk_data_buffer_addr)},
+	{.Morton_Chunk_Indirect_Dispatch, offset_of(Gpu_Frame_Global_Context, morton_chunk_indirect_dispatch_addr)},
+	{.Morton_Chunk_Indirect_Draw, offset_of(Gpu_Frame_Global_Context, morton_chunk_indirect_draw_addr)},
+	{.Morton_Chunk_Visible_Indirect_Dispatch, offset_of(Gpu_Frame_Global_Context, morton_chunk_visible_indirect_dispatch_addr)},
+	{.Morton_Chunk_Visible_Index, offset_of(Gpu_Frame_Global_Context, morton_chunk_visible_index_buffer_addr)},
+	{.Morton_Chunk_Transforms_Index, offset_of(Gpu_Frame_Global_Context, morton_chunk_transforms_index_buffer_addr)},
+	{.Direction_Light_Pool, offset_of(Gpu_Frame_Global_Context, direction_light_data_buffer_addr)},
+	{.Point_Light_Pool, offset_of(Gpu_Frame_Global_Context, point_light_data_buffer_addr)},
+	{.Spot_Light_Pool, offset_of(Gpu_Frame_Global_Context, spot_light_data_buffer_addr)},
+	{.Light_Sparse_Map, offset_of(Gpu_Frame_Global_Context, light_sparse_map_buffer_addr)},
+	{.Forward_Plus_Cluster_Range, offset_of(Gpu_Frame_Global_Context, forward_plus_cluster_range_buffer_addr)},
+	{.Forward_Plus_Cluster_Point_Indices, offset_of(Gpu_Frame_Global_Context, forward_plus_cluster_point_index_list_buffer_addr)},
+	{.Forward_Plus_Cluster_Spot_Indices, offset_of(Gpu_Frame_Global_Context, forward_plus_cluster_spot_index_list_buffer_addr)},
+	{.Forward_Plus_Overflow_Count, offset_of(Gpu_Frame_Global_Context, forward_plus_overflow_count_buffer_addr)},
+	{.Forward_Plus_Cluster_Total_Count, offset_of(Gpu_Frame_Global_Context, forward_plus_cluster_total_count_buffer_addr)},
+	{.Skin_Model, offset_of(Gpu_Frame_Global_Context, skin_model_buffer_addr)},
+	{.Skin_Instance, offset_of(Gpu_Frame_Global_Context, skin_instance_buffer_addr)},
+	{.Skin_Instance_Sparse_Map, offset_of(Gpu_Frame_Global_Context, skin_instance_sparse_map_buffer_addr)},
+	{.Skin_Palette, offset_of(Gpu_Frame_Global_Context, skin_palette_buffer_addr)},
+	{.Particle_Emitter_Pool, offset_of(Gpu_Frame_Global_Context, particle_emitter_buffer_addr)},
+	{.Particle_Instance, offset_of(Gpu_Frame_Global_Context, particle_instance_buffer_addr)},
+	{.Particle_Indirect, offset_of(Gpu_Frame_Global_Context, particle_indirect_buffer_addr)},
+	{.Static_Chunk_Instance_Index, offset_of(Gpu_Frame_Global_Context, static_chunk_instance_index_buffer_addr)},
+	{.Static_Chunk_Claim, offset_of(Gpu_Frame_Global_Context, static_chunk_claim_buffer_addr)},
+	{.Static_Chunk_Candidate_Index, offset_of(Gpu_Frame_Global_Context, static_chunk_candidate_index_buffer_addr)},
+	{.Global_Meshlet_Indirect_Command, offset_of(Gpu_Frame_Global_Context, global_meshlet_command_buffer_addr)},
+	{.Global_Meshlet_Draw_Descriptor, offset_of(Gpu_Frame_Global_Context, global_meshlet_draw_desc_buffer_addr)},
+	{.Global_Instance_Meta, offset_of(Gpu_Frame_Global_Context, global_instance_meta_buffer_addr)},
+}
+
+@(private)
+validate_gctx_address_fields :: proc() {
+	seen: [Gpu_Buffer_Kind.COUNT]bool
+	for entry in GCTX_ADDRESS_FIELDS {
+		assert(entry.kind != .COUNT, "GCTX_ADDRESS_FIELDS must not contain .COUNT")
+		assert(!seen[entry.kind], "GCTX_ADDRESS_FIELDS contains a duplicate kind")
+		seen[entry.kind] = true
 	}
 }
 
-// Called once per frame after extraction: translates runtime settings and this
-// frame's counts into the FrameGlobalContext scalars the culling shaders read.
+// Copies every buffer device address into the matching Gpu_Frame_Global_Context
+// field; call after the backend creates buffers or swaps an allocation.
+refresh_frame_addresses :: proc(state: ^Frame_Context_State) {
+	fc := &state.frame_ctx
+	base := uintptr(fc)
+	for entry in GCTX_ADDRESS_FIELDS {
+		(cast(^u64)(base + entry.offset))^ = state.buffers[entry.kind].device_addr
+	}
+}
+
+// Translates runtime settings and frame counts into the FrameGlobalContext scalars.
 @(private)
 enable_flag :: #force_inline proc(b: bool) -> u32 { return b ? 1 : 0 }
 
@@ -550,8 +463,7 @@ update_frame_scalar_state :: proc(
 	fc.all_transform_count    = all_transforms
 	fc.static_transform_count = static_transforms
 
-	// Light culling dispatches one workgroup per tile; shading resolves its
-	// tile from gl_FragCoord with the same dimensions.
+	// Light culling dispatches one workgroup per tile; shading uses the same dimensions.
 	fc.tile_size = FORWARD_PLUS_TILE_SIZE
 	fc.cluster_slice_count = FORWARD_PLUS_CLUSTER_SLICES
 	width  := u32(max(screen_w, 1))
@@ -560,8 +472,7 @@ update_frame_scalar_state :: proc(
 	fc.tile_count_y = (height + FORWARD_PLUS_TILE_SIZE - 1) / FORWARD_PLUS_TILE_SIZE
 	fc.cluster_near = cluster_near
 	fc.cluster_far  = cluster_far
-	// The renderer sets this after the scalar pass when the GPU culling authored
-	// the instance meta table; the CPU bridge leaves it zero.
+	// Set by the renderer after the scalar pass when GPU culling authored the meta table.
 	fc.instance_meta_valid = 0
 
 	fc.direction_light_count        = directional_lights

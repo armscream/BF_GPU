@@ -39,7 +39,7 @@ vulkan_particles_initialized :: #force_inline proc() -> bool {
 }
 
 vulkan_particles_enabled :: #force_inline proc() -> bool {
-	return VULKAN_PARTICLES.initialized && MODULE_STATE_VALUE.settings.particles_enabled
+	return VULKAN_PARTICLES.initialized && BF_GPU_STATE.module.settings.particles_enabled
 }
 
 vulkan_particles_init :: proc() -> bool {
@@ -95,7 +95,7 @@ vulkan_particles_init :: proc() -> bool {
 		return false
 	}
 
-	hdr_format := POST_CHAIN_STATE.hdr.format
+	hdr_format := BF_GPU_STATE.vulkan.post_chain.hdr.format
 	if hdr_format == .UNDEFINED {
 		log.error("[BF_GPU/Vulkan] particles: HDR target unavailable")
 		vulkan_particles_shutdown()
@@ -233,7 +233,7 @@ vulkan_particles_record_draw :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Co
 	if !ok || vk_entry == nil || vk_entry.buffer == {} do return
 
 	frame_addr := frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
-	fid := int(VULKAN_STATE.frame_index)
+	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT do return
 
 	vulkan_particles_draw_bucket(
