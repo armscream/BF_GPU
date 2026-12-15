@@ -128,6 +128,9 @@ Window_State :: struct {
 	// pointer / keyboard, so the game should not receive those events.
 	ui_capture_pointer:  bool,
 	ui_capture_keyboard: bool,
+	// Buttons whose down event reached BF_Input; their up event is released
+	// even if pointer capture started in between, so game state cannot stick.
+	game_mouse_buttons:  u32,
 
 	// Cursors created lazily from the CalcUI Cursor enum.
 	cursors:      [17]^sdl.Cursor,
@@ -480,8 +483,8 @@ gpu_ui_input_poll_event :: proc(instance: rawptr, out: ^Core.UI_Input_Event) -> 
 	return true
 }
 
-// gpu_ui_input_set_capture stores the UI's capture state. The key pump reads
-// it to withhold game keyboard input while the UI is using it.
+// gpu_ui_input_set_capture stores the UI's capture state. The event pump reads
+// it to withhold game pointer and keyboard input while the UI is using them.
 gpu_ui_input_set_capture :: proc(instance: rawptr, wants_pointer, wants_keyboard: bool) {
 	st := cast(^Window_State)instance
 	if st == nil do return
@@ -836,6 +839,17 @@ win_event_pos :: proc(popup: ^Window_Popup, x, y: f32) -> (gx, gy: f32) {
 	return popup.applied_x + x, popup.applied_y + y
 }
 
+// win_game_mouse_withheld is true when UI pointer capture withholds game mouse
+// input. Relative mouse mode is an explicit game capture (camera look), so it
+// keeps receiving motion even when a control sits under the locked pointer.
+@(private = "file")
+win_game_mouse_withheld :: proc(st: ^Window_State) -> bool {
+	if st == nil || !st.ui_capture_pointer do return false
+	window := cast(^sdl.Window)st.window
+	if window != nil && sdl.GetWindowRelativeMouseMode(window) do return false
+	return true
+}
+
 // win_focus_is_ours is true while the keyboard focus is on the editor or one of
 // its popups. Focus leaving both (alt-tab, another application) must end a
 // pointer drag even if the matching button-up never arrives.
@@ -944,6 +958,7 @@ win_drain_sdl_events :: proc() {
 			// Focus moving between our own windows is not a drag end; only focus
 			// that left all of them releases a capture.
 			if win_focus_is_ours(st) do break
+			st.game_mouse_buttons = 0
 			_ = sdl.CaptureMouse(false)
 			if popup != nil && popup.window != nil {
 				_ = sdl.SetWindowMouseGrab(popup.window, false)
@@ -1008,7 +1023,7 @@ win_drain_sdl_events :: proc() {
 				window_id = window_id,
 			})
 			// Relative motion feeds the editor camera; popup motion is UI-only.
-			if popup == nil {
+			if popup == nil && !win_game_mouse_withheld(st) {
 				win_input_enqueue(INPUT.Raw_Input_Event {
 					kind      = .Mouse_Motion,
 					binding   = INPUT.Raw_Input_Binding{source = .Mouse_Delta, id = 0},
@@ -1034,16 +1049,39 @@ win_drain_sdl_events :: proc() {
 				clicks    = i32(ev.button.clicks),
 				window_id = window_id,
 			})
-			// Raw state is not gated by ui_capture_pointer: the camera needs RMB
-			// even when the press landed on a UI element. Popup presses are
-			// UI-only.
+			// A press on a pointer-handling control stays with the UI. A release
+			// still goes through when its down reached the game, so a drag that
+			// crossed into the UI cannot leave a button latched.
 			if popup == nil {
-				win_input_enqueue(INPUT.Raw_Input_Event {
-					kind    = ev.button.down ? .Mouse_Button_Down : .Mouse_Button_Up,
-					binding = INPUT.Raw_Input_Binding{source = .Mouse_Button, id = button},
-					value   = INPUT.Input_Action_Value{bool_value = ev.button.down},
-					timestamp = f64(ev.button.timestamp),
-				})
+				if button < 32 {
+					bit := u32(1) << button
+					if ev.button.down {
+						if !win_game_mouse_withheld(st) {
+							st.game_mouse_buttons |= bit
+							win_input_enqueue(INPUT.Raw_Input_Event {
+								kind    = .Mouse_Button_Down,
+								binding = INPUT.Raw_Input_Binding{source = .Mouse_Button, id = button},
+								value   = INPUT.Input_Action_Value{bool_value = true},
+								timestamp = f64(ev.button.timestamp),
+							})
+						}
+					} else if (st.game_mouse_buttons & bit) != 0 {
+						st.game_mouse_buttons &~= bit
+						win_input_enqueue(INPUT.Raw_Input_Event {
+							kind    = .Mouse_Button_Up,
+							binding = INPUT.Raw_Input_Binding{source = .Mouse_Button, id = button},
+							value   = INPUT.Input_Action_Value{bool_value = false},
+							timestamp = f64(ev.button.timestamp),
+						})
+					}
+				} else if !ev.button.down && !win_game_mouse_withheld(st) {
+					win_input_enqueue(INPUT.Raw_Input_Event {
+						kind    = .Mouse_Button_Up,
+						binding = INPUT.Raw_Input_Binding{source = .Mouse_Button, id = button},
+						value   = INPUT.Input_Action_Value{bool_value = false},
+						timestamp = f64(ev.button.timestamp),
+					})
+				}
 			}
 		case .MOUSE_WHEEL:
 			popup, window_id := win_source_window(st, ev.wheel.windowID)
@@ -1057,7 +1095,7 @@ win_drain_sdl_events :: proc() {
 				wheel     = ev.wheel.y,
 				window_id = window_id,
 			})
-			if popup == nil {
+			if popup == nil && !win_game_mouse_withheld(st) {
 				if ev.wheel.y != 0 {
 					win_input_enqueue(INPUT.Raw_Input_Event {
 						kind      = .Mouse_Wheel,
