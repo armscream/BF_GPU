@@ -445,6 +445,13 @@ extraction_plan_init :: proc(plan: ^Extraction_Plan, allocator := context.alloca
 	plan.skip_chunks = extraction_chunk_cache_enabled()
 }
 
+extraction_plan_invalidate_cache :: proc(plan: ^Extraction_Plan) {
+	if plan == nil do return
+	clear(&plan.chunk_versions)
+	clear(&plan.chunk_by_id)
+	clear(&plan.prev_index)
+}
+
 extraction_plan_destroy :: proc(plan: ^Extraction_Plan) {
 	if plan == nil || plan.allocator.procedure == nil do return
 	delete(plan.chunks)

@@ -752,6 +752,45 @@ gpu_scene_is_valid :: #force_inline proc(gpu: ^GPU_Scene) -> bool {
 	return gpu != nil && gpu.allocator.procedure != nil
 }
 
+// gpu_scene_reset_world_switch retires every live render slot and derived
+// mirror before extraction switches to a different ECS world (editor PIE local
+// client view). Entity ids and chunk ids are world-local, so stale slots and
+// cached chunk versions must not carry across.
+gpu_scene_reset_world_switch :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
+	if gpu_scene_is_valid(gpu) && render_scene_is_valid(scene) {
+		for instance, index in scene.instances {
+			if .Live not_in instance.flags do continue
+			gpu_scene_clear_slot(gpu, Render_Removal {
+				instance = render_instance_id(u32(index)),
+				entity   = instance.entity,
+			})
+		}
+		sparse_map_clear(&gpu.sparse.transforms)
+		sparse_map_clear(&gpu.sparse.models)
+		sparse_map_clear(&gpu.sparse.cameras)
+		clear(&gpu.cameras.data)
+		gpu.cameras.dense_used = 0
+		clear(&gpu.directional_lights)
+		clear(&gpu.point_lights)
+		clear(&gpu.spot_lights)
+		clear(&gpu.light_sparse_map)
+		clear(&gpu.particle_emitters)
+		clear(&gpu.static_chunks)
+		clear(&gpu.chunk_instances)
+		clear(&gpu.chunk_mirror_scratch)
+		clear(&gpu.chunk_instances_scratch)
+		gpu.chunk_layout_signature = ~u64(0)
+		gpu.draw_groups_cache_valid = false
+		gpu.frame_static_chunk_count = 0
+		gpu.frame_main_camera = INVALID_INDEX
+		gpu.frame_active_camera = INVALID_INDEX
+		gpu.frame_main_camera_entity = INVALID_INDEX
+		gpu.frame_active_camera_entity = INVALID_INDEX
+		gpu.frame_cull_camera_entity = INVALID_INDEX
+	}
+	render_scene_reset(scene)
+}
+
 // True when change sets, store revision, allocation revisions or mesh-shader
 // selection require rebuild.
 @(private)

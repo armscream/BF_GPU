@@ -714,6 +714,38 @@ renderer_service_set_viewport_visible :: proc(visible: bool) {
 	set_scene_visible(visible)
 }
 
+renderer_service_active_world :: proc() -> rawptr {
+	s := &BF_GPU_STATE.module
+	if !s.initialized do return nil
+	return rawptr(s.world)
+}
+
+renderer_service_set_world :: proc(world: rawptr) -> bool {
+	s := &BF_GPU_STATE.module
+	if !s.initialized || world == nil do return false
+	next := cast(^ECS.World)world
+	if s.world == next do return true
+
+	gpu_scene_reset_world_switch(&s.gpu, &s.scene)
+	extraction_plan_invalidate_cache(&s.extract_plan)
+	s.world = next
+	s.source.world = next
+	s.source.bindings = {}
+	s.source.scope = .Visible_Chunks
+	s.source.entities = nil
+	s.source.main_camera = ECS.ENTITY_INVALID
+	s.source.active_camera = ECS.ENTITY_INVALID
+	clear(&s.cameras)
+	clear(&s.lights)
+	clear(&s.particles)
+	s.extract_active = false
+	s.scene_bounds_valid = false
+	if !extraction_bindings_resolve(&s.source.bindings, s.world) {
+		log.warn("[BF_GPU] set_world: extraction bindings did not resolve for the new world")
+	}
+	return true
+}
+
 renderer_service_set_terrain_material :: proc(
 	base_color: [3]f32,
 	grid_spacing: f32,
@@ -936,6 +968,8 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.get_culling_debug_frozen = renderer_get_culling_debug_frozen
 	svc.set_scene_clip      = renderer_service_set_scene_clip
 	svc.set_viewport_visible = renderer_service_set_viewport_visible
+	svc.set_world           = renderer_service_set_world
+	svc.active_world        = renderer_service_active_world
 	svc.set_terrain_material = renderer_service_set_terrain_material
 	svc.set_terrain_shader_source = renderer_service_set_terrain_shader_source
 	svc.set_terrain_depth_shader_source = renderer_service_set_terrain_depth_shader_source
