@@ -1010,7 +1010,9 @@ win_drain_sdl_events :: proc() {
 				repeat    = ev.key.repeat,
 				window_id = window_id,
 			})
-			if popup == nil && !ev.key.repeat && !st.ui_capture_keyboard {
+			// Always forward releases (even when the UI captured the keyboard
+			// after the press) so a latched game key cannot stick.
+			if popup == nil && !ev.key.repeat && (!st.ui_capture_keyboard || !ev.key.down) {
 				win_input_enqueue(INPUT.Raw_Input_Event {
 					kind    = kind,
 					binding = INPUT.Raw_Input_Binding {
