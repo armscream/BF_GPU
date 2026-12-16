@@ -15,6 +15,7 @@
 
 #define SKIN_MAX_BLEND_CLIPS 4u
 #define SKIN_MAX_HIDDEN_BONES 8u
+#define SKIN_MAX_LOOK_AT_BONES 4u
 
 layout(local_size_x = 64) in;
 
@@ -80,6 +81,9 @@ struct GpuSkinInstance {
     float play_rate;
     float pad0;
     uint hidden_joints[SKIN_MAX_HIDDEN_BONES];
+    uint look_at_count;
+    uint look_at_joint[SKIN_MAX_LOOK_AT_BONES];
+    float look_at_rotation[SKIN_MAX_LOOK_AT_BONES * 4u];
 };
 layout(buffer_reference, std430) readonly restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 
@@ -192,16 +196,37 @@ mat4 blended_local(GpuSkinModel m, GpuSkinInstance inst, uint joint) {
         total_weight += weight;
     }
 
-    if (total_weight <= 0.0) return rest_local(m, joint);
-
-    position /= total_weight;
-    scale /= total_weight;
-    if (length(rotation) < 1e-6) {
-        rotation = vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 out_position;
+    vec4 out_rotation;
+    vec4 out_scale;
+    if (total_weight <= 0.0) {
+        SkeletonRest r = m.skeleton_rest.data[joint];
+        out_position = r.position;
+        out_rotation = r.rotation;
+        out_scale = r.scale;
     } else {
-        rotation = normalize(rotation);
+        out_position = vec4(position.xyz / total_weight, 0.0);
+        out_scale = vec4(scale.xyz / total_weight, 0.0);
+        if (length(rotation) < 1e-6) {
+            out_rotation = vec4(0.0, 0.0, 0.0, 1.0);
+        } else {
+            out_rotation = normalize(rotation);
+        }
     }
-    return trs(position, rotation, scale);
+
+    // Procedural look-at overrides replace the joint's local rotation.
+    for (uint k = 0u; k < inst.look_at_count; ++k) {
+        if (inst.look_at_joint[k] == joint) {
+            out_rotation = vec4(
+                inst.look_at_rotation[k * 4u + 0u],
+                inst.look_at_rotation[k * 4u + 1u],
+                inst.look_at_rotation[k * 4u + 2u],
+                inst.look_at_rotation[k * 4u + 3u]
+            );
+            break;
+        }
+    }
+    return trs(out_position, out_rotation, out_scale);
 }
 
 void main() {

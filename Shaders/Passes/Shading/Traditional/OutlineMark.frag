@@ -5,4 +5,8 @@
 // vertex shader expands the silhouette when renderMode == 3 and draws it at its
 // normal size when renderMode == 2, so the two passes bracket the outline ring.
 
-void main() {}
+layout(location = 6) in float inHidden;
+
+void main() {
+    if (inHidden > 0.0) discard;
+}

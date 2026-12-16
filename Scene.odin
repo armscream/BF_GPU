@@ -442,6 +442,8 @@ GPU_Scene :: struct {
 	// entity -> skin model index for playback APIs.
 	entity_skin_model:           [dynamic]u32,
 	skin_playbacks:              map[u32]Skin_Playback,
+	// Per-entity procedural look-at control (world-space direction + weight).
+	look_at_states:              map[u32]Look_At_State,
 	// CPU mirror of persisted state runtime, advanced each frame in gpu_skin_update
 	// for socket resolution without GPU readback. Keyed by entity index.
 	anim_state_cpu:              map[u32]Anim_State_CPU,
@@ -634,6 +636,7 @@ gpu_scene_init :: proc(
 	gpu.skin_instance_sparse = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.entity_skin_model = make([dynamic]u32, 0, DEFAULT_SPARSE_CAPACITY, allocator)
 	gpu.skin_playbacks = make(map[u32]Skin_Playback, allocator)
+	gpu.look_at_states = make(map[u32]Look_At_State, allocator)
 	gpu.anim_state_cpu = make(map[u32]Anim_State_CPU, allocator)
 	gpu.retiring_skin_clip_buffers = make([dynamic]Retiring_Skin_Buffer, 0, 16, allocator)
 	gpu.skin_epoch = time.tick_now()
@@ -720,6 +723,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.skin_instance_sparse)
 	delete(gpu.entity_skin_model)
 	delete(gpu.skin_playbacks)
+	delete(gpu.look_at_states)
 	delete(gpu.anim_state_cpu)
 	delete(gpu.retiring_skin_clip_buffers)
 	delete(gpu.transform_model_links)
@@ -783,6 +787,7 @@ gpu_scene_reset_world_switch :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		clear(&gpu.chunk_instances)
 		clear(&gpu.chunk_mirror_scratch)
 		clear(&gpu.chunk_instances_scratch)
+		if gpu.look_at_states != nil do clear(&gpu.look_at_states)
 		gpu.chunk_layout_signature = ~u64(0)
 		gpu.draw_groups_cache_valid = false
 		gpu.frame_static_chunk_count = 0
@@ -1804,6 +1809,7 @@ gpu_scene_clear_slot :: proc(gpu: ^GPU_Scene, removal: Render_Removal) {
 		gpu.entity_skin_model[entity_index] = Gpu_SKIN_MODEL_ROOT
 	}
 	if gpu.skin_playbacks != nil do delete_key(&gpu.skin_playbacks, entity_index)
+	if gpu.look_at_states != nil do delete_key(&gpu.look_at_states, entity_index)
 	if gpu.anim_state_cpu != nil do delete_key(&gpu.anim_state_cpu, entity_index)
 }
 

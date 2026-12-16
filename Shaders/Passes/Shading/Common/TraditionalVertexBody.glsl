@@ -21,6 +21,10 @@ layout(location = 4) out vec3 outWorldPos;
 // Dithered LOD transition value (Utils/LodFade.glsl): bit 31 = coarse side,
 // low eight bits = band weight. Zero draws the level undithered.
 layout(location = 5) out flat uint outLodFade;
+// Smooth 1.0 when the vertex is weighted to a hidden bone. The fragment stage
+// discards any pixel with a non-zero value, which removes mixed triangles
+// instead of stretching them from culled/offscreen hidden vertices.
+layout(location = 6) out float outHidden;
 
 #include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
 
@@ -38,6 +42,7 @@ void main() {
     // vertex. Only the accessed fields are loaded.
     FrameContextBuffer ctxRef = pc.frameGlobalContextBufferAddr;
     outLodFade = 0u;
+    outHidden = 0.0;
 
     // 1. Fetch Draw Descriptor
     //    Direct draws (sorted transparent) name the descriptor explicitly.
@@ -321,6 +326,7 @@ void main() {
     }
     gl_Position = viewProj * worldPos;
     if (skinHidden) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    outHidden = skinHidden ? 1.0 : 0.0;
 
     outWorldPos = worldPos.xyz;
     outNormal = (transform.transformIT * finalModelMatIT * vec4(localNormal, 0.0)).xyz;

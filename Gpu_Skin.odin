@@ -45,6 +45,7 @@ Gpu_SKIN_MODEL_ROOT :: u32(0xFFFFFFFF)
 SKIN_NO_HIDDEN_JOINT :: u32(0xFFFFFFFF)
 SKIN_MAX_BLEND_CLIPS :: 4
 SKIN_MAX_HIDDEN_BONES :: 8
+SKIN_MAX_LOOK_AT_BONES :: 4
 SKIN_CLIP_DESTROY_DELAY :: 8 // frames a retired clip buffer stays alive
 SKIN_CLIP_RESIDENCY_GRACE :: 120 // frames an unused resident clip survives
 
@@ -84,6 +85,9 @@ Gpu_Skin_Instance :: struct {
 	play_rate:        f32,
 	_pad:             f32,
 	hidden_joints:    [SKIN_MAX_HIDDEN_BONES]u32,
+	look_at_count:    u32,
+	look_at_joint:    [SKIN_MAX_LOOK_AT_BONES]u32,
+	look_at_rotation: [SKIN_MAX_LOOK_AT_BONES * 4]f32,
 }
 
 #assert(size_of(Gpu_Skeleton_Joint) == 16)
@@ -92,7 +96,7 @@ Gpu_Skin_Instance :: struct {
 #assert(size_of(Gpu_Skin_Palette) == 48)
 #assert(size_of(Gpu_Skin_Model) == 48)
 #assert(size_of(Gpu_Skin_Clip) == 24)
-#assert(size_of(Gpu_Skin_Instance) == 104)
+#assert(size_of(Gpu_Skin_Instance) == 188)
 
 //* Host-side playback and clip residency.
 
@@ -515,6 +519,35 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		}
 		inst.play_rate = pb.play_rate
 		inst.hidden_joints = pb.hidden_joints
+		inst.look_at_count = 0
+		if look_state, has_look := gpu.look_at_states[entity_index];
+		   has_look && look_state.active && look_state.weight > 0 &&
+		   int(instance.transform_index) < len(scene.transforms) &&
+		   skin_index < u32(len(gpu.skin_sources)) &&
+		   skin_index < u32(len(gpu.skin_model_clips)) {
+			world := scene.transforms[instance.transform_index].world
+			local_dir := look_at_model_direction(world, look_state.direction)
+			resolved, rate := socket_resolve_slots(gpu, instance.entity, pb)
+			overrides := look_at_compute_overrides(
+				&gpu.skin_sources[skin_index],
+				gpu.skin_model_clips[skin_index].clips[:],
+				resolved[:],
+				rate,
+				now,
+				int(inst.joint_count),
+				local_dir,
+				look_state.weight,
+			)
+			inst.look_at_count = overrides.count
+			for i in 0 ..< int(overrides.count) {
+				inst.look_at_joint[i] = overrides.joint[i]
+				q := overrides.rotation[i]
+				inst.look_at_rotation[i * 4 + 0] = q.x
+				inst.look_at_rotation[i * 4 + 1] = q.y
+				inst.look_at_rotation[i * 4 + 2] = q.z
+				inst.look_at_rotation[i * 4 + 3] = q.w
+			}
+		}
 
 		clip_count := gpu.skin_models[skin_index].clip_count
 		if !SKIN_CLIP_LOG_DONE && clip_count > 0 {

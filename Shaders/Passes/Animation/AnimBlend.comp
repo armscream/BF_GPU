@@ -12,6 +12,7 @@
 
 #define SKIN_MAX_BLEND_CLIPS 4u
 #define SKIN_MAX_HIDDEN_BONES 8u
+#define SKIN_MAX_LOOK_AT_BONES 4u
 #define ANIM_MAX_SAMPLES 8u
 
 #define ANIM_MODE_DIRECT 0u
@@ -51,6 +52,9 @@ struct GpuSkinInstance {
     float play_rate;
     float pad0;
     uint hidden_joints[SKIN_MAX_HIDDEN_BONES];
+    uint look_at_count;
+    uint look_at_joint[SKIN_MAX_LOOK_AT_BONES];
+    float look_at_rotation[SKIN_MAX_LOOK_AT_BONES * 4u];
 };
 layout(buffer_reference, std430) restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 

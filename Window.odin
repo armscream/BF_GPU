@@ -1190,8 +1190,10 @@ sdl3_input_set_relative_mouse :: proc(backend: ^INPUT.Input_Backend, enabled: bo
 	if !sdl.SetWindowRelativeMouseMode(window, enabled) do return false
 	if enabled {
 		_ = sdl.CaptureMouse(true)
+		_ = sdl.HideCursor()
 	} else {
 		_ = sdl.CaptureMouse(false)
+		_ = sdl.ShowCursor()
 	}
 	return true
 }

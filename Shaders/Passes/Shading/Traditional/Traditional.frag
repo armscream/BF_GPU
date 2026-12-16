@@ -30,6 +30,7 @@ layout(location = 2) in vec2 inUV;
 layout(location = 3) in flat uvec3 inId;
 layout(location = 4) in vec3 inWorldPos;
 layout(location = 5) in flat uint inLodFade;
+layout(location = 6) in float inHidden;
 
 layout(location = 0) out vec4 outColor;
 
@@ -375,6 +376,7 @@ vec4 sample_material_texture_ab(uint packedValue, vec2 uv, vec4 bypassValue) {
 // linear radiance into the HDR target.
 
 void main() {
+    if (inHidden > 0.0) discard;
     // Dithered LOD transition: the depth prepass applies the identical test, so
     // the level that won a pixel's depth is also the one shaded here.
     if (bf_lod_fade_discard(inLodFade, gl_FragCoord.xy)) discard;

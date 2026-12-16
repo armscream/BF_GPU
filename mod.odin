@@ -298,6 +298,13 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 	reg := cast(^Core.Service_Registry)reg_query
 	renderer_set_lib_context(reg, ctx)
 	window_set_lib_context(reg, ctx)
+	if state_raw := Core.lib_context_query(
+		ctx,
+		Core.CORE_LIB_INTERFACE_ENGINE_STATE,
+		Core.ENGINE_STATE_API_VERSION,
+	); state_raw != nil {
+		Core.engine_sdk_bind_engine_state(cast(^Core.Engine_State)state_raw)
+	}
 
 	// Cache the engine-owned asset database + resolved asset root (Core globals
 	// are zero copies inside the DLL).

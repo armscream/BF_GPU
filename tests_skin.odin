@@ -61,6 +61,7 @@ test_skin_scene_destroy :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	delete(gpu.skin_instance_sparse)
 	delete(gpu.entity_skin_model)
 	delete(gpu.skin_playbacks)
+	if gpu.look_at_states != nil do delete(gpu.look_at_states)
 	delete(gpu.anim_state_cpu)
 	delete(gpu.model_addresses.data)
 	delete(scene.instances)

@@ -19,8 +19,10 @@ layout(push_constant) uniform PushConstants {
 
 layout(location = 2) in vec2 inUV;
 layout(location = 3) in flat uvec3 inId;
+layout(location = 6) in float inHidden;
 
 void main() {
+    if (inHidden > 0.0) discard;
     uint material_id = inId.y;
     if (material_id == INVALID_INDEX) return;
 

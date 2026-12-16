@@ -24,8 +24,10 @@ layout(push_constant) uniform PushConstants {
 layout(location = 2) in vec2 inUV;
 layout(location = 3) in flat uvec3 inId;
 layout(location = 5) in flat uint inLodFade;
+layout(location = 6) in float inHidden;
 
 void main() {
+    if (inHidden > 0.0) discard;
     // Must match Traditional.frag's LOD transition discard exactly: a pixel this
     // pass keeps but the shading pass drops would leave orphan depth.
     if (bf_lod_fade_discard(inLodFade, gl_FragCoord.xy)) discard;

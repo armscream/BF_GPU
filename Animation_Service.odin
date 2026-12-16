@@ -265,6 +265,41 @@ animation_service_set_hidden_bones :: proc(
 }
 
 @(private)
+anim_gpu_set_look_at :: proc(
+	gpu: ^GPU_Scene,
+	entity: Entity,
+	direction: [3]f32,
+	weight: f32,
+) -> bool {
+	if gpu == nil do return false
+	key := u32(entity.ix)
+	if weight <= 0 || (direction[0] == 0 && direction[1] == 0 && direction[2] == 0) {
+		if gpu.look_at_states != nil do delete_key(&gpu.look_at_states, key)
+		return true
+	}
+	if gpu.look_at_states == nil do gpu.look_at_states = make(map[u32]Look_At_State, gpu.allocator)
+	gpu.look_at_states[key] = Look_At_State{
+		active    = true,
+		direction = direction,
+		weight    = clamp(weight, 0, 1),
+	}
+	return true
+}
+
+@(private)
+animation_service_set_look_at :: proc(
+	instance: rawptr,
+	handle: Core.Entity_Handle,
+	direction: [3]f32,
+	weight: f32,
+) -> bool {
+	_ = instance
+	gpu, entity, ok := animation_service_target(handle)
+	if !ok do return false
+	return anim_gpu_set_look_at(gpu, entity, direction, weight)
+}
+
+@(private)
 destroy_animation_service :: proc(instance: rawptr) {
 	if instance == nil do return
 	free(cast(^Core.Animation_Service_ABI)instance, context.allocator)
@@ -283,5 +318,6 @@ new_animation_service :: proc(allocator := context.allocator) -> ^Core.Animation
 	svc.blend_clips = animation_service_blend_clips
 	svc.set_hidden_bone = animation_service_set_hidden_bone
 	svc.set_hidden_bones = animation_service_set_hidden_bones
+	svc.set_look_at = animation_service_set_look_at
 	return svc
 }

@@ -85,6 +85,7 @@ layout(buffer_reference, std430) readonly restrict buffer SkinModelBuffer { GpuS
 
 #define SKIN_MAX_BLEND_CLIPS 4u
 #define SKIN_MAX_HIDDEN_BONES 8u
+#define SKIN_MAX_LOOK_AT_BONES 4u
 struct GpuSkinInstance {
     uint skinModelIndex;
     uint paletteBase;
@@ -98,6 +99,9 @@ struct GpuSkinInstance {
     float playRate;
     float pad0;
     uint hiddenJoints[SKIN_MAX_HIDDEN_BONES];
+    uint lookAtCount;
+    uint lookAtJoint[SKIN_MAX_LOOK_AT_BONES];
+    float lookAtRotation[SKIN_MAX_LOOK_AT_BONES * 4u];
 };
 layout(buffer_reference, std430) readonly restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 

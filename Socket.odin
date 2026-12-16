@@ -441,6 +441,7 @@ socket_blended_local :: proc(
 	rate: f32,
 	now: f32,
 	joint, joint_count: int,
+	overrides: ^Look_At_Overrides = nil,
 ) -> mth.Mat4 {
 	position := [3]f32{}
 	scl := [3]f32{}
@@ -470,22 +471,24 @@ socket_blended_local :: proc(
 
 	if total <= 0 {
 		rest := src.rest[joint]
-		return mth.mat4_from_trs(
-			{rest.position[0], rest.position[1], rest.position[2]},
-			socket_quat(rest.rotation),
-			{rest.scale[0], rest.scale[1], rest.scale[2]},
-		)
+		position = {rest.position[0], rest.position[1], rest.position[2]}
+		rot = rest.rotation
+		scl = {rest.scale[0], rest.scale[1], rest.scale[2]}
+	} else {
+		for k in 0 ..< 3 {
+			position[k] /= total
+			scl[k] /= total
+		}
+		n := socket_len4(rot)
+		if n < 1e-6 {
+			rot = {0, 0, 0, 1}
+		} else {
+			for k in 0 ..< 4 do rot[k] /= n
+		}
 	}
 
-	for k in 0 ..< 3 {
-		position[k] /= total
-		scl[k] /= total
-	}
-	n := socket_len4(rot)
-	if n < 1e-6 {
-		rot = {0, 0, 0, 1}
-	} else {
-		for k in 0 ..< 4 do rot[k] /= n
+	if q, ok := look_at_overrides_rotation(overrides, joint); ok {
+		rot = {q.x, q.y, q.z, q.w}
 	}
 	return mth.mat4_from_trs(position, socket_quat(rot), scl)
 }
@@ -545,11 +548,32 @@ socket_eval_world :: proc(
 	if !found do pb = gpu_skin_default_playback(now)
 	resolved, rate := socket_resolve_slots(gpu, entity, pb)
 
-	global := socket_blended_local(src, clips, resolved[:], rate, now, joint, joint_count)
+	overrides: Look_At_Overrides
+	has_overrides := false
+	if look_state, has_look := gpu.look_at_states[u32(entity.ix)];
+	   has_look && look_state.active && look_state.weight > 0 {
+		local_dir := look_at_model_direction(instance_world, look_state.direction)
+		overrides = look_at_compute_overrides(
+			src,
+			clips,
+			resolved[:],
+			rate,
+			now,
+			joint_count,
+			local_dir,
+			look_state.weight,
+		)
+		has_overrides = overrides.count > 0
+	}
+	override_ptr := has_overrides ? &overrides : nil
+
+	global := socket_blended_local(src, clips, resolved[:], rate, now, joint, joint_count, override_ptr)
 	parent := src.joint_parent[joint]
 	for guard := 0; guard < joint_count && int(parent) < joint_count; guard += 1 {
 		global = mth.mat4_mul(
-			socket_blended_local(src, clips, resolved[:], rate, now, int(parent), joint_count),
+			socket_blended_local(
+				src, clips, resolved[:], rate, now, int(parent), joint_count, override_ptr,
+			),
 			global,
 		)
 		parent = src.joint_parent[parent]
