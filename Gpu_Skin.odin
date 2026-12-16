@@ -42,6 +42,7 @@ Gpu_Skin_Palette :: struct {
 }
 
 Gpu_SKIN_MODEL_ROOT :: u32(0xFFFFFFFF)
+SKIN_NO_HIDDEN_JOINT :: u32(0xFFFFFFFF)
 SKIN_MAX_BLEND_CLIPS :: 4
 SKIN_CLIP_DESTROY_DELAY :: 8 // frames a retired clip buffer stays alive
 SKIN_CLIP_RESIDENCY_GRACE :: 120 // frames an unused resident clip survives
@@ -81,6 +82,8 @@ Gpu_Skin_Instance :: struct {
 	clip_start:       [SKIN_MAX_BLEND_CLIPS]f32, // absolute seconds
 	play_rate:        f32,
 	_pad:             f32,
+	hidden_joint:     u32,
+	_pad1:            u32,
 }
 
 #assert(size_of(Gpu_Skeleton_Joint) == 16)
@@ -89,7 +92,7 @@ Gpu_Skin_Instance :: struct {
 #assert(size_of(Gpu_Skin_Palette) == 48)
 #assert(size_of(Gpu_Skin_Model) == 48)
 #assert(size_of(Gpu_Skin_Clip) == 24)
-#assert(size_of(Gpu_Skin_Instance) == 72)
+#assert(size_of(Gpu_Skin_Instance) == 80)
 
 //* Host-side playback and clip residency.
 
@@ -149,6 +152,7 @@ Skin_Playback :: struct {
 	state_graph:  u32,
 	state_input0: f32,
 	state_input1: f32,
+	hidden_joint: u32,
 }
 
 @(private)
@@ -196,10 +200,11 @@ gpu_skin_clip_name :: proc(gpu: ^GPU_Scene, skin_index, clip_index: u32) -> stri
 @(private)
 gpu_skin_default_playback :: proc(now: f32) -> Skin_Playback {
 	return Skin_Playback {
-		clip_index = {0, 0, 0, 0},
-		weight     = {1, 0, 0, 0},
-		start      = {now, now, now, now},
-		play_rate  = 1,
+		clip_index   = {0, 0, 0, 0},
+		weight       = {1, 0, 0, 0},
+		start        = {now, now, now, now},
+		play_rate    = 1,
+		hidden_joint = SKIN_NO_HIDDEN_JOINT,
 	}
 }
 
@@ -320,11 +325,14 @@ gpu_entity_play_clip :: proc(gpu: ^GPU_Scene, entity: Entity, clip_index: u32) -
 	if clip_index >= gpu.skin_models[skin_index].clip_count do return false
 
 	now := gpu_skin_now(gpu)
+	hidden := SKIN_NO_HIDDEN_JOINT
+	if existing, found := gpu.skin_playbacks[u32(entity.ix)]; found do hidden = existing.hidden_joint
 	pb := Skin_Playback {
-		clip_index = {clip_index, 0, 0, 0},
-		weight     = {1, 0, 0, 0},
-		start      = {now, now, now, now},
-		play_rate  = 1,
+		clip_index   = {clip_index, 0, 0, 0},
+		weight       = {1, 0, 0, 0},
+		start        = {now, now, now, now},
+		play_rate    = 1,
+		hidden_joint = hidden,
 	}
 	gpu.skin_playbacks[u32(entity.ix)] = pb
 	return true
@@ -362,7 +370,8 @@ gpu_entity_blend_clips :: proc(
 	if count == 0 || count > SKIN_MAX_BLEND_CLIPS || len(weights) < count do return false
 
 	now := gpu_skin_now(gpu)
-	pb := Skin_Playback{play_rate = 1}
+	pb := Skin_Playback{play_rate = 1, hidden_joint = SKIN_NO_HIDDEN_JOINT}
+	if existing, found := gpu.skin_playbacks[u32(entity.ix)]; found do pb.hidden_joint = existing.hidden_joint
 	for i in 0 ..< count {
 		if clips[i] >= gpu.skin_models[skin_index].clip_count do return false
 		pb.clip_index[i] = clips[i]
@@ -407,13 +416,19 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	if len(gpu.skin_instances) < slot_count {
 		grow := slot_count - len(gpu.skin_instances)
 		for _ in 0 ..< grow {
-			append(&gpu.skin_instances, Gpu_Skin_Instance{skin_model_index = Gpu_SKIN_MODEL_ROOT})
+			append(&gpu.skin_instances, Gpu_Skin_Instance{
+				skin_model_index = Gpu_SKIN_MODEL_ROOT,
+				hidden_joint     = SKIN_NO_HIDDEN_JOINT,
+			})
 		}
 	}
 	// Entries beyond the live slot window are not dispatched after the upload
 	// count is clamped to slot_count.
 	for i in 0 ..< slot_count {
-		gpu.skin_instances[i] = Gpu_Skin_Instance{skin_model_index = Gpu_SKIN_MODEL_ROOT}
+		gpu.skin_instances[i] = Gpu_Skin_Instance{
+			skin_model_index = Gpu_SKIN_MODEL_ROOT,
+			hidden_joint     = SKIN_NO_HIDDEN_JOINT,
+		}
 	}
 	if len(gpu.anim_params) < slot_count {
 		grow := slot_count - len(gpu.anim_params)
@@ -478,6 +493,7 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 			gpu.skin_playbacks[entity_index] = pb
 		}
 		inst.play_rate = pb.play_rate
+		inst.hidden_joint = pb.hidden_joint
 
 		clip_count := gpu.skin_models[skin_index].clip_count
 		if !SKIN_CLIP_LOG_DONE && clip_count > 0 {

@@ -1039,6 +1039,7 @@ win_drain_sdl_events :: proc() {
 					binding   = INPUT.Raw_Input_Binding{source = .Mouse_Delta, id = 0},
 					value     = INPUT.Input_Action_Value{vec2_value = {ev.motion.xrel, ev.motion.yrel}},
 					timestamp = f64(ev.motion.timestamp),
+					pointer   = {ev.motion.x, ev.motion.y},
 				})
 			}
 		case .MOUSE_BUTTON_DOWN, .MOUSE_BUTTON_UP:
@@ -1073,6 +1074,7 @@ win_drain_sdl_events :: proc() {
 								binding = INPUT.Raw_Input_Binding{source = .Mouse_Button, id = button},
 								value   = INPUT.Input_Action_Value{bool_value = true},
 								timestamp = f64(ev.button.timestamp),
+								pointer = {ev.button.x, ev.button.y},
 							})
 						}
 					} else if (st.game_mouse_buttons & bit) != 0 {
@@ -1082,6 +1084,7 @@ win_drain_sdl_events :: proc() {
 							binding = INPUT.Raw_Input_Binding{source = .Mouse_Button, id = button},
 							value   = INPUT.Input_Action_Value{bool_value = false},
 							timestamp = f64(ev.button.timestamp),
+							pointer = {ev.button.x, ev.button.y},
 						})
 					}
 				} else if !ev.button.down && !win_game_mouse_withheld(st) {
@@ -1112,6 +1115,7 @@ win_drain_sdl_events :: proc() {
 						binding   = INPUT.Raw_Input_Binding{source = .Mouse_Wheel, id = 0},
 						value     = INPUT.Input_Action_Value{float_value = ev.wheel.y},
 						timestamp = f64(ev.wheel.timestamp),
+						pointer   = {ev.wheel.mouse_x, ev.wheel.mouse_y},
 					})
 				}
 				if ev.wheel.x != 0 {

@@ -7,6 +7,7 @@
 
 package BF_GPU
 
+import "core:strings"
 import Core "../../Core"
 import ECS "../BF_ECS"
 
@@ -36,11 +37,13 @@ anim_gpu_play_clip :: proc(
 	speed := desc.speed > 0 ? desc.speed : 1
 	start_time := max(desc.start_time, f32(0))
 	start := now - start_time / speed
+	previous := gpu_skin_playback_get(gpu, entity)
 	gpu.skin_playbacks[u32(entity.ix)] = Skin_Playback {
-		clip_index = {clip_index, 0, 0, 0},
-		weight     = {1, 0, 0, 0},
-		start      = {start, start, start, start},
-		play_rate  = speed,
+		clip_index   = {clip_index, 0, 0, 0},
+		weight       = {1, 0, 0, 0},
+		start        = {start, start, start, start},
+		play_rate    = speed,
+		hidden_joint = previous.hidden_joint,
 	}
 	return true
 }
@@ -188,6 +191,41 @@ animation_service_set_speed :: proc(
 }
 
 @(private)
+anim_gpu_set_hidden_bone :: proc(gpu: ^GPU_Scene, entity: Entity, bone: string) -> bool {
+	if gpu == nil || gpu.skin_playbacks == nil do return false
+	pb := gpu_skin_playback_get(gpu, entity)
+	if len(bone) == 0 {
+		pb.hidden_joint = SKIN_NO_HIDDEN_JOINT
+		gpu.skin_playbacks[u32(entity.ix)] = pb
+		return true
+	}
+	skin_index := gpu_entity_skin_model(gpu, entity)
+	if skin_index == Gpu_SKIN_MODEL_ROOT || skin_index >= u32(len(gpu.skin_sources)) {
+		return false
+	}
+	for name, i in gpu.skin_sources[skin_index].joint_names {
+		if strings.equal_fold(name, bone) {
+			pb.hidden_joint = u32(i)
+			gpu.skin_playbacks[u32(entity.ix)] = pb
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+animation_service_set_hidden_bone :: proc(
+	instance: rawptr,
+	handle: Core.Entity_Handle,
+	bone: string,
+) -> bool {
+	_ = instance
+	gpu, entity, ok := animation_service_target(handle)
+	if !ok do return false
+	return anim_gpu_set_hidden_bone(gpu, entity, bone)
+}
+
+@(private)
 destroy_animation_service :: proc(instance: rawptr) {
 	if instance == nil do return
 	free(cast(^Core.Animation_Service_ABI)instance, context.allocator)
@@ -204,5 +242,6 @@ new_animation_service :: proc(allocator := context.allocator) -> ^Core.Animation
 	svc.pause = animation_service_pause
 	svc.set_speed = animation_service_set_speed
 	svc.blend_clips = animation_service_blend_clips
+	svc.set_hidden_bone = animation_service_set_hidden_bone
 	return svc
 }

@@ -47,3 +47,36 @@ animation_service_plays_named_clip_and_controls_rate :: proc(t: ^testing.T) {
 	missing := Core.Animation_Playback_Desc{clip = "Missing"}
 	testing.expect(t, !anim_gpu_play_clip(&gpu, entity, &missing))
 }
+
+@(test)
+animation_service_hides_named_bone_and_preserves_it_across_clip_switches :: proc(t: ^testing.T) {
+	gpu := GPU_Scene{}
+	scene := Render_Scene{}
+	test_skin_scene(&gpu, &scene, 2)
+	defer test_skin_scene_destroy(&gpu, &scene)
+	entity := Entity{ix = 5, gen = 1}
+
+	gpu.skin_sources = make([dynamic]Skin_Model_Source, 1)
+	gpu.skin_sources[0].joint_names = make([]string, 2)
+	gpu.skin_sources[0].joint_names[0] = "Root"
+	gpu.skin_sources[0].joint_names[1] = "Head"
+	defer {
+		delete(gpu.skin_sources[0].joint_names)
+		delete(gpu.skin_sources)
+	}
+
+	gpu_skin_update(&gpu, &scene)
+	testing.expect(t, anim_gpu_set_hidden_bone(&gpu, entity, "Head"))
+	gpu_skin_update(&gpu, &scene)
+	testing.expect_value(t, gpu.skin_instances[0].hidden_joint, u32(1))
+
+	run := Core.Animation_Playback_Desc{clip = "Run", loop = true, speed = 1}
+	testing.expect(t, anim_gpu_play_clip(&gpu, entity, &run))
+	gpu_skin_update(&gpu, &scene)
+	testing.expect_value(t, gpu.skin_instances[0].hidden_joint, u32(1))
+
+	testing.expect(t, anim_gpu_set_hidden_bone(&gpu, entity, ""))
+	gpu_skin_update(&gpu, &scene)
+	testing.expect_value(t, gpu.skin_instances[0].hidden_joint, SKIN_NO_HIDDEN_JOINT)
+	testing.expect(t, !anim_gpu_set_hidden_bone(&gpu, entity, "Missing"))
+}

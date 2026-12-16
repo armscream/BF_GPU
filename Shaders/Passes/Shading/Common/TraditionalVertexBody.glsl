@@ -200,6 +200,7 @@ void main() {
     // per-vertex node matrix starts at identity.
     mat4 finalModelMat = mat4(1.0);
     mat4 finalModelMatIT = mat4(1.0);
+    bool skinHidden = false;
 
 #ifndef BF_STATIC_VERTEX
     // 7. Evaluate Animation & Skinning
@@ -223,6 +224,13 @@ void main() {
                     float skinW[4];
                     skin_decode_indices(skin, skinIdx);
                     skin_decode_weights(skin, skinW);
+                    if (skinInstance.hiddenJoint != 0xFFFFFFFFu) {
+                        float hiddenWeight = 0.0;
+                        for (int i = 0; i < 4; ++i) {
+                            if (skinIdx[i] == skinInstance.hiddenJoint) hiddenWeight += skinW[i];
+                        }
+                        skinHidden = hiddenWeight > 0.5;
+                    }
 
                     mat3x4 skinMat = mat3x4(0.0);
                     bool hasValidBone = false;
@@ -308,6 +316,7 @@ void main() {
         viewProj = (pc.shadowCascadeBufferAddr).data.viewProj[pc.shadowCascadeIndex];
     }
     gl_Position = viewProj * worldPos;
+    if (skinHidden) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 
     outWorldPos = worldPos.xyz;
     outNormal = (transform.transformIT * finalModelMatIT * vec4(localNormal, 0.0)).xyz;

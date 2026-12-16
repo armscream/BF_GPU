@@ -71,13 +71,15 @@ struct GpuSkinInstance {
     uint palette_base;
     uint joint_count;
     uint clip_count;
-    // Scalar arrays (not uvec4/vec4) keep the std430 stride at 72 bytes; the
-    // 16-byte-aligned vector forms would round the struct up to 80.
+    // Scalar arrays (not uvec4/vec4) keep the std430 stride compact; the
+    // 16-byte-aligned vector forms would round the struct up.
     uint clip_index[SKIN_MAX_BLEND_CLIPS];
     float clip_weight[SKIN_MAX_BLEND_CLIPS];
     float clip_start[SKIN_MAX_BLEND_CLIPS];
     float play_rate;
     float pad0;
+    uint hidden_joint;
+    uint pad1;
 };
 layout(buffer_reference, std430) readonly restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 
@@ -205,7 +207,7 @@ mat4 blended_local(GpuSkinModel m, GpuSkinInstance inst, uint joint) {
 void main() {
     uint instance_index = gl_WorkGroupID.y;
     GpuSkinInstance inst = pc.instances.data[instance_index];
-    if (inst.skin_model_index == 0xFFFFFFFFu) return;
+    	if (inst.skin_model_index == 0xFFFFFFFFu) return;
 
     GpuSkinModel m = pc.models.data[inst.skin_model_index];
     if (m.is_skinned == 0u || m.joint_count == 0u) return;

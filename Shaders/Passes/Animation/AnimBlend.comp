@@ -38,7 +38,7 @@ struct GpuAnimParams {
 };
 layout(buffer_reference, std430) readonly restrict buffer AnimParamsBuffer { GpuAnimParams data[]; };
 
-// Mirrors Gpu_Skin_Instance (scalar arrays keep the std430 stride at 72).
+// Mirrors Gpu_Skin_Instance (scalar arrays keep the std430 stride compact).
 struct GpuSkinInstance {
     uint skin_model_index;
     uint palette_base;
@@ -49,6 +49,8 @@ struct GpuSkinInstance {
     float clip_start[SKIN_MAX_BLEND_CLIPS];
     float play_rate;
     float pad0;
+    uint hidden_joint;
+    uint pad1;
 };
 layout(buffer_reference, std430) restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 

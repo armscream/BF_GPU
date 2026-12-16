@@ -96,6 +96,8 @@ struct GpuSkinInstance {
     float clipStart[SKIN_MAX_BLEND_CLIPS];
     float playRate;
     float pad0;
+    uint hiddenJoint;
+    uint pad1;
 };
 layout(buffer_reference, std430) readonly restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 
