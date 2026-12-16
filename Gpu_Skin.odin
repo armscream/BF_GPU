@@ -130,8 +130,9 @@ Skin_Model_Source :: struct {
 Skin_Playback :: struct {
 	clip_index: [SKIN_MAX_BLEND_CLIPS]u32,
 	weight:     [SKIN_MAX_BLEND_CLIPS]f32,
-	start:      [SKIN_MAX_BLEND_CLIPS]f32, // absolute seconds
+	start:    [SKIN_MAX_BLEND_CLIPS]f32, // absolute seconds
 	play_rate:  f32,
+	paused_rate: f32,
 	curves:     [8]f32,
 	// Authored blend program resolved by the GPU blend pass (Gpu_Anim.odin).
 	// Mode 0 keeps the direct clip slots above; blend modes use the sample
@@ -329,17 +330,21 @@ gpu_entity_play_clip :: proc(gpu: ^GPU_Scene, entity: Entity, clip_index: u32) -
 	return true
 }
 
-gpu_entity_play_clip_by_name :: proc(gpu: ^GPU_Scene, entity: Entity, name: string) -> bool {
+gpu_entity_find_clip :: proc(gpu: ^GPU_Scene, entity: Entity, name: string) -> (u32, bool) {
 	skin_index := gpu_entity_skin_model(gpu, entity)
 	if skin_index == Gpu_SKIN_MODEL_ROOT || skin_index >= u32(len(gpu.skin_model_clips)) {
-		return false
+		return 0, false
 	}
 	for clip, i in gpu.skin_model_clips[skin_index].clips {
-		if strings.equal_fold(clip.name, name) {
-			return gpu_entity_play_clip(gpu, entity, u32(i))
-		}
+		if strings.equal_fold(clip.name, name) do return u32(i), true
 	}
-	return false
+	return 0, false
+}
+
+gpu_entity_play_clip_by_name :: proc(gpu: ^GPU_Scene, entity: Entity, name: string) -> bool {
+	clip_index, ok := gpu_entity_find_clip(gpu, entity, name)
+	if !ok do return false
+	return gpu_entity_play_clip(gpu, entity, clip_index)
 }
 
 // gpu_entity_blend_clips starts up to four clips with the given weights. The

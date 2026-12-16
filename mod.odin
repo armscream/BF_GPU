@@ -359,6 +359,20 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		return false
 	}
 
+	anim := new_animation_service()
+	if anim == nil {
+		log.warn("[Renderer] Failed to allocate animation service.")
+	} else if !api.add_service(ctx, Core.Service_Registration {
+		name     = Core.ANIMATION_SERVICE_NAME,
+		instance = cast(rawptr)anim,
+		destroy  = destroy_animation_service,
+	}) {
+		log.warn("[Renderer] Failed to register animation service.")
+		destroy_animation_service(cast(rawptr)anim)
+	} else {
+		log.info("[Renderer] Animation service registered (BF_GPU.Anim)")
+	}
+
 	// UI overlay hand-off: BF_UI copies its CalcUI draw list into the Core/ui_draw
 	// ABI structs and calls this service at the .PreRender DAG stage.
 	ui := gpu_ui_service_new(context.allocator)
