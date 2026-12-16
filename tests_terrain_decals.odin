@@ -67,6 +67,25 @@ test_terrain_decals_configure_is_stable :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_terrain_decal_shoulder_flattens_the_core :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)
+	defer terrain_decals_clear()
+
+	testing.expect(t, terrain_decals_configure(0, 0, 64, 256), "configure")
+	// A sample well inside the radius but not at the centre falls off under the
+	// default smooth profile and stays stronger with a hard shoulder.
+	testing.expect(t, terrain_decal_stamp_shaped(32, 32, 8, 1, 0, 0.5, 1, 0), "soft stamp")
+	soft, soft_ok := terrain_decals_sample(32 + 5, 32)
+	terrain_decals_clear()
+	testing.expect(t, terrain_decals_configure(0, 0, 64, 256), "reconfigure")
+	testing.expect(t, terrain_decal_stamp_shaped(32, 32, 8, 1, 0, 0.5, 1, 1), "shoulder stamp")
+	hard, hard_ok := terrain_decals_sample(32 + 5, 32)
+	testing.expect(t, soft_ok && hard_ok, "samples inside the layer")
+	testing.expect(t, hard.coverage > soft.coverage, "the shoulder keeps the core stronger")
+}
+
+@(test)
 test_terrain_decals_resolution_is_capped :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_TERRAIN_PAGING_MUTEX)
 	defer sync.mutex_unlock(&TEST_TERRAIN_PAGING_MUTEX)

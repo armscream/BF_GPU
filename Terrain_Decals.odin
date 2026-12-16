@@ -92,6 +92,16 @@ terrain_decal_stamp :: proc(
 	world_x, world_z, radius: f32,
 	normal_x, normal_z, depth, strength: f32,
 ) -> bool {
+	return terrain_decal_stamp_shaped(world_x, world_z, radius, normal_x, normal_z, depth, strength, 0)
+}
+
+// terrain_decal_stamp_shaped blends one elliptical footprint with a 0..1
+// shoulder: 0 keeps the fixed smooth falloff, values toward 1 flatten the core
+// and tighten the edge transition.
+terrain_decal_stamp_shaped :: proc(
+	world_x, world_z, radius: f32,
+	normal_x, normal_z, depth, strength, shoulder: f32,
+) -> bool {
 	if !(radius > 0) || !(strength > 0) do return false
 
 	sync.mutex_lock(&TERRAIN_DECALS.lock)
@@ -122,6 +132,8 @@ terrain_decal_stamp :: proc(
 	}
 	depth_amt := clamp(depth, 0, 1)
 	weight := clamp(strength, 0, 1)
+	shoulder_amt := clamp(shoulder, 0, 1)
+	exponent := 1 - 0.85 * shoulder_amt
 
 	changed := false
 	for z in z0 ..= z1 {
@@ -131,6 +143,7 @@ terrain_decal_stamp :: proc(
 			d2 := dx * dx + dz * dz
 			if d2 >= 1 do continue
 			falloff := 1 - d2
+			if shoulder_amt > 0 do falloff = math.pow_f32(falloff, exponent)
 			falloff = falloff * falloff * (3 - 2 * falloff)
 			w := weight * falloff
 			if w <= 0 do continue

@@ -669,6 +669,14 @@ renderer_service_terrain_decal_stamp :: proc(
 	return terrain_decal_stamp(world_x, world_z, radius, normal_x, normal_z, depth, strength)
 }
 
+renderer_service_terrain_decal_stamp_shaped :: proc(
+	world_x, world_z, radius, normal_x, normal_z, depth, strength, shoulder: f32,
+) -> bool {
+	return terrain_decal_stamp_shaped(
+		world_x, world_z, radius, normal_x, normal_z, depth, strength, shoulder,
+	)
+}
+
 renderer_service_terrain_decals_clear :: proc() {
 	terrain_decals_clear()
 }
@@ -961,6 +969,7 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.terrain_mesh_clear_at    = renderer_service_terrain_mesh_clear_at
 	svc.terrain_decals_configure = renderer_service_terrain_decals_configure
 	svc.terrain_decal_stamp      = renderer_service_terrain_decal_stamp
+	svc.terrain_decal_stamp_shaped = renderer_service_terrain_decal_stamp_shaped
 	svc.terrain_decals_clear     = renderer_service_terrain_decals_clear
 	svc.terrain_splat_set        = renderer_service_terrain_splat_set
 	svc.terrain_splat_clear      = renderer_service_terrain_splat_clear
