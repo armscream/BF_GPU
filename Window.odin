@@ -158,7 +158,7 @@ WINDOW_STATE_VALUE: Window_State = {}
 
 // Window_Handle is the public type for anything in BF_GPU that needs the SDL
 // window (swapchain, surface creation); rawptr keeps SDL types out of the
-// rest of the renderer.
+// rest of the renderer. width/height are drawable pixels.
 Window_Handle :: struct {
 	handle:    rawptr, // ^sdl.Window (opaque outside Window.odin)
 	width:     u32,
@@ -200,7 +200,7 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 		return false
 	}
 
-	window_flags := sdl.WindowFlags(sdl.WINDOW_VULKAN | sdl.WINDOW_RESIZABLE)
+	window_flags := sdl.WindowFlags(sdl.WINDOW_VULKAN | sdl.WINDOW_RESIZABLE | sdl.WINDOW_HIGH_PIXEL_DENSITY)
 	when ODIN_OS == .Windows {
 		// Keep the window unmapped until the first frame is ready (see
 		// window_show_once); setup takes seconds on an integrated GPU and a
@@ -410,10 +410,19 @@ window_destroy :: proc(st: ^Window_State) {
 
 //* Accessors
 window_get_handle :: proc() -> Window_Handle {
+	st := &WINDOW_STATE_VALUE
+	width, height := st.width, st.height
+	if st.window != nil {
+		w, h: c.int
+		if sdl.GetWindowSizeInPixels(st.window, &w, &h) && w > 0 && h > 0 {
+			width = u32(w)
+			height = u32(h)
+		}
+	}
 	return Window_Handle{
-		handle = WINDOW_STATE_VALUE.window,
-		width  = WINDOW_STATE_VALUE.width,
-		height = WINDOW_STATE_VALUE.height,
+		handle = st.window,
+		width  = width,
+		height = height,
 	}
 }
 
@@ -687,7 +696,7 @@ win_popup_sync_pending :: proc() {
 				name,
 				w,
 				h,
-				sdl.WindowFlags{.VULKAN, .BORDERLESS, .HIDDEN},
+				sdl.WindowFlags{.VULKAN, .BORDERLESS, .HIDDEN, .HIGH_PIXEL_DENSITY},
 			)
 			if window == nil {
 				log.warnf("[BF_GPU] could not create a window for '%s': %s", name, sdl.GetError())

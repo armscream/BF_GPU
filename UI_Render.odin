@@ -65,7 +65,9 @@ UI_Backdrop :: struct {
 
 // UI_Layer is the retained offscreen UI target. The UI is replayed into it
 // only when the submitted frame changes; every frame then blends it over the
-// scene with one textured quad. Glass bypasses the layer.
+// scene with one textured quad. Frames with glass replay just the glass
+// rectangles into the layer against the live backdrop, keeping the rest
+// retained.
 UI_Layer :: struct {
 	image:            Vulkan_Image,
 	view:             vk.ImageView,
@@ -80,7 +82,7 @@ UI_Layer :: struct {
 	has_bounds:       bool,
 	initialized:      bool,
 	// needs_full forces the next paint to clear and replay the whole layer.
-	// A direct-path frame (glass) bypasses the layer, so the layer missed it.
+	// A direct-path frame bypasses the layer, so the layer missed it.
 	needs_full:       bool,
 }
 
@@ -384,25 +386,83 @@ ui_layer_ensure :: proc(st: ^UI_Render_State) -> bool {
 	return true
 }
 
-// ui_layer_repaint_rect resolves the pixel rect that has to be repainted for
-// the pending frame, or false when the layer already holds it.
+// ui_layer_glass_bounds unions every glass command's bounds, padded by
+// `padding`, into one x/y/width/height rect.
 @(private)
-ui_layer_repaint_rect :: proc(st: ^UI_Render_State, cpu: ^GPU_UI_State) -> (rect: [4]f32, needed: bool) {
+ui_layer_glass_bounds :: proc(cpu: ^GPU_UI_State, padding: f32) -> (rect: [4]f32, ok: bool) {
+	x0, y0, x1, y1: f32
+	for command in cpu.commands {
+		if !command.glass || command.index_count == 0 do continue
+		b := command.bounds
+		if b[2] <= 0 || b[3] <= 0 do continue
+		bx0 := b[0] - padding
+		by0 := b[1] - padding
+		bx1 := b[0] + b[2] + padding
+		by1 := b[1] + b[3] + padding
+		if !ok {
+			x0, y0, x1, y1 = bx0, by0, bx1, by1
+			ok = true
+			continue
+		}
+		x0 = min(x0, bx0)
+		y0 = min(y0, by0)
+		x1 = max(x1, bx1)
+		y1 = max(y1, by1)
+	}
+	if ok do rect = {x0, y0, x1 - x0, y1 - y0}
+	return rect, ok
+}
+
+// ui_layer_repaint_rect resolves the pixel rect that has to be repainted for
+// the pending frame, or false when the layer already holds it. A live glass
+// frame always repaints the union of the glass rectangles so their backdrop
+// sampling follows the scene.
+@(private)
+ui_layer_repaint_rect :: proc(
+	st: ^UI_Render_State,
+	cpu: ^GPU_UI_State,
+	live_glass: bool,
+) -> (rect: [4]f32, needed: bool) {
 	l := &st.layer
 	if !l.initialized || l.needs_full {
 		return {0, 0, f32(l.width), f32(l.height)}, true
 	}
 	if !cpu.frame_partial {
-		if cpu.frame_revision == l.painted_revision do return {}, false
-		return {0, 0, f32(l.width), f32(l.height)}, true
+		if cpu.frame_revision != l.painted_revision {
+			return {0, 0, f32(l.width), f32(l.height)}, true
+		}
+	} else {
+		x0 := max(cpu.frame_dirty[0], 0)
+		y0 := max(cpu.frame_dirty[1], 0)
+		x1 := min(cpu.frame_dirty[0] + cpu.frame_dirty[2], f32(l.width))
+		y1 := min(cpu.frame_dirty[1] + cpu.frame_dirty[3], f32(l.height))
+		if x1 > x0 && y1 > y0 {
+			rect = {x0, y0, x1 - x0, y1 - y0}
+			needed = true
+		}
 	}
-
-	x0 := max(cpu.frame_dirty[0], 0)
-	y0 := max(cpu.frame_dirty[1], 0)
-	x1 := min(cpu.frame_dirty[0] + cpu.frame_dirty[2], f32(l.width))
-	y1 := min(cpu.frame_dirty[1] + cpu.frame_dirty[3], f32(l.height))
-	if x1 <= x0 || y1 <= y0 do return {}, false
-	return {x0, y0, x1 - x0, y1 - y0}, true
+	if live_glass {
+		if glass, ok := ui_layer_glass_bounds(cpu, 2); ok {
+			gx0 := max(glass[0], 0)
+			gy0 := max(glass[1], 0)
+			gx1 := min(glass[0] + glass[2], f32(l.width))
+			gy1 := min(glass[1] + glass[3], f32(l.height))
+			if gx1 > gx0 && gy1 > gy0 {
+				glass = {gx0, gy0, gx1 - gx0, gy1 - gy0}
+				if needed {
+					x0 := min(rect[0], glass[0])
+					y0 := min(rect[1], glass[1])
+					x1 := max(rect[0] + rect[2], glass[0] + glass[2])
+					y1 := max(rect[1] + rect[3], glass[1] + glass[3])
+					rect = {x0, y0, x1 - x0, y1 - y0}
+				} else {
+					rect = glass
+					needed = true
+				}
+			}
+		}
+	}
+	return rect, needed
 }
 
 // ui_layer_bounds unions every command's bounds into one padded rect.
@@ -430,11 +490,16 @@ ui_layer_bounds :: proc(cpu: ^GPU_UI_State, padding: f32) -> (bounds: [4]f32, ok
 // ui_layer_paint replays the retained frame into the layer when it changed.
 // Returns false only when there is nothing at all to composite.
 @(private)
-ui_layer_paint :: proc(cmd: vk.CommandBuffer, st: ^UI_Render_State, cpu: ^GPU_UI_State) -> bool {
+ui_layer_paint :: proc(
+	cmd: vk.CommandBuffer,
+	st: ^UI_Render_State,
+	cpu: ^GPU_UI_State,
+	live_glass: bool,
+) -> bool {
 	l := &st.layer
 	if l.image.image == {} do return false
 
-	paint, needed := ui_layer_repaint_rect(st, cpu)
+	paint, needed := ui_layer_repaint_rect(st, cpu, live_glass)
 	if needed {
 		old_layout := vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
 		if !l.initialized do old_layout = .UNDEFINED
@@ -504,7 +569,7 @@ ui_layer_paint :: proc(cmd: vk.CommandBuffer, st: ^UI_Render_State, cpu: ^GPU_UI
 
 		pc := UI_Push_Constant {
 			viewport      = {f32(extent.width), f32(extent.height)},
-			backdrop_mips = 0,
+			backdrop_mips = live_glass ? f32(st.backdrop.mips) : 0,
 		}
 		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(pc)), &pc)
 
@@ -1606,18 +1671,21 @@ vulkan_ui_draw :: proc(cmd: vk.CommandBuffer, image_index: u32) -> bool {
 	ib := &st.index_buffers[slot]
 	if vb.buffer.buffer == {} || ib.buffer.buffer == {} do return true
 
-	// Glass has to sample the live scene, so it always draws directly. Every
-	// other frame goes through the retained layer.
-	if !cpu.frame_has_glass && st.layer_enabled && st.layer.image.image != {} {
-		if ui_layer_paint(cmd, st, cpu) {
+	// Glass shapes sample the live scene, so a glass frame captures the
+	// backdrop first and repaints just the glass rectangles in the layer.
+	glass_live := cpu.frame_has_glass && st.backdrop.image.image != {} && st.backdrop.mips > 0
+	if st.layer_enabled && st.layer.image.image != {} {
+		if glass_live {
+			ui_record_backdrop_capture(cmd, image_index)
+		}
+		if ui_layer_paint(cmd, st, cpu, glass_live) {
 			ui_layer_composite(cmd, image_index, st)
 		}
 		return true
 	}
 
 	// Glass reads the scene the composite already wrote, so the capture has to
-	// run before the UI blends on top of it. It also bypasses the retained
-	// layer; the layer missed this frame, so force a full repaint next time.
+	// run before the UI blends on top of it.
 	if st.layer.image.image != {} {
 		st.layer.needs_full = true
 	}
