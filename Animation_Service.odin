@@ -39,11 +39,11 @@ anim_gpu_play_clip :: proc(
 	start := now - start_time / speed
 	previous := gpu_skin_playback_get(gpu, entity)
 	gpu.skin_playbacks[u32(entity.ix)] = Skin_Playback {
-		clip_index   = {clip_index, 0, 0, 0},
-		weight       = {1, 0, 0, 0},
-		start        = {start, start, start, start},
-		play_rate    = speed,
-		hidden_joint = previous.hidden_joint,
+		clip_index    = {clip_index, 0, 0, 0},
+		weight        = {1, 0, 0, 0},
+		start         = {start, start, start, start},
+		play_rate     = speed,
+		hidden_joints = previous.hidden_joints,
 	}
 	return true
 }
@@ -191,11 +191,11 @@ animation_service_set_speed :: proc(
 }
 
 @(private)
-anim_gpu_set_hidden_bone :: proc(gpu: ^GPU_Scene, entity: Entity, bone: string) -> bool {
+anim_gpu_set_hidden_bones :: proc(gpu: ^GPU_Scene, entity: Entity, bones: []string) -> bool {
 	if gpu == nil || gpu.skin_playbacks == nil do return false
 	pb := gpu_skin_playback_get(gpu, entity)
-	if len(bone) == 0 {
-		pb.hidden_joint = SKIN_NO_HIDDEN_JOINT
+	pb.hidden_joints = skin_no_hidden_joints()
+	if len(bones) == 0 {
 		gpu.skin_playbacks[u32(entity.ix)] = pb
 		return true
 	}
@@ -204,21 +204,38 @@ anim_gpu_set_hidden_bone :: proc(gpu: ^GPU_Scene, entity: Entity, bone: string) 
 		return false
 	}
 	src := &gpu.skin_sources[skin_index]
-	for name, i in src.joint_names {
-		if strings.equal_fold(name, bone) {
-			pb.hidden_joint = u32(i)
-			gpu.skin_playbacks[u32(entity.ix)] = pb
-			return true
+	count := 0
+	for bone in bones {
+		if count >= SKIN_MAX_HIDDEN_BONES do break
+		if len(bone) == 0 do continue
+		found := false
+		for name, i in src.joint_names {
+			if strings.equal_fold(name, bone) {
+				pb.hidden_joints[count] = u32(i)
+				count += 1
+				found = true
+				break
+			}
+		}
+		if found do continue
+		for alias, i in src.joint_aliases {
+			if strings.equal_fold(alias, bone) {
+				pb.hidden_joints[count] = u32(i)
+				count += 1
+				break
+			}
 		}
 	}
-	for alias, i in src.joint_aliases {
-		if strings.equal_fold(alias, bone) {
-			pb.hidden_joint = u32(i)
-			gpu.skin_playbacks[u32(entity.ix)] = pb
-			return true
-		}
-	}
-	return false
+	if count == 0 do return false
+	gpu.skin_playbacks[u32(entity.ix)] = pb
+	return true
+}
+
+@(private)
+anim_gpu_set_hidden_bone :: proc(gpu: ^GPU_Scene, entity: Entity, bone: string) -> bool {
+	if len(bone) == 0 do return anim_gpu_set_hidden_bones(gpu, entity, nil)
+	one := [1]string{bone}
+	return anim_gpu_set_hidden_bones(gpu, entity, one[:])
 }
 
 @(private)
@@ -231,6 +248,20 @@ animation_service_set_hidden_bone :: proc(
 	gpu, entity, ok := animation_service_target(handle)
 	if !ok do return false
 	return anim_gpu_set_hidden_bone(gpu, entity, bone)
+}
+
+@(private)
+animation_service_set_hidden_bones :: proc(
+	instance: rawptr,
+	handle: Core.Entity_Handle,
+	bones: [^]string,
+	count: u32,
+) -> bool {
+	_ = instance
+	gpu, entity, ok := animation_service_target(handle)
+	if !ok do return false
+	if count == 0 || bones == nil do return anim_gpu_set_hidden_bones(gpu, entity, nil)
+	return anim_gpu_set_hidden_bones(gpu, entity, bones[:int(count)])
 }
 
 @(private)
@@ -251,5 +282,6 @@ new_animation_service :: proc(allocator := context.allocator) -> ^Core.Animation
 	svc.set_speed = animation_service_set_speed
 	svc.blend_clips = animation_service_blend_clips
 	svc.set_hidden_bone = animation_service_set_hidden_bone
+	svc.set_hidden_bones = animation_service_set_hidden_bones
 	return svc
 }

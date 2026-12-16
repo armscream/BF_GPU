@@ -84,20 +84,20 @@ struct GpuSkinModel {
 layout(buffer_reference, std430) readonly restrict buffer SkinModelBuffer { GpuSkinModel data[]; };
 
 #define SKIN_MAX_BLEND_CLIPS 4u
+#define SKIN_MAX_HIDDEN_BONES 8u
 struct GpuSkinInstance {
     uint skinModelIndex;
     uint paletteBase;
     uint jointCount;
     uint clipCount;
-    // Scalar arrays keep the std430 stride at 72 bytes (matches the Odin
-    // Gpu_Skin_Instance); 16-byte-aligned vectors would pad the struct to 80.
+    // Scalar arrays keep the std430 stride compact and match the Odin
+    // Gpu_Skin_Instance layout.
     uint clipIndex[SKIN_MAX_BLEND_CLIPS];
     float clipWeight[SKIN_MAX_BLEND_CLIPS];
     float clipStart[SKIN_MAX_BLEND_CLIPS];
     float playRate;
     float pad0;
-    uint hiddenJoint;
-    uint pad1;
+    uint hiddenJoints[SKIN_MAX_HIDDEN_BONES];
 };
 layout(buffer_reference, std430) readonly restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 

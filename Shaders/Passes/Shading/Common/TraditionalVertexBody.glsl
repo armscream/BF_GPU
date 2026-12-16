@@ -224,10 +224,14 @@ void main() {
                     float skinW[4];
                     skin_decode_indices(skin, skinIdx);
                     skin_decode_weights(skin, skinW);
-                    if (skinInstance.hiddenJoint != 0xFFFFFFFFu) {
+                    {
                         float hiddenWeight = 0.0;
-                        for (int i = 0; i < 4; ++i) {
-                            if (skinIdx[i] == skinInstance.hiddenJoint) hiddenWeight += skinW[i];
+                        for (int h = 0; h < int(SKIN_MAX_HIDDEN_BONES); ++h) {
+                            uint hiddenJoint = skinInstance.hiddenJoints[h];
+                            if (hiddenJoint == 0xFFFFFFFFu) continue;
+                            for (int i = 0; i < 4; ++i) {
+                                if (skinIdx[i] == hiddenJoint) hiddenWeight += skinW[i];
+                            }
                         }
                         skinHidden = hiddenWeight > 0.5;
                     }

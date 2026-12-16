@@ -16,6 +16,7 @@
 // weakest entries when more than four are present.
 
 #define SKIN_MAX_BLEND_CLIPS 4u
+#define SKIN_MAX_HIDDEN_BONES 8u
 #define ANIM_MAX_STATES 4u
 #define ANIM_MAX_TRANSITIONS 8u
 #define ANIM_MAX_NODES 16u
@@ -102,8 +103,7 @@ struct GpuSkinInstance {
     float clip_start[SKIN_MAX_BLEND_CLIPS];
     float play_rate;
     float pad0;
-    uint hidden_joint;
-    uint pad1;
+    uint hidden_joints[SKIN_MAX_HIDDEN_BONES];
 };
 layout(buffer_reference, std430) restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 

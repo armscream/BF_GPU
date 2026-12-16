@@ -14,6 +14,7 @@
 // SPIR-V Int64 capability (shaderInt64 is absent on some integrated GPUs).
 
 #define SKIN_MAX_BLEND_CLIPS 4u
+#define SKIN_MAX_HIDDEN_BONES 8u
 
 layout(local_size_x = 64) in;
 
@@ -78,8 +79,7 @@ struct GpuSkinInstance {
     float clip_start[SKIN_MAX_BLEND_CLIPS];
     float play_rate;
     float pad0;
-    uint hidden_joint;
-    uint pad1;
+    uint hidden_joints[SKIN_MAX_HIDDEN_BONES];
 };
 layout(buffer_reference, std430) readonly restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 

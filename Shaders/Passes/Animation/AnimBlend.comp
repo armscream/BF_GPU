@@ -11,6 +11,7 @@
 // sampling and hierarchy composition stay in SkinPalette.comp.
 
 #define SKIN_MAX_BLEND_CLIPS 4u
+#define SKIN_MAX_HIDDEN_BONES 8u
 #define ANIM_MAX_SAMPLES 8u
 
 #define ANIM_MODE_DIRECT 0u
@@ -49,8 +50,7 @@ struct GpuSkinInstance {
     float clip_start[SKIN_MAX_BLEND_CLIPS];
     float play_rate;
     float pad0;
-    uint hidden_joint;
-    uint pad1;
+    uint hidden_joints[SKIN_MAX_HIDDEN_BONES];
 };
 layout(buffer_reference, std430) restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 
