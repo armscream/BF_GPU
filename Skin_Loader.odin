@@ -283,9 +283,10 @@ loader_load_skin :: proc(
 
 	// CPU-side skeleton for socket evaluation. Parallel to skin_models.
 	source := Skin_Model_Source {
-		joint_parent = make([]u32, joint_count, gpu.allocator),
-		rest         = make([]Gpu_Clip_Frame, joint_count, gpu.allocator),
-		joint_names  = make([]string, joint_count, gpu.allocator),
+		joint_parent  = make([]u32, joint_count, gpu.allocator),
+		rest          = make([]Gpu_Clip_Frame, joint_count, gpu.allocator),
+		joint_names   = make([]string, joint_count, gpu.allocator),
+		joint_aliases = make([]string, joint_count, gpu.allocator),
 	}
 	for i in 0 ..< joint_count {
 		source.joint_parent[i] = formats.BSK_JOINT_ROOT
@@ -302,6 +303,9 @@ loader_load_skin :: proc(
 		}
 		if name := formats.bsk_joint_name(&skel, i); len(name) > 0 {
 			source.joint_names[i] = strings.clone(name, gpu.allocator)
+		}
+		if alias := formats.bsk_joint_alias(&skel, i); len(alias) > 0 {
+			source.joint_aliases[i] = strings.clone(alias, gpu.allocator)
 		}
 	}
 	append(&gpu.skin_sources, source)

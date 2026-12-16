@@ -525,6 +525,14 @@ socket_eval_world :: proc(
 			break
 		}
 	}
+	if joint < 0 {
+		for alias, i in src.joint_aliases {
+			if alias == socket {
+				joint = i
+				break
+			}
+		}
+	}
 	if joint < 0 do return false
 	if int(skin_index) >= len(gpu.skin_model_clips) do return false
 

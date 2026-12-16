@@ -203,8 +203,16 @@ anim_gpu_set_hidden_bone :: proc(gpu: ^GPU_Scene, entity: Entity, bone: string) 
 	if skin_index == Gpu_SKIN_MODEL_ROOT || skin_index >= u32(len(gpu.skin_sources)) {
 		return false
 	}
-	for name, i in gpu.skin_sources[skin_index].joint_names {
+	src := &gpu.skin_sources[skin_index]
+	for name, i in src.joint_names {
 		if strings.equal_fold(name, bone) {
+			pb.hidden_joint = u32(i)
+			gpu.skin_playbacks[u32(entity.ix)] = pb
+			return true
+		}
+	}
+	for alias, i in src.joint_aliases {
+		if strings.equal_fold(alias, bone) {
 			pb.hidden_joint = u32(i)
 			gpu.skin_playbacks[u32(entity.ix)] = pb
 			return true

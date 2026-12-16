@@ -60,8 +60,11 @@ animation_service_hides_named_bone_and_preserves_it_across_clip_switches :: proc
 	gpu.skin_sources[0].joint_names = make([]string, 2)
 	gpu.skin_sources[0].joint_names[0] = "Root"
 	gpu.skin_sources[0].joint_names[1] = "Head"
+	gpu.skin_sources[0].joint_aliases = make([]string, 2)
+	gpu.skin_sources[0].joint_aliases[1] = "mixamorig1:Head"
 	defer {
 		delete(gpu.skin_sources[0].joint_names)
+		delete(gpu.skin_sources[0].joint_aliases)
 		delete(gpu.skin_sources)
 	}
 
@@ -79,4 +82,9 @@ animation_service_hides_named_bone_and_preserves_it_across_clip_switches :: proc
 	gpu_skin_update(&gpu, &scene)
 	testing.expect_value(t, gpu.skin_instances[0].hidden_joint, SKIN_NO_HIDDEN_JOINT)
 	testing.expect(t, !anim_gpu_set_hidden_bone(&gpu, entity, "Missing"))
+
+	// The pre-rename alias still resolves after an armature rename.
+	testing.expect(t, anim_gpu_set_hidden_bone(&gpu, entity, "mixamorig1:head"))
+	gpu_skin_update(&gpu, &scene)
+	testing.expect_value(t, gpu.skin_instances[0].hidden_joint, u32(1))
 }

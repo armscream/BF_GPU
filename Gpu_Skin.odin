@@ -123,9 +123,12 @@ Skin_Model_Clips :: struct {
 // The GPU pose is evaluated in SkinPalette.comp; a socket needs the same pose on
 // the CPU, so this keeps the inputs resident.
 Skin_Model_Source :: struct {
-	joint_parent: []u32,
-	rest:         []Gpu_Clip_Frame,
-	joint_names:  []string,
+	joint_parent:  []u32,
+	rest:          []Gpu_Clip_Frame,
+	joint_names:   []string,
+	// joint_aliases holds each joint's pre-rename name (empty when none), so
+	// socket lookups from before an armature rename keep resolving.
+	joint_aliases: []string,
 }
 
 // Skin_Playback is the authored per-entity state. The graph runtime writes
