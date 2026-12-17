@@ -959,16 +959,6 @@ render_upload_scene_step :: proc(raw_ctx: rawptr) {
 		vulkan_apply_pending_aa_mode()
 	}
 
-	// Rebuild extent-bound targets when the viewport cell resized.
-	if BF_GPU_STATE.vulkan.post_chain.initialized {
-		target := vulkan_traditional_render_extent()
-		current := BF_GPU_STATE.vulkan.post_chain.render_extent
-		if target.width != current.width || target.height != current.height {
-			vulkan_traditional_recreate_depth_attachment()
-			vulkan_hiz_recreate()
-		}
-	}
-
 	renderer_trace("upload")
 
 	s.gpu.settings = s.settings

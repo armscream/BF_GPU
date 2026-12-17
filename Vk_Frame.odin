@@ -255,9 +255,11 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 
 	if window_resize_pending() {
 		// A resize can fail transiently (minimised / mid-drag); retry next frame.
-		_ = vulkan_recreate_swapchain()
-		return true
+		// On success keep going so the new swapchain presents this frame; returning
+		// early starves presentation while the user drags the window border.
+		if !vulkan_recreate_swapchain() do return true
 	}
+	vulkan_sync_extent_targets()
 	image_index: u32
 	acquire_result: vk.Result = .SUCCESS
 	if render_probe_no_present() {
@@ -270,7 +272,9 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	}
 	if acquire_result == .ERROR_OUT_OF_DATE_KHR {
 		if !vulkan_recreate_swapchain() do return vulkan_frame_fail_code("acquire-out-of-date-recreate", i32(acquire_result))
-		return true
+		vulkan_sync_extent_targets()
+		image_index, acquire_result = vulkan_acquire_next_image(frame)
+		if acquire_result == .ERROR_OUT_OF_DATE_KHR do return true
 	}
 	if acquire_result == .TIMEOUT || acquire_result == .NOT_READY {
 		// No image available yet (busy / presenting / minimised). Some drivers
@@ -914,6 +918,22 @@ vulkan_recreate_swapchain :: proc() -> bool {
 // Swapchain-recreation hook for targets whose lifetime tracks the swapchain
 // extent. Dynamic rendering picks up the new colour/depth views at record time.
 vulkan_recreate_dependent_resources :: proc() {
+	vulkan_traditional_recreate_depth_attachment()
+	vulkan_hiz_recreate()
+}
+
+// Rebuilds extent-bound targets when the viewport cell or render scale changed
+// without a swapchain recreation. Runs at frame start before any command buffer
+// records; the device wait drains other in-flight slots before their sampled
+// targets are destroyed.
+@(private)
+vulkan_sync_extent_targets :: proc() {
+	if !BF_GPU_STATE.vulkan.post_chain.initialized do return
+	target := vulkan_traditional_render_extent()
+	if target.width == 0 || target.height == 0 do return
+	current := BF_GPU_STATE.vulkan.post_chain.render_extent
+	if target.width == current.width && target.height == current.height do return
+	vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 	vulkan_traditional_recreate_depth_attachment()
 	vulkan_hiz_recreate()
 }
