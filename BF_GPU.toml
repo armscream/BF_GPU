@@ -7,7 +7,7 @@ author = "armscream"
 description = "GPU-driven visibility-buffer renderer with Vulkan and MoltenVK backends."
 flags = ["Runtime"]
 capabilities = ["Renderer", "GPU", "Materials", "Textures"]
-dependency_count = 3
+dependency_count = 4
 
 [[dependencies]]
 name = "BF_DAG"
@@ -30,3 +30,10 @@ max_version = { major = 9, minor = 9, patch = 9 }
 has_min_version = true
 has_max_version = true
 optional = true
+[[dependencies]]
+name = "BF_Graph"
+min_version = { major = 0, minor = 0, patch = 1 }
+max_version = { major = 9, minor = 9, patch = 9 }
+has_min_version = true
+has_max_version = true
+optional = false

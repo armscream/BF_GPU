@@ -214,6 +214,15 @@ Gpu_Buffer_Kind :: enum {
 	Anim_State_Input,
 	Anim_Runtime_State,
 
+	// Rig graph / physics pose contract (Gpu_Rig.odin).
+	Rig_Graph,
+	Rig_Chain_Bones,
+	Rig_Instance,
+	Rig_Bone_Pose,
+	Rig_CPU_Pose,
+	Rig_Physics_Body,
+	Rig_Query_Result,
+
 	Material_Pool,
 	Material_Lookup,
 	Pipeline_Lookup,

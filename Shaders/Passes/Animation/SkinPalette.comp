@@ -87,12 +87,38 @@ struct GpuSkinInstance {
 };
 layout(buffer_reference, std430) readonly restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 
+// Rig pose bridge. RigPose.comp writes world matrices for GPU-path graphs;
+// cpu_required graphs upload the CPU pose VM result into Rig_CPU_Pose.
+struct GpuRigInstance {
+    uint rig_graph_index;
+    uint bone_pose_base;
+    uint cpu_pose_base;
+    uint joint_count;
+    uint physics_body_base;
+    uint physics_body_count;
+    uint query_result_index;
+    uint flags;
+    float physics_weight;
+    float target_weight;
+    float target_position[4];
+    float pole[4];
+};
+layout(buffer_reference, std430) readonly restrict buffer RigInstanceBuffer { GpuRigInstance data[]; };
+layout(buffer_reference, std430) readonly restrict buffer RigBonePoseBuffer { mat4 data[]; };
+
 layout(push_constant) uniform PushConstants {
     SkinModelBuffer models;
     SkinClipBuffer clips;
     SkinInstanceBuffer instances;
     SkinPaletteBuffer palette;
+    RigInstanceBuffer rig_instances;
+    RigBonePoseBuffer rig_bone_poses;
+    RigBonePoseBuffer rig_cpu_poses;
     float time;
+    uint rig_valid;
+    uint rig_gpu_enabled;
+    uint rig_bone_valid;
+    uint rig_cpu_valid;
 } pc;
 
 mat4 quat_to_mat4(vec4 q) {
@@ -240,6 +266,28 @@ void main() {
     uint joint = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
     if (joint >= m.joint_count) return;
 
+    mat4 inverse_bind = m.skeleton_inverse_bind.data[joint];
+
+    // Rig graphs replace the animated pose for this slot. GPU-path poses were
+    // written by RigPose.comp; CPU-path poses arrive through the uploaded
+    // Rig_CPU_Pose buffer. Either way skinning stays on the GPU and no pose is
+    // read back from it.
+    if (pc.rig_valid != 0u) {
+        GpuRigInstance rig = pc.rig_instances.data[instance_index];
+        bool cpu_path = (rig.flags & 2u) != 0u;
+        bool gpu_path = (rig.flags & 1u) != 0u && !cpu_path && pc.rig_gpu_enabled != 0u;
+        if (cpu_path && pc.rig_cpu_valid != 0u && joint < rig.joint_count) {
+            mat4 world = pc.rig_cpu_poses.data[rig.cpu_pose_base + joint];
+            pc.palette.data[inst.palette_base + joint] = mat3x4(transpose(world * inverse_bind));
+            return;
+        }
+        if (gpu_path && pc.rig_bone_valid != 0u && joint < rig.joint_count) {
+            mat4 world = pc.rig_bone_poses.data[rig.bone_pose_base + joint];
+            pc.palette.data[inst.palette_base + joint] = mat3x4(transpose(world * inverse_bind));
+            return;
+        }
+    }
+
     // Compose local -> global by walking the joint chain. Both the joint and
     // every parent use the same blended local transform.
     mat4 global = blended_local(m, inst, joint);
@@ -249,7 +297,6 @@ void main() {
         parent = parent_of(m, parent);
     }
 
-    mat4 inverse_bind = m.skeleton_inverse_bind.data[joint];
     // Store the affine rows as columns so the 48-byte mat3x4 layout keeps the
     // translation (a 4th vec4 column would be 64 bytes under std430).
     pc.palette.data[inst.palette_base + joint] = mat3x4(transpose(global * inverse_bind));

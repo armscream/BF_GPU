@@ -118,6 +118,17 @@ vulkan_buffer_layout_init :: proc() {
 		.Anim_State_Input                       = {capacity = 4096, stride = size_of(Gpu_Anim_State_Input)},
 		.Anim_Runtime_State                     = {capacity = 4096, stride = size_of(Gpu_Anim_Runtime_State)},
 
+		// Rig graph command lists, chain bones and per-slot pose blocks. The
+		// GPU pose pass writes Rig_Bone_Pose; cpu_required graphs upload
+		// Rig_CPU_Pose and physics bodies / query results enter compactly.
+		.Rig_Graph                              = {capacity = 64,   stride = size_of(Gpu_Rig_Graph)},
+		.Rig_Chain_Bones                        = {capacity = 4096, stride = 4},
+		.Rig_Instance                           = {capacity = 4096, stride = size_of(Gpu_Rig_Instance)},
+		.Rig_Bone_Pose                          = {capacity = 4096, stride = size_of(Gpu_Bone_Pose)},
+		.Rig_CPU_Pose                           = {capacity = 4096, stride = size_of(Gpu_Bone_Pose)},
+		.Rig_Physics_Body                       = {capacity = 4096, stride = size_of(Gpu_Rig_Physics_Body)},
+		.Rig_Query_Result                       = {capacity = 1024, stride = size_of(Gpu_Rig_Query_Result)},
+
 		// Material / pipeline lookup get one entry per (model, mesh); ~21k meshes
 		// in a Bistro-scale map.
 		.Material_Pool                          = {capacity = 4096, stride = size_of(Gpu_Material)},
@@ -954,6 +965,13 @@ vulkan_upload_scene :: proc(
 		upload_pool_entry(.Anim_Params, gpu.anim_params[:]),
 		upload_pool_entry(.Anim_Graph, gpu.anim_graphs[:]),
 		upload_pool_entry(.Anim_State_Input, gpu.anim_state_inputs[:]),
+		// Rig graph tables and pose bridges.
+		upload_pool_entry(.Rig_Graph, gpu.rig_graphs[:]),
+		upload_pool_entry(.Rig_Chain_Bones, gpu.rig_chain_bones[:]),
+		upload_pool_entry(.Rig_Instance, gpu.rig_instances[:]),
+		upload_pool_entry(.Rig_CPU_Pose, gpu.rig_cpu_poses[:]),
+		upload_pool_entry(.Rig_Physics_Body, gpu.rig_physics_bodies[:]),
+		upload_pool_entry(.Rig_Query_Result, gpu.rig_query_results[:]),
 		// Culling shaders resolve mesh allocation ranges through this table.
 		upload_pool_entry(.Global_Model_Allocation, gpu.model_allocations.data[:]),
 		// Four LOD slots per (model, mesh); mesh culling reads it and atomicAdds
@@ -1056,6 +1074,12 @@ vulkan_upload_scene :: proc(
 		ok &= vulkan_pool_reserve(
 			cmd_buffer, frame, gpu,
 			.Skin_Palette, gpu.skin_palette_joints, size_of(Gpu_Skin_Palette),
+		)
+	}
+	if gpu.rig_bone_pose_joints > 0 {
+		ok &= vulkan_pool_reserve(
+			cmd_buffer, frame, gpu,
+			.Rig_Bone_Pose, gpu.rig_bone_pose_joints, size_of(Gpu_Bone_Pose),
 		)
 	}
 	// Without the palette pass a zero address makes the vertex shader fall back

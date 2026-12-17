@@ -139,6 +139,12 @@ render_record_anim_state :: proc(rec: ^Frame_Recorder) -> bool {
 }
 
 @(private)
+render_record_rig_pose :: proc(rec: ^Frame_Recorder) -> bool {
+	if rec.ctx == nil || rec.gpu == nil do return true
+	return vulkan_rig_record(frame_recorder_command_buffer(rec), rec.ctx, rec.gpu)
+}
+
+@(private)
 render_record_traditional :: proc(rec: ^Frame_Recorder) -> bool {
 	if rec.frame == nil do return false
 	//* A hidden viewport needs no scene pass: clear the swapchain and let the
@@ -467,6 +473,29 @@ render_pass_anim_state :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	return pass
 }
 
+// Evaluates Rig graphs over the animated pose and physics body TRS; runs after
+// the animation passes and before the skin palette pass.
+render_pass_rig_pose :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
+	pass := Frame_Pass_Desc {
+		name   = "BF_GPU.RigPose",
+		phase  = .Frame,
+		queue  = .Compute,
+		record = render_record_rig_pose,
+	}
+
+	stage: vk.PipelineStageFlags2 = {.COMPUTE_SHADER}
+	render_declare_buffer(&pass, ctx, .Rig_Graph, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Rig_Chain_Bones, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Rig_Instance, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Rig_Bone_Pose, true, stage, {.SHADER_WRITE})
+	render_declare_buffer(&pass, ctx, .Rig_Physics_Body, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Rig_Query_Result, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Skin_Model, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Skin_Clip, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Skin_Instance, false, stage, {.SHADER_READ})
+	return pass
+}
+
 // Builds the skinning palettes in the leading compute segment.
 render_pass_skin :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
@@ -482,6 +511,9 @@ render_pass_skin :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	render_declare_buffer(&pass, ctx, .Skin_Clip, false, stage, {.SHADER_READ})
 	render_declare_buffer(&pass, ctx, .Skin_Instance, false, stage, {.SHADER_READ})
 	render_declare_buffer(&pass, ctx, .Skin_Palette, true, stage, {.SHADER_WRITE})
+	render_declare_buffer(&pass, ctx, .Rig_Instance, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Rig_Bone_Pose, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Rig_CPU_Pose, false, stage, {.SHADER_READ})
 	return pass
 }
 

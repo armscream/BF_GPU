@@ -138,7 +138,7 @@ Anim_State_CPU :: struct {
 // resolve weights exactly like AnimBlend.comp. A state machine (mode 3) reads
 // the clips its CPU mirror resolved; until that runs it falls back to the
 // authored direct slots.
-@(private)
+@(private = "package")
 socket_resolve_slots :: proc(
 	gpu: ^GPU_Scene,
 	entity: Entity,
@@ -433,7 +433,7 @@ gpu_anim_state_cpu_update :: proc(
 
 // socket_blended_local mirrors SkinPalette.comp::blended_local for resolved
 // slots.
-@(private)
+@(private = "package")
 socket_blended_local :: proc(
 	src: ^Skin_Model_Source,
 	clips: []Skin_Clip,

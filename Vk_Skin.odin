@@ -18,11 +18,18 @@ SKIN_PALETTE_LOCAL_SIZE :: u32(64)
 // fields are 8-byte aligned in Odin, so the host size may exceed the shader's
 // declared block; Vulkan only requires the range to cover it.
 PC_Skin_Palette :: struct {
-	models:    u64,
-	clips:     u64,
-	instances: u64,
-	palette:   u64,
-	time:      f32,
+	models:          u64,
+	clips:           u64,
+	instances:       u64,
+	palette:         u64,
+	rig_instances:   u64,
+	rig_bone_poses:  u64,
+	rig_cpu_poses:   u64,
+	time:            f32,
+	rig_valid:       u32,
+	rig_gpu_enabled: u32,
+	rig_bone_valid:  u32,
+	rig_cpu_valid:   u32,
 }
 
 @(private)
@@ -116,6 +123,27 @@ vulkan_skin_record :: proc(
 		palette   = u64(palette_entry.device_address),
 		time      = gpu_skin_now(gpu),
 	}
+	// Rig pose bridge addresses. rig_valid gates the shader's rig branch so a
+	// scene without rigs never dereferences an unallocated buffer reference.
+	if rig_inst_entry, rig_inst_ok := VULKAN_BUFFER_MAP[frame.buffers[Gpu_Buffer_Kind.Rig_Instance].handle];
+	   rig_inst_ok && rig_inst_entry != nil {
+		if gpu.rig_instance_count > 0 &&
+		   u64(rig_inst_entry.size) >= u64(gpu.skin_instance_count) * size_of(Gpu_Rig_Instance) {
+			pc.rig_valid = 1
+			pc.rig_instances = u64(rig_inst_entry.device_address)
+			if bone_entry, bone_ok := VULKAN_BUFFER_MAP[frame.buffers[Gpu_Buffer_Kind.Rig_Bone_Pose].handle];
+			   bone_ok && bone_entry != nil {
+				pc.rig_bone_valid = 1
+				pc.rig_bone_poses = u64(bone_entry.device_address)
+			}
+			if cpu_entry, cpu_ok := VULKAN_BUFFER_MAP[frame.buffers[Gpu_Buffer_Kind.Rig_CPU_Pose].handle];
+			   cpu_ok && cpu_entry != nil {
+				pc.rig_cpu_valid = 1
+				pc.rig_cpu_poses = u64(cpu_entry.device_address)
+			}
+		}
+	}
+	if vulkan_rig_initialized() do pc.rig_gpu_enabled = 1
 	vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, u32(size_of(PC_Skin_Palette)), cast([^]u8)&pc)
 
 	groups_x := (gpu.skin_max_joints + SKIN_PALETTE_LOCAL_SIZE - 1) / SKIN_PALETTE_LOCAL_SIZE

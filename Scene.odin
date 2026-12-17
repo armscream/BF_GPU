@@ -444,6 +444,21 @@ GPU_Scene :: struct {
 	skin_playbacks:              map[u32]Skin_Playback,
 	// Per-entity procedural look-at control (world-space direction + weight).
 	look_at_states:              map[u32]Look_At_State,
+	// Rig graph runtime: compiled command lists, per-entity physics/query bridge
+	// state and the per-slot instance/bone-pose tables uploaded each frame.
+	rig_graphs:                  [dynamic]Gpu_Rig_Graph,
+	rig_chain_bones:             [dynamic]u32,
+	rig_entity_states:           map[u32]Rig_Entity_State,
+	rig_instances:               [dynamic]Gpu_Rig_Instance,
+	rig_bone_poses:              [dynamic]Gpu_Bone_Pose,
+	rig_cpu_poses:               [dynamic]Gpu_Bone_Pose,
+	rig_physics_bodies:          [dynamic]Gpu_Rig_Physics_Body,
+	rig_query_results:           [dynamic]Gpu_Rig_Query_Result,
+	rig_bone_pose_joints:        u32,
+	rig_cpu_pose_joints:         u32,
+	rig_instance_count:          u32,
+	rig_max_joints:              u32,
+	rig_max_commands:            u32,
 	// CPU mirror of persisted state runtime, advanced each frame in gpu_skin_update
 	// for socket resolution without GPU readback. Keyed by entity index.
 	anim_state_cpu:              map[u32]Anim_State_CPU,
@@ -638,6 +653,14 @@ gpu_scene_init :: proc(
 	gpu.skin_playbacks = make(map[u32]Skin_Playback, allocator)
 	gpu.look_at_states = make(map[u32]Look_At_State, allocator)
 	gpu.anim_state_cpu = make(map[u32]Anim_State_CPU, allocator)
+	gpu.rig_graphs = make([dynamic]Gpu_Rig_Graph, 0, 16, allocator)
+	gpu.rig_chain_bones = make([dynamic]u32, 0, RIG_MAX_CHAIN_BONES * 4, allocator)
+	gpu.rig_entity_states = make(map[u32]Rig_Entity_State, allocator)
+	gpu.rig_instances = make([dynamic]Gpu_Rig_Instance, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.rig_bone_poses = make([dynamic]Gpu_Bone_Pose, 0, 256, allocator)
+	gpu.rig_cpu_poses = make([dynamic]Gpu_Bone_Pose, 0, 256, allocator)
+	gpu.rig_physics_bodies = make([dynamic]Gpu_Rig_Physics_Body, 0, 64, allocator)
+	gpu.rig_query_results = make([dynamic]Gpu_Rig_Query_Result, 0, 64, allocator)
 	gpu.retiring_skin_clip_buffers = make([dynamic]Retiring_Skin_Buffer, 0, 16, allocator)
 	gpu.skin_epoch = time.tick_now()
 	gpu.skin_epoch_ready = true
@@ -725,6 +748,18 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.skin_playbacks)
 	delete(gpu.look_at_states)
 	delete(gpu.anim_state_cpu)
+	for _, state in gpu.rig_entity_states {
+		if state.physics_bodies != nil do delete(state.physics_bodies)
+		if state.queries != nil do delete(state.queries)
+	}
+	delete(gpu.rig_entity_states)
+	delete(gpu.rig_graphs)
+	delete(gpu.rig_chain_bones)
+	delete(gpu.rig_instances)
+	delete(gpu.rig_bone_poses)
+	delete(gpu.rig_cpu_poses)
+	delete(gpu.rig_physics_bodies)
+	delete(gpu.rig_query_results)
 	delete(gpu.retiring_skin_clip_buffers)
 	delete(gpu.transform_model_links)
 	delete(gpu.indirect_commands)
@@ -979,6 +1014,7 @@ gpu_scene_update :: proc(
 	// Rebuild per-slot skin instance table after slot writes resolve model ids;
 	// playback state is per entity, so this runs every frame.
 	gpu_skin_update(gpu, scene)
+	gpu_rig_update(gpu, scene)
 	return true
 }
 
@@ -1811,6 +1847,7 @@ gpu_scene_clear_slot :: proc(gpu: ^GPU_Scene, removal: Render_Removal) {
 	if gpu.skin_playbacks != nil do delete_key(&gpu.skin_playbacks, entity_index)
 	if gpu.look_at_states != nil do delete_key(&gpu.look_at_states, entity_index)
 	if gpu.anim_state_cpu != nil do delete_key(&gpu.anim_state_cpu, entity_index)
+	if gpu.rig_entity_states != nil do gpu_rig_destroy_entity(gpu, removal.entity)
 }
 
 // Flattened per-chunk slot list (`chunk_instances`) mirrored to static-chunk buffer.

@@ -356,6 +356,9 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.anim_graphs) > 0 && vulkan_anim_sm_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_anim_state(ctx)) do return false
 	}
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && gpu.rig_instance_count > 0 && vulkan_rig_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_rig_pose(ctx)) do return false
+	}
 	if !SCENE_HIDDEN && gpu != nil && ctx != nil && len(gpu.skin_models) > 0 && vulkan_skin_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_skin(ctx)) do return false
 	}

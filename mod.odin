@@ -256,8 +256,16 @@ IDENTITY :: Core.Lib_Descriptor {
 			has_min_version = true,
 			optional        = true,
 		},
+		{
+			name            = "BF_Graph",
+			min_version     = Core.Version{0, 0, 1},
+			max_version     = Core.Version{9, 9, 9},
+			has_max_version = true,
+			has_min_version = true,
+			optional        = false,
+		},
 	},
-	dependency_count = 3,
+	dependency_count = 4,
 }
 // === END MODULE_IDENTITY ===
 

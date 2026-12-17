@@ -322,7 +322,7 @@ SKIN_CLIP_LOG_DONE: bool
 @(private)
 SKIN_PACK_LOG_DONE: bool
 
-@(private)
+@(private = "package")
 gpu_skin_playback_get :: proc(gpu: ^GPU_Scene, entity: Entity) -> Skin_Playback {
 	key := u32(entity.ix)
 	if pb, found := gpu.skin_playbacks[key]; found do return pb
