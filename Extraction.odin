@@ -1253,10 +1253,11 @@ extract_entity_stage :: proc(
 		reason = .Hidden
 		return
 	}
-	// Spatial_State, when present, is authoritative over renderer visibility.
+	// Spatial_State, when present, is authoritative over renderer visibility and
+	// activity.
 	if state := component_access_get(ECS.Spatial_State, bindings.spatial_state, entity);
 	   state != nil {
-		if .Visible not_in state.flags {
+		if .Visible not_in state.flags || .Active not_in state.flags {
 			reason = .Hidden
 			return
 		}
@@ -1654,6 +1655,11 @@ extract_lights :: proc(scene: ^Render_Scene, src: ^Extraction_Source, stats: ^Ex
 	for entity in light_entities {
 		if entity == ECS.ENTITY_INVALID do continue
 		if !ECS.world_entity_is_alive(src.world, entity) do continue
+
+		if state := component_access_get(ECS.Spatial_State, src.bindings.spatial_state, entity);
+		   state != nil && (.Visible not_in state.flags || .Active not_in state.flags) {
+			continue
+		}
 
 		transform := component_access_get(ECS.Transform, src.bindings.transform, entity)
 		if transform == nil do continue
