@@ -28,6 +28,7 @@ loader_load_clips :: proc(
 	gpu: ^GPU_Scene,
 	skeleton_id: u64,
 	joint_count: int,
+	fix: Skin_Rig_Basis_Fix,
 ) -> (clips: [dynamic]Skin_Clip) {
 	clips = make([dynamic]Skin_Clip, 0, 4, gpu.allocator)
 	if loader == nil || !loader.initialized do return
@@ -92,6 +93,7 @@ loader_load_clips :: proc(
 				scale    = {src.scale[0], src.scale[1], src.scale[2], 0},
 			}
 		}
+		skin_rig_fix_clip_frames(fix, cpu_frames, joint_count)
 
 		table_index := u32(len(gpu.skin_clip_table))
 		append(&gpu.skin_clip_table, Gpu_Skin_Clip{})
@@ -155,6 +157,11 @@ loader_load_skin :: proc(
 
 	joint_count := int(skel.header.joint_count)
 	if joint_count <= 0 do return index, true
+
+	// Normalize +Z-facing glTF/Mixamo rigs into the engine's -Z-facing frame
+	// (root, head frame, head inverse bind and matching clip frames).
+	basis_fix := skin_rig_basis_fix_plan(&skel)
+	skin_rig_apply_rest_fix(basis_fix, &skel)
 
 	any_skin := false
 	for &slot in slots {
@@ -266,7 +273,7 @@ loader_load_skin :: proc(
 	}
 
 	clip_base := u32(len(gpu.skin_clip_table))
-	clips := loader_load_clips(loader, gpu, formats.bsk_skeleton_id(&skel), joint_count)
+	clips := loader_load_clips(loader, gpu, formats.bsk_skeleton_id(&skel), joint_count, basis_fix)
 
 	index = u32(len(gpu.skin_models))
 	append(&gpu.skin_models, Gpu_Skin_Model {
