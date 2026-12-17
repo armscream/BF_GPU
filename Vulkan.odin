@@ -416,6 +416,7 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	vulkan_particles_shutdown()
 	vulkan_imposter_shutdown()
 	vulkan_meshlet_shutdown()
+	preview_render_shutdown()
 	vulkan_ui_shutdown()
 	// Descriptor model first so nulled descriptors still point at live data.
 	vulkan_descriptor_shutdown()

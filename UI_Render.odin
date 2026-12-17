@@ -50,6 +50,17 @@ UI_GPU_Buffer :: struct {
 	revision: u64,
 }
 
+// UI_External_Texture binds a renderer-owned image view as a UI texture id.
+// Unlike UI_GPU_Texture the view/image belongs to its producer (a preview
+// viewport target), so the UI overlay only owns the descriptor set.
+UI_External_Texture :: struct {
+	set:      vk.DescriptorSet,
+	view:     vk.ImageView,
+	width:    i32,
+	height:   i32,
+	revision: u64,
+}
+
 // UI_Backdrop is the blurred scene capture the glass shapes sample. Level 0
 // is a half-resolution copy of the window and every level after it halves
 // again, so a screen pixel maps to the same place at every level.
@@ -101,6 +112,7 @@ UI_Render_State :: struct {
 	index_buffers:   [MAX_FRAMES_IN_FLIGHT]UI_GPU_Buffer,
 
 	textures:        map[u32]UI_GPU_Texture,
+	external:        map[u32]UI_External_Texture,
 
 	// Set 1 holds the blurred scene capture for glass, separate so the per-atlas
 	// sets never need per-frame rewrites.
@@ -201,8 +213,9 @@ ui_descriptor_set_write_sampler :: proc(set: vk.DescriptorSet, sampler: vk.Sampl
 }
 
 UI_Texture_Pool_Entry :: struct {
-	id:  u32,
-	set: vk.DescriptorSet,
+	id:       u32,
+	set:      vk.DescriptorSet,
+	external: bool,
 }
 
 // ui_descriptor_pool_grow replaces the pool with one of twice the capacity,
@@ -267,6 +280,15 @@ ui_descriptor_pool_grow :: proc() -> bool {
 		ui_descriptor_set_write_sampler(set, st.sampler, tex.view)
 		append(&entries, UI_Texture_Pool_Entry{id = id, set = set})
 	}
+	for id, &ext in st.external {
+		set, ok := ui_descriptor_set_allocate(pool, st.texture_layout)
+		if !ok {
+			vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, pool, nil)
+			return false
+		}
+		ui_descriptor_set_write_sampler(set, st.sampler, ext.view)
+		append(&entries, UI_Texture_Pool_Entry{id = id, set = set, external = true})
+	}
 
 	_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 	old_pool := st.descriptor_pool
@@ -276,7 +298,12 @@ ui_descriptor_pool_grow :: proc() -> bool {
 	if st.backdrop.view != {} do st.backdrop_sets = backdrop_sets
 	if st.placeholder_view != {} do st.placeholder_set = placeholder_set
 	for entry in entries {
-		if tex, ok := st.textures[entry.id]; ok {
+		if entry.external {
+			if ext, ok := st.external[entry.id]; ok {
+				ext.set = entry.set
+				st.external[entry.id] = ext
+			}
+		} else if tex, ok := st.textures[entry.id]; ok {
 			tex.set = entry.set
 			st.textures[entry.id] = tex
 		}
@@ -487,6 +514,21 @@ ui_layer_bounds :: proc(cpu: ^GPU_UI_State, padding: f32) -> (bounds: [4]f32, ok
 	return bounds, ok
 }
 
+// ui_texture_set resolves a UI command's texture id to its descriptor set,
+// checking renderer-owned external textures as well as uploaded UI textures.
+ui_texture_set :: proc(st: ^UI_Render_State, id: u32) -> (set: vk.DescriptorSet, ok: bool) {
+	if id == 0 do return {}, false
+	if ext, found := st.external[id]; found {
+		if ext.set == {} do return {}, false
+		return ext.set, true
+	}
+	if tex, found := st.textures[id]; found {
+		if tex.set == {} do return {}, false
+		return tex.set, true
+	}
+	return {}, false
+}
+
 // ui_layer_paint replays the retained frame into the layer when it changed.
 // Returns false only when there is nothing at all to composite.
 @(private)
@@ -583,9 +625,9 @@ ui_layer_paint :: proc(
 			vk.CmdBindIndexBuffer(cmd, ib.buffer.buffer, 0, .UINT32)
 			for command in cpu.commands {
 				if command.index_count == 0 do continue
-				gpu_tex, found := st.textures[command.texture]
-				if !found || gpu_tex.set == {} do continue
-				sets := [2]vk.DescriptorSet {gpu_tex.set, st.backdrop_sets[slot]}
+				tex_set, found := ui_texture_set(st, command.texture)
+				if !found do continue
+				sets := [2]vk.DescriptorSet {tex_set, st.backdrop_sets[slot]}
 				vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 2, &sets[0], 0, nil)
 				vk.CmdDrawIndexed(cmd, command.index_count, 1, command.index_offset, 0, 0)
 			}
@@ -1047,6 +1089,7 @@ vulkan_ui_init :: proc() -> bool {
 	st.vertex_shader = vert
 	st.fragment_shader = frag
 	st.textures = make(map[u32]UI_GPU_Texture)
+	st.external = make(map[u32]UI_External_Texture)
 	st.initialized = true
 
 	// Retained layer + its compositing pipeline. Both are optional: without
@@ -1119,6 +1162,10 @@ vulkan_ui_shutdown :: proc() {
 		ui_destroy_gpu_texture(&tex)
 	}
 	delete(st.textures)
+	for _, &ext in st.external {
+		ui_destroy_external_texture(&ext)
+	}
+	delete(st.external)
 
 	for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		ui_destroy_buffer(&st.vertex_buffers[slot])
@@ -1154,6 +1201,15 @@ ui_destroy_gpu_texture :: proc(tex: ^UI_GPU_Texture) {
 	}
 	vulkan_destroy_image_now(&tex.image)
 	tex^ = {}
+}
+
+ui_destroy_external_texture :: proc(ext: ^UI_External_Texture) {
+	if ext == nil do return
+	if ext.set != {} {
+		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, UI_RENDER.descriptor_pool, 1, &ext.set)
+	}
+	// The view belongs to the preview target producer, not the UI overlay.
+	ext^ = {}
 }
 
 ui_destroy_buffer :: proc(buf: ^UI_GPU_Buffer) {
@@ -1433,6 +1489,76 @@ vulkan_ui_prepare_blocking :: proc(cpu: ^GPU_UI_State) -> bool {
 	return true
 }
 
+// ui_prepare_external_textures reconciles renderer-owned external textures
+// (preview viewports) with the ids the UI bound. The producer supplies the
+// image view and a revision that changes when its target is recreated.
+@(private)
+ui_prepare_external_textures :: proc(st: ^UI_Render_State, cpu: ^GPU_UI_State) {
+	// Drop mappings the UI unbound or the producer stopped offering.
+	removed: [dynamic]u32
+	defer delete(removed)
+	for id in st.external {
+		if _, ok := cpu.external_textures[id]; !ok do append(&removed, id)
+	}
+	for id in removed {
+		if ext, ok := st.external[id]; ok {
+			ui_destroy_external_texture(&ext)
+			delete_key(&st.external, id)
+		}
+	}
+
+	for id, wanted in cpu.external_textures {
+		view, revision, ok := preview_ui_texture_target(id)
+		if !ok || view == {} {
+			if ext, had := st.external[id]; had {
+				ui_destroy_external_texture(&ext)
+				delete_key(&st.external, id)
+			}
+			continue
+		}
+		if existing, found := st.external[id]; found {
+			if existing.view == view && existing.revision == revision {
+				existing.width = wanted.width
+				existing.height = wanted.height
+				st.external[id] = existing
+				continue
+			}
+			// The producer recreated its target: the descriptor set now points at
+			// a destroyed view, so wait for the old submissions before replacing.
+			vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
+			ui_destroy_external_texture(&existing)
+			delete_key(&st.external, id)
+		}
+		sets: [1]vk.DescriptorSet
+		if !ui_allocate_descriptor_sets(st.texture_layout, sets[:]) {
+			log.warn("[BF_GPU/Vulkan] UI external texture: descriptor set allocation failed")
+			continue
+		}
+		set := sets[0]
+		image_info := vk.DescriptorImageInfo {
+			sampler     = st.sampler,
+			imageView   = view,
+			imageLayout = .SHADER_READ_ONLY_OPTIMAL,
+		}
+		write := vk.WriteDescriptorSet {
+			sType           = .WRITE_DESCRIPTOR_SET,
+			dstSet          = set,
+			dstBinding      = 0,
+			descriptorType  = .COMBINED_IMAGE_SAMPLER,
+			descriptorCount = 1,
+			pImageInfo      = &image_info,
+		}
+		vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, 1, &write, 0, nil)
+		st.external[id] = UI_External_Texture {
+			set      = set,
+			view     = view,
+			width    = wanted.width,
+			height   = wanted.height,
+			revision = revision,
+		}
+	}
+}
+
 // vulkan_ui_prepare_frame reconciles the GPU texture table with the CPU one.
 // Runs on the render thread before the frame command buffer is recorded.
 vulkan_ui_prepare_frame :: proc() {
@@ -1469,6 +1595,8 @@ vulkan_ui_prepare_frame :: proc() {
 			delete_key(&st.textures, id)
 		}
 	}
+
+	ui_prepare_external_textures(st, cpu)
 
 	if len(cpu.pending) == 0 {
 		cpu.textures_dirty = false
@@ -1742,9 +1870,9 @@ vulkan_ui_draw :: proc(cmd: vk.CommandBuffer, image_index: u32) -> bool {
 
 	for command in cpu.commands {
 		if command.index_count == 0 do continue
-		gpu_tex, found := st.textures[command.texture]
-		if !found || gpu_tex.set == {} do continue
-		sets := [2]vk.DescriptorSet {gpu_tex.set, st.backdrop_sets[slot]}
+		tex_set, found := ui_texture_set(st, command.texture)
+		if !found do continue
+		sets := [2]vk.DescriptorSet {tex_set, st.backdrop_sets[slot]}
 		vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 2, &sets[0], 0, nil)
 		vk.CmdDrawIndexed(cmd, command.index_count, 1, command.index_offset, 0, 0)
 	}

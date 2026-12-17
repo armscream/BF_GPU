@@ -738,6 +738,22 @@ render_record_readback :: proc(rec: ^Frame_Recorder) -> bool {
 	return readback_record(frame_recorder_command_buffer(rec))
 }
 
+@(private)
+render_record_preview :: proc(rec: ^Frame_Recorder) -> bool {
+	return preview_render_record(frame_recorder_command_buffer(rec))
+}
+
+// Preview viewports render into their own offscreen targets, independent of
+// the scene targets and swapchain. The pass runs before the UI overlay so the
+// overlay can sample the freshly rendered target in the same frame.
+render_pass_preview :: proc() -> Frame_Pass_Desc {
+	return Frame_Pass_Desc {
+		name   = "BF_GPU.Preview",
+		phase  = .Frame,
+		record = render_record_preview,
+	}
+}
+
 // Copies the parity-investigation resources into host memory. Runs after
 // Submit_End so frame timing is unaffected.
 render_pass_readback :: proc() -> Frame_Pass_Desc {

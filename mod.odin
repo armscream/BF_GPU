@@ -9,6 +9,7 @@ import "core:log"
 import "core:os"
 import "../../Core"
 
+import CoreEditor "../../Core/Editor"
 import CoreUI "../../Core/UI"
 // Window dimensions come from the engine-owned Project_Settings through
 // lib_context_query; Core globals are per-DLL zero copies.
@@ -378,6 +379,35 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		destroy_animation_service(cast(rawptr)anim)
 	} else {
 		log.info("[Renderer] Animation service registered (BF_GPU.Anim)")
+	}
+
+	preview_state_ensure_init(context.allocator)
+	preview_audit := new_preview_actor_service(context.allocator)
+	if preview_audit == nil {
+		log.warn("[Renderer] Failed to allocate preview actor service.")
+	} else if !api.add_service(ctx, Core.Service_Registration {
+		name     = CoreEditor.PREVIEW_ACTOR_SERVICE_NAME,
+		instance = cast(rawptr)preview_audit,
+		destroy  = preview_actor_service_destroy_abi,
+	}) {
+		log.warn("[Renderer] Failed to register preview actor service.")
+		preview_actor_service_destroy_abi(cast(rawptr)preview_audit)
+	} else {
+		log.info("[Renderer] Preview actor service registered (BF_GPU.PreviewActors)")
+	}
+
+	preview_views := new_preview_viewport_service(context.allocator)
+	if preview_views == nil {
+		log.warn("[Renderer] Failed to allocate preview viewport service.")
+	} else if !api.add_service(ctx, Core.Service_Registration {
+		name     = CoreEditor.PREVIEW_VIEWPORT_SERVICE_NAME,
+		instance = cast(rawptr)preview_views,
+		destroy  = preview_viewport_service_destroy_abi,
+	}) {
+		log.warn("[Renderer] Failed to register preview viewport service.")
+		preview_viewport_service_destroy_abi(cast(rawptr)preview_views)
+	} else {
+		log.info("[Renderer] Preview viewport service registered (BF_GPU.PreviewViewports)")
 	}
 
 	// UI overlay hand-off: BF_UI copies its CalcUI draw list into the Core/ui_draw

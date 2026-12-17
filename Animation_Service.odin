@@ -135,6 +135,10 @@ animation_service_play_clip :: proc(
 	desc: ^Core.Animation_Playback_Desc,
 ) -> bool {
 	_ = instance
+	if actor, locked := preview_actor_from_handle(handle); locked {
+		defer preview_actor_unlock()
+		return preview_actor_play_clip(actor, desc)
+	}
 	gpu, entity, ok := animation_service_target(handle)
 	if !ok do return false
 	return anim_gpu_play_clip(gpu, entity, desc)
@@ -149,6 +153,10 @@ animation_service_blend_clips :: proc(
 	speed: f32,
 ) -> bool {
 	_ = instance
+	if actor, locked := preview_actor_from_handle(handle); locked {
+		defer preview_actor_unlock()
+		return preview_actor_blend_clips(actor, samples, count, speed)
+	}
 	gpu, entity, ok := animation_service_target(handle)
 	if !ok do return false
 	return anim_gpu_blend_clips(gpu, entity, samples, count, speed)
@@ -161,6 +169,10 @@ animation_service_set_time :: proc(
 	seconds: f32,
 ) -> bool {
 	_ = instance
+	if actor, locked := preview_actor_from_handle(handle); locked {
+		defer preview_actor_unlock()
+		return preview_actor_set_time(actor, seconds)
+	}
 	gpu, entity, ok := animation_service_target(handle)
 	if !ok do return false
 	return anim_gpu_set_time(gpu, entity, seconds)
@@ -173,6 +185,10 @@ animation_service_pause :: proc(
 	paused: bool,
 ) -> bool {
 	_ = instance
+	if actor, locked := preview_actor_from_handle(handle); locked {
+		defer preview_actor_unlock()
+		return preview_actor_pause(actor, paused)
+	}
 	gpu, entity, ok := animation_service_target(handle)
 	if !ok do return false
 	return anim_gpu_pause(gpu, entity, paused)
@@ -185,6 +201,10 @@ animation_service_set_speed :: proc(
 	speed: f32,
 ) -> bool {
 	_ = instance
+	if actor, locked := preview_actor_from_handle(handle); locked {
+		defer preview_actor_unlock()
+		return preview_actor_set_speed(actor, speed)
+	}
 	gpu, entity, ok := animation_service_target(handle)
 	if !ok do return false
 	return anim_gpu_set_speed(gpu, entity, speed)
@@ -245,6 +265,12 @@ animation_service_set_hidden_bone :: proc(
 	bone: string,
 ) -> bool {
 	_ = instance
+	if actor, locked := preview_actor_from_handle(handle); locked {
+		defer preview_actor_unlock()
+		if len(bone) == 0 do return preview_actor_set_hidden_bones(actor, nil)
+		one := [1]string{bone}
+		return preview_actor_set_hidden_bones(actor, one[:])
+	}
 	gpu, entity, ok := animation_service_target(handle)
 	if !ok do return false
 	return anim_gpu_set_hidden_bone(gpu, entity, bone)
@@ -258,6 +284,11 @@ animation_service_set_hidden_bones :: proc(
 	count: u32,
 ) -> bool {
 	_ = instance
+	if actor, locked := preview_actor_from_handle(handle); locked {
+		defer preview_actor_unlock()
+		if count == 0 || bones == nil do return preview_actor_set_hidden_bones(actor, nil)
+		return preview_actor_set_hidden_bones(actor, bones[:int(count)])
+	}
 	gpu, entity, ok := animation_service_target(handle)
 	if !ok do return false
 	if count == 0 || bones == nil do return anim_gpu_set_hidden_bones(gpu, entity, nil)
@@ -294,6 +325,10 @@ animation_service_set_look_at :: proc(
 	weight: f32,
 ) -> bool {
 	_ = instance
+	if actor, locked := preview_actor_from_handle(handle); locked {
+		defer preview_actor_unlock()
+		return preview_actor_set_look_at(actor, direction, weight)
+	}
 	gpu, entity, ok := animation_service_target(handle)
 	if !ok do return false
 	return anim_gpu_set_look_at(gpu, entity, direction, weight)

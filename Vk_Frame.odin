@@ -310,6 +310,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	}
 
 	// Dirty UI atlas pages upload via a one-shot command buffer before recording.
+	preview_render_prepare_frame()
 	vulkan_ui_prepare_frame()
 
 	if !vulkan_begin_command_buffer(frame.command_buffer) do return vulkan_frame_fail("begin-graphics-cmd")
@@ -423,6 +424,10 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	if !SCENE_HIDDEN && vulkan_meshlet_initialized() {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_meshlet(ctx, image_index)) do return false
 	}
+
+	// Preview viewports draw independently of the map scene and swapchain; run
+	// before the UI overlay so embedded panels sample this frame's target.
+	if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_preview()) do return false
 
 	// Retained UI overlay, last frame pass: blends on top before present. The post
 	// chain folds it into the composite when it writes the swapchain directly.

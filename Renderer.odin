@@ -405,6 +405,7 @@ renderer_shutdown :: proc() {
 
 	gpu_completion_teardown()
 	readback_shutdown()
+	preview_render_shutdown()
 	s.scheduler = nil
 	asset_loader_destroy(&s.asset_loader, s.backend)
 	gpu_environment_destroy(s.backend, &s.environment)
@@ -762,8 +763,18 @@ renderer_set_extraction_scope :: proc(scope: Extraction_Scope) {
 // renderer_set_preview_mode makes extraction skip every MapDB entity so an
 // editor tool can publish a map-free preview. Cameras, lights and the post chain
 // still run, so the overlays composite exactly as they do over a level.
+// Toggling the mode drops the extraction chunk cache: preview frames emit no
+// chunks, so the cached versions and previous chunk lists must not be replayed
+// when the level view returns.
 renderer_set_preview_mode :: proc(active: bool) {
-	BF_GPU_STATE.module.preview_active = active
+	s := &BF_GPU_STATE.module
+	if s.preview_active == active do return
+	s.preview_active = active
+	if s.initialized {
+		extraction_plan_invalidate_cache(&s.extract_plan)
+		clear(&s.scene.prev_chunks)
+		clear(&s.scene.prev_chunk_instances)
+	}
 }
 
 renderer_extraction_stats :: proc() -> Extraction_Stats {

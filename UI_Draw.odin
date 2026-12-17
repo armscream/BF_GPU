@@ -30,12 +30,20 @@ GPU_UI_Pending_Upload :: struct {
 	full:   bool,
 }
 
+GPU_UI_External_Texture :: struct {
+	width:    i32,
+	height:   i32,
+}
+
 GPU_UI_State :: struct {
 	allocator:   mem.Allocator,
 	vertices:    [dynamic]CoreUI.UI_Draw_Vertex,
 	indices:     [dynamic]u32,
 	commands:    [dynamic]CoreUI.UI_Draw_Command,
 	textures:    map[u32]GPU_UI_Texture,
+	// external_textures are renderer-owned GPU images bound as UI texture ids
+	// (preview viewports). They never pass through the CPU upload queue.
+	external_textures: map[u32]GPU_UI_External_Texture,
 	pending:     [dynamic]GPU_UI_Pending_Upload,
 	// Torn-out panels: one per popup window, with its own draw list and
 	// swapchain. See UI_Targets.odin.
@@ -80,21 +88,24 @@ gpu_ui_service_new :: proc(allocator: mem.Allocator = context.allocator) -> ^GPU
 		return nil
 	}
 	block.state = GPU_UI_State{
-		allocator = allocator,
-		textures  = make(map[u32]GPU_UI_Texture, allocator),
-		pending   = make([dynamic]GPU_UI_Pending_Upload, 0, 16, allocator),
-		targets   = make([dynamic]GPU_UI_Target, 0, 4, allocator),
+		allocator         = allocator,
+		textures          = make(map[u32]GPU_UI_Texture, allocator),
+		external_textures = make(map[u32]GPU_UI_External_Texture, allocator),
+		pending           = make([dynamic]GPU_UI_Pending_Upload, 0, 16, allocator),
+		targets           = make([dynamic]GPU_UI_Target, 0, 4, allocator),
 	}
 	block.vtable = CoreUI.UI_Draw_Service_ABI{
-		instance        = cast(rawptr)&block.vtable,
-		destroy         = gpu_ui_service_destroy,
-		texture_create  = gpu_ui_texture_create,
-		texture_update  = gpu_ui_texture_update,
-		texture_destroy = gpu_ui_texture_destroy,
-		submit          = gpu_ui_submit,
-		target_submit   = gpu_ui_target_submit,
-		target_release  = gpu_ui_target_release,
-		api_version     = CoreUI.UI_DRAW_SERVICE_VERSION,
+		instance                = cast(rawptr)&block.vtable,
+		destroy                 = gpu_ui_service_destroy,
+		texture_create          = gpu_ui_texture_create,
+		texture_update          = gpu_ui_texture_update,
+		texture_destroy         = gpu_ui_texture_destroy,
+		submit                  = gpu_ui_submit,
+		target_submit           = gpu_ui_target_submit,
+		target_release          = gpu_ui_target_release,
+		api_version             = CoreUI.UI_DRAW_SERVICE_VERSION,
+		texture_bind_external   = gpu_ui_texture_bind_external,
+		texture_unbind_external = gpu_ui_texture_unbind_external,
 	}
 	return block
 }
@@ -111,6 +122,7 @@ gpu_ui_service_destroy :: proc(instance: rawptr) {
 	}
 	delete(state.pending)
 	delete(state.textures)
+	delete(state.external_textures)
 
 	for i := len(state.targets) - 1; i >= 0; i -= 1 {
 		ui_target_gpu_destroy(&state.targets[i])
@@ -229,6 +241,50 @@ gpu_ui_texture_destroy :: proc(instance: rawptr, id: u32) {
 		delete_key(&state.textures, id)
 		state.textures_dirty = true
 	}
+	if _, ok := state.external_textures[id]; ok {
+		delete_key(&state.external_textures, id)
+	}
+}
+
+// gpu_ui_texture_bind_external registers a renderer-owned GPU image as a UI
+// texture handle. The renderer supplies the dimensions and owns the image,
+// view, sampler and descriptor set; this only records the mapping so the draw
+// pass can resolve the texture id without a CPU upload.
+gpu_ui_texture_bind_external :: proc(
+	instance: rawptr,
+	id: u32,
+	width, height: i32,
+) -> bool {
+	block := cast(^GPU_UI_Service_Block)instance
+	if block == nil || id == CoreUI.UI_ICON_NONE || width <= 0 || height <= 0 {
+		return false
+	}
+	state := &block.state
+	if state.external_textures == nil {
+		state.external_textures = make(map[u32]GPU_UI_External_Texture, state.allocator)
+	}
+	state.external_textures[id] = GPU_UI_External_Texture{width = width, height = height}
+	return true
+}
+
+gpu_ui_texture_unbind_external :: proc(instance: rawptr, id: u32) {
+	block := cast(^GPU_UI_Service_Block)instance
+	if block == nil || id == CoreUI.UI_ICON_NONE do return
+	if _, ok := block.state.external_textures[id]; ok {
+		delete_key(&block.state.external_textures, id)
+	}
+}
+
+// Internal helpers so BF_GPU providers can bind their own targets without
+// resolving the service registry again.
+gpu_ui_external_bind :: proc(id: u32, width, height: i32) -> bool {
+	if GPU_UI_BLOCK == nil do return false
+	return gpu_ui_texture_bind_external(cast(rawptr)&GPU_UI_BLOCK.vtable, id, width, height)
+}
+
+gpu_ui_external_unbind :: proc(id: u32) {
+	if GPU_UI_BLOCK == nil do return
+	gpu_ui_texture_unbind_external(cast(rawptr)&GPU_UI_BLOCK.vtable, id)
 }
 
 @(private)
