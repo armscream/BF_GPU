@@ -885,11 +885,15 @@ Debug_GPU_State :: struct {
 	terrain_node_mapped:     [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_root_buffers:    [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	terrain_root_mapped:     [MAX_FRAMES_IN_FLIGHT]rawptr,
-	// Micro-decal normal-depth layer. One RGBA8 storage buffer per slot, sized to
-	// TERRAIN_DECAL_MAX_RES and uploaded only when the layer revision moves.
-	terrain_decal_buffers:      [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	terrain_decal_mapped:       [MAX_FRAMES_IN_FLIGHT]rawptr,
-	terrain_slot_decal_revision: [MAX_FRAMES_IN_FLIGHT]u64,
+	// Micro-decal normal-depth layers: one RGBA8 storage buffer per slot and
+	// terrain instance, plus the small textured-decal lists. Uploaded only when
+	// the layer/list revision moves.
+	terrain_decal_buffers:           [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_decal_mapped:            [MAX_FRAMES_IN_FLIGHT]rawptr,
+	terrain_decal_list_buffers:      [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	terrain_decal_list_mapped:       [MAX_FRAMES_IN_FLIGHT]rawptr,
+	terrain_slot_decal_revision:     [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u64,
+	terrain_slot_decal_list_revision: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u64,
 	// Terrain splat layer. One greyscale storage buffer per slot, uploaded when
 	// the editor's layer-id map revision moves.
 	terrain_splat_buffers:       [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
@@ -1397,7 +1401,7 @@ vulkan_debug_init :: proc() -> bool {
 				vertex_shader          = tvert,
 				fragment_shader        = tfrag,
 				push_constant_size     = u32(size_of(PC_Terrain)),
-				descriptor_set_layouts = nil,
+				descriptor_set_layouts = vulkan_descriptor_pipeline_layouts(),
 				color_formats          = formats[:],
 				depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
 				depth_test             = true,
@@ -1414,7 +1418,8 @@ vulkan_debug_init :: proc() -> bool {
 				samples                = vulkan_traditional_msaa_samples(),
 				blend_enable           = false,
 				line_list              = false,
-				uses_classic_sets      = true,
+				// Use the shared bindless layout for textured decals.
+				uses_classic_sets      = false,
 			}
 			if tp := vulkan_create_graphics_pipeline(&tdesc); tp != nil {
 				st.terrain_pipeline = tp
@@ -1604,10 +1609,11 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			}
 
-			// Micro-decal normal-depth layer: one storage buffer per slot, read by the
+			// Micro-decal normal-depth layers: one storage buffer per slot covering
+			// every terrain instance, plus the textured-decal lists, read by the
 			// terrain fragment through the root header.
 			decal_buf, decal_created := vulkan_create_buffer(
-				TERRAIN_DECAL_BUFFER_BYTES,
+				TERRAIN_DECAL_TOTAL_BYTES,
 				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
 				.CPU_TO_GPU,
 			)
@@ -1618,6 +1624,20 @@ vulkan_debug_init :: proc() -> bool {
 					st.terrain_decal_mapped[slot] = decal_mapped
 				} else {
 					vulkan_destroy_buffer_now(&decal_buf)
+				}
+			}
+			decal_list_buf, decal_list_created := vulkan_create_buffer(
+				TERRAIN_DECAL_LIST_TOTAL_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.CPU_TO_GPU,
+			)
+			if decal_list_created {
+				decal_list_mapped: rawptr
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, decal_list_buf.allocation, &decal_list_mapped) == .SUCCESS {
+					st.terrain_decal_list_buffers[slot] = decal_list_buf
+					st.terrain_decal_list_mapped[slot] = decal_list_mapped
+				} else {
+					vulkan_destroy_buffer_now(&decal_list_buf)
 				}
 			}
 
@@ -1834,6 +1854,12 @@ vulkan_debug_shutdown :: proc() {
 				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_decal_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.terrain_decal_buffers[slot])
+		}
+		if st.terrain_decal_list_buffers[slot].allocation != nil {
+			if st.terrain_decal_list_mapped[slot] != nil {
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.terrain_decal_list_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.terrain_decal_list_buffers[slot])
 		}
 		if st.terrain_splat_buffers[slot].allocation != nil {
 			if st.terrain_splat_mapped[slot] != nil {

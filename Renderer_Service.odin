@@ -681,6 +681,38 @@ renderer_service_terrain_decals_clear :: proc() {
 	terrain_decals_clear()
 }
 
+renderer_service_terrain_decals_configure_at :: proc(
+	index: u32,
+	origin_x, origin_z, span: f32,
+	resolution: u32,
+) -> bool {
+	return terrain_decals_configure_at(int(index), origin_x, origin_z, span, resolution)
+}
+
+renderer_service_terrain_decal_stamp_shaped_at :: proc(
+	index: u32,
+	world_x, world_z, radius, normal_x, normal_z, depth, strength, shoulder: f32,
+) -> bool {
+	return terrain_decal_stamp_shaped_at(
+		int(index), world_x, world_z, radius, normal_x, normal_z, depth, strength, shoulder,
+	)
+}
+
+renderer_service_terrain_decal_stamp_textured_at :: proc(
+	index: u32,
+	world_x, world_z, radius, rotation, normal_x, normal_z, depth, strength, shoulder: f32,
+	texture_index: u32,
+) -> bool {
+	return terrain_decal_stamp_textured_at(
+		int(index), world_x, world_z, radius, rotation, normal_x, normal_z, depth, strength,
+		shoulder, texture_index,
+	)
+}
+
+renderer_service_terrain_decals_clear_at :: proc(index: u32) {
+	terrain_decals_clear_at(int(index))
+}
+
 renderer_service_terrain_splat_set :: proc(
 	origin_x, origin_z, span: f32,
 	width, height: u32,
@@ -975,6 +1007,10 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.terrain_decal_stamp      = renderer_service_terrain_decal_stamp
 	svc.terrain_decal_stamp_shaped = renderer_service_terrain_decal_stamp_shaped
 	svc.terrain_decals_clear     = renderer_service_terrain_decals_clear
+	svc.terrain_decals_configure_at = renderer_service_terrain_decals_configure_at
+	svc.terrain_decal_stamp_shaped_at = renderer_service_terrain_decal_stamp_shaped_at
+	svc.terrain_decal_stamp_textured_at = renderer_service_terrain_decal_stamp_textured_at
+	svc.terrain_decals_clear_at = renderer_service_terrain_decals_clear_at
 	svc.terrain_splat_set        = renderer_service_terrain_splat_set
 	svc.terrain_splat_clear      = renderer_service_terrain_splat_clear
 	svc.set_culling_debug_frozen = renderer_set_culling_debug_frozen

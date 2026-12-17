@@ -526,9 +526,14 @@ Terrain_Root :: struct {
 	splat:        u64,
 	splat_info:   [4]f32,
 	splat_params: [4]f32,
+	// Textured-decal list for this instance (appended so the earlier field
+	// offsets stay untouched). decal_list_info.x is the entry count.
+	decal_list:      u64,
+	pad1:            u64,
+	decal_list_info: [4]f32,
 }
 
-#assert(size_of(Terrain_Root) == 144)
+#assert(size_of(Terrain_Root) == 176)
 
 // TerrainHzbCulling.comp push constant. The candidate count is published by
 // TerrainCull.comp and read from its buffer; the host dispatch is bounded by the
@@ -1202,10 +1207,10 @@ terrain_mesh_set_at :: proc(index: int, desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	cells := state.cells
 	sync.mutex_unlock(&state.lock)
 
-	if index == 0 && cells > 0 {
+	if cells > 0 {
 		span := f32(cells) * cell_size
 		res := u32(clamp(int(cells) * 2, int(TERRAIN_DECAL_MIN_RES), int(TERRAIN_DECAL_MAX_RES)))
-		_ = terrain_decals_configure(origin.x, origin.z, span, res)
+		_ = terrain_decals_configure_at(index, origin.x, origin.z, span, res)
 	}
 	return true
 }
@@ -1270,7 +1275,7 @@ terrain_mesh_clear_at :: proc(index: int) {
 	state.allocator = {}
 	state.revision += 1
 	sync.mutex_unlock(&state.lock)
-	if index == 0 do terrain_decals_clear()
+	terrain_decals_clear_at(index)
 }
 
 // terrain_mesh_stop_background_builds joins every instance's clipmap worker. Must
@@ -3447,13 +3452,12 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 		state.origin.x + span,
 		state.origin.z + span,
 	}
-	// The micro-decal and splat layers are per active-region world-space data.
+	// Each region owns its micro-decal layers; the splat layer stays on the
+	// active region (instance 0).
+	terrain_decals_upload_slot(slot, root, index)
 	if index == 0 {
-		terrain_decals_upload_slot(slot, root)
 		terrain_splat_upload_slot(slot, root)
 	} else {
-		root.decals = 0
-		root.decal = {0, 0, 0, 0}
 		root.splat = 0
 		root.splat_info = {0, 0, 0, 0}
 		root.splat_params = {0, 0, 0, 0}
@@ -3548,9 +3552,9 @@ terrain_mesh_bind_pipeline :: proc(cmd: vk.CommandBuffer, slot: int, debug_code:
 	pipeline, pipeline_layout := vulkan_pipeline_vk(active)
 	if pipeline == {} || pipeline_layout == {} do return {}, false
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
-	if use_generated {
-		vulkan_descriptor_bind_sets(cmd, .GRAPHICS, pipeline_layout, 0, 3, slot)
-	}
+	// Every surface pipeline now carries the shared bindless layout for
+	// textured decals; wireframe and generated share the same layout.
+	vulkan_descriptor_bind_sets(cmd, .GRAPHICS, pipeline_layout, 0, 3, slot)
 	return pipeline_layout, true
 }
 
@@ -4270,11 +4274,9 @@ terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 	if pipeline == {} || layout == {} do return false
 
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
-	if use_generated {
-		// The generated depth fragment samples the opacity-mask texture, so its
-		// pipeline layout includes the bindless set (set 1).
-		vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, slot)
-	}
+	// The terrain pipeline layouts include the bindless set (set 1) so textured
+	// decals and generated opacity masks can sample textures.
+	vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, slot)
 	base := PC_Terrain {
 		eye_xy    = {camera.eye.x, camera.eye.y},
 		view_proj = camera.view_proj_vulkan,

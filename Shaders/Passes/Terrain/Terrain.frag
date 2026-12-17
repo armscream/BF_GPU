@@ -1,5 +1,10 @@
 #version 460
 #extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(set = 1, binding = 3) uniform texture2D bfTextures[];
+layout(set = 1, binding = 5) uniform texture2DArray bfTextureArrays[];
+layout(set = 1, binding = 6) uniform sampler bfSamplers[];
 
 // Terrain surface pass (Render_Domain.Terrain): a real material shader instead
 // of baked vertex colour. It implements the prototype look (base colour +
@@ -44,6 +49,16 @@ layout(buffer_reference, std430) readonly buffer TerrainDecalBuffer {
     uint data[];
 };
 
+struct TerrainDecalEntry {
+    vec4 center_rot;   // x, z, radius, rotation (radians)
+    vec4 normal_depth; // shading normal x, z, depth, strength
+    vec4 params;       // shoulder, texture index bits, unused, unused
+};
+
+layout(buffer_reference, std430) readonly buffer TerrainDecalListBuffer {
+    TerrainDecalEntry data[];
+};
+
 layout(buffer_reference, std430) readonly buffer TerrainSplatBuffer {
     uint data[];
 };
@@ -63,6 +78,9 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainSplatBuffer splat;
     vec4 splat_info;   // origin.x, origin.z, width, height
     vec4 splat_params; // span, active_layer, layer_count, unused
+    TerrainDecalListBuffer decal_list;
+    uvec2 pad3;
+    vec4 decal_list_info; // x = entry count
 };
 
 layout(push_constant) uniform PushConstants {
@@ -107,6 +125,20 @@ vec4 terrain_decal_sample(vec2 world_xz) {
     vec4 c01 = unpackUnorm4x8(terrain_decal_texel(i0.x,     i0.y + 1, res));
     vec4 c11 = unpackUnorm4x8(terrain_decal_texel(i0.x + 1, i0.y + 1, res));
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+vec4 terrain_decal_texture(uint packed, vec2 uv) {
+    uint ti = packed & 0x00FFFFFFu;
+    uint si = packed >> 24u;
+    if ((ti & 0x00800000u) != 0u) {
+        uint atlas = ti & 0x3FFFu;
+        uint layer = (ti >> 14u) & 0xFFu;
+        return texture(
+            sampler2DArray(bfTextureArrays[nonuniformEXT(atlas)], bfSamplers[nonuniformEXT(si)]),
+            vec3(uv, float(layer)));
+    }
+    return texture(
+        sampler2D(bfTextures[nonuniformEXT(ti)], bfSamplers[nonuniformEXT(si)]), uv);
 }
 
 // Automatic LOD-invariant macro normal blend for the terrain surface shading.
@@ -183,6 +215,35 @@ void main() {
         vec2 dnormal = dec.rg * 2.0 - 1.0;
         normal = normalize(normal + vec3(dnormal.x, 0.0, dnormal.y) * dec.a);
         colour *= 1.0 - dec.b * dec.a * 0.25;
+    }
+
+    // Textured-decals list: sample aligned albedo and apply the same shading
+    // perturbation. Count is 0 when the instance has no textured marks.
+    uint decal_count = uint(pc.terrain.decal_list_info.x + 0.5);
+    for (uint di = 0u; di < decal_count; ++di) {
+        TerrainDecalEntry e = pc.terrain.decal_list.data[di];
+        vec2 centre = e.center_rot.xy;
+        float radius = max(e.center_rot.z, 1e-6);
+        float rot = e.center_rot.w;
+        vec2 d = v_world.xz - centre;
+        float cs = cos(rot);
+        float sn = sin(rot);
+        vec2 local = vec2(d.x * cs + d.y * sn, -d.x * sn + d.y * cs) / radius;
+        float d2 = dot(local, local);
+        if (d2 >= 1.0) continue;
+        float falloff = 1.0 - d2;
+        float shoulder = clamp(e.params.x, 0.0, 1.0);
+        if (shoulder > 0.0) falloff = pow(falloff, 1.0 - 0.85 * shoulder);
+        falloff = falloff * falloff * (3.0 - 2.0 * falloff);
+        float w = clamp(e.normal_depth.w, 0.0, 1.0) * falloff;
+        if (w <= 0.0) continue;
+        uint tex = floatBitsToUint(e.params.y);
+        vec4 texel = vec4(1.0, 1.0, 1.0, 1.0);
+        if (tex != 0xFFFFFFFFu) texel = terrain_decal_texture(tex, local * 0.5 + 0.5);
+        vec2 dn = e.normal_depth.xy;
+        normal = normalize(normal + vec3(dn.x, 0.0, dn.y) * w);
+        colour = mix(colour, texel.rgb, clamp(w * texel.a, 0.0, 1.0));
+        colour *= 1.0 - clamp(e.normal_depth.z, 0.0, 1.0) * w * 0.25;
     }
 
     float ndl = max(dot(normal, normalize(pc.material1.yzw)), 0.0);
