@@ -374,59 +374,107 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	hzb_prepass := (!frozen_cull || frozen_build) && !SCENE_HIDDEN && gpu != nil && ctx != nil &&
 		vulkan_traditional_hzb_prepass_available()
 
-	// First culling pass: with the prepass it disables occlusion for the prepass
-	// list; otherwise it is the final cull. Frozen frames use the pinned pyramid.
-	if !SCENE_HIDDEN && gpu != nil && ctx != nil && vulkan_culling_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx, hzb_prepass)) do return false
-	}
-
-	// Draw compaction: dense list for the indirect-count draws. Skipped on CPU visibility.
-	if !SCENE_HIDDEN && gpu != nil && ctx != nil && !gpu.cpu_visibility && vulkan_compaction_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_compaction(ctx)) do return false
-	}
-
-	if hzb_prepass {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_depth_prepass(ctx)) do return false
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_hiz(ctx)) do return false
-		// Re-cull against the freshly built pyramid for the shading draws.
-		if vulkan_culling_initialized() {
-			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx, false)) do return false
+	// Record one complete cull -> shadow -> geometry -> post chain per split
+	// pane. Panes share the uploaded scene and post targets, and their synthetic
+	// cameras live in the GPU camera pool; the ViewPane pass patches the shared
+	// frame context and clip rect before each pane's passes run.
+	multi_pane := !SCENE_HIDDEN && gpu != nil && ctx != nil && view_panes_frame_count() > 0
+	if multi_pane {
+		// Panes share the base frame context; HZB temporal validity and the
+		// occlusion flags are computed once against the focused camera, so split
+		// frames run without occlusion culling instead of mixing viewpoints.
+		pane_hzb_prepass := hzb_prepass && !multi_pane
+		view_panes_frame_begin(ctx)
+		for pane_index in 0 ..< view_panes_frame_count() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_view_begin(pane_index)) do return false
+			if vulkan_culling_initialized() {
+				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx, pane_hzb_prepass)) do return false
+			}
+			if !gpu.cpu_visibility && vulkan_compaction_initialized() {
+				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_compaction(ctx)) do return false
+			}
+			if pane_hzb_prepass {
+				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_depth_prepass(ctx)) do return false
+				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_hiz(ctx)) do return false
+				if vulkan_culling_initialized() {
+					if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx, false)) do return false
+				}
+				if !gpu.cpu_visibility && vulkan_compaction_initialized() {
+					if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_compaction(ctx)) do return false
+				}
+			}
+			if vulkan_traditional_geometry_ready() && !render_probe_skip_shadow() {
+				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_shadow(ctx)) do return false
+			}
+			if BF_GPU_STATE.module.light_tiles && vulkan_light_culling_initialized() {
+				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_light_culling(ctx)) do return false
+			}
+			if vulkan_traditional_initialized() {
+				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_traditional(ctx, image_index)) do return false
+			}
+			if vulkan_post_chain_initialized() {
+				if !frame_recorder_add_pass(&FRAME_RECORDER, post_chain_pass_decl(ctx, image_index)) do return false
+			}
+			if pane_hzb_prepass && !frozen_cull && !gpu.cpu_visibility && vulkan_hiz_initialized() {
+				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_hiz(ctx)) do return false
+			}
 		}
-		if !gpu.cpu_visibility && vulkan_compaction_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_view_end()) do return false
+	} else {
+		// First culling pass: with the prepass it disables occlusion for the prepass
+		// list; otherwise it is the final cull. Frozen frames use the pinned pyramid.
+		if !SCENE_HIDDEN && gpu != nil && ctx != nil && vulkan_culling_initialized() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx, hzb_prepass)) do return false
+		}
+
+		// Draw compaction: dense list for the indirect-count draws. Skipped on CPU visibility.
+		if !SCENE_HIDDEN && gpu != nil && ctx != nil && !gpu.cpu_visibility && vulkan_compaction_initialized() {
 			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_compaction(ctx)) do return false
 		}
-	}
 
-	// Directional shadow map; skipped while the traditional geometry target is not ready.
-	if vulkan_traditional_geometry_ready() && !render_probe_skip_shadow() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_shadow(ctx)) do return false
-	}
+		if hzb_prepass {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_depth_prepass(ctx)) do return false
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_hiz(ctx)) do return false
+			// Re-cull against the freshly built pyramid for the shading draws.
+			if vulkan_culling_initialized() {
+				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_culling(ctx, false)) do return false
+			}
+			if !gpu.cpu_visibility && vulkan_compaction_initialized() {
+				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_compaction(ctx)) do return false
+			}
+		}
 
-	// Forward+ light culling: one workgroup per 16x16 tile; must run before
-	// shading. BF_GPU_LIGHT_TILES=0 skips it for A/B testing.
-	if !SCENE_HIDDEN && gpu != nil && ctx != nil && BF_GPU_STATE.module.light_tiles && vulkan_light_culling_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_light_culling(ctx)) do return false
-	}
+		// Directional shadow map; skipped while the traditional geometry target is not ready.
+		if vulkan_traditional_geometry_ready() && !render_probe_skip_shadow() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_shadow(ctx)) do return false
+		}
 
-	// Traditional indirect rendering + sky / bloom / composite chain.
-	if vulkan_traditional_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_traditional(ctx, image_index)) do return false
-	}
+		// Forward+ light culling: one workgroup per 16x16 tile; must run before
+		// shading. BF_GPU_LIGHT_TILES=0 skips it for A/B testing.
+		if !SCENE_HIDDEN && gpu != nil && ctx != nil && BF_GPU_STATE.module.light_tiles && vulkan_light_culling_initialized() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_light_culling(ctx)) do return false
+		}
 
-	// Post chain: exposure / AO / bloom / composite / FXAA.
-	if !SCENE_HIDDEN && gpu != nil && ctx != nil && vulkan_post_chain_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, post_chain_pass_decl(ctx, image_index)) do return false
-	}
+		// Traditional indirect rendering + sky / bloom / composite chain.
+		if vulkan_traditional_initialized() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_traditional(ctx, image_index)) do return false
+		}
 
-	// Hi-Z end-of-frame rebuild: only the fallback path (MSAA / mesh shaders /
-	// prepass disabled) still builds next frame's pyramid here.
-	if !hzb_prepass && !frozen_cull && !SCENE_HIDDEN && gpu != nil && !gpu.cpu_visibility && vulkan_hiz_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_hiz(ctx)) do return false
-	}
+		// Post chain: exposure / AO / bloom / composite / FXAA.
+		if !SCENE_HIDDEN && gpu != nil && ctx != nil && vulkan_post_chain_initialized() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, post_chain_pass_decl(ctx, image_index)) do return false
+		}
 
-	// Meshlet (task + mesh shader) pass when BF_GPU_Mesh is attached and supported.
-	if !SCENE_HIDDEN && vulkan_meshlet_initialized() {
-		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_meshlet(ctx, image_index)) do return false
+		// Hi-Z end-of-frame rebuild: only the fallback path (MSAA / mesh shaders /
+		// prepass disabled) still builds next frame's pyramid here.
+		if !hzb_prepass && !frozen_cull && !SCENE_HIDDEN && gpu != nil && !gpu.cpu_visibility && vulkan_hiz_initialized() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_hiz(ctx)) do return false
+		}
+
+		// Meshlet (task + mesh shader) pass when BF_GPU_Mesh is attached and supported.
+		if !SCENE_HIDDEN && vulkan_meshlet_initialized() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_meshlet(ctx, image_index)) do return false
+		}
 	}
 
 	// Preview viewports draw independently of the map scene and swapchain; run

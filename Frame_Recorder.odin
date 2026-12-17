@@ -15,7 +15,7 @@ import vk "vendor:vulkan"
 //
 // The Hi-Z depth-prepass path records the culling + compaction chain twice and
 // adds a prepass, so the table needs headroom over the old 16.
-FRAME_RECORDER_MAX_PASSES :: 24
+FRAME_RECORDER_MAX_PASSES :: 96
 
 // FRAME_RECORDER_MAX_RESOURCE_REFS bounds the reads / writes declared by a
 // single pass. Declarations describe intent for diagnostics only.
@@ -112,6 +112,8 @@ Frame_Pass_Desc :: struct {
 	record:      Frame_Pass_Record,
 	timer:       Timer_Slot,
 	timer_valid: bool,
+	// view_index selects the split-view pane for per-pane pass bodies.
+	view_index:  u32,
 }
 
 frame_pass_read :: proc(pass: ^Frame_Pass_Desc, ref: Frame_Resource_Ref) {
@@ -157,6 +159,7 @@ Frame_Recorder :: struct {
 	// Pass bodies read it to pick the queue-compatible variant of their
 	// barriers (see render_record_upload).
 	recording_compute: bool,
+	current_view_index: u32,
 }
 
 // FRAME_RECORDER is the single per-frame recorder. It is package state (not
@@ -296,6 +299,7 @@ frame_recorder_pass :: proc(recorder: ^Frame_Recorder, index: int) -> ^Frame_Pas
 frame_recorder_run_pass :: proc(recorder: ^Frame_Recorder, pass: ^Frame_Pass_Desc) -> bool {
 	target := recorder.cmd
 	recorder.recording_compute = false
+	recorder.current_view_index = pass.view_index
 	if pass.queue == .Compute && recorder.compute_cmd != {} {
 		target = recorder.compute_cmd
 		recorder.recording_compute = true

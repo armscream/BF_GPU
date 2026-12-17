@@ -148,6 +148,12 @@ vulkan_traditional_render_extent :: proc() -> vk.Extent2D {
 		}
 	}
 
+	// Split viewports render every pane at the shared maximum pane extent; one
+	// post chain target set then serves all panes.
+	if pane_extent, pane_active := view_panes_target_extent(extent); pane_active {
+		return pane_extent
+	}
+
 	// Editor clips 3D scene to the viewport cell; render at clip resolution so
 	// aspect, post targets and tile grid follow it.
 	clip := scene_clip_rect(extent)

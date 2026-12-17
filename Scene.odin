@@ -1961,6 +1961,15 @@ gpu_scene_update_cameras :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.frame_main_camera_entity = u32(scene.main_camera_entity.ix)
 	gpu.frame_active_camera_entity = u32(scene.active_camera_entity.ix)
 
+	max_entity: u32 = 0
+	for camera in scene.cameras {
+		max_entity = max(max_entity, u32(camera.entity.ix))
+	}
+
+	// Split-view pane cameras use synthetic ids past every real camera so the
+	// shaders resolve them through the same camera sparse map.
+	view_panes_update_cameras(gpu, scene, max_entity + 1)
+
 	// CullingBounds freeze: append a synthetic camera with the freeze matrices
 	// and point culling at it. Shading still resolves activeCameraEntity, so the
 	// view can move while the culled set stays pinned.
@@ -1973,14 +1982,9 @@ gpu_scene_update_cameras :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 			CULLING_FROZEN_CAMERA_VALID = true
 		}
 		if CULLING_FROZEN_CAMERA_VALID {
-			// Entity id one past every real camera entity: never collides and stays
-			// stable across frozen frames (sparse_map_clear keeps array length, so
-			// using len() would grow the map every frame).
-			max_entity: u32 = 0
-			for camera in scene.cameras {
-				max_entity = max(max_entity, u32(camera.entity.ix))
-			}
-			entity := max_entity + 1
+			// Entity id past the real cameras and reserved pane ids: never collides
+			// and stays stable across frozen frames.
+			entity := max_entity + u32(RENDER_MAX_VIEW_PANES) + 1
 			dense := u32(len(gpu.cameras.data))
 			append(&gpu.cameras.data, CULLING_FROZEN_CAMERA)
 			sparse_map_assign(&gpu.sparse.cameras, entity, dense)
@@ -1992,7 +1996,6 @@ gpu_scene_update_cameras :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	}
 }
 
-@(private = "file")
 gpu_camera_from_render_camera :: proc(camera: Render_Camera) -> Gpu_Camera {
 	out: Gpu_Camera
 	out.view = camera.view

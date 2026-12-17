@@ -718,6 +718,10 @@ renderer_service_set_scene_clip :: proc(rect: [4]f32) {
 	set_scene_clip(rect)
 }
 
+renderer_service_set_view_panes :: proc(panes: [^]Core.Renderer_View_Pane, count: u32) {
+	set_view_panes(panes, count)
+}
+
 renderer_service_set_viewport_visible :: proc(visible: bool) {
 	set_scene_visible(visible)
 }
@@ -976,6 +980,7 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.set_culling_debug_frozen = renderer_set_culling_debug_frozen
 	svc.get_culling_debug_frozen = renderer_get_culling_debug_frozen
 	svc.set_scene_clip      = renderer_service_set_scene_clip
+	svc.set_view_panes      = renderer_service_set_view_panes
 	svc.set_viewport_visible = renderer_service_set_viewport_visible
 	svc.set_world           = renderer_service_set_world
 	svc.active_world        = renderer_service_active_world

@@ -16,6 +16,8 @@ mat4_mul :: mth.mat4_mul
 mat4_transform_point :: mth.mat4_transform_point
 mat4_from_trs :: mth.mat4_from_trs
 mat4_inverse :: mth.mat4_inverse
+mat4_perspective :: mth.mat4_perspective
+mat4_orthographic :: mth.mat4_orthographic
 
 mat3_from_mat4 :: proc(m: mth.Mat4) -> [9]f32 {
 	return [9]f32{m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]}
@@ -100,34 +102,6 @@ mat4_affine_inverse :: proc(m: mth.Mat4) -> (out: mth.Mat4, ok: bool) {
 	return out, true
 }
 
-// fov_y is in radians.
-mat4_perspective :: proc(fov_y, aspect, near, far: f32) -> mth.Mat4 {
-	out: mth.Mat4
-	if fov_y <= 0 || aspect <= 0 || near <= 0 || far <= near {
-		return MAT4_IDENTITY
-	}
-	f := 1.0 / math.tan(fov_y * 0.5)
-	out[0] = f / aspect
-	out[5] = f
-	out[10] = far / (near - far)
-	out[11] = -1
-	out[14] = (far * near) / (near - far)
-	return out
-}
-
-// `height` is the full vertical extent in world units.
-mat4_orthographic :: proc(height, aspect, near, far: f32) -> mth.Mat4 {
-	out: mth.Mat4
-	if height <= 0 || aspect <= 0 || far <= near {
-		return MAT4_IDENTITY
-	}
-	out[0] = 2.0 / (height * aspect)
-	out[5] = 2.0 / height
-	out[10] = 1.0 / (near - far)
-	out[14] = near / (near - far)
-	out[15] = 1
-	return out
-}
 
 // Negates the Y row, converting a Y-up projection into Vulkan orientation.
 mat4_y_flip :: proc(m: mth.Mat4) -> mth.Mat4 {

@@ -1002,14 +1002,17 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	}
 
 	// A camera cut or projection change makes the previous pyramid an unsound
-	// occluder, disabling occlusion for this frame.
-	hiz_camera_valid := true
+	// occluder, disabling occlusion for this frame. Split-view panes each render
+	// a different camera after this check, so occlusion is disabled while their
+	// synthetic cameras are published.
+	multi_pane := view_panes_frame_count() > 0
+	hiz_camera_valid := !multi_pane
 	// On the depth-prepass path the shading cull reads a fresh pyramid, but the
 	// *prepass* cull samples the resident previous-frame pyramid and may only do
 	// so when the current camera matches the viewpoint that built it.
 	temporal_cull_valid := false
 	vulkan_hiz_clear_camera_cut_flag()
-	if s.settings.hiz_occlusion && !s.gpu.cpu_visibility && vulkan_hiz_initialized() {
+	if !multi_pane && s.settings.hiz_occlusion && !s.gpu.cpu_visibility && vulkan_hiz_initialized() {
 		camera: ^Gpu_Camera = nil
 		cam_index := int(s.gpu.frame_active_camera)
 		// While frozen, the pyramid is pinned to the culling camera; on unfreeze the

@@ -1261,12 +1261,21 @@ scene_visible :: proc() -> bool {
 	return visible
 }
 
-set_scene_clip :: proc(rect: [4]f32) {
+// scene_clip_write updates the clip rect without touching the host viewport
+// size; pane recording uses it between panes.
+@(private)
+scene_clip_write :: proc(rect: [4]f32) {
 	r := rect
 	if !(r[2] > 0) || !(r[3] > 0) do r = {0, 0, 1, 1}
 	sync.mutex_lock(&SCENE_CLIP.lock)
 	SCENE_CLIP.rect = r
 	sync.mutex_unlock(&SCENE_CLIP.lock)
+}
+
+set_scene_clip :: proc(rect: [4]f32) {
+	r := rect
+	if !(r[2] > 0) || !(r[3] > 0) do r = {0, 0, 1, 1}
+	scene_clip_write(r)
 
 	// The 3D pass renders at the clip resolution so the camera aspect and the
 	// post chain targets match the viewport cell instead of the whole window.

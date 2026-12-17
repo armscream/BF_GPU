@@ -21,12 +21,32 @@ render_record_upload :: proc(rec: ^Frame_Recorder) -> bool {
 	if rec.gpu == nil || rec.ctx == nil do return true
 	// Upload copies use the recorder's queue; on compute, destination barriers
 	// must not name graphics-only stages.
+	cmd := frame_recorder_command_buffer(rec)
 	vulkan_upload_scene(
-		frame_recorder_command_buffer(rec),
+		cmd,
 		rec.ctx,
 		rec.gpu,
 		rec.recording_compute,
 	)
+	// Split-view frames patch the shared frame context buffer per pane. When
+	// the last pane is closed the cached upload may skip the base copy, so push
+	// the host base context explicitly on the transition.
+	if view_panes_consume_base_restore() {
+		entry := VULKAN_BUFFER_MAP[rec.ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].handle]
+		if entry != nil && entry.buffer != {} {
+			ctx := &rec.ctx.frame_ctx
+			vk.CmdUpdateBuffer(
+				cmd, entry.buffer, 0, vk.DeviceSize(size_of(Gpu_Frame_Global_Context)),
+				rawptr(ctx),
+			)
+			frame_recorder_buffer_barrier(
+				cmd, entry.buffer, 0, vk.DeviceSize(size_of(Gpu_Frame_Global_Context)),
+				{.TRANSFER}, {.TRANSFER_WRITE},
+				{.COMPUTE_SHADER, .VERTEX_SHADER, .FRAGMENT_SHADER, .DRAW_INDIRECT},
+				{.SHADER_READ, .INDIRECT_COMMAND_READ},
+			)
+		}
+	}
 	return true
 }
 
