@@ -2227,22 +2227,15 @@ vulkan_record_traditional_passes :: proc(
 	main_thermal_needed := !scope_view_frame_aux()
 	thermal_ready := main_thermal_needed &&
 		BF_GPU_STATE.module.settings.post.thermal_mode != .Off &&
-		st.thermal.image != {} &&
+		st.thermal.image != {} && st.thermal_depth.image != {} &&
 		traditional_pick(VULKAN_TRADITIONAL_STATE.pipeline_thermal, VULKAN_TRADITIONAL_STATE.pipeline_thermal_static) != nil &&
-		VULKAN_TRADITIONAL_STATE.depth_image != {}
-	if msaa && thermal_ready {
-		vulkan_traditional_transition_depth(cmd_buffer, .DEPTH_STENCIL_READ_ONLY_OPTIMAL, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-	}
+		traditional_pick(VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass, VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_static) != nil
 	if thermal_ready && !vulkan_traditional_record_thermal(cmd_buffer, frame_ctx, base_pc, split_opaque) {
 		log.error("[BF_GPU/Vulkan] traditional: thermal pass failed")
 		return false
 	}
 
-	if msaa {
-		if thermal_ready {
-			vulkan_traditional_transition_depth(cmd_buffer, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .DEPTH_STENCIL_READ_ONLY_OPTIMAL)
-		}
-	} else {
+	if !msaa {
 		vulkan_traditional_transition_depth(cmd_buffer, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .DEPTH_STENCIL_READ_ONLY_OPTIMAL)
 		post_chain_transition_color(cmd_buffer, st.hdr.image, st.hdr.layout, .SHADER_READ_ONLY_OPTIMAL)
 		st.hdr.layout = .SHADER_READ_ONLY_OPTIMAL
@@ -2259,8 +2252,9 @@ vulkan_record_traditional_passes :: proc(
 	return true
 }
 
-// Dedicated temperature G-buffer pass over the opaque bucket. Runs after HDR
-// resolve so it can test the single-sample resolved depth.
+// Dedicated temperature G-buffer pass over the opaque bucket. Renders at
+// sensor resolution with its own matching depth prepass, so the thermal G-buffer
+// stays independent of the main scene depth extent and target resolution.
 @(private)
 vulkan_traditional_record_thermal :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -2268,18 +2262,105 @@ vulkan_traditional_record_thermal :: proc(
 	base_pc: PC_Traditional_Meshlet_Pass,
 	split_opaque: bool,
 ) -> bool {
-	state := &VULKAN_TRADITIONAL_STATE
 	st := &BF_GPU_STATE.vulkan.post_chain
+	return vulkan_traditional_record_thermal_target(
+		cmd_buffer, frame_ctx, base_pc, split_opaque, &st.thermal, &st.thermal_depth)
+}
+
+@(private)
+vulkan_traditional_record_thermal_target :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+	base_pc: PC_Traditional_Meshlet_Pass,
+	split_opaque: bool,
+	target: ^Post_Target,
+	depth_target: ^Post_Target,
+) -> bool {
+	if target == nil || depth_target == nil do return true
+	if target.image == {} || target.view == {} do return true
+	if depth_target.image == {} || depth_target.view == {} do return true
+	if BF_GPU_STATE.module.settings.post.thermal_mode == .Off do return true
+
+	state := &VULKAN_TRADITIONAL_STATE
 	pipeline, layout := vulkan_pipeline_vk(traditional_pick(
 		state.pipeline_thermal, state.pipeline_thermal_static))
 	if pipeline == {} || layout == {} do return true
+	prepass_pipeline, prepass_layout := vulkan_pipeline_vk(traditional_pick(
+		state.pipeline_depth_prepass, state.pipeline_depth_prepass_static))
+	if prepass_pipeline == {} || prepass_layout == {} do return true
 
-	post_chain_transition_color(cmd_buffer, st.thermal.image, st.thermal.layout, .COLOR_ATTACHMENT_OPTIMAL)
-	st.thermal.layout = .COLOR_ATTACHMENT_OPTIMAL
+	fid := int(BF_GPU_STATE.vulkan.frame_index)
+	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT do return false
+	extent := target.extent
+	if extent.width == 0 || extent.height == 0 do return false
 
+	if depth_target.layout != .DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+		vulkan_traditional_transition_depth_image(
+			cmd_buffer, depth_target.image, depth_target.layout,
+			.DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+		depth_target.layout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+	}
+
+	viewport := vk.Viewport {
+		x = 0, y = 0,
+		width = f32(extent.width), height = f32(extent.height),
+		minDepth = 0, maxDepth = 1,
+	}
+	scissor := vk.Rect2D{offset = {0, 0}, extent = extent}
+	vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
+	vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
+	if ib := traditional_index_buffer(); ib != {} {
+		vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
+	}
+
+	// Matching low-res depth prepass over the opaque bucket + terrain.
+	prepass_depth := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = depth_target.view,
+		imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		loadOp      = .CLEAR,
+		storeOp     = .STORE,
+		clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
+	}
+	prepass_info := vk.RenderingInfo {
+		sType = .RENDERING_INFO,
+		renderArea = vk.Rect2D{offset = {0, 0}, extent = extent},
+		layerCount           = 1,
+		colorAttachmentCount = 0,
+		pColorAttachments    = nil,
+		pDepthAttachment     = &prepass_depth,
+		pStencilAttachment   = &prepass_depth,
+	}
+	vk.CmdBeginRendering(cmd_buffer, &prepass_info)
+	vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, prepass_layout, 0, 3, fid)
+	prepass_ok := true
+	if !split_opaque {
+		prepass_ok = vulkan_traditional_draw_pass(
+			cmd_buffer, frame_ctx, prepass_pipeline, prepass_layout, base_pc,
+			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
+		)
+	} else {
+		prepass_ok = vulkan_traditional_draw_pass(
+			cmd_buffer, frame_ctx, prepass_pipeline, prepass_layout, base_pc,
+			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
+		) && vulkan_traditional_draw_pass(
+			cmd_buffer, frame_ctx, prepass_pipeline, prepass_layout, base_pc,
+			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE,
+		)
+	}
+	if prepass_ok {
+		_ = terrain_mesh_record_depth_prepass(cmd_buffer)
+	}
+	vk.CmdEndRendering(cmd_buffer)
+	if !prepass_ok do return false
+
+	if target.layout != .COLOR_ATTACHMENT_OPTIMAL {
+		post_chain_transition_color(cmd_buffer, target.image, target.layout, .COLOR_ATTACHMENT_OPTIMAL)
+		target.layout = .COLOR_ATTACHMENT_OPTIMAL
+	}
 	color_attachment := vk.RenderingAttachmentInfo {
 		sType       = .RENDERING_ATTACHMENT_INFO,
-		imageView   = st.thermal.view,
+		imageView   = target.view,
 		imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
 		loadOp      = .CLEAR,
 		storeOp     = .STORE,
@@ -2287,7 +2368,7 @@ vulkan_traditional_record_thermal :: proc(
 	}
 	depth_attachment := vk.RenderingAttachmentInfo {
 		sType       = .RENDERING_ATTACHMENT_INFO,
-		imageView   = state.depth_image_view,
+		imageView   = depth_target.view,
 		imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
 		loadOp      = .LOAD,
 		storeOp     = .STORE,
@@ -2295,10 +2376,7 @@ vulkan_traditional_record_thermal :: proc(
 	}
 	rendering_info := vk.RenderingInfo {
 		sType = .RENDERING_INFO,
-		renderArea = vk.Rect2D {
-			offset = vk.Offset2D{x = 0, y = 0},
-			extent = st.render_extent,
-		},
+		renderArea = vk.Rect2D{offset = {0, 0}, extent = extent},
 		layerCount           = 1,
 		colorAttachmentCount = 1,
 		pColorAttachments    = &color_attachment,
@@ -2306,41 +2384,29 @@ vulkan_traditional_record_thermal :: proc(
 		pStencilAttachment   = &depth_attachment,
 	}
 	vk.CmdBeginRendering(cmd_buffer, &rendering_info)
-
-	viewport := vk.Viewport {
-		x = 0, y = 0,
-		width = f32(st.render_extent.width), height = f32(st.render_extent.height),
-		minDepth = 0, maxDepth = 1,
-	}
-	scissor := vk.Rect2D{offset = {0, 0}, extent = st.render_extent}
 	vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
 	vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
+	if ib := traditional_index_buffer(); ib != {} {
+		vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
+	}
+	vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
 
-	if BF_GPU_STATE.module.settings.post.thermal_mode != .Off {
-		if ib := traditional_index_buffer(); ib != {} {
-			vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
-		}
-		fid := int(BF_GPU_STATE.vulkan.frame_index)
-		if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
-			vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
-			ok := vulkan_traditional_draw_pass(
-				cmd_buffer, frame_ctx, pipeline, layout, base_pc,
-				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
-			)
-			if ok && split_opaque {
-				ok = vulkan_traditional_draw_pass(
-					cmd_buffer, frame_ctx, pipeline, layout, base_pc,
-					TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE,
-				)
-			}
-			if !ok {
-				vk.CmdEndRendering(cmd_buffer)
-				return false
-			}
-		}
-		// Heightfield temperature: draw the terrain into the thermal target with
-		// the generated or prototype temperature shader once the opaque scene
-		// has populated depth.
+	ok := true
+	if !split_opaque {
+		ok = vulkan_traditional_draw_pass(
+			cmd_buffer, frame_ctx, pipeline, layout, base_pc,
+			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
+		)
+	} else {
+		ok = vulkan_traditional_draw_pass(
+			cmd_buffer, frame_ctx, pipeline, layout, base_pc,
+			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
+		) && vulkan_traditional_draw_pass(
+			cmd_buffer, frame_ctx, pipeline, layout, base_pc,
+			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE,
+		)
+	}
+	if ok {
 		thermal_pipeline := rawptr(nil)
 		if DEBUG_STATE.terrain_generated && DEBUG_STATE.terrain_generated_thermal_pipeline != nil {
 			thermal_pipeline = DEBUG_STATE.terrain_generated_thermal_pipeline
@@ -2353,9 +2419,9 @@ vulkan_traditional_record_thermal :: proc(
 	}
 
 	vk.CmdEndRendering(cmd_buffer)
-	post_chain_transition_color(cmd_buffer, st.thermal.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
-	st.thermal.layout = .SHADER_READ_ONLY_OPTIMAL
-	return true
+	post_chain_transition_color(cmd_buffer, target.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+	target.layout = .SHADER_READ_ONLY_OPTIMAL
+	return ok
 }
 
 // Binds one pipeline and issues the draw set for a pass: fragment shader

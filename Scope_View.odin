@@ -50,9 +50,10 @@ Scope_Target_State :: struct {
 	depth:             Post_Target,
 	depth_sample_view: vk.ImageView,
 	display:           Post_Target,
-	// Temperature G-buffer rendered with the auxiliary scope camera so the
-	// fused thermal inset matches the magnified scope/NVG FOV exactly.
+	// Temperature G-buffer rendered with the auxiliary scope camera at sensor
+	// resolution, plus its matching low-res depth prepass target.
 	thermal:           Post_Target,
+	thermal_depth:     Post_Target,
 	// Previous resolved scope display for phosphor persistence; blit-updated.
 	history:           Post_Target,
 	hdr_bindless:      u32,
@@ -242,6 +243,7 @@ scope_view_targets_allocated :: proc() -> bool {
 		SCOPE_TARGET_STATE.depth.image != {} ||
 		SCOPE_TARGET_STATE.display.image != {} ||
 		SCOPE_TARGET_STATE.thermal.image != {} ||
+		SCOPE_TARGET_STATE.thermal_depth.image != {} ||
 		SCOPE_TARGET_STATE.history.image != {} ||
 		SCOPE_TARGET_STATE.depth_sample_view != {}
 }
@@ -260,6 +262,7 @@ scope_view_destroy_targets :: proc() {
 	post_chain_destroy_target(&SCOPE_TARGET_STATE.depth)
 	post_chain_destroy_target(&SCOPE_TARGET_STATE.hdr)
 	post_chain_destroy_target(&SCOPE_TARGET_STATE.display)
+	post_chain_destroy_target(&SCOPE_TARGET_STATE.thermal_depth)
 	post_chain_destroy_target(&SCOPE_TARGET_STATE.thermal)
 	post_chain_destroy_target(&SCOPE_TARGET_STATE.history)
 	SCOPE_TARGET_STATE = {hdr_bindless = INVALID_DESCRIPTOR_INDEX}
@@ -299,17 +302,33 @@ scope_view_create_targets :: proc(display_format: Image_Format) -> bool {
 		return false
 	}
 
+	thermal_extent := Image_Extent_2D{width = THERMAL_TARGET_WIDTH, height = THERMAL_TARGET_HEIGHT}
 	thermal, thermal_ok := post_chain_create_target(
 		.R16_Unorm,
-		image_extent,
+		thermal_extent,
 		{.Color_Attachment, .Sampled},
 	)
 	if !thermal_ok {
 		log.warn("[BF_GPU/Vulkan] scope view: thermal target unavailable; thermal overlay disabled")
 	}
+	thermal_depth := Post_Target{}
+	if thermal_ok {
+		if td, td_ok := post_chain_create_target(
+			.D32_Sfloat_S8_Uint,
+			thermal_extent,
+			{.Depth_Stencil_Attachment},
+		); td_ok {
+			thermal_depth = td
+		} else {
+			post_chain_destroy_target(&thermal)
+			thermal_ok = false
+			log.warn("[BF_GPU/Vulkan] scope view: thermal depth target unavailable; thermal overlay disabled")
+		}
+	}
 
 	entry, entry_ok := VULKAN_IMAGE_MAP[depth.handle]
 	if !entry_ok || entry == nil {
+		post_chain_destroy_target(&thermal_depth)
 		post_chain_destroy_target(&thermal)
 		post_chain_destroy_target(&display)
 		post_chain_destroy_target(&depth)
@@ -324,6 +343,7 @@ scope_view_create_targets :: proc(display_format: Image_Format) -> bool {
 	depth_view_desc.layer_count = 1
 	depth_sample_view, sample_ok := vulkan_create_image_view_for_image(entry, depth_view_desc, {.DEPTH})
 	if !sample_ok || depth_sample_view == {} {
+		post_chain_destroy_target(&thermal_depth)
 		post_chain_destroy_target(&thermal)
 		post_chain_destroy_target(&display)
 		post_chain_destroy_target(&depth)
@@ -351,6 +371,7 @@ scope_view_create_targets :: proc(display_format: Image_Format) -> bool {
 		depth_sample_view = depth_sample_view,
 		display           = display,
 		thermal           = thermal,
+		thermal_depth     = thermal_depth,
 		history           = history,
 		hdr_bindless      = hdr_bindless,
 		thermal_ok        = thermal_ok,
@@ -720,8 +741,8 @@ scope_record_geometry :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_S
 
 	vk.CmdEndRendering(cmd)
 
-	// Thermal G-buffer with the same auxiliary camera and depth buffer while the
-	// scope depth attachment is still in its attachment layout.
+	// Thermal G-buffer with the same auxiliary camera, rendered into its own
+	// low-resolution sensor target and depth prepass.
 	if !scope_record_thermal(cmd, frame_ctx, base_pc, split_opaque) {
 		return false
 	}
@@ -742,6 +763,7 @@ scope_record_thermal :: proc(
 ) -> bool {
 	st := &VULKAN_TRADITIONAL_STATE
 	target := &SCOPE_TARGET_STATE.thermal
+	depth_target := &SCOPE_TARGET_STATE.thermal_depth
 	if target.image == {} || target.view == {} do return true
 
 	transition_unused :: #force_inline proc(cmd: vk.CommandBuffer, target: ^Post_Target) {
@@ -752,97 +774,15 @@ scope_record_thermal :: proc(
 		}
 	}
 
-	if BF_GPU_STATE.module.settings.post.thermal_mode == .Off {
+	if BF_GPU_STATE.module.settings.post.thermal_mode == .Off ||
+	   depth_target.image == {} || depth_target.view == {} ||
+	   traditional_pick(st.pipeline_thermal, st.pipeline_thermal_static) == nil ||
+	   traditional_pick(st.pipeline_depth_prepass, st.pipeline_depth_prepass_static) == nil {
 		transition_unused(cmd, target)
 		return true
 	}
-	pipeline, layout := vulkan_pipeline_vk(traditional_pick(st.pipeline_thermal, st.pipeline_thermal_static))
-	if pipeline == {} || layout == {} {
-		transition_unused(cmd, target)
-		return true
-	}
-
-	if target.layout != .COLOR_ATTACHMENT_OPTIMAL {
-		post_chain_transition_color(cmd, target.image, target.layout, .COLOR_ATTACHMENT_OPTIMAL)
-		target.layout = .COLOR_ATTACHMENT_OPTIMAL
-	}
-	extent := target.extent
-	color_attachment := vk.RenderingAttachmentInfo {
-		sType       = .RENDERING_ATTACHMENT_INFO,
-		imageView   = target.view,
-		imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
-		loadOp      = .CLEAR,
-		storeOp     = .STORE,
-		clearValue  = vk.ClearValue{color = vk.ClearColorValue{float32 = [4]f32{0, 0, 0, 0}}},
-	}
-	depth_attachment := vk.RenderingAttachmentInfo {
-		sType       = .RENDERING_ATTACHMENT_INFO,
-		imageView   = SCOPE_TARGET_STATE.depth.view,
-		imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-		loadOp      = .LOAD,
-		storeOp     = .STORE,
-		clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
-	}
-	rendering_info := vk.RenderingInfo {
-		sType = .RENDERING_INFO,
-		renderArea = vk.Rect2D{offset = {0, 0}, extent = extent},
-		layerCount = 1,
-		colorAttachmentCount = 1,
-		pColorAttachments = &color_attachment,
-		pDepthAttachment = &depth_attachment,
-		pStencilAttachment = &depth_attachment,
-	}
-	vk.CmdBeginRendering(cmd, &rendering_info)
-
-	viewport := vk.Viewport {
-		x = 0, y = 0,
-		width = f32(extent.width), height = f32(extent.height),
-		minDepth = 0, maxDepth = 1,
-	}
-	scissor := vk.Rect2D{offset = {0, 0}, extent = extent}
-	vk.CmdSetViewport(cmd, 0, 1, &viewport)
-	vk.CmdSetScissor(cmd, 0, 1, &scissor)
-	if ib := traditional_index_buffer(); ib != {} {
-		vk.CmdBindIndexBuffer(cmd, ib, 0, .UINT32)
-	}
-	fid := int(BF_GPU_STATE.vulkan.frame_index)
-	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT {
-		vk.CmdEndRendering(cmd)
-		return false
-	}
-	vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, fid)
-
-	ok := true
-	if !split_opaque {
-		ok = vulkan_traditional_draw_pass(
-			cmd, frame_ctx, pipeline, layout, base_pc,
-			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
-		)
-	} else {
-		ok = vulkan_traditional_draw_pass(
-			cmd, frame_ctx, pipeline, layout, base_pc,
-			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
-		) && vulkan_traditional_draw_pass(
-			cmd, frame_ctx, pipeline, layout, base_pc,
-			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE,
-		)
-	}
-	if ok {
-		thermal_pipeline := rawptr(nil)
-		if DEBUG_STATE.terrain_generated && DEBUG_STATE.terrain_generated_thermal_pipeline != nil {
-			thermal_pipeline = DEBUG_STATE.terrain_generated_thermal_pipeline
-		} else if DEBUG_STATE.terrain_thermal_pipeline != nil {
-			thermal_pipeline = DEBUG_STATE.terrain_thermal_pipeline
-		}
-		if thermal_pipeline != nil {
-			_ = terrain_mesh_record_indirect(cmd, thermal_pipeline)
-		}
-	}
-
-	vk.CmdEndRendering(cmd)
-	post_chain_transition_color(cmd, target.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
-	target.layout = .SHADER_READ_ONLY_OPTIMAL
-	return ok
+	return vulkan_traditional_record_thermal_target(
+		cmd, frame_ctx, base_pc, split_opaque, target, depth_target)
 }
 
 @(private)
@@ -906,6 +846,7 @@ render_record_scope_resolve :: proc(rec: ^Frame_Recorder) -> bool {
 	if FRAME_SCOPE.settings.nvg && settings.nvg_decay_ms > 0.0 && scope_view_history_ready() {
 		flags |= POST_FLAG_NVG_HISTORY
 	}
+	if st.nvg_noise.image != {} do flags |= POST_FLAG_NOISE
 	mag := f32(1.0)
 	if FRAME_SCOPE.mode == .Screen_Space {
 		mag = FRAME_SCOPE.settings.magnification * scope_mask_magnification_scale()

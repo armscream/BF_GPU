@@ -754,8 +754,12 @@ Post_Chain_State :: struct {
 	hdr_msaa: Post_Target,
 	// Debug overdraw target (R16_UNORM, additive); DEBUG only.
 	overdraw: Post_Target,
-	// Normalised temperature field written by the dedicated thermal pass.
-	thermal: Post_Target,
+	// Normalised temperature field written by the dedicated thermal pass at
+	// sensor resolution, plus the matching low-res depth prepass target.
+	thermal:       Post_Target,
+	thermal_depth: Post_Target,
+	// Tileable Gaussian grain texture for NVG grain (RGBA8, four channels).
+	nvg_noise: Post_Target,
 	// Previous final frame for phosphor persistence; LDR format, blit-updated.
 	nvg_history: Post_Target,
 	nvg_history_ready: bool,
@@ -764,13 +768,15 @@ Post_Chain_State :: struct {
 	render_extent: vk.Extent2D,
 
 	post_sampler: Gpu_Sampler_Handle,
+	// Repeat/nearest sampler for the tileable NVG noise texture.
+	noise_sampler: Gpu_Sampler_Handle,
 	// Nearest/clamp sampler: depth formats need not support linear filtering.
 	post_depth_sampler: Gpu_Sampler_Handle,
 
 	// One static combined-sampler set per frame in flight. Bindings:
 	//   0 HDR, 1 bloom, 2 environment sky, 3 scene depth, 4 AO, 5 LDR, 6 raw AO,
 	//   7 Hi-Z pyramid, 8 shadow map, 9 overdraw, 10 thermal, 11 NVG history,
-	//   12 scope display texture.
+	//   12 scope display texture, 13 NVG noise.
 	post_static_layout: vk.DescriptorSetLayout,
 	post_static_pool:   vk.DescriptorPool,
 	post_sets:          [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet,
@@ -799,8 +805,15 @@ Post_Chain_State :: struct {
 
 POST_STATIC_SET_COUNT :: MAX_FRAMES_IN_FLIGHT
 // Bindings 0..6 are the scene targets, 7..9 debug views, 10 thermal, 11 NVG history,
-// 12 scope display texture.
-POST_STATIC_BINDING_COUNT :: 13
+// 12 scope display texture, 13 NVG noise.
+POST_STATIC_BINDING_COUNT :: 14
+
+// Thermal target resolution matches the simulated sensor lattice in Composite.frag.
+THERMAL_TARGET_WIDTH  :: u32(320)
+THERMAL_TARGET_HEIGHT :: u32(240)
+
+NVG_NOISE_SIZE   :: 256
+NVG_NOISE_PIXELS :: NVG_NOISE_SIZE * NVG_NOISE_SIZE
 
 // Mirrors Shaders/Includes/PushConstants/PostPassPC.glsl.
 PC_Post_Pass :: struct {
@@ -885,6 +898,7 @@ POST_FLAG_NVG           :: u32(1 << 5)
 POST_FLAG_NVG_HISTORY   :: u32(1 << 6)
 POST_FLAG_SCOPE         :: u32(1 << 7)
 POST_FLAG_SCOPE_OVERLAY :: u32(1 << 8)
+POST_FLAG_NOISE         :: u32(1 << 9)
 
 
 
@@ -1122,13 +1136,28 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		}
 	}
 
+	thermal_extent := Image_Extent_2D{width = THERMAL_TARGET_WIDTH, height = THERMAL_TARGET_HEIGHT}
 	thermal, thermal_ok := post_chain_create_target(
 		.R16_Unorm,
-		Image_Extent_2D{width = extent.width, height = extent.height},
+		thermal_extent,
 		{.Color_Attachment, .Sampled},
 	)
 	if !thermal_ok {
 		log.warn("[BF_GPU/Vulkan] post chain: thermal target unavailable; thermal overlay disabled")
+	}
+	thermal_depth := Post_Target{}
+	if thermal_ok {
+		if td, td_ok := post_chain_create_target(
+			.D32_Sfloat_S8_Uint,
+			thermal_extent,
+			{.Depth_Stencil_Attachment},
+		); td_ok {
+			thermal_depth = td
+		} else {
+			post_chain_destroy_target(&thermal)
+			thermal_ok = false
+			log.warn("[BF_GPU/Vulkan] post chain: thermal depth target unavailable; thermal overlay disabled")
+		}
 	}
 
 	nvg_history := Post_Target{}
@@ -1155,6 +1184,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		sampler = vulkan_backend_create_sampler(sampler_desc)
 		if sampler == GPU_SAMPLER_INVALID {
 			post_chain_destroy_target(&nvg_history)
+			post_chain_destroy_target(&thermal_depth)
 			post_chain_destroy_target(&thermal)
 			post_chain_destroy_target(&overdraw)
 			post_chain_destroy_target(&ldr)
@@ -1177,6 +1207,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	st.hdr_msaa = hdr_msaa
 	st.overdraw = overdraw
 	st.thermal = thermal
+	st.thermal_depth = thermal_depth
 	st.nvg_history = nvg_history
 	st.nvg_history_ready = false
 	st.render_extent = vk.Extent2D{width = extent.width, height = extent.height}
@@ -1194,6 +1225,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		depth_sampler := vulkan_backend_create_sampler(depth_sampler_desc)
 		if depth_sampler == GPU_SAMPLER_INVALID {
 			post_chain_destroy_target(&nvg_history)
+			post_chain_destroy_target(&thermal_depth)
 			post_chain_destroy_target(&thermal)
 			post_chain_destroy_target(&overdraw)
 			post_chain_destroy_target(&ldr)
@@ -1207,6 +1239,38 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 			_ = vulkan_descriptor_bind_sampler(depth_sampler, vk_depth_sampler)
 		}
 		st.post_depth_sampler = depth_sampler
+	}
+
+	// Blue-noise grain texture: static, created once and kept across resizes.
+	if st.nvg_noise.image == {} {
+		if noise, noise_ok := post_chain_create_nvg_noise_target(); noise_ok {
+			if st.noise_sampler == GPU_SAMPLER_INVALID || st.noise_sampler == Gpu_Sampler_Handle(0) {
+				noise_desc := sampler_description_default()
+				noise_desc.min_filter = .Nearest
+				noise_desc.mag_filter = .Nearest
+				noise_desc.mipmap_mode = .Nearest
+				noise_desc.address_u = .Repeat
+				noise_desc.address_v = .Repeat
+				noise_desc.address_w = .Repeat
+				noise_desc.max_lod = 0.0
+				noise_sampler := vulkan_backend_create_sampler(noise_desc)
+				if noise_sampler != GPU_SAMPLER_INVALID {
+					if vk_noise_sampler, ok := VULKAN_SAMPLER_MAP[noise_sampler]; ok {
+						_ = vulkan_descriptor_bind_sampler(noise_sampler, vk_noise_sampler)
+					}
+					st.noise_sampler = noise_sampler
+				} else {
+					log.warn("[BF_GPU/Vulkan] post chain: NVG noise sampler unavailable; hash grain fallback")
+				}
+			}
+			if st.noise_sampler == GPU_SAMPLER_INVALID || st.noise_sampler == Gpu_Sampler_Handle(0) {
+				post_chain_destroy_target(&noise)
+			} else {
+				st.nvg_noise = noise
+			}
+		} else {
+			log.warn("[BF_GPU/Vulkan] post chain: NVG noise texture unavailable; hash grain fallback")
+		}
 	}
 
 	// First creation mints fresh slots; recreation transfers old ones.
@@ -1258,6 +1322,50 @@ post_chain_create_target :: proc(
 	}, true
 }
 
+// Tileable 256x256 white uniform noise, four independent channels. Large
+// enough that tiling is invisible at grain scale, and white so it reads as
+// random scintillation instead of a structured blue-noise pattern. The shader
+// sums the four channels into a Gaussian grain value and reuses individual
+// channels for photon-event selection and brightness.
+@(private)
+post_chain_build_nvg_noise_image :: proc(data: []u8) {
+	TOTAL :: NVG_NOISE_PIXELS
+	seeds := [4]u32{0x9E3779B9, 0x85EBCA6B, 0xC2B2AE35, 0x27D4EB2F}
+	xorshift :: proc(s: ^u32) -> u32 {
+		v := s^
+		v ~= v << 13
+		v ~= v >> 17
+		v ~= v << 5
+		s^ = v
+		return v
+	}
+	for c in 0 ..< 4 {
+		seed := seeds[c]
+		for i in 0 ..< TOTAL {
+			data[i * 4 + c] = u8(xorshift(&seed) >> 24)
+		}
+	}
+}
+
+@(private)
+post_chain_create_nvg_noise_target :: proc() -> (Post_Target, bool) {
+	data := make([]u8, NVG_NOISE_PIXELS * 4)
+	defer delete(data)
+	post_chain_build_nvg_noise_image(data)
+	target, ok := post_chain_create_target(
+		.R8G8B8A8_Unorm,
+		Image_Extent_2D{width = NVG_NOISE_SIZE, height = NVG_NOISE_SIZE},
+		{.Sampled, .Transfer_Dst},
+	)
+	if !ok do return {}, false
+	if !vulkan_backend_upload_image(target.handle, raw_data(data), u64(len(data)), 1) {
+		post_chain_destroy_target(&target)
+		return {}, false
+	}
+	target.layout = .SHADER_READ_ONLY_OPTIMAL
+	return target, true
+}
+
 // Transfers the old image's bindless slot so the texture index stays stable
 // across resize.
 @(private)
@@ -1281,7 +1389,10 @@ post_chain_destroy_targets :: proc(keep_bindless: bool) {
 		if st.bloom.handle != Gpu_Image_Handle(0) do vulkan_descriptor_unbind_texture(st.bloom.handle)
 	}
 	post_chain_destroy_target(&st.nvg_history)
+	post_chain_destroy_target(&st.thermal_depth)
 	post_chain_destroy_target(&st.thermal)
+	// Fixed-size static texture: keep it across extent-driven recreations.
+	if !keep_bindless do post_chain_destroy_target(&st.nvg_noise)
 	post_chain_destroy_target(&st.overdraw)
 	post_chain_destroy_target(&st.hdr_msaa)
 	post_chain_destroy_target(&st.ldr)
@@ -1296,8 +1407,12 @@ post_chain_destroy_targets :: proc(keep_bindless: bool) {
 		if st.post_depth_sampler != GPU_SAMPLER_INVALID && st.post_depth_sampler != Gpu_Sampler_Handle(0) {
 			vulkan_backend_destroy_sampler(st.post_depth_sampler)
 		}
+		if st.noise_sampler != GPU_SAMPLER_INVALID && st.noise_sampler != Gpu_Sampler_Handle(0) {
+			vulkan_backend_destroy_sampler(st.noise_sampler)
+		}
 		st.post_sampler = GPU_SAMPLER_INVALID
 		st.post_depth_sampler = GPU_SAMPLER_INVALID
+		st.noise_sampler = GPU_SAMPLER_INVALID
 	}
 	st.render_extent = {}
 }
@@ -1458,6 +1573,13 @@ post_chain_write_sets :: proc(slot: int) {
 	if overdraw_view == {} do overdraw_view = st.hdr.view
 	thermal_view := st.thermal.view
 	if thermal_view == {} do thermal_view = st.hdr.view
+	noise_view := st.nvg_noise.view
+	noise_sampler: vk.Sampler = sampler
+	if noise_view == {} {
+		noise_view = st.hdr.view
+	} else if s, ok := VULKAN_SAMPLER_MAP[st.noise_sampler]; ok {
+		noise_sampler = s
+	}
 	history_view := st.nvg_history.view
 	if history_view == {} do history_view = st.hdr.view
 	scope_view := scope_view_display_view()
@@ -1479,6 +1601,7 @@ post_chain_write_sets :: proc(slot: int) {
 		{sampler = sampler, imageView = thermal_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = history_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = scope_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = noise_sampler, imageView = noise_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
 	if !st.set_cache_valid[slot] {
@@ -1929,7 +2052,11 @@ post_chain_record :: proc(
 			st.nvg_gate_flushed = false
 		} else {
 			st.nvg_gate_idle_time += dt
-			if st.nvg_gate_idle_time > 5.0 {
+			// Keep running until the exponential eye/afterimage release has
+			// essentially settled; a shorter cutoff would snap the surrounding
+			// view back when the flush step runs.
+			idle_limit := max(f32(5.0), max(settings.nvg_eye_adapt_seconds, 0.1) * 30.0)
+			if st.nvg_gate_idle_time > idle_limit {
 				if st.nvg_gate_flushed {
 					run_gate = false
 				} else {
@@ -2062,6 +2189,7 @@ post_chain_record :: proc(
 	if bloom_available do flags |= POST_FLAG_BLOOM_ACTIVE
 	if settings.nvg_overlay do flags |= POST_FLAG_NVG
 	if history_active && st.nvg_history_ready do flags |= POST_FLAG_NVG_HISTORY
+	if st.nvg_noise.image != {} do flags |= POST_FLAG_NOISE
 	if scope_view_overlay_active() do flags |= POST_FLAG_SCOPE_OVERLAY
 	scope_cx, scope_cy, scope_radius, scope_softness := scope_view_overlay_lens()
 	diag_record_post_state(settings, settings.exposure_mode == .Auto ? 0.0 : exposure)

@@ -44,6 +44,7 @@ layout(set = 0, binding = 9) uniform sampler2D compositeOverdraw;
 layout(set = 0, binding = 10) uniform sampler2D compositeThermal;
 layout(set = 0, binding = 11) uniform sampler2D compositeHistory;
 layout(set = 0, binding = 12) uniform sampler2D compositeScope;
+layout(set = 0, binding = 13) uniform sampler2D compositeNoise;
 
 layout(location = 0) in vec2 outUV;
 layout(location = 0) out vec4 outColor;
@@ -68,6 +69,8 @@ const uint BF_DEBUG_CUSTOM           = 16u;
 const uint BF_DEBUG_UNLIT            = 17u;
 const uint BF_POST_FLAG_SCOPE         = 1u << 7u;
 const uint BF_POST_FLAG_SCOPE_OVERLAY = 1u << 8u;
+const uint BF_POST_FLAG_NOISE         = 1u << 9u;
+const float BF_NVG_NOISE_SIZE         = 256.0;
 
 vec3 bf_tonemap(vec3 x, uint mode) {
     if (mode == 1u) {
@@ -140,16 +143,66 @@ vec3 bf_grain(vec2 fragCoord, float time) {
         bf_grain_hash(p + vec2(t * 5.0, 73.0))) - 0.5;
 }
 
-// Zero-mean, unit-variance Gaussian approximation (Irwin-Hall with four hash
-// samples) evaluated per integer grain cell and frame. Photon/scintillation
-// noise is approximately Gaussian; the previous three-uniform sum was bounded
-// and had 1/3 of the intended standard deviation.
+// Four independent uniform channels from the tileable noise texture, shifted by
+// a per-frame offset. Falls back to four hashes when the texture is unavailable.
+vec4 bf_nvg_noise_sample(vec2 cell, float t) {
+    if ((pc.flags & BF_POST_FLAG_NOISE) != 0u) {
+        vec2 foff = floor(vec2(
+            bf_grain_hash(vec2(t, 1.0)),
+            bf_grain_hash(vec2(t, 2.0))) * BF_NVG_NOISE_SIZE);
+        vec2 uv = (floor(cell) + foff + vec2(0.5)) / BF_NVG_NOISE_SIZE;
+        return texture(compositeNoise, uv);
+    }
+    return vec4(
+        bf_grain_hash(cell + vec2(t * 13.0, t * 7.0)),
+        bf_grain_hash(cell * 1.31 + vec2(t * 11.0 + 37.0, 53.0)),
+        bf_grain_hash(cell * 0.73 + vec2(71.0, t * 5.0 + 29.0)),
+        bf_grain_hash(cell * 1.17 + vec2(t * 3.0 + 13.0, 97.0)));
+}
+
+// Zero-mean, unit-variance Gaussian approximation from the four uniform
+// texture channels (Irwin-Hall), one texture fetch.
 float bf_grain_gaussian(vec2 cell, float t) {
-    float a = bf_grain_hash(cell + vec2(t * 13.0, t * 7.0));
-    float b = bf_grain_hash(cell * 1.31 + vec2(t * 11.0 + 37.0, 53.0));
-    float c = bf_grain_hash(cell * 0.73 + vec2(71.0, t * 5.0 + 29.0));
-    float d = bf_grain_hash(cell * 1.17 + vec2(t * 3.0 + 13.0, 97.0));
-    return clamp((a + b + c + d - 2.0) * 1.7320508, -3.0, 3.0);
+    vec4 n = bf_nvg_noise_sample(cell, t);
+    return clamp((n.r + n.g + n.b + n.a - 2.0) * 1.7320508, -3.0, 3.0);
+}
+
+// Sparse photon speckle and bright photon events. Each event picks a coarse
+// display-space cell from the noise texture, then places a smooth jittered spot
+// inside it. Cell size scales with the target pixel footprint so spots stay
+// round and the same apparent size in the auxiliary scope and main view,
+// instead of landing on the lower-resolution target pixel lattice.
+vec2 bf_nvg_photon_events(
+    vec2 displayCoord, float targetPx, float frame,
+    float sparkBaseChance, float brightBaseChance
+) {
+    float cellPx = max(32.0, 24.0 * targetPx);
+    float cellScale = cellPx / max(targetPx, 0.05);
+    float areaScale = cellScale * cellScale;
+    float sparkChance = clamp(sparkBaseChance * areaScale, 0.0, 0.12);
+    float brightChance = clamp(brightBaseChance * areaScale, 0.0, 0.25);
+    vec2 cellPos = displayCoord / cellPx;
+    vec2 cell = floor(cellPos);
+    vec2 local = fract(cellPos) - 0.5;
+    vec4 rnd = bf_nvg_noise_sample(cell, frame);
+    bool sparkOn = rnd.r < sparkChance;
+    bool brightOn = rnd.g < brightChance;
+    if (!sparkOn && !brightOn) return vec2(0.0);
+    vec2 jitterSpark = vec2(
+        bf_grain_hash(cell + frame * vec2(37.0, 17.0) + 3.0),
+        bf_grain_hash(cell + frame * vec2(11.0, 29.0) + 7.0)) * 2.0 - 1.0;
+    vec2 jitterBright = vec2(
+        bf_grain_hash(cell + frame * vec2(53.0, 19.0) + 17.0),
+        bf_grain_hash(cell + frame * vec2(23.0, 41.0) + 29.0)) * 2.0 - 1.0;
+    float radiusSpark = 1.15 * targetPx / cellPx;
+    float radiusBright = 1.55 * targetPx / cellPx;
+    vec2 centerSpark = jitterSpark * max(0.5 - radiusSpark, 0.0);
+    vec2 centerBright = jitterBright * max(0.5 - radiusBright, 0.0);
+    float spotSpark = 1.0 - smoothstep(radiusSpark * 0.35, radiusSpark, length(local - centerSpark));
+    float spotBright = 1.0 - smoothstep(radiusBright * 0.30, radiusBright, length(local - centerBright));
+    float sparkle = sparkOn ? spotSpark * (0.55 + 0.45 * rnd.b) : 0.0;
+    float brightSparkle = brightOn ? spotBright * (0.70 + 0.30 * rnd.a) : 0.0;
+    return vec2(sparkle, brightSparkle);
 }
 
 // True-black encode pixels at or below the floor, then add grain only in the
@@ -329,30 +382,56 @@ vec3 bf_nvg_sample_scene(
     return col * exposure;
 }
 
-// Dedicated tube-space halo: bright sources scatter into a ring around
-// themselves. Uses a single display-sized ring of source taps instead of the
-// generic scene bloom, so it works identically inside the auxiliary scope.
-float bf_nvg_tube_halo(vec2 src, FrameContextBuffer ctx, float exposure, float display_uv_scale, float invMag) {
-    float strength = ctx.data.nvgHaloStrength;
-    if (strength <= 0.001) return 0.0;
+// Per-neighbour tube overexposure: only scene samples above the autogate knee
+// scatter into the halo, normalized to the output headroom. Midtones stay
+// clean while bright sources bloom strongly as they approach saturation.
+float bf_nvg_overexposure(
+    vec2 uv, FrameContextBuffer ctx, float exposure,
+    float effectiveGain, float glareKnee, float glareRange
+) {
+    vec3 s = texture(compositeSource, clamp(uv, vec2(0.001), vec2(0.999))).rgb;
+    float lum = max(dot(s, vec3(0.2126, 0.7152, 0.0722)), 0.0) * exposure;
+    float lux = lum * ctx.data.nvgInputScale + ctx.data.nvgEbiLux;
+    float x = max(lux * effectiveGain - glareKnee, 0.0) / max(glareRange, 1.0e-4);
+    return x / (1.0 + x);
+}
+
+// One 6-tap ring of a multi-scale tube glare kernel. `radius` is in display
+// heights; `rotation` staggers the rings so the combined 18 taps cover a smooth
+// halo instead of a single visible ring.
+float bf_nvg_glare_ring(
+    vec2 src, float radius, float uv_scale, float aspect, float rotation,
+    FrameContextBuffer ctx, float exposure,
+    float effectiveGain, float glareKnee, float glareRange
+) {
+    float acc = 0.0;
+    for (int i = 0; i < 6; ++i) {
+        float ang = float(i) * 1.04719755 + rotation;
+        vec2 off = vec2(cos(ang) * radius * uv_scale / aspect,
+                        sin(ang) * radius * uv_scale);
+        acc += bf_nvg_overexposure(src + off, ctx, exposure,
+            effectiveGain, glareKnee, glareRange);
+    }
+    return acc * (1.0 / 6.0);
+}
+
+// Multi-scale tube glare: tight halation, medium phosphor bloom and a wide,
+// low-amplitude veiling haze. Works from the HDR source in both the main and
+// auxiliary scope composites, so scope NVG needs no main bloom target.
+float bf_nvg_tube_glare(
+    vec2 src, FrameContextBuffer ctx, float exposure,
+    float effectiveGain, float glareKnee, float glareRange,
+    float display_uv_scale, float invMag
+) {
     float aspect = ctx.data.screenWidth / max(ctx.data.screenHeight, 1.0);
-    float r = 0.018 * display_uv_scale * invMag;
-    vec2 dx = vec2(r / aspect, 0.0);
-    vec2 dy = vec2(0.0, r);
-    vec2 dg = (dx + dy) * 0.70710678;
-    vec2 dh = (dx - dy) * 0.70710678;
-    vec3 lc = vec3(0.2126, 0.7152, 0.0722);
-    vec3 acc = vec3(0.0);
-    acc += texture(compositeSource, clamp(src + dx, vec2(0.001), vec2(0.999))).rgb;
-    acc += texture(compositeSource, clamp(src - dx, vec2(0.001), vec2(0.999))).rgb;
-    acc += texture(compositeSource, clamp(src + dy, vec2(0.001), vec2(0.999))).rgb;
-    acc += texture(compositeSource, clamp(src - dy, vec2(0.001), vec2(0.999))).rgb;
-    acc += texture(compositeSource, clamp(src + dg, vec2(0.001), vec2(0.999))).rgb;
-    acc += texture(compositeSource, clamp(src - dg, vec2(0.001), vec2(0.999))).rgb;
-    acc += texture(compositeSource, clamp(src + dh, vec2(0.001), vec2(0.999))).rgb;
-    acc += texture(compositeSource, clamp(src - dh, vec2(0.001), vec2(0.999))).rgb;
-    float lum = max(dot(acc * 0.125 * exposure, lc), 0.0);
-    return clamp(lum - 0.35, 0.0, 2.0);
+    float uv_scale = display_uv_scale * invMag;
+    float tight = bf_nvg_glare_ring(src, 0.0065, uv_scale, aspect, 0.0,
+        ctx, exposure, effectiveGain, glareKnee, glareRange);
+    float medium = bf_nvg_glare_ring(src, 0.019, uv_scale, aspect, 0.34906585,
+        ctx, exposure, effectiveGain, glareKnee, glareRange);
+    float veil = bf_nvg_glare_ring(src, 0.055, uv_scale, aspect, 0.6981317,
+        ctx, exposure, effectiveGain, glareKnee, glareRange);
+    return tight * 0.45 + medium * 0.35 + veil * 0.20;
 }
 
 // Image-intensifier transfer for the current duty cycle: scene lux -> cd/m2,
@@ -392,16 +471,26 @@ vec4 bf_nvg_overlay(
 	    tubeOut = effectiveKnee * log(1.0 + tubeOut / max(effectiveKnee, 1.0e-4));
 	    tubeOut = min(tubeOut, outputMax);
 	    float outNorm = tubeOut / outputMax;
+	    // EffectiveKnee can open above outputMax at high gain; clamp the glare
+	    // threshold so highlights still bloom as the tube saturates.
+	    float glareKnee = min(effectiveKnee, outputMax * 0.95);
+	    float glareRange = max(outputMax - glareKnee, outputMax * 0.05);
 
     // Bright-source autogate blackout: the whole tube dims briefly.
     outNorm *= 1.0 - clamp(gate.brightExposure * ctx.data.nvgBlackoutStrength, 0.0, 0.95);
 
-    // Halation from bright sources: a dedicated tube-space ring plus the input
-    // scene bloom (when that pass is active for this target).
+    // Halation from bright sources: multi-scale tube-space glare plus the input
+    // scene bloom when that pass is active for this target. Bright-exposure
+    // pulses boost the glare while the gate dims the tube.
     float halo = max(dot(bloom, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-    float tubeHalo = bf_nvg_tube_halo(
-        bf_nvg_src_uv(uv, invMag), ctx, exposure, display_uv_scale, invMag);
-    outNorm += (halo * 0.6 + tubeHalo * 0.15) * ctx.data.nvgHaloStrength;
+    float tubeGlare = 0.0;
+    if (ctx.data.nvgHaloStrength > 0.001) {
+        tubeGlare = bf_nvg_tube_glare(
+            bf_nvg_src_uv(uv, invMag), ctx, exposure,
+            effectiveGain, glareKnee, glareRange, display_uv_scale, invMag);
+    }
+    float glareBoost = 1.0 + 0.65 * clamp(gate.brightExposure, 0.0, 1.0);
+    outNorm += (halo * 0.55 + tubeGlare * 0.90) * ctx.data.nvgHaloStrength * glareBoost;
     outNorm = clamp(outNorm, 0.0, 1.0);
 
     float blackFloor = clamp(ctx.data.nvgBlackFloor, 0.0, 1.0);
@@ -441,17 +530,14 @@ vec4 bf_nvg_overlay(
     float strike = bf_ion_strike(displayCoord, time, ctx.data.nvgIonStrikeSensitivity);
 
 	    // Excess gain adds a modest amount of scintillation snow. Photon speckle is
-	    // always single-pixel and sparse, and newer high-SNR tubes show fewer events.
+	    // sparse, and newer high-SNR tubes show fewer events.
 	    sigma *= 1.0 + excessGain * 0.18;
 	    float generation = clamp((ctx.data.nvgSnr - 17.5) / 13.0, 0.0, 1.0);
-	    vec2 sparkCell = floor(displayCoord);
-	    float sparkFrame = floor(time * 60.0);
-	    float sparkle = 0.0;
+	    float targetPx = max(display_px_per_target_px, 0.05);
+	    float sparkBaseChance = 0.0;
 	    if (excessGain > 0.001) {
-	        float chance = excessGain * 0.00045 * mix(1.0, 0.10, generation) * (1.0 - 0.5 * signal);
-	        chance = clamp(chance, 0.0, 0.00018);
-	        float seed = bf_grain_hash(sparkCell + sparkFrame * vec2(37.0, 17.0) + 3.0);
-	        sparkle = step(1.0 - chance, seed) * (0.55 + 0.45 * bf_grain_hash(sparkCell + frame * 7.0));
+	        sparkBaseChance = excessGain * 0.00045 * mix(1.0, 0.10, generation) * (1.0 - 0.5 * signal);
+	        sparkBaseChance = clamp(sparkBaseChance, 0.0, 0.00018);
 	    }
 
 	    // Rare bright photon events: a separate tier that grows steeply with gain
@@ -459,18 +545,25 @@ vec4 bf_nvg_overlay(
 	    // baseline speckle, and saturates the phosphor. Newer tubes see fewer.
 	    float brightGain = gainNorm * gainNorm;
 	    brightGain *= brightGain;
-	    float brightChance = clamp(brightGain * 0.00004, 0.0, 0.0004);
-	    brightChance *= mix(1.0, 0.08, generation) * (1.0 - 0.4 * signal);
-	    float brightSeed = bf_grain_hash(sparkCell + sparkFrame * vec2(53.0, 29.0) + 17.0);
-	    float brightSparkle = step(1.0 - brightChance, brightSeed) *
-	        (0.70 + 0.30 * bf_grain_hash(sparkCell + frame * 11.0));
+	    float brightBaseChance = clamp(brightGain * 0.00004, 0.0, 0.0004);
+	    brightBaseChance *= mix(1.0, 0.08, generation) * (1.0 - 0.4 * signal);
+	    vec2 photons = bf_nvg_photon_events(
+	        displayCoord, targetPx, frame, sparkBaseChance, brightBaseChance);
+	    float sparkle = photons.x;
+	    float brightSparkle = photons.y;
 
 	    float value = level + grain * sigma + fixedNoise * level * 0.07 + strike * 0.25 +
 	        sparkle * 0.18 + brightSparkle * 1.35;
 	    value = clamp(value, 0.0, 1.0);
 
     vec3 phosphor = bf_phosphor_color(ctx.data.nvgPhosphor);
-    vec3 tube = phosphor * value;
+    // Saturated green phosphor washes toward pale green/white in the hot core;
+    // the surrounding halo stays phosphor-coloured because it is added before
+    // the value is high.
+    float hotCore = smoothstep(0.62, 0.99, value);
+    float highlightDesat = hotCore * mix(0.30, 0.82, greenTube);
+    vec3 tubeColor = mix(phosphor, vec3(1.0), highlightDesat);
+    vec3 tube = tubeColor * value;
 
     return vec4(clamp(tube, 0.0, 1.0), mask);
 }
@@ -1081,9 +1174,10 @@ void main() {
     float grainTime = fogCtx.data.effectTime;
     NVG_AutogateBuffer gate = fogCtx.data.nvgAutogateStateBufferAddr;
     bool mainNvg = (pc.flags & BF_POST_FLAG_NVG) != 0u;
-    bool nvgActive = fogCtx.data.nvgActive != 0u;
-    float green = (fogCtx.data.nvgPhosphor == 0u || fogCtx.data.nvgPhosphor == 2u) ? 1.0 : 0.0;
-    float outsideDim = 1.0 - clamp(fogCtx.data.nvgOutsideDarken * gate.eyeAdaptation * green, 0.0, 0.97);
+    // Eye adaptation and afterimage are smoothed in the autogate state machine;
+    // applying them unconditionally lets the surrounding view fade back in over
+    // the same release curve after the tube is removed.
+    float outsideDim = 1.0 - clamp(fogCtx.data.nvgOutsideDarken * gate.eyeAdaptation, 0.0, 0.97);
     float scope_inv_mag = scopePass ? 1.0 / max(pc.scopeMagnification, 1.0) : 1.0;
     float display_uv_scale = scopePass ? max(pc.scopePad, 0.05) : 1.0;
     float display_px_per_target_px = pc.param2 > 0.0 ? pc.param2 : 1.0;
@@ -1109,10 +1203,8 @@ void main() {
         if (!scopePass) {
             color = bf_nvg_afterimage(color, gl_FragCoord.xy, grainTime, fogCtx, gate);
             // Scoped NVG: dim the view outside the eyepiece once the eye has
-            // adapted to a green tube.
-            if (nvgActive) {
-                color *= outsideDim;
-            }
+            // adapted to a green tube; the state decays smoothly after removal.
+            color *= outsideDim;
         }
     }
     if ((pc.flags & BF_POST_FLAG_SCOPE_OVERLAY) == 0u) {

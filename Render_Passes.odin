@@ -690,6 +690,15 @@ render_pass_traditional :: proc(ctx: ^Frame_Context_State, image_index: u32) -> 
 		{.COLOR_ATTACHMENT_WRITE},
 		true,
 	)
+	render_declare_image(
+		&pass,
+		BF_GPU_STATE.vulkan.post_chain.thermal_depth.image,
+		{.DEPTH, .STENCIL},
+		.DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		{.EARLY_FRAGMENT_TESTS, .LATE_FRAGMENT_TESTS},
+		{.DEPTH_STENCIL_ATTACHMENT_WRITE, .DEPTH_STENCIL_ATTACHMENT_READ},
+		true,
+	)
 	_ = image_index
 	return pass
 }
