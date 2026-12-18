@@ -723,6 +723,7 @@ win_popup_sync_pending :: proc() {
 			p.applied_x    = p.logical_x
 			p.applied_y    = p.logical_y
 			p.pending_rect = false
+			p.placed       = true
 			gpu_ui_target_mark_dirty(cast(rawptr)p)
 		}
 
