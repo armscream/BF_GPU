@@ -1172,6 +1172,8 @@ Gpu_Frame_Global_Context :: struct {
 	nvg_gate_noise:    f32,
 	nvg_resolution_lp: f32,
 	nvg_decay_ms:      f32,
+	nvg_decay_slow_ms: f32,
+	nvg_decay_slow_mix: f32,
 	nvg_ion_strike_sensitivity: f32,
 	nvg_autogate_enabled: u32,
 	nvg_gate_flicker:  f32,
@@ -1235,7 +1237,7 @@ Gpu_Frame_Global_Context :: struct {
 	thermal_misalignment_y:    f32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1840)
+#assert(size_of(Gpu_Frame_Global_Context) == 1848)
 // Offsets of the virtual-texture addresses the material shader reads through
 // FrameGlobalContext; must match FrameGlobalContext.glsl (std430).
 #assert(offset_of(Gpu_Frame_Global_Context, culling_stats_buffer_addr) == 1352)

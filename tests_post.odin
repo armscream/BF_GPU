@@ -210,13 +210,15 @@ nvg_presets_and_thermal_settings_sanitize :: proc(t: ^testing.T) {
 	testing.expect_value(t, core_settings.nvg_decay_ms, f32(3.0))
 	testing.expect_value(t, core_settings.nvg_ion_strike_sensitivity, f32(0.70))
 	testing.expect_value(t, core_settings.nvg_gain_nominal, f32(55000.0))
-	testing.expect_value(t, Core.nvg_tube_spec(.Legacy_P20).phosphor, Core.NVG_Phosphor.P20_Legacy)
+	testing.expect_value(t, Core.nvg_tube_spec(.PVS_504_Gen2_P20).phosphor, Core.NVG_Phosphor.P20_Legacy)
+	testing.expect_value(t, Core.nvg_tube_spec(.PVS_504_Gen2_P20).decay_slow_ms, f32(120.0))
+	testing.expect_value(t, Core.nvg_tube_spec(.PVS_504_Gen3_Upgrade).phosphor, Core.NVG_Phosphor.P43_Green)
 	testing.expect(
 		t,
 		Core.nvg_tube_spec(.Gen3_Filmless).blemish_strength <
 		Core.nvg_tube_spec(.Gen3_Filmed).blemish_strength &&
 		Core.nvg_tube_spec(.Gen3_Filmed).blemish_strength <
-		Core.nvg_tube_spec(.Legacy_P20).blemish_strength,
+		Core.nvg_tube_spec(.PVS_504_Gen2_P20).blemish_strength,
 	)
 	testing.expect_value(t, Core.thermal_sensor_spec(.ECOTI).resolution_w, u32(640))
 
@@ -227,6 +229,8 @@ nvg_presets_and_thermal_settings_sanitize :: proc(t: ^testing.T) {
 		nvg_autogate_knee = 2.0,
 		nvg_resolution_lp = -1.0,
 		nvg_decay_ms = -1.0,
+		nvg_decay_slow_ms = -1.0,
+		nvg_decay_slow_mix = 2.0,
 		nvg_ion_strike_sensitivity = 2.0,
 		nvg_gate_flicker = 3.0,
 		nvg_tube_mask_radius = -1.0,
@@ -246,6 +250,8 @@ nvg_presets_and_thermal_settings_sanitize :: proc(t: ^testing.T) {
 	testing.expect_value(t, out.nvg_autogate_knee, NVG_AUTOGATE_KNEE_DEFAULT)
 	testing.expect_value(t, out.nvg_resolution_lp, NVG_RESOLUTION_LP_DEFAULT)
 	testing.expect_value(t, out.nvg_decay_ms, NVG_DECAY_MS_DEFAULT)
+	testing.expect_value(t, out.nvg_decay_slow_ms, NVG_DECAY_SLOW_MS_DEFAULT)
+	testing.expect_value(t, out.nvg_decay_slow_mix, NVG_DECAY_SLOW_MIX_DEFAULT)
 	testing.expect_value(t, out.nvg_ion_strike_sensitivity, NVG_ION_STRIKE_SENSITIVITY_DEFAULT)
 testing.expect_value(t, out.nvg_gate_flicker, NVG_GATE_FLICKER_DEFAULT)
 testing.expect_value(t, out.nvg_tube_mask_radius, NVG_TUBE_MASK_RADIUS_DEFAULT)

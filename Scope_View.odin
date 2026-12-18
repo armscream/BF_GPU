@@ -54,7 +54,8 @@ Scope_Target_State :: struct {
 	// resolution, plus its matching low-res depth prepass target.
 	thermal:           Post_Target,
 	thermal_depth:     Post_Target,
-	// Previous resolved scope display for phosphor persistence; blit-updated.
+	// Previous resolved scope display for phosphor persistence: RGB plus the
+	// sqrt-encoded tube signal in alpha; blit-updated.
 	history:           Post_Target,
 	hdr_bindless:      u32,
 	thermal_ok:        bool,
@@ -161,6 +162,9 @@ scope_view_begin_upload :: proc() {
 	FRAME_SCOPE.camera_entity = INVALID_INDEX
 	FRAME_SCOPE.camera_dense = INVALID_INDEX
 	FRAME_SCOPE.extent = vk.Extent2D{width = settings.resolution, height = settings.resolution}
+	if mode == .Off || !settings.nvg {
+		SCOPE_TARGET_STATE.history_ready = false
+	}
 }
 
 scope_view_update_cameras :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene, base_entity: u32) {
@@ -843,7 +847,7 @@ render_record_scope_resolve :: proc(rec: ^Frame_Recorder) -> bool {
 
 	flags := u32(POST_FLAG_SCOPE)
 	if FRAME_SCOPE.settings.nvg do flags |= POST_FLAG_NVG
-	if FRAME_SCOPE.settings.nvg && settings.nvg_decay_ms > 0.0 && scope_view_history_ready() {
+	if FRAME_SCOPE.settings.nvg && (settings.nvg_decay_ms > 0.0 || settings.nvg_decay_slow_ms > 0.0) && scope_view_history_ready() {
 		flags |= POST_FLAG_NVG_HISTORY
 	}
 	if st.nvg_noise.image != {} do flags |= POST_FLAG_NOISE
@@ -893,7 +897,11 @@ render_record_scope_resolve :: proc(rec: ^Frame_Recorder) -> bool {
 	post_chain_draw_fullscreen(cmd, layout, st.scope_sets[slot], pc)
 	vk.CmdEndRendering(cmd)
 
-	scope_capture_history(cmd, display)
+	if FRAME_SCOPE.settings.nvg && settings.nvg_decay_ms > 0.0 && SCOPE_TARGET_STATE.history_ok {
+		scope_capture_history(cmd, display)
+	} else {
+		SCOPE_TARGET_STATE.history_ready = false
+	}
 
 	if display.layout != .SHADER_READ_ONLY_OPTIMAL {
 		post_chain_transition_color(cmd, display.image, display.layout, .SHADER_READ_ONLY_OPTIMAL)
@@ -902,8 +910,8 @@ render_record_scope_resolve :: proc(rec: ^Frame_Recorder) -> bool {
 	return true
 }
 
-// Copies the resolved scope image into its history target for phosphor
-// persistence; leaves `display` in SHADER_READ_ONLY_OPTIMAL.
+// Copies the resolved scope image (RGB plus the NVG persistence scalar in
+// alpha) into its history target; leaves `display` in SHADER_READ_ONLY_OPTIMAL.
 @(private)
 scope_capture_history :: proc(cmd: vk.CommandBuffer, display: ^Post_Target) {
 	h := &SCOPE_TARGET_STATE.history

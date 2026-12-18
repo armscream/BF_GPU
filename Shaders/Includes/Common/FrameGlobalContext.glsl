@@ -408,6 +408,8 @@ struct FrameGlobalContext {
 	    float nvgGateNoise;
 	    float nvgResolutionLp;
 	    float nvgDecayMs;
+	    float nvgDecaySlowMs;
+	    float nvgDecaySlowMix;
 	    float nvgIonStrikeSensitivity;
 	    uint nvgAutogateEnabled;
 	    float nvgGateFlicker;

@@ -1209,6 +1209,8 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.nvg_gate_noise    = post.nvg_gate_noise
 	fc.nvg_resolution_lp = post.nvg_resolution_lp
 	fc.nvg_decay_ms      = post.nvg_decay_ms
+	fc.nvg_decay_slow_ms = post.nvg_decay_slow_ms
+	fc.nvg_decay_slow_mix = post.nvg_decay_slow_mix
 	fc.nvg_ion_strike_sensitivity = post.nvg_ion_strike_sensitivity
 	fc.nvg_autogate_enabled = post.nvg_autogate_enabled ? 1 : 0
 	fc.nvg_gate_flicker = post.nvg_gate_flicker

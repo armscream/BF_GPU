@@ -160,6 +160,36 @@ vec4 bf_nvg_noise_sample(vec2 cell, float t) {
         bf_grain_hash(cell * 1.17 + vec2(t * 3.0 + 13.0, 97.0)));
 }
 
+// Bilinear variant for smooth/blobby spatial sampling; integer cells still
+// land on texel centres, matching bf_nvg_noise_sample exactly.
+vec4 bf_nvg_noise_sample_smooth(vec2 cell, float t) {
+    if ((pc.flags & BF_POST_FLAG_NOISE) != 0u) {
+        vec2 foff = floor(vec2(
+            bf_grain_hash(vec2(t, 1.0)),
+            bf_grain_hash(vec2(t, 2.0))) * BF_NVG_NOISE_SIZE);
+        vec2 uv = (cell + foff + vec2(0.5)) / BF_NVG_NOISE_SIZE;
+        return texture(compositeNoise, uv);
+    }
+    vec2 c = floor(cell);
+    return vec4(
+        bf_grain_hash(c + vec2(t * 13.0, t * 7.0)),
+        bf_grain_hash(c * 1.31 + vec2(t * 11.0 + 37.0, 53.0)),
+        bf_grain_hash(c * 0.73 + vec2(71.0, t * 5.0 + 29.0)),
+        bf_grain_hash(c * 1.17 + vec2(t * 3.0 + 13.0, 97.0)));
+}
+
+// Smooth value noise in [0, 1] for stationary/spatial fields.
+float bf_nvg_value_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = bf_grain_hash(i);
+    float b = bf_grain_hash(i + vec2(1.0, 0.0));
+    float c = bf_grain_hash(i + vec2(0.0, 1.0));
+    float d = bf_grain_hash(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
 // Zero-mean, unit-variance Gaussian approximation from the four uniform
 // texture channels (Irwin-Hall), one texture fetch.
 float bf_grain_gaussian(vec2 cell, float t) {
@@ -167,42 +197,155 @@ float bf_grain_gaussian(vec2 cell, float t) {
     return clamp((n.r + n.g + n.b + n.a - 2.0) * 1.7320508, -3.0, 3.0);
 }
 
-// Sparse photon speckle and bright photon events. Each event picks a coarse
-// display-space cell from the noise texture, then places a smooth jittered spot
-// inside it. Cell size scales with the target pixel footprint so spots stay
-// round and the same apparent size in the auxiliary scope and main view,
-// instead of landing on the lower-resolution target pixel lattice.
-vec2 bf_nvg_photon_events(
-    vec2 displayCoord, float targetPx, float frame,
-    float sparkBaseChance, float brightBaseChance
+// Smooth grain coordinates for high-resolution screens: rotated off the
+// screen axes and warped by smooth value noise so the bilinear noise texture
+// reads as irregular blobs instead of a square cell lattice.
+vec2 bf_nvg_grain_coord(vec2 displayCoord, float cellPx) {
+    vec2 p = displayCoord / max(cellPx, 0.35);
+    vec2 q = mat2(0.8660254, -0.5, 0.5, 0.8660254) * p;
+    vec2 warp = vec2(
+        bf_nvg_value_noise(p * 0.19 + vec2(3.1, 7.7)),
+        bf_nvg_value_noise(p * 0.19 + vec2(13.7, 1.3))) - 0.5;
+    return q + warp * 1.6;
+}
+
+// Coarse tube screens resolve discrete rounded phosphor spots: splat jittered
+// round Gaussian sites on the display-space lattice. Sites are fixed for the
+// screen while their amplitudes refresh with the grain frame, giving isolated
+// rounded grains instead of continuous value-noise ridges.
+float bf_nvg_grain_spots(vec2 displayCoord, float cellPx, float t) {
+    const float SPOT_SIGMA = 0.29;
+    vec2 p = displayCoord / max(cellPx, 0.35);
+    vec2 base = floor(p);
+    float acc = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec2 c = base + vec2(float(x), float(y));
+            vec2 site = c + vec2(0.5) + (vec2(
+                bf_grain_hash(c + 3.0),
+                bf_grain_hash(c + 7.0)) - 0.5) * 0.60;
+            vec2 d = p - site;
+            float w = exp(-dot(d, d) / (2.0 * SPOT_SIGMA * SPOT_SIGMA));
+            float amp = (bf_grain_hash(c + vec2(t * 37.0, t * 17.0) + 13.0) +
+                         bf_grain_hash(c + vec2(t * 11.0, t * 29.0) + 23.0) - 1.0) * 2.4494897;
+            acc += amp * w;
+        }
+    }
+    // Mean variance of the spot field for unit-variance amplitudes is
+    // pi * sigma^2; normalise so average grain strength matches the lattice.
+    return clamp(acc * (0.5641896 / SPOT_SIGMA), -3.0, 3.0);
+}
+
+float bf_nvg_grain_at(vec2 grainCoord, float t) {
+    vec4 n = bf_nvg_noise_sample_smooth(grainCoord, t);
+    float g = (n.r + n.g + n.b + n.a - 2.0) * 1.7320508;
+    // Normalise the bilinear filter's position-dependent variance so grain
+    // stays stationary as blobs interpolate between texels.
+    vec2 f = fract(grainCoord);
+    float w2 = (f.x * f.x + (1.0 - f.x) * (1.0 - f.x)) *
+               (f.y * f.y + (1.0 - f.y) * (1.0 - f.y));
+    return clamp(g * inversesqrt(max(w2, 1.0e-4)), -3.0, 3.0);
+}
+
+// Two-octave blobby grain for modern screens; coarse/legacy screens use
+// discrete jittered spots instead.
+float bf_nvg_grain_sample(
+    vec2 displayCoord, float cellPx, float pixelated, float t
 ) {
-    float cellPx = max(32.0, 24.0 * targetPx);
-    float cellScale = cellPx / max(targetPx, 0.05);
-    float areaScale = cellScale * cellScale;
-    float sparkChance = clamp(sparkBaseChance * areaScale, 0.0, 0.12);
-    float brightChance = clamp(brightBaseChance * areaScale, 0.0, 0.25);
+    if (pixelated > 0.5) return bf_nvg_grain_spots(displayCoord, cellPx, t);
+    vec2 grainCoord = bf_nvg_grain_coord(displayCoord, cellPx);
+    float g0 = bf_nvg_grain_at(grainCoord, t);
+    float g1 = bf_nvg_grain_at(grainCoord * 1.73 + vec2(29.0, 11.0), t);
+    return clamp(g0 * 0.78 + g1 * 0.63, -3.0, 3.0);
+}
+
+// Phosphor decay time constants from the time to 10% afterglow.
+float bf_nvg_decay_tau(float timeMs) {
+    return max(timeMs * 0.0004342945, 1.0e-5);
+}
+
+// Two-component phosphor afterglow shared by persistence, grain cadence and
+// photon events. `slowMix` is the fraction of emission in the slow tail.
+float bf_nvg_decay_curve(float ageSec, float fastTau, float slowTau, float slowMix) {
+    float fast = exp(-ageSec / fastTau);
+    if (slowMix <= 0.0) return fast;
+    return mix(fast, exp(-ageSec / slowTau), slowMix);
+}
+
+// Sparse photon speckle and bright photon events. Each display-space cell runs
+// a continuous Poisson-like stream: one event per cycle with a hashed birth
+// instant, decaying with the tube's phosphor afterglow. Current and previous
+// cycles overlap so events fade across cycle boundaries, and long-persistence
+// tubes add a wider, lingering halo around bright events. Chances are the
+// equivalent per-frame occupancies and radii are in displayed pixels, tied to
+// the tube's grain/PSF rather than the render target resolution.
+vec2 bf_nvg_photon_events(
+    vec2 displayCoord, float targetPx, float time,
+    float sparkChance, float brightChance,
+    float sparkRadiusPx, float brightRadiusPx,
+    float fastMs, float slowMs, float slowMix
+) {
+    float cellPx = max(48.0, 32.0 * targetPx);
     vec2 cellPos = displayCoord / cellPx;
     vec2 cell = floor(cellPos);
     vec2 local = fract(cellPos) - 0.5;
-    vec4 rnd = bf_nvg_noise_sample(cell, frame);
-    bool sparkOn = rnd.r < sparkChance;
-    bool brightOn = rnd.g < brightChance;
-    if (!sparkOn && !brightOn) return vec2(0.0);
-    vec2 jitterSpark = vec2(
-        bf_grain_hash(cell + frame * vec2(37.0, 17.0) + 3.0),
-        bf_grain_hash(cell + frame * vec2(11.0, 29.0) + 7.0)) * 2.0 - 1.0;
-    vec2 jitterBright = vec2(
-        bf_grain_hash(cell + frame * vec2(53.0, 19.0) + 17.0),
-        bf_grain_hash(cell + frame * vec2(23.0, 41.0) + 29.0)) * 2.0 - 1.0;
-    float radiusSpark = 1.15 * targetPx / cellPx;
-    float radiusBright = 1.55 * targetPx / cellPx;
-    vec2 centerSpark = jitterSpark * max(0.5 - radiusSpark, 0.0);
-    vec2 centerBright = jitterBright * max(0.5 - radiusBright, 0.0);
-    float spotSpark = 1.0 - smoothstep(radiusSpark * 0.35, radiusSpark, length(local - centerSpark));
-    float spotBright = 1.0 - smoothstep(radiusBright * 0.30, radiusBright, length(local - centerBright));
-    float sparkle = sparkOn ? spotSpark * (0.55 + 0.45 * rnd.b) : 0.0;
-    float brightSparkle = brightOn ? spotBright * (0.70 + 0.30 * rnd.a) : 0.0;
-    return vec2(sparkle, brightSparkle);
+    // Same two-component phosphor decay as persistence; keep a minimum 8 ms
+    // persistence so single flashes remain visible at 60 Hz.
+    float fastTau = max(bf_nvg_decay_tau(fastMs), 0.008);
+    float slowWeight = slowMs > 0.0 ? clamp(slowMix, 0.0, 1.0) : 0.0;
+    float slowTau = slowWeight > 0.0 ? max(bf_nvg_decay_tau(slowMs), 0.008) : fastTau;
+    float life = 3.0 * max(fastTau, slowTau);
+    float endDecay = bf_nvg_decay_curve(life, fastTau, slowTau, slowWeight);
+    float rawArea = (1.0 - slowWeight) * fastTau * (1.0 - exp(-life / fastTau)) +
+        slowWeight * slowTau * (1.0 - exp(-life / slowTau));
+    float pulseArea = max(
+        (rawArea - endDecay * life) / max(1.0 - endDecay, 1.0e-4), 1.0e-5);
+    // Convert per-frame occupancy into a cycle probability whose decaying pulse
+    // keeps the same mean brightness.
+    float cycleScale = life / pulseArea;
+    float sparkCycle = 1.0 - exp(-sparkChance * cycleScale);
+    float brightCycle = 1.0 - exp(-brightChance * cycleScale);
+    float afterglow = smoothstep(0.010, 0.060, max(fastMs, slowMs) * 0.001);
+    float radiusSpark = min(sparkRadiusPx / cellPx, 0.22);
+    float radiusBright = min(brightRadiusPx / cellPx, 0.26);
+    float radiusHalo = min(radiusBright * mix(1.6, 3.0, afterglow), 0.42);
+    float cyclePos = time / life;
+    float cycle = floor(cyclePos);
+    float cycleFrac = fract(cyclePos);
+    vec2 events = vec2(0.0);
+    for (int i = 0; i < 2; ++i) {
+        float idx = mod(cycle - float(i), 4096.0);
+        vec4 rnd = bf_nvg_noise_sample(cell, idx);
+        bool sparkOn = rnd.r < sparkCycle;
+        bool brightOn = rnd.g < brightCycle;
+        if (!sparkOn && !brightOn) continue;
+        float age = (cycleFrac + float(i) - rnd.b) * life;
+        if (age < 0.0 || age >= life) continue;
+        float env = clamp(
+            (bf_nvg_decay_curve(age, fastTau, slowTau, slowWeight) - endDecay) /
+            max(1.0 - endDecay, 1.0e-4), 0.0, 1.0);
+        if (env <= 0.0) continue;
+        if (sparkOn) {
+            vec2 jitter = vec2(
+                bf_grain_hash(cell + idx * vec2(37.0, 17.0) + 3.0),
+                bf_grain_hash(cell + idx * vec2(11.0, 29.0) + 7.0)) * 2.0 - 1.0;
+            vec2 center = jitter * max(0.5 - radiusSpark, 0.0);
+            float spot = 1.0 - smoothstep(radiusSpark * 0.35, radiusSpark, length(local - center));
+            events.x += env * spot * (0.55 + 0.45 * rnd.a);
+        }
+        if (brightOn) {
+            vec2 jitter = vec2(
+                bf_grain_hash(cell + idx * vec2(53.0, 19.0) + 17.0),
+                bf_grain_hash(cell + idx * vec2(23.0, 41.0) + 29.0)) * 2.0 - 1.0;
+            vec2 center = jitter * max(0.5 - radiusHalo, 0.0);
+            float dist = length(local - center);
+            float core = 1.0 - smoothstep(radiusBright * 0.30, radiusBright, dist);
+            float halo = 1.0 - smoothstep(radiusHalo * 0.25, radiusHalo, dist);
+            float brightness = 0.70 + 0.30 * rnd.a;
+            events.y += brightness * (env * core + sqrt(env) * halo * afterglow * 0.45);
+        }
+    }
+    return events;
 }
 
 // True-black encode pixels at or below the floor, then add grain only in the
@@ -256,10 +399,15 @@ float bf_ion_strike(vec2 displayCoord, float time, float sensitivity) {
     return chance * spot * twinkle;
 }
 
-// Static fixed-pattern noise from the tube's phosphor screen / photocathode.
-float bf_nvg_fixed_pattern(vec2 fragCoord) {
-    vec2 p = floor(fragCoord);
-    return bf_grain_hash(p * 0.37 + 11.0) - 0.5;
+// Static fixed-pattern noise from the tube's phosphor screen / photocathode:
+// fine per-cell offsets plus smooth medium and broad mottling, locked to the
+// displayed tube so it never animates with the grain frames.
+float bf_nvg_fixed_pattern(vec2 displayCoord, float cellPx) {
+    vec2 p = displayCoord / max(cellPx, 0.35);
+    float fine = bf_grain_hash(floor(p) * 0.37 + 11.0) - 0.5;
+    float mid = bf_nvg_value_noise(vec2(p.y, -p.x) * 0.29 + vec2(4.1, 8.3)) - 0.5;
+    float broad = bf_nvg_value_noise(p * vec2(0.11, 0.083) + vec2(17.7, 5.9)) - 0.5;
+    return fine * 0.60 + mid * 0.85 + broad * 0.75;
 }
 
 // Fixed tube-screen blemishes. Positions and sizes are in display-normalised
@@ -437,10 +585,13 @@ float bf_nvg_tube_glare(
 // Image-intensifier transfer for the current duty cycle: scene lux -> cd/m2,
 // soft-knee autogate compression, output clamp, EBI/black floor, halo, noise
 // stack and optical tube framing. Returns rgb in the tube circle and mask in a.
+// `persistValue` is the sqrt-encoded pre-glare tube image written to the
+// display alpha channel for the next frame's phosphor history.
 vec4 bf_nvg_overlay(
     vec2 uv, vec2 fragCoord, float time, float exposure,
     FrameContextBuffer ctx, NVG_AutogateBuffer gate, vec3 bloom,
-    bool scopeFull, float invMag, float display_px_per_target_px, float display_uv_scale
+    bool scopeFull, float invMag, float display_px_per_target_px, float display_uv_scale,
+    float persistKeep, out float persistValue
 ) {
     float mask = 1.0;
     if (!scopeFull) {
@@ -476,12 +627,29 @@ vec4 bf_nvg_overlay(
 	    float glareKnee = min(effectiveKnee, outputMax * 0.95);
 	    float glareRange = max(outputMax - glareKnee, outputMax * 0.05);
 
-    // Bright-source autogate blackout: the whole tube dims briefly.
-    outNorm *= 1.0 - clamp(gate.brightExposure * ctx.data.nvgBlackoutStrength, 0.0, 0.95);
+    // Bright-source blackout only applies to autogated tubes; non-gated
+    // legacy tubes (P20) saturate and bloom instead of dimming the screen.
+    if (ctx.data.nvgAutogateEnabled != 0u) {
+        outNorm *= 1.0 - clamp(gate.brightExposure * ctx.data.nvgBlackoutStrength, 0.0, 0.95);
+    }
+
+    // Two-component phosphor persistence: the fast component follows the
+    // current tube image, while the slow tail carries history in alpha. Both
+    // share the decay components used by grain cadence and photon afterglow.
+    float slowMs = max(ctx.data.nvgDecaySlowMs, 0.0);
+    float slowMix = slowMs > 0.0 ? clamp(ctx.data.nvgDecaySlowMix, 0.0, 1.0) : 1.0;
+    float currentOut = max(outNorm, 0.0);
+    float slowOut = currentOut;
+    if (persistKeep > 0.0) {
+        float prev = texture(compositeHistory, uv).a;
+        slowOut = max(slowOut, prev * prev * persistKeep);
+    }
+    persistValue = sqrt(clamp(slowOut, 0.0, 1.0));
+    outNorm = mix(currentOut, slowOut, slowMix);
 
     // Halation from bright sources: multi-scale tube-space glare plus the input
     // scene bloom when that pass is active for this target. Bright-exposure
-    // pulses boost the glare while the gate dims the tube.
+    // pulses boost the glare while autogate blackout dims gated tubes.
     float halo = max(dot(bloom, vec3(0.2126, 0.7152, 0.0722)), 0.0);
     float tubeGlare = 0.0;
     if (ctx.data.nvgHaloStrength > 0.001) {
@@ -495,10 +663,10 @@ vec4 bf_nvg_overlay(
 
     float blackFloor = clamp(ctx.data.nvgBlackFloor, 0.0, 1.0);
     float level = blackFloor + (1.0 - blackFloor) * outNorm;
-    // Tube resolution sets the phosphor-grain pixel size: lower lp/mm tubes
-    // (Gen 2+, P20) resolve coarser spots, and green/older tubes read grainier
-    // than modern white ones. Sampling on integer cells keeps the quantum /
-    // scintillation spots pixelated instead of a smooth film-grain overlay.
+    // Tube resolution sets the phosphor-grain scale: lower lp/mm tubes (Gen 2+,
+    // P20) resolve coarser spots, and green/older tubes read grainier than
+    // modern white ones. Bilinear sampling of a warped, noisy lattice keeps the
+    // spots soft and irregular instead of square cells.
 	    float lp = max(ctx.data.nvgResolutionLp, 1.0);
 	    float resScale = clamp(68.0 / lp, 0.45, 2.6);
 	    float greenTube = (ctx.data.nvgPhosphor == 0u || ctx.data.nvgPhosphor == 2u) ? 1.0 : 0.0;
@@ -508,8 +676,8 @@ vec4 bf_nvg_overlay(
 	    // shimmering sub-pixel noise in the supersampled scope target nor changes
 	    // apparent size with target resolution.
 	    vec2 displayCoord = fragCoord * max(display_px_per_target_px, 0.05);
-	    float displayCellPx = max(resScale * grainSize * mix(1.0, 1.35, greenTube), 0.35);
-	    vec2 nCell = floor(displayCoord / displayCellPx);
+	    float displayCellPx = max(resScale * grainSize * mix(1.0, 1.15, greenTube), 0.35);
+	    float grainPixelated = max(legacyTube, step(2.2, displayCellPx));
     float frame = mod(floor(time * 60.0), 4096.0);
 
     // Intensifier noise stack: photon shot noise scales with sqrt(signal),
@@ -525,30 +693,66 @@ vec4 bf_nvg_overlay(
     // Pulsed operation loses SNR as the gate closes.
     sigma *= 1.0 + ctx.data.nvgGateNoise * (1.0 - duty);
 
-    float grain = bf_grain_gaussian(nCell, frame);
-    float fixedNoise = bf_nvg_fixed_pattern(nCell) * ctx.data.nvgFixedPattern;
+	    // Phosphor persistence smooths the grain cadence using the same two-
+	    // component decay: blend the component cadences by amplitude weight.
+	    float decayFastMs = max(ctx.data.nvgDecayMs, 0.0);
+	    float decaySlowMs = max(ctx.data.nvgDecaySlowMs, 0.0);
+	    float decaySlowMix = decaySlowMs > 0.0 ? clamp(ctx.data.nvgDecaySlowMix, 0.0, 1.0) : 1.0;
+	    float decaySlowRefMs = decaySlowMs > 0.0 ? decaySlowMs : decayFastMs;
+	    float decayEffectiveMs = sqrt(
+	        (1.0 - decaySlowMix) * decayFastMs * decayFastMs +
+	        decaySlowMix * decaySlowRefMs * decaySlowRefMs);
+	    float grainHz = decayEffectiveMs > 8.0 ? clamp(1000.0 / decayEffectiveMs, 12.0, 60.0) : 60.0;
+	    float grain = bf_nvg_grain_sample(displayCoord, displayCellPx, grainPixelated, frame);
+	    if (grainHz < 59.5) {
+	        float grainPhase = time * grainHz;
+	        float grainFrame0 = mod(floor(grainPhase), 4096.0);
+	        float grainFrame1 = mod(grainFrame0 + 1.0, 4096.0);
+	        float grainMix = fract(grainPhase);
+	        float g0 = bf_nvg_grain_sample(displayCoord, displayCellPx, grainPixelated, grainFrame0);
+	        float g1 = bf_nvg_grain_sample(displayCoord, displayCellPx, grainPixelated, grainFrame1);
+	        grain = mix(g0, g1, grainMix) *
+	            inversesqrt(grainMix * grainMix + (1.0 - grainMix) * (1.0 - grainMix));
+	    }
+	    float fixedNoise = bf_nvg_fixed_pattern(displayCoord, displayCellPx) * ctx.data.nvgFixedPattern;
     float strike = bf_ion_strike(displayCoord, time, ctx.data.nvgIonStrikeSensitivity);
 
-	    // Excess gain adds a modest amount of scintillation snow. Photon speckle is
-	    // sparse, and newer high-SNR tubes show fewer events.
-	    sigma *= 1.0 + excessGain * 0.18;
-	    float generation = clamp((ctx.data.nvgSnr - 17.5) / 13.0, 0.0, 1.0);
+	    // Scintillation noise follows the effective gain (manual gain and autogate
+	    // duty), so high gain is visibly grainier and bright scenes gate quieter.
+	    float effectiveGainRatio = max(effectiveGain / max(ctx.data.nvgGainNominal, 1.0), 0.05);
+	    sigma *= sqrt(effectiveGainRatio);
+	    // Tube degradation from the noise figure: relative excess inverse SNR,
+	    // calibrated from the filmless reference down to the legacy P20. Inverse
+	    // SNR tracks the photoelectron noise standard deviation linearly.
+	    float invSnr = 1.0 / max(ctx.data.nvgSnr, 1.0);
+	    float worse = clamp(
+	        (invSnr - 1.0 / 30.5) / (1.0 / 17.5 - 1.0 / 30.5), 0.0, 1.0);
 	    float targetPx = max(display_px_per_target_px, 0.05);
-	    float sparkBaseChance = 0.0;
-	    if (excessGain > 0.001) {
-	        sparkBaseChance = excessGain * 0.00045 * mix(1.0, 0.10, generation) * (1.0 - 0.5 * signal);
-	        sparkBaseChance = clamp(sparkBaseChance, 0.0, 0.00018);
-	    }
-
-	    // Rare bright photon events: a separate tier that grows steeply with gain
-	    // (fourth power, effectively absent at half gain), is much sparser than the
-	    // baseline speckle, and saturates the phosphor. Newer tubes see fewer.
-	    float brightGain = gainNorm * gainNorm;
-	    brightGain *= brightGain;
-	    float brightBaseChance = clamp(brightGain * 0.00004, 0.0, 0.0004);
-	    brightBaseChance *= mix(1.0, 0.08, generation) * (1.0 - 0.4 * signal);
+	    // Photon events are a sparse Poisson stream per display-space cell: worse-
+	    // SNR tubes and higher effective gain produce more strikes. Bright scene
+	    // light masks them, and their footprint stays sparse and small.
+	    float photonGain = effectiveGainRatio;
+	    float legacyBias = 1.0 + 0.5 * legacyTube;
+	    float strikeVisibility = mix(1.0, 0.55, clamp(signal, 0.0, 1.0));
+	    float sparkChance = clamp(
+	        (0.012 + 0.045 * worse * worse) * pow(photonGain, 1.6) * legacyBias * strikeVisibility,
+	        0.0, 0.40);
+	    float brightChance = clamp(
+	        (0.004 + 0.030 * worse * worse) * photonGain * photonGain * legacyBias * strikeVisibility,
+	        0.0, 0.22);
+	    // Saturating strikes track the tube's grain/PSF and widen modestly with
+	    // effective gain; better tubes keep a tighter spot.
+	    float strikeScale = min(
+	        1.0 + 0.16 * min(max(photonGain - 1.0, 0.0), 4.0) * mix(0.35, 1.0, worse),
+	        1.8);
+	    float sparkRadiusPx = max(displayCellPx * 0.22 * strikeScale, 0.55);
+	    float brightRadiusPx = max(displayCellPx * 0.30 * strikeScale, 0.80);
+	    float sparkBaseChance = sparkChance;
+	    float brightBaseChance = brightChance;
 	    vec2 photons = bf_nvg_photon_events(
-	        displayCoord, targetPx, frame, sparkBaseChance, brightBaseChance);
+	        displayCoord, targetPx, time, sparkBaseChance, brightBaseChance,
+	        sparkRadiusPx, brightRadiusPx,
+	        ctx.data.nvgDecayMs, ctx.data.nvgDecaySlowMs, ctx.data.nvgDecaySlowMix);
 	    float sparkle = photons.x;
 	    float brightSparkle = photons.y;
 
@@ -583,14 +787,14 @@ vec3 bf_nvg_afterimage(
     float greenTube = (ctx.data.nvgPhosphor == 0u || ctx.data.nvgPhosphor == 2u) ? 1.0 : 0.0;
 	    float block = clamp(floor(
 	        clamp(64.0 / lp, 0.5, 2.5) * max(ctx.data.nvgGrainSize, 0.25) *
-	        mix(1.0, 1.35, greenTube) + 0.5), 1.0, 2.0);
+	        mix(1.0, 1.15, greenTube) + 0.5), 1.0, 2.0);
     vec2 cell = floor(fragCoord / block);
     float frame = mod(floor(time * 60.0), 4096.0);
     float grain = bf_grain_gaussian(cell, frame);
     // Cone afterimage after removing a green tube: keep the scene readable but
-    // push it clearly into violet, with coarse grain tied to accumulated use.
-    vec3 base = color * vec3(1.12, 0.62, 1.18);
-    vec3 violet = vec3(lum * 0.92, lum * 0.38, lum * 1.12) + vec3(0.012, 0.004, 0.022);
+    // push it clearly into dark violet, with coarse grain tied to accumulated use.
+    vec3 base = color * vec3(0.92, 0.44, 0.98);
+    vec3 violet = vec3(lum * 0.72, lum * 0.26, lum * 0.90) + vec3(0.006, 0.002, 0.012);
     vec3 tinted = mix(base, violet, 0.55);
     tinted += vec3(0.32, 0.10, 0.52) * grain * (0.02 + 0.045 * lum) * amount;
     float blend = amount * 0.45;
@@ -1181,20 +1385,26 @@ void main() {
     float scope_inv_mag = scopePass ? 1.0 / max(pc.scopeMagnification, 1.0) : 1.0;
     float display_uv_scale = scopePass ? max(pc.scopePad, 0.05) : 1.0;
     float display_px_per_target_px = pc.param2 > 0.0 ? pc.param2 : 1.0;
+    float persistKeep = 0.0;
+    if ((pc.flags & BF_POST_FLAG_NVG_HISTORY) != 0u) {
+        float dt = max(fogCtx.data.effectDt, 1.0e-4);
+        // Two-component tubes keep the slow afterglow tail in history; its
+        // 10% decay time sets the frame-to-frame exponential retention.
+        float decayFastMs = max(fogCtx.data.nvgDecayMs, 0.0);
+        float decaySlowMs = max(fogCtx.data.nvgDecaySlowMs, 0.0);
+        float persistMs = decaySlowMs > 0.0 ? decaySlowMs : decayFastMs;
+        float tau = max(persistMs * 0.001 / 2.3025851, 1.0e-5);
+        persistKeep = exp(-dt / tau);
+    }
+    float persistOut = 1.0;
     if (mainNvg) {
         color = bf_anti_gamma(
             color, gl_FragCoord.xy, grainTime,
             pc.antiGammaBlackFloor, pc.antiGammaNoiseStrength, pc.antiGammaNoiseKnee);
         vec4 tube = bf_nvg_overlay(
             outUV, gl_FragCoord.xy, grainTime, exposure, fogCtx, gate, bloom,
-            scopePass, scope_inv_mag, display_px_per_target_px, display_uv_scale);
-        if ((pc.flags & BF_POST_FLAG_NVG_HISTORY) != 0u) {
-            float dt = max(fogCtx.data.effectDt, 1.0e-4);
-            float tau = max(fogCtx.data.nvgDecayMs * 0.001, 1.0e-5);
-            float keep = exp(-dt / tau);
-            vec3 prev = texture(compositeHistory, outUV).rgb;
-            tube.rgb = max(tube.rgb, prev * keep);
-        }
+            scopePass, scope_inv_mag, display_px_per_target_px, display_uv_scale,
+            persistKeep, persistOut);
         // Outside the tube: the other eye is dark-adapted to the bright green
         // NVG image, so the surrounding view dims while the tube is worn.
         vec3 outside = color * outsideDim;
@@ -1233,5 +1443,5 @@ void main() {
         (scopePass || (pc.flags & BF_POST_FLAG_SCOPE_OVERLAY) == 0u)) {
         color = bf_nvg_apply_blemishes(color, outUV, scopePass, fogCtx);
     }
-    outColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+    outColor = vec4(clamp(color, 0.0, 1.0), mainNvg ? persistOut : 1.0);
 }

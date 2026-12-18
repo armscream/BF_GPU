@@ -102,6 +102,8 @@ Post_Settings :: struct {
 	nvg_gate_noise:            f32,
 	nvg_resolution_lp:         f32,
 	nvg_decay_ms:              f32,
+	nvg_decay_slow_ms:         f32,
+	nvg_decay_slow_mix:        f32,
 	nvg_ion_strike_sensitivity: f32,
 	nvg_autogate_enabled:      bool,
 	nvg_gate_flicker:          f32,
@@ -194,6 +196,8 @@ NVG_TAU_RELEASE_DEFAULT :: f32(0.100)
 NVG_GATE_NOISE_DEFAULT :: f32(0.5)
 NVG_RESOLUTION_LP_DEFAULT :: f32(68.0)
 NVG_DECAY_MS_DEFAULT :: f32(3.0)
+NVG_DECAY_SLOW_MS_DEFAULT :: f32(0.0)
+NVG_DECAY_SLOW_MIX_DEFAULT :: f32(0.0)
 NVG_ION_STRIKE_SENSITIVITY_DEFAULT :: f32(0.35)
 NVG_AUTOGATE_ENABLED_DEFAULT :: true
 NVG_GATE_FLICKER_DEFAULT :: f32(0.05)
@@ -208,7 +212,7 @@ NVG_BLEMISH_STRENGTH_DEFAULT :: f32(0.25)
 NVG_TUBE_MASK_RADIUS_DEFAULT :: f32(0.46)
 NVG_TUBE_MASK_SOFTNESS_DEFAULT :: f32(0.035)
 NVG_EYE_ADAPT_SECONDS_DEFAULT :: f32(1.5)
-NVG_OUTSIDE_DARKEN_DEFAULT :: f32(0.75)
+	NVG_OUTSIDE_DARKEN_DEFAULT :: f32(0.90)
 NVG_AFTERIMAGE_STRENGTH_DEFAULT :: f32(1.0)
 
 THERMAL_MODE_DEFAULT :: Thermal_Overlay_Mode.Off
@@ -296,6 +300,8 @@ post_settings_default :: #force_inline proc() -> Post_Settings {
 		nvg_gate_noise = NVG_GATE_NOISE_DEFAULT,
 		nvg_resolution_lp = NVG_RESOLUTION_LP_DEFAULT,
 		nvg_decay_ms = NVG_DECAY_MS_DEFAULT,
+		nvg_decay_slow_ms = NVG_DECAY_SLOW_MS_DEFAULT,
+		nvg_decay_slow_mix = NVG_DECAY_SLOW_MIX_DEFAULT,
 		nvg_ion_strike_sensitivity = NVG_ION_STRIKE_SENSITIVITY_DEFAULT,
 		nvg_autogate_enabled = NVG_AUTOGATE_ENABLED_DEFAULT,
 		nvg_gate_flicker = NVG_GATE_FLICKER_DEFAULT,
@@ -434,7 +440,7 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 		out.nvg_phosphor = NVG_PHOSPHOR_DEFAULT
 	}
 	switch out.nvg_preset {
-	case .Gen2_Plus, .Gen3_Filmed, .Gen3_Filmless, .Gen3_White, .Legacy_P20, .Gen3_White_Blue, .Custom:
+	case .Gen2_Plus, .Gen3_Filmed, .Gen3_Filmless, .Gen3_White, .PVS_504_Gen2_P20, .Gen3_White_Blue, .PVS_504_Gen3_Upgrade, .Custom:
 	case:
 		out.nvg_preset = NVG_PRESET_DEFAULT
 	}
@@ -456,6 +462,8 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 	if !(out.nvg_resolution_lp > 0.0 && out.nvg_resolution_lp <= 200.0) do out.nvg_resolution_lp = NVG_RESOLUTION_LP_DEFAULT
 	out.nvg_resolution_lp = clamp(out.nvg_resolution_lp, 1.0, 200.0)
 	if !(out.nvg_decay_ms >= 0.0 && out.nvg_decay_ms <= 500.0) do out.nvg_decay_ms = NVG_DECAY_MS_DEFAULT
+	if !(out.nvg_decay_slow_ms >= 0.0 && out.nvg_decay_slow_ms <= 500.0) do out.nvg_decay_slow_ms = NVG_DECAY_SLOW_MS_DEFAULT
+	if !(out.nvg_decay_slow_mix >= 0.0 && out.nvg_decay_slow_mix <= 1.0) do out.nvg_decay_slow_mix = NVG_DECAY_SLOW_MIX_DEFAULT
 	if !(out.nvg_ion_strike_sensitivity >= 0.0 && out.nvg_ion_strike_sensitivity <= 1.0) do out.nvg_ion_strike_sensitivity = NVG_ION_STRIKE_SENSITIVITY_DEFAULT
 	if !(out.nvg_gate_flicker >= 0.0 && out.nvg_gate_flicker <= 1.0) do out.nvg_gate_flicker = NVG_GATE_FLICKER_DEFAULT
 	if !(out.nvg_flicker_hz >= 0.0 && out.nvg_flicker_hz <= 200.0) do out.nvg_flicker_hz = NVG_FLICKER_HZ_DEFAULT
@@ -574,6 +582,8 @@ post_settings_from_core :: proc(settings: Core.Renderer_Post_Settings) -> Post_S
 		nvg_gate_noise = settings.nvg_gate_noise,
 		nvg_resolution_lp = settings.nvg_resolution_lp,
 		nvg_decay_ms = settings.nvg_decay_ms,
+		nvg_decay_slow_ms = settings.nvg_decay_slow_ms,
+		nvg_decay_slow_mix = settings.nvg_decay_slow_mix,
 		nvg_ion_strike_sensitivity = settings.nvg_ion_strike_sensitivity,
 		nvg_autogate_enabled = settings.nvg_autogate_enabled,
 		nvg_gate_flicker = settings.nvg_gate_flicker,
@@ -665,6 +675,8 @@ post_settings_to_core :: proc(settings: Post_Settings) -> Core.Renderer_Post_Set
 		nvg_gate_noise = settings.nvg_gate_noise,
 		nvg_resolution_lp = settings.nvg_resolution_lp,
 		nvg_decay_ms = settings.nvg_decay_ms,
+		nvg_decay_slow_ms = settings.nvg_decay_slow_ms,
+		nvg_decay_slow_mix = settings.nvg_decay_slow_mix,
 		nvg_ion_strike_sensitivity = settings.nvg_ion_strike_sensitivity,
 		nvg_autogate_enabled = settings.nvg_autogate_enabled,
 		nvg_gate_flicker = settings.nvg_gate_flicker,
@@ -760,7 +772,8 @@ Post_Chain_State :: struct {
 	thermal_depth: Post_Target,
 	// Tileable Gaussian grain texture for NVG grain (RGBA8, four channels).
 	nvg_noise: Post_Target,
-	// Previous final frame for phosphor persistence; LDR format, blit-updated.
+	// Previous final frame for phosphor persistence: RGB plus the
+	// sqrt-encoded tube signal in alpha; LDR format, blit-updated.
 	nvg_history: Post_Target,
 	nvg_history_ready: bool,
 
@@ -1241,13 +1254,15 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		st.post_depth_sampler = depth_sampler
 	}
 
-	// Blue-noise grain texture: static, created once and kept across resizes.
+	// NVG noise texture: static, created once and kept across resizes. Linear
+	// filtering lets the shader sample warped/fractional cells as soft blobs;
+	// integer cell samples still land on texel centres.
 	if st.nvg_noise.image == {} {
 		if noise, noise_ok := post_chain_create_nvg_noise_target(); noise_ok {
 			if st.noise_sampler == GPU_SAMPLER_INVALID || st.noise_sampler == Gpu_Sampler_Handle(0) {
 				noise_desc := sampler_description_default()
-				noise_desc.min_filter = .Nearest
-				noise_desc.mag_filter = .Nearest
+				noise_desc.min_filter = .Linear
+				noise_desc.mag_filter = .Linear
 				noise_desc.mipmap_mode = .Nearest
 				noise_desc.address_u = .Repeat
 				noise_desc.address_v = .Repeat
@@ -2166,7 +2181,8 @@ post_chain_record :: proc(
 	aa_active := fxaa_active || smaa_active || cmaa2_active
 	scaled := st.render_extent.width != BF_GPU_STATE.vulkan.swapchain.extent.width ||
 	          st.render_extent.height != BF_GPU_STATE.vulkan.swapchain.extent.height
-	history_active := settings.nvg_overlay && settings.nvg_decay_ms > 0.0 &&
+	history_active := settings.nvg_overlay &&
+	                  (settings.nvg_decay_ms > 0.0 || settings.nvg_decay_slow_ms > 0.0) &&
 	                  st.nvg_history.image != {} && st.ldr.image != {}
 	use_ldr := (scaled || aa_active || history_active) && st.ldr.image != {}
 
@@ -2706,8 +2722,8 @@ post_chain_compute_barrier :: proc(cmd: vk.CommandBuffer) {
 }
 
 
-// Copies this frame's final LDR image into the NVG history target before the
-// next frame samples it for phosphor persistence.
+// Copies this frame's final LDR image (including the NVG persistence scalar
+// in alpha) into the NVG history target before the next frame samples it.
 @(private)
 post_chain_capture_nvg_history :: proc(cmd: vk.CommandBuffer) {
 	st := &BF_GPU_STATE.vulkan.post_chain

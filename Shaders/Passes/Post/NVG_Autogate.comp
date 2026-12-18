@@ -90,7 +90,7 @@ void main() {
     float velocity = dt > 0.0 ? (duty - prevDuty) / dt : 0.0;
 
     // Bright-source exposure: a bright sample outside the averaged scene drives
-    // a short tube blackout / dimming pulse.
+    // a short tube blackout on autogated tubes (and a glare pulse otherwise).
     float bright = peak > ctx.data.nvgBrightThreshold ? 1.0 : 0.0;
     float brightTau = bright > state.brightExposure ? 0.015 : 0.250;
     float brightAlpha = 1.0 - exp(-dt / brightTau);

@@ -596,6 +596,8 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 			nvg_gate_noise = NVG_GATE_NOISE_DEFAULT,
 			nvg_resolution_lp = NVG_RESOLUTION_LP_DEFAULT,
 			nvg_decay_ms = NVG_DECAY_MS_DEFAULT,
+			nvg_decay_slow_ms = NVG_DECAY_SLOW_MS_DEFAULT,
+			nvg_decay_slow_mix = NVG_DECAY_SLOW_MIX_DEFAULT,
 			nvg_ion_strike_sensitivity = NVG_ION_STRIKE_SENSITIVITY_DEFAULT,
 			nvg_autogate_enabled = NVG_AUTOGATE_ENABLED_DEFAULT,
 			nvg_gate_flicker = NVG_GATE_FLICKER_DEFAULT,
