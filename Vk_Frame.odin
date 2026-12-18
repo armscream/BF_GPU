@@ -307,6 +307,9 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		readback_prepare(gpu, ctx)
 	}
 
+	// Scope targets must exist before the post static sets are written.
+	_ = scope_view_prepare_frame()
+
 	// Updating a bound descriptor set during recording invalidates the command
 	// buffer, so refresh static sets first.
 	if vulkan_traditional_initialized() {
@@ -461,6 +464,15 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		// Traditional indirect rendering + sky / bloom / composite chain.
 		if vulkan_traditional_initialized() {
 			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_traditional(ctx, image_index)) do return false
+		}
+
+		// Scope auxiliary view (geometry + resolve). Resolve runs in screen-space
+		// mode too; both must finish before the main composite samples the result.
+		if !SCENE_HIDDEN && gpu != nil && ctx != nil && scope_view_frame_aux() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_scope_view(ctx)) do return false
+		}
+		if !SCENE_HIDDEN && gpu != nil && ctx != nil && scope_view_frame_active() {
+			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_scope_resolve(ctx)) do return false
 		}
 
 		// Post chain: exposure / AO / bloom / composite / FXAA.

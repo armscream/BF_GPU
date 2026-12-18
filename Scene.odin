@@ -2006,6 +2006,7 @@ gpu_scene_update_cameras :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	// Split-view pane cameras use synthetic ids past every real camera so the
 	// shaders resolve them through the same camera sparse map.
 	view_panes_update_cameras(gpu, scene, max_entity + 1)
+	scope_view_update_cameras(gpu, scene, max_entity + u32(RENDER_MAX_VIEW_PANES) + 2)
 
 	// CullingBounds freeze: append a synthetic camera with the freeze matrices
 	// and point culling at it. Shading still resolves activeCameraEntity, so the
@@ -2374,6 +2375,7 @@ gpu_scene_register_material :: proc(
 		specular_texture          = INVALID_INDEX,
 		specular_color_texture    = INVALID_INDEX,
 		video_texture             = INVALID_INDEX,
+		thermal_mask_texture      = gpu_texture_bindless_index(store, material.texture_thermal_mask),
 	}
 	gpu.materials.dense_used = u32(len(gpu.materials.data))
 	gpu.material_dense[material_id] = dense
@@ -2404,6 +2406,9 @@ gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resourc
 		if mat.texture_emissive == GPU_TEXTURE_INVALID && mat.source_emissive.id != 0 {
 			mat.texture_emissive = resolve_texture_ref(store, mat.source_emissive)
 		}
+		if mat.texture_thermal_mask == GPU_TEXTURE_INVALID && mat.source_thermal_mask.id != 0 {
+			mat.texture_thermal_mask = resolve_texture_ref(store, mat.source_thermal_mask)
+		}
 		// Recompute virtual-texture flag: a VT binding after registration would
 		// otherwise leave bit 4 clear and skip VT sampling.
 		is_virtual :=
@@ -2425,11 +2430,13 @@ gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resourc
 		n := gpu_texture_bindless_index(store, mat.texture_normal)
 		o := gpu_texture_bindless_index(store, mat.texture_orm)
 		e := gpu_texture_bindless_index(store, mat.texture_emissive)
-		if m.albedo_texture != a || m.normal_texture != n || m.metallic_roughness_texture != o || m.emissive_texture != e || flags_changed {
+		tm := gpu_texture_bindless_index(store, mat.texture_thermal_mask)
+		if m.albedo_texture != a || m.normal_texture != n || m.metallic_roughness_texture != o || m.emissive_texture != e || m.thermal_mask_texture != tm || flags_changed {
 			m.albedo_texture = a
 			m.normal_texture = n
 			m.metallic_roughness_texture = o
 			m.emissive_texture = e
+			m.thermal_mask_texture = tm
 			changed = true
 		}
 	}

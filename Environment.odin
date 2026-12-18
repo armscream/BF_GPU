@@ -1,8 +1,9 @@
 // BF_GPU/Environment.odin
 //
 // Environment cubemap for image-based lighting. Source order: BF_ENV_HDR, the
-// project environment_hdr override, a conventional assets/env *.hdr/.exr, then
-// a procedural overcast sky. Equirect is converted to a sharp sky cube, a
+// active source pushed by MapDB (level environment override or project
+// environment_hdr fallback), a conventional assets/env *.hdr/.exr, then a
+// procedural overcast sky. Equirect is converted to a sharp sky cube, a
 // GGX-prefiltered specular chain and a cosine-convolved irradiance cube; the
 // packed (sampler << 24 | cube index) is published in activeEnvironmentIndex.
 
@@ -30,14 +31,25 @@ SKY_CUBE_FACE_SIZE :: 1024
 // Dedicated 32² diffuse irradiance cube, cosine-convolved from the sky, so
 // directional sky light survives (darker toward the ground, brighter zenith).
 IRRADIANCE_CUBE_FACE_SIZE :: 32
-IRRADIANCE_SAMPLES :: 128
 
-// Scene-exposure key: average radiance is divided into this to derive exposure.
+// Scene exposure key: average radiance is divided into this to derive exposure.
 ENV_EXPOSURE_KEY :: f32(0.39)
 
+// Scale for lights authored against the reference daylight sky (fog colour,
+// terrain key/ambient). Returns 1.0 when no environment is active so the
+// analytic fallbacks keep their original tuning.
+environment_light_scale :: proc(env: ^Environment_GPU) -> f32 {
+	if env == nil || env.bindless == INVALID_INDEX || !(env.exposure > 0.0) do return 1.0
+	env_luma := ENV_EXPOSURE_KEY / env.exposure
+	return clamp(env_luma / SUN_KEY_REFERENCE_LUMA, 0.001, 100.0)
+}
+
 // Luminance the key light is normalised to (~3, not sun-disc-bright: a broad
-// specular lobe otherwise reads as polished metal).
+// specular lobe otherwise reads as polished metal) at the reference daylight
+// sky luminance below. Darker skies scale the key with their mean radiance so
+// the automatically derived exposure does not turn the moon into a second sun.
 SUN_KEY_LUMINANCE :: f32(3.0)
+SUN_KEY_REFERENCE_LUMA :: f32(0.85)
 
 // Texels at or above this fraction of peak luminance form the key-light band.
 SUN_BAND_FRACTION :: f32(0.10)
@@ -46,12 +58,13 @@ SUN_BAND_STRIDE   :: 4
 // How much of the HDRI sun's hue survives into the key light (0 = white).
 SUN_HUE_STRENGTH :: f32(0.25)
 
-// Project renderer_settings.environment_hdr, copied at activation. BF_ENV_HDR
-// still takes precedence for A/B runs. The string is borrowed from Project_Settings.
+// Active environment source pushed by MapDB (level override or project
+// fallback), copied at activation. BF_ENV_HDR still takes precedence for A/B
+// runs. The string is borrowed from Project_Settings or staged by reload.
 ENV_SOURCE_OVERRIDE: string
 
-// gpu_environment_set_source sets the project-level HDR source (process-lifetime
-// string borrowed from Project_Settings).
+// gpu_environment_set_source sets the initial project HDR source
+// (process-lifetime string borrowed from Project_Settings).
 gpu_environment_set_source :: proc(path: string) {
 	ENV_SOURCE_OVERRIDE = path
 }
@@ -115,7 +128,8 @@ Environment_GPU :: struct {
 	// Direction toward the brightest part of the environment (the sun disc), zero
 	// when no HDRI loaded. The key light and shadow camera use it.
 	sun_direction: [3]f32,
-	// Key-light colour from that texel, luminance-normalised to SUN_KEY_LUMINANCE.
+	// Key-light colour from that texel, luminance-normalised to SUN_KEY_LUMINANCE
+	// and scaled by the environment's mean radiance.
 	sun_radiance: [3]f32,
 }
 
@@ -213,9 +227,13 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 		if src != nil {
 			bake.sun_direction, bake.sun_radiance = env_find_sun(equirect)
 		}
-		bake.pixels            = env_build_mip_chain(src)
+		base := env_build_base_cube(src)
+		base_mips := env_build_base_mips(base)
+		bake.pixels            = env_build_mip_chain(base_mips[:])
 		bake.sky_pixels        = env_build_sky_cube(src)
-		bake.irradiance_pixels = env_build_irradiance_cube(src)
+		bake.irradiance_pixels = env_build_irradiance_cube(base_mips[:])
+		for m in 1 ..< ENV_CUBE_MIP_COUNT do delete(base_mips[m].data)
+		delete(base)
 		if src != nil do delete(equirect.pixels)
 		if cache_ok && src != nil {
 			env_bake_cache_store(cache_path, source_path, bake)
@@ -296,6 +314,15 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 	avg := env_average_radiance(pixels)
 	luma := avg[0] * 0.2126 + avg[1] * 0.7152 + avg[2] * 0.0722
 	env.exposure = ENV_EXPOSURE_KEY / max(luma, 1e-3)
+	// Keep the key light's post-exposure intensity independent of the sky's
+	// absolute brightness (a night HDRI otherwise gets a daytime-strength
+	// moon once the auto exposure lifts the dim sky).
+	sun_scale := clamp(luma / SUN_KEY_REFERENCE_LUMA, 0.001, 100.0)
+	env.sun_radiance = {
+		env.sun_radiance[0] * sun_scale,
+		env.sun_radiance[1] * sun_scale,
+		env.sun_radiance[2] * sun_scale,
+	}
 	bake_ms := time.duration_milliseconds(time.tick_since(bake_start))
 	log.infof(
 		"[BF_GPU] environment cubemaps ready: prefilter=%d²x6/%dmips sky=%d²x6 irradiance=%d²x6 bindless=0x%08X avgRadiance=%.3f,%.3f,%.3f exposure=%.3f bake=%.1fms cached=%v",
@@ -358,7 +385,7 @@ env_resolve_source_path :: proc() -> (path: string, ok: bool) {
 			return ENV_SOURCE_OVERRIDE, true
 		}
 		log.warnf(
-			"[BF_GPU] environment: renderer_settings.environment_hdr=%q does not exist; falling back",
+			"[BF_GPU] environment: source %q does not exist; falling back",
 			ENV_SOURCE_OVERRIDE,
 		)
 	}
@@ -843,7 +870,7 @@ ENV_PREFILTER_SAMPLES :: 32
 
 // Bump whenever the prefiltered output changes (kernel, sample pattern, face
 // convention). The cache header also carries the bake parameters.
-ENV_BAKE_CACHE_VERSION :: 4
+ENV_BAKE_CACHE_VERSION :: 5
 
 // Arbitrary marker that rejects a truncated or foreign file sharing the name.
 ENV_BAKE_CACHE_MAGIC :: u64(0x4246454E56453131)
@@ -873,28 +900,11 @@ Env_Bake_Header :: struct #packed {
 	sun_radiance:    [3]f32,
 }
 
-// Returns a layer-major, tightly packed RGBA16F payload: every mip of face 0,
-// then face 1, and so on. Mip 0 is sharp; coarser mips are GGX-prefiltered for
-// split-sum roughness selection. nil equirect = procedural sky.
+// Face-major RGB f32 base radiance cube at the prefilter face resolution.
 @(private)
-env_build_mip_chain :: proc(equirect: ^Env_Equirect) -> []f16 {
+env_build_base_cube :: proc(equirect: ^Env_Equirect) -> []f32 {
 	face_size := ENV_CUBE_FACE_SIZE
-	mips := ENV_CUBE_MIP_COUNT
-
-	total_texels := 0
-	for m in 0 ..< mips {
-		s := max(face_size >> u32(m), 1)
-		total_texels += s * s
-	}
-	total_texels *= 6
-
-	out := make([]f16, total_texels * 4)
-
-	// Base radiance cube, RGB f32, face-major. The prefilter samples it by
-	// direction so coarse mips cross face boundaries instead of blurring each
-	// face in isolation.
 	base := make([]f32, 6 * face_size * face_size * 3)
-	defer delete(base)
 	for face in 0 ..< 6 {
 		for y in 0 ..< face_size {
 			for x in 0 ..< face_size {
@@ -909,12 +919,76 @@ env_build_mip_chain :: proc(equirect: ^Env_Equirect) -> []f16 {
 			}
 		}
 	}
+	return base
+}
+
+// Box-filtered face-major cube mip chain. Level 0 is the caller-owned base
+// slice; levels 1.. are allocated here.
+@(private)
+Env_Base_Mip :: struct {
+	data: []f32,
+	size: int,
+}
+
+@(private)
+env_build_base_mips :: proc(base: []f32) -> (mips: [ENV_CUBE_MIP_COUNT]Env_Base_Mip) {
+	mips[0] = Env_Base_Mip{data = base, size = ENV_CUBE_FACE_SIZE}
+	for level in 1 ..< ENV_CUBE_MIP_COUNT {
+		prev := mips[level - 1]
+		size := max(prev.size / 2, 1)
+		data := make([]f32, 6 * size * size * 3)
+		for face in 0 ..< 6 {
+			for y in 0 ..< size {
+				for x in 0 ..< size {
+					sum: [3]f32
+					for dy in 0 ..< 2 {
+						for dx in 0 ..< 2 {
+							px := min(x * 2 + dx, prev.size - 1)
+							py := min(y * 2 + dy, prev.size - 1)
+							o := (face * prev.size * prev.size + py * prev.size + px) * 3
+							sum[0] += prev.data[o + 0]
+							sum[1] += prev.data[o + 1]
+							sum[2] += prev.data[o + 2]
+						}
+					}
+					o := (face * size * size + y * size + x) * 3
+					data[o + 0] = sum[0] * 0.25
+					data[o + 1] = sum[1] * 0.25
+					data[o + 2] = sum[2] * 0.25
+				}
+			}
+		}
+		mips[level] = Env_Base_Mip{data = data, size = size}
+	}
+	return mips
+}
+
+// Returns a layer-major, tightly packed RGBA16F payload: every mip of face 0,
+// then face 1, and so on. Mip 0 is sharp; coarser mips are GGX-prefiltered for
+// split-sum roughness selection. tight packed
+@(private)
+env_build_mip_chain :: proc(base_mips: []Env_Base_Mip) -> []f16 {
+	face_size := ENV_CUBE_FACE_SIZE
+	mips := ENV_CUBE_MIP_COUNT
+
+	total_texels := 0
+	for m in 0 ..< mips {
+		s := max(face_size >> u32(m), 1)
+		total_texels += s * s
+	}
+	total_texels *= 6
+
+	out := make([]f16, total_texels * 4)
 
 	cursor := 0
 	for face in 0 ..< 6 {
 		for m in 0 ..< mips {
 			msize := max(face_size >> u32(m), 1)
 			roughness := f32(m) / f32(mips - 1)
+			// Feed the GGX prefilter a box-filtered source whose texel angular
+			// size matches the GGX lobe (~2 * roughness^2). Point stars in an
+			// HDR sky then integrate smoothly instead of producing firefly spikes.
+			base_lod := clamp(2.0 + 2.0 * f32(math.log2(f64(max(m, 1)))), 0.0, f32(mips - 1))
 			for y in 0 ..< msize {
 				for x in 0 ..< msize {
 					u := (f32(x) + 0.5) / f32(msize) * 2.0 - 1.0
@@ -923,9 +997,9 @@ env_build_mip_chain :: proc(equirect: ^Env_Equirect) -> []f16 {
 					c: [3]f32
 					if m == 0 {
 						bo := (face * face_size * face_size + y * face_size + x) * 3
-						c = {base[bo + 0], base[bo + 1], base[bo + 2]}
+						c = {base_mips[0].data[bo + 0], base_mips[0].data[bo + 1], base_mips[0].data[bo + 2]}
 					} else {
-						c = env_prefilter_dir(base, face_size, dir, roughness)
+						c = env_prefilter_dir(base_mips, dir, roughness, base_lod)
 					}
 					o := cursor + (y * msize + x) * 4
 					out[o + 0] = f16(c[0])
@@ -963,48 +1037,73 @@ env_build_sky_cube :: proc(equirect: ^Env_Equirect) -> []f16 {
 	return out
 }
 
-// Cosine-convolves the environment into a 32² cube. Cosine-weighted sampling
-// returns E/pi (mean radiance), matching the Lambert 1/pi BRDF.
+// Cosine-convolves the environment into a 32² cube. The integral runs over the
+// box-filtered coarse cube instead of 128 cosine samples of the sharp sky, so
+// point stars contribute their true flux without producing irradiance fireflies.
+// Weights are normalised per output direction (cosine-weighted mean radiance,
+// matching the Lambert 1/pi BRDF).
 @(private)
-env_build_irradiance_cube :: proc(equirect: ^Env_Equirect) -> []f16 {
+env_build_irradiance_cube :: proc(base_mips: []Env_Base_Mip) -> []f16 {
 	size := IRRADIANCE_CUBE_FACE_SIZE
 	out := make([]f16, size * size * 6 * 4)
-	inv_n := 1.0 / f32(IRRADIANCE_SAMPLES)
+	// 8² faces (11.25° texels) are far coarser than the source's stars but still
+	// finer than the smooth cosine kernel this pass integrates.
+	coarse_level := ENV_CUBE_MIP_COUNT - 1
+	for base_mips[coarse_level].size > 8 && coarse_level > 1 do coarse_level -= 1
+	if base_mips[coarse_level].size > 8 do coarse_level = 0
+	coarse := base_mips[coarse_level]
+	csize := coarse.size
+	texel_count := 6 * csize * csize
+	dirs := make([]([3]f32), texel_count)
+	weights := make([]f32, texel_count)
+	defer delete(dirs)
+	defer delete(weights)
+	inv_csize := 1.0 / f32(csize)
+	for cf in 0 ..< 6 {
+		for cy in 0 ..< csize {
+			for cx in 0 ..< csize {
+				u := (f32(cx) + 0.5) * inv_csize * 2.0 - 1.0
+				v := (f32(cy) + 0.5) * inv_csize * 2.0 - 1.0
+				d := env_cube_direction(cf, u, v)
+				idx := (cf * csize + cy) * csize + cx
+				dirs[idx] = d
+				// Relative solid angle of this cube texel (constant face scale cancels
+				// in the per-direction normalisation below).
+				r2 := 1.0 + u * u + v * v
+				weights[idx] = 1.0 / (r2 * math.sqrt(r2))
+			}
+		}
+	}
+
 	for face in 0 ..< 6 {
 		for y in 0 ..< size {
 			for x in 0 ..< size {
 				u := (f32(x) + 0.5) / f32(size) * 2.0 - 1.0
 				v := (f32(y) + 0.5) / f32(size) * 2.0 - 1.0
-				dir := env_cube_direction(face, u, v)
-
-				up := abs(dir[2]) < 0.999 ? [3]f32{0, 0, 1} : [3]f32{1, 0, 0}
-				t := env_normalize3(env_cross3(up, dir))
-				bt := env_cross3(dir, t)
-
+				n := env_cube_direction(face, u, v)
 				acc: [3]f32
-				for i in 0 ..< IRRADIANCE_SAMPLES {
-					xi0 := (f32(i) + 0.5) / f32(IRRADIANCE_SAMPLES)
-					xi1 := env_radical_inverse_vdc(u32(i))
-					r := math.sqrt(xi0)
-					phi := 2.0 * f32(math.PI) * xi1
-					lx := r * f32(math.cos(f64(phi)))
-					ly := r * f32(math.sin(f64(phi)))
-					lz := math.sqrt(max(1.0 - xi0, 0.0))
-					world := [3]f32{
-						t[0] * lx + bt[0] * ly + dir[0] * lz,
-						t[1] * lx + bt[1] * ly + dir[1] * lz,
-						t[2] * lx + bt[2] * ly + dir[2] * lz,
+				weight_sum: f32
+				for cf in 0 ..< 6 {
+					for cy in 0 ..< csize {
+						for cx in 0 ..< csize {
+							idx := (cf * csize + cy) * csize + cx
+							d := dirs[idx]
+							ndotl := n[0] * d[0] + n[1] * d[1] + n[2] * d[2]
+							if ndotl <= 0 do continue
+							w := ndotl * weights[idx]
+							to := (cf * csize * csize + cy * csize + cx) * 3
+							acc[0] += coarse.data[to + 0] * w
+							acc[1] += coarse.data[to + 1] * w
+							acc[2] += coarse.data[to + 2] * w
+							weight_sum += w
+						}
 					}
-					c := equirect != nil ? env_equirect_sample(equirect^, world) : env_sky_radiance(world)
-					acc[0] += c[0]
-					acc[1] += c[1]
-					acc[2] += c[2]
 				}
-
+				inv_w := 1.0 / max(weight_sum, 1.0e-8)
 				o := ((face * size + y) * size + x) * 4
-				out[o + 0] = f16(acc[0] * inv_n)
-				out[o + 1] = f16(acc[1] * inv_n)
-				out[o + 2] = f16(acc[2] * inv_n)
+				out[o + 0] = f16(acc[0] * inv_w)
+				out[o + 1] = f16(acc[1] * inv_w)
+				out[o + 2] = f16(acc[2] * inv_w)
 				out[o + 3] = f16(1.0)
 			}
 		}
@@ -1018,10 +1117,11 @@ env_base_texel :: proc(base: []f32, face, size, x, y: int) -> [3]f32 {
 	return {base[o + 0], base[o + 1], base[o + 2]}
 }
 
-// Bilinearly samples the base radiance cube along `dir` (same face convention
-// as env_cube_direction).
+// Bilinearly samples one level of the base radiance cube along `dir` (same
+// face convention as env_cube_direction).
 @(private)
-env_cube_fetch :: proc(base: []f32, size: int, dir: [3]f32) -> [3]f32 {
+env_cube_fetch_level :: proc(mip: Env_Base_Mip, dir: [3]f32) -> [3]f32 {
+	size := mip.size
 	ax := abs(dir[0])
 	ay := abs(dir[1])
 	az := abs(dir[2])
@@ -1074,10 +1174,10 @@ env_cube_fetch :: proc(base: []f32, size: int, dir: [3]f32) -> [3]f32 {
 	x0c := clamp(x0, 0, size - 1)
 	y0c := clamp(y0, 0, size - 1)
 
-	c00 := env_base_texel(base, face, size, x0c, y0c)
-	c10 := env_base_texel(base, face, size, x1, y0c)
-	c01 := env_base_texel(base, face, size, x0c, y1)
-	c11 := env_base_texel(base, face, size, x1, y1)
+	c00 := env_base_texel(mip.data, face, size, x0c, y0c)
+	c10 := env_base_texel(mip.data, face, size, x1, y0c)
+	c01 := env_base_texel(mip.data, face, size, x0c, y1)
+	c11 := env_base_texel(mip.data, face, size, x1, y1)
 	result: [3]f32
 	for i in 0 ..< 3 {
 		a := c00[i] + (c10[i] - c00[i]) * tx
@@ -1085,6 +1185,23 @@ env_cube_fetch :: proc(base: []f32, size: int, dir: [3]f32) -> [3]f32 {
 		result[i] = a + (b - a) * ty
 	}
 	return result
+}
+
+@(private)
+env_cube_fetch_lod :: proc(mips: []Env_Base_Mip, dir: [3]f32, lod: f32) -> [3]f32 {
+	max_lod := len(mips) - 1
+	if lod <= 0.0 do return env_cube_fetch_level(mips[0], dir)
+	if lod >= f32(max_lod) do return env_cube_fetch_level(mips[max_lod], dir)
+	l0 := int(math.floor(lod))
+	f := lod - f32(l0)
+	c0 := env_cube_fetch_level(mips[l0], dir)
+	if f < 0.01 do return c0
+	c1 := env_cube_fetch_level(mips[l0 + 1], dir)
+	return {
+		c0[0] + (c1[0] - c0[0]) * f,
+		c0[1] + (c1[1] - c0[1]) * f,
+		c0[2] + (c1[2] - c0[2]) * f,
+	}
 }
 
 @(private)
@@ -1138,9 +1255,10 @@ env_importance_sample_ggx :: proc(xi: [2]f32, n: [3]f32, roughness: f32) -> [3]f
 }
 
 // Integrates the base radiance over the GGX lobe around `n`; view == n (the
-// split-sum approximation).
+// split-sum approximation). Sampling uses the pre-filtered base mip selected by
+// `base_lod` so sub-texel point lights (stars) cannot alias into fireflies.
 @(private)
-env_prefilter_dir :: proc(base: []f32, size: int, n: [3]f32, roughness: f32) -> [3]f32 {
+env_prefilter_dir :: proc(base_mips: []Env_Base_Mip, n: [3]f32, roughness: f32, base_lod: f32) -> [3]f32 {
 	sum: [3]f32
 	weight: f32
 	for i in 0 ..< ENV_PREFILTER_SAMPLES {
@@ -1157,13 +1275,13 @@ env_prefilter_dir :: proc(base: []f32, size: int, n: [3]f32, roughness: f32) -> 
 		}
 		ndotl := n[0] * l[0] + n[1] * l[1] + n[2] * l[2]
 		if ndotl <= 0 do continue
-		c := env_cube_fetch(base, size, l)
+		c := env_cube_fetch_lod(base_mips, l, base_lod)
 		sum[0] += c[0] * ndotl
 		sum[1] += c[1] * ndotl
 		sum[2] += c[2] * ndotl
 		weight += ndotl
 	}
-	if weight <= 0 do return env_cube_fetch(base, size, n)
+	if weight <= 0 do return env_cube_fetch_lod(base_mips, n, base_lod)
 	return {sum[0] / weight, sum[1] / weight, sum[2] / weight}
 }
 

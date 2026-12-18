@@ -247,7 +247,11 @@ void main() {
     }
 
     float ndl = max(dot(normal, normalize(pc.material1.yzw)), 0.0);
-    colour *= 0.35 + 0.65 * ndl;
+    // Terrain lighting is display-normalised; scale it with the active sky's
+    // mean radiance so a dark-sky exposure does not blow the surface out.
+    float light_scale = uintBitsToFloat(pc.pad2.y);
+    if (!(light_scale > 0.0)) light_scale = 1.0;
+    colour *= (0.35 + 0.65 * ndl) * light_scale;
 
     // Splatmap view: keep the normal lit surface and add the layer overlay. Base
     // (0 = no splat) stays untouched. The active material layer is highlighted;

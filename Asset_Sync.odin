@@ -64,6 +64,7 @@ Cooked_Material_Asset :: struct {
 	normal_texture:      Asset_Ref,
 	orm_texture:         Asset_Ref,
 	emissive_texture:    Asset_Ref,
+	thermal_mask_texture: Asset_Ref,
 	async_load:          bool,
 }
 
@@ -468,6 +469,7 @@ gpu_asset_sync_material_slot :: proc(
 	normal := resolve_texture_ref(store, cooked.normal_texture)
 	orm := resolve_texture_ref(store, cooked.orm_texture)
 	emissive := resolve_texture_ref(store, cooked.emissive_texture)
+	tthermal := resolve_texture_ref(store, cooked.thermal_mask_texture)
 	// A material is a VT candidate when any of its textures was cooked as one.
 	virtual_texture :=
 		gpu_texture_is_virtual(store, base) || gpu_texture_is_virtual(store, normal) ||
@@ -485,10 +487,12 @@ gpu_asset_sync_material_slot :: proc(
 		texture_normal      = normal,
 		texture_orm         = orm,
 		texture_emissive    = emissive,
+		texture_thermal_mask = tthermal,
 		source_base_colour  = cooked.base_colour_texture,
 		source_normal       = cooked.normal_texture,
 		source_orm          = cooked.orm_texture,
 		source_emissive     = cooked.emissive_texture,
+		source_thermal_mask = cooked.thermal_mask_texture,
 		flags = material_pack_flags(
 			cooked.double_sided, cooked.transparent, cooked.alpha_tested,
 			cooked.alpha_to_coverage, virtual_texture,

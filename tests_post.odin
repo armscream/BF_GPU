@@ -134,6 +134,21 @@ post_settings_round_trip_through_core_mirror :: proc(t: ^testing.T) {
 	settings.color_tint = {1.1, 0.95, 0.85}
 	settings.vignette_intensity = 0.4
 	settings.vignette_radius = 0.6
+	settings.anti_gamma_black_floor = 0.002
+	settings.anti_gamma_noise_strength = 0.015
+	settings.anti_gamma_noise_knee = 0.08
+	settings.nvg_overlay = true
+	settings.nvg_gain_nominal = 65000.0
+	settings.nvg_resolution_lp = 56.0
+	settings.nvg_decay_ms = 60.0
+	settings.nvg_ion_strike_sensitivity = 0.8
+	settings.nvg_gate_flicker = 0.12
+	settings.nvg_tube_mask_radius = 0.40
+	settings.nvg_eye_adapt_seconds = 2.0
+	settings.nvg_afterimage_strength = 0.7
+	settings.thermal_misalignment = 0.4
+	settings.thermal_sensor_noise = 0.05
+	settings.thermal_nuc_flash = 0.5
 
 	restored := post_settings_from_core(post_settings_to_core(settings))
 	testing.expect_value(t, restored.exposure_mode, settings.exposure_mode)
@@ -163,6 +178,86 @@ post_settings_round_trip_through_core_mirror :: proc(t: ^testing.T) {
 	testing.expect_value(t, restored.color_tint, settings.color_tint)
 	testing.expect_value(t, restored.vignette_intensity, settings.vignette_intensity)
 	testing.expect_value(t, restored.vignette_radius, settings.vignette_radius)
+	testing.expect_value(t, restored.anti_gamma_black_floor, settings.anti_gamma_black_floor)
+	testing.expect_value(t, restored.anti_gamma_noise_strength, settings.anti_gamma_noise_strength)
+	testing.expect_value(t, restored.anti_gamma_noise_knee, settings.anti_gamma_noise_knee)
+	testing.expect_value(t, restored.nvg_overlay, settings.nvg_overlay)
+	testing.expect_value(t, restored.nvg_gain_nominal, settings.nvg_gain_nominal)
+	testing.expect_value(t, restored.nvg_resolution_lp, settings.nvg_resolution_lp)
+	testing.expect_value(t, restored.nvg_decay_ms, settings.nvg_decay_ms)
+	testing.expect_value(t, restored.nvg_ion_strike_sensitivity, settings.nvg_ion_strike_sensitivity)
+	testing.expect_value(t, restored.nvg_gate_flicker, settings.nvg_gate_flicker)
+	testing.expect_value(t, restored.nvg_tube_mask_radius, settings.nvg_tube_mask_radius)
+	testing.expect_value(t, restored.nvg_eye_adapt_seconds, settings.nvg_eye_adapt_seconds)
+	testing.expect_value(t, restored.nvg_afterimage_strength, settings.nvg_afterimage_strength)
+	testing.expect_value(t, restored.thermal_misalignment, settings.thermal_misalignment)
+	testing.expect_value(t, restored.thermal_sensor_noise, settings.thermal_sensor_noise)
+	testing.expect_value(t, restored.thermal_nuc_flash, settings.thermal_nuc_flash)
+}
+
+@(test)
+nvg_presets_and_thermal_settings_sanitize :: proc(t: ^testing.T) {
+	def := post_settings_default()
+	testing.expect_value(t, def.nvg_phosphor, NVG_PHOSPHOR_DEFAULT)
+	testing.expect_value(t, def.thermal_mode, THERMAL_MODE_DEFAULT)
+	testing.expect_value(t, def.nvg_output_max, NVG_OUTPUT_MAX_DEFAULT)
+
+	core_settings: Core.Renderer_Post_Settings
+	Core.nvg_apply_tube_preset(&core_settings, .Gen3_White)
+	testing.expect_value(t, core_settings.nvg_phosphor, Core.NVG_Phosphor.P45_White)
+	testing.expect_value(t, core_settings.nvg_output_max, f32(1500.0))
+	testing.expect_value(t, core_settings.nvg_resolution_lp, f32(68.0))
+	testing.expect_value(t, core_settings.nvg_decay_ms, f32(3.0))
+	testing.expect_value(t, core_settings.nvg_ion_strike_sensitivity, f32(0.70))
+	testing.expect_value(t, core_settings.nvg_gain_nominal, f32(55000.0))
+	testing.expect_value(t, Core.nvg_tube_spec(.Legacy_P20).phosphor, Core.NVG_Phosphor.P20_Legacy)
+	testing.expect(
+		t,
+		Core.nvg_tube_spec(.Gen3_Filmless).blemish_strength <
+		Core.nvg_tube_spec(.Gen3_Filmed).blemish_strength &&
+		Core.nvg_tube_spec(.Gen3_Filmed).blemish_strength <
+		Core.nvg_tube_spec(.Legacy_P20).blemish_strength,
+	)
+	testing.expect_value(t, Core.thermal_sensor_spec(.ECOTI).resolution_w, u32(640))
+
+	out := post_settings_sanitize(Post_Settings {
+		nvg_gain = -1.0,
+		nvg_gain_nominal = -1.0,
+		nvg_snr = 0.0,
+		nvg_autogate_knee = 2.0,
+		nvg_resolution_lp = -1.0,
+		nvg_decay_ms = -1.0,
+		nvg_ion_strike_sensitivity = 2.0,
+		nvg_gate_flicker = 3.0,
+		nvg_tube_mask_radius = -1.0,
+		nvg_eye_adapt_seconds = -1.0,
+		nvg_afterimage_strength = 5.0,
+		nvg_phosphor = NVG_Phosphor(9),
+		thermal_mode = Thermal_Overlay_Mode(9),
+		thermal_polarity = Thermal_Polarity(9),
+		thermal_rect = {-1.0, -1.0, -1.0, -1.0},
+		thermal_outline_threshold = -2.0,
+		thermal_fusion_blend = 3.0,
+		thermal_misalignment = -1.0,
+	})
+	testing.expect_value(t, out.nvg_gain, NVG_GAIN_DEFAULT)
+	testing.expect_value(t, out.nvg_gain_nominal, NVG_GAIN_NOMINAL_DEFAULT)
+	testing.expect_value(t, out.nvg_snr, NVG_SNR_DEFAULT)
+	testing.expect_value(t, out.nvg_autogate_knee, NVG_AUTOGATE_KNEE_DEFAULT)
+	testing.expect_value(t, out.nvg_resolution_lp, NVG_RESOLUTION_LP_DEFAULT)
+	testing.expect_value(t, out.nvg_decay_ms, NVG_DECAY_MS_DEFAULT)
+	testing.expect_value(t, out.nvg_ion_strike_sensitivity, NVG_ION_STRIKE_SENSITIVITY_DEFAULT)
+testing.expect_value(t, out.nvg_gate_flicker, NVG_GATE_FLICKER_DEFAULT)
+testing.expect_value(t, out.nvg_tube_mask_radius, NVG_TUBE_MASK_RADIUS_DEFAULT)
+testing.expect_value(t, out.nvg_eye_adapt_seconds, NVG_EYE_ADAPT_SECONDS_DEFAULT)
+testing.expect_value(t, out.nvg_afterimage_strength, NVG_AFTERIMAGE_STRENGTH_DEFAULT)
+testing.expect_value(t, out.nvg_phosphor, NVG_PHOSPHOR_DEFAULT)
+	testing.expect_value(t, out.thermal_mode, THERMAL_MODE_DEFAULT)
+	testing.expect_value(t, out.thermal_polarity, THERMAL_POLARITY_DEFAULT)
+	testing.expect_value(t, out.thermal_rect, THERMAL_RECT_DEFAULT)
+	testing.expect_value(t, out.thermal_outline_threshold, THERMAL_OUTLINE_THRESHOLD_DEFAULT)
+	testing.expect_value(t, out.thermal_fusion_blend, THERMAL_FUSION_BLEND_DEFAULT)
+	testing.expect_value(t, out.thermal_misalignment, THERMAL_MISALIGNMENT_DEFAULT)
 }
 
 @(test)
@@ -267,6 +362,15 @@ post_settings_color_grade_sanitize_and_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, out.color_tint[2], f32(2.0))
 	testing.expect_value(t, out.vignette_intensity, f32(1.0))
 	testing.expect_value(t, out.vignette_radius, f32(0.99))
+
+	guard := post_settings_sanitize(Post_Settings {
+		anti_gamma_black_floor    = -1.0,
+		anti_gamma_noise_strength = 5.0,
+		anti_gamma_noise_knee     = -1.0,
+	})
+	testing.expect_value(t, guard.anti_gamma_black_floor, ANTI_GAMMA_BLACK_FLOOR_DEFAULT)
+	testing.expect_value(t, guard.anti_gamma_noise_strength, f32(1.0))
+	testing.expect_value(t, guard.anti_gamma_noise_knee, ANTI_GAMMA_NOISE_KNEE_DEFAULT)
 }
 
 @(test)
@@ -391,6 +495,9 @@ level_post_settings_apply_preserves_graphics_fields :: proc(t: ^testing.T) {
 	base.cmaa2_edge_threshold = 0.07
 	base.gtao_slices = 7
 	base.gtao_steps = 11
+	base.anti_gamma_black_floor = 0.002
+	base.anti_gamma_noise_strength = 0.015
+	base.nvg_overlay = true
 
 	level := Core.Level_Post_Settings {
 		exposure_mode      = .Manual,
@@ -428,6 +535,9 @@ level_post_settings_apply_preserves_graphics_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, merged.cmaa2_edge_threshold, f32(0.07))
 	testing.expect_value(t, merged.gtao_slices, u32(7))
 	testing.expect_value(t, merged.gtao_steps, u32(11))
+	testing.expect_value(t, merged.anti_gamma_black_floor, f32(0.002))
+	testing.expect_value(t, merged.anti_gamma_noise_strength, f32(0.015))
+	testing.expect_value(t, merged.nvg_overlay, true)
 }
 
 @(test)

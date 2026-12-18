@@ -747,6 +747,7 @@ asset_residency_evict_materials_and_textures :: proc(
 		if mat.texture_normal      != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_normal] = frame
 		if mat.texture_orm         != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_orm] = frame
 		if mat.texture_emissive    != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_emissive] = frame
+		if mat.texture_thermal_mask != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_thermal_mask] = frame
 	}
 
 	tex: [dynamic]Core.Asset_ID
@@ -1683,11 +1684,12 @@ loader_request_material_textures :: proc(
 	if material_id == GPU_MATERIAL_INVALID do return
 	mat := gpu_material_get(store, material_id)
 	if mat == nil do return
-	refs := [4]Core.Asset_Ref {
+	refs := [5]Core.Asset_Ref {
 		mat.source_base_colour,
 		mat.source_normal,
 		mat.source_orm,
 		mat.source_emissive,
+		mat.source_thermal_mask,
 	}
 	for ref in refs {
 		if ref.id == Core.ASSET_INVALID do continue
@@ -1783,6 +1785,7 @@ loader_load_material :: proc(
 			normal_texture      = texture_refs[material_index][formats.BMAT_SLOT_NORMAL],
 			orm_texture         = texture_refs[material_index][formats.BMAT_SLOT_METALLIC_ROUGHNESS],
 			emissive_texture    = texture_refs[material_index][formats.BMAT_SLOT_EMISSIVE],
+			thermal_mask_texture = texture_refs[material_index][formats.BMAT_SLOT_THERMAL_MASK],
 			async_load          = material.async_load != 0,
 		}
 		id := gpu_asset_sync_material_slot(

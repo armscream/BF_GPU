@@ -16,6 +16,10 @@ Exposure_Mode :: Core.Exposure_Mode
 Tonemap_Mode :: Core.Tonemap_Mode
 Anti_Aliasing_Mode :: Core.Anti_Aliasing_Mode
 Ambient_Occlusion_Mode :: Core.Ambient_Occlusion_Mode
+NVG_Phosphor :: Core.NVG_Phosphor
+NVG_Tube_Preset :: Core.NVG_Tube_Preset
+Thermal_Overlay_Mode :: Core.Thermal_Overlay_Mode
+Thermal_Polarity :: Core.Thermal_Polarity
 
 
 anti_aliasing_samples :: proc(mode: Anti_Aliasing_Mode) -> u32 {
@@ -76,6 +80,62 @@ Post_Settings :: struct {
 	color_tint:        [3]f32,
 	vignette_intensity: f32,
 	vignette_radius:    f32,
+
+	anti_gamma_black_floor:    f32,
+	anti_gamma_noise_strength: f32,
+	anti_gamma_noise_knee:     f32,
+	nvg_overlay:               bool,
+	nvg_preset:                NVG_Tube_Preset,
+	nvg_phosphor:              NVG_Phosphor,
+	nvg_gain:                  f32,
+	nvg_gain_nominal:          f32,
+	nvg_snr:                   f32,
+	nvg_ebi_lux:               f32,
+	nvg_black_floor:           f32,
+	nvg_output_max:            f32,
+	nvg_autogate_knee:         f32,
+	nvg_input_scale:           f32,
+	nvg_dc_input_max:          f32,
+	nvg_d_min:                 f32,
+	nvg_tau_attack:            f32,
+	nvg_tau_release:           f32,
+	nvg_gate_noise:            f32,
+	nvg_resolution_lp:         f32,
+	nvg_decay_ms:              f32,
+	nvg_ion_strike_sensitivity: f32,
+	nvg_autogate_enabled:      bool,
+	nvg_gate_flicker:          f32,
+	nvg_flicker_hz:            f32,
+	nvg_gate_hunting:          f32,
+	nvg_bright_threshold:      f32,
+	nvg_blackout_strength:     f32,
+	nvg_halo_strength:         f32,
+	nvg_fixed_pattern:         f32,
+	nvg_grain_size:            f32,
+	nvg_blemish_strength:      f32,
+	nvg_tube_mask_radius:      f32,
+	nvg_tube_mask_softness:    f32,
+	nvg_eye_adapt_seconds:     f32,
+	nvg_outside_darken:        f32,
+	nvg_afterimage_strength:   f32,
+
+	thermal_mode:              Thermal_Overlay_Mode,
+	thermal_polarity:          Thermal_Polarity,
+	thermal_rect_enabled:      bool,
+	thermal_rect:              [4]f32,
+	thermal_color:             [3]f32,
+	thermal_outline_threshold: f32,
+	thermal_outline_thickness: f32,
+	thermal_patrol_threshold:  f32,
+	thermal_patrol_band:       f32,
+	thermal_fusion_blend:      f32,
+	thermal_gain:              f32,
+	thermal_misalignment:      f32,
+	thermal_sensor_noise:      f32,
+	thermal_column_noise:      f32,
+	thermal_dead_pixels:       f32,
+	thermal_nuc_interval:      f32,
+	thermal_nuc_flash:         f32,
 }
 
 // EV100 reference for manual exposure default.
@@ -112,6 +172,61 @@ COLOR_GAMMA_DEFAULT :: f32(1.0)
 COLOR_TINT_DEFAULT :: [3]f32{1.0, 1.0, 1.0}
 VIGNETTE_INTENSITY_DEFAULT :: f32(0.0)
 VIGNETTE_RADIUS_DEFAULT :: f32(0.75)
+ANTI_GAMMA_BLACK_FLOOR_DEFAULT :: f32(0.0)
+ANTI_GAMMA_NOISE_STRENGTH_DEFAULT :: f32(0.0)
+ANTI_GAMMA_NOISE_KNEE_DEFAULT :: f32(0.08)
+
+NVG_PHOSPHOR_DEFAULT :: NVG_Phosphor.P43_Green
+NVG_PRESET_DEFAULT :: NVG_Tube_Preset.Gen3_Filmed
+NVG_GAIN_DEFAULT :: f32(50000.0)
+NVG_GAIN_NOMINAL_DEFAULT :: f32(50000.0)
+NVG_SNR_DEFAULT :: f32(25.0)
+NVG_EBI_LUX_DEFAULT :: f32(2.0e-11)
+NVG_BLACK_FLOOR_DEFAULT :: f32(0.03)
+NVG_OUTPUT_MAX_DEFAULT :: f32(2500.0)
+NVG_AUTOGATE_KNEE_DEFAULT :: f32(0.8)
+NVG_INPUT_SCALE_DEFAULT :: f32(0.1)
+NVG_DC_INPUT_MAX_DEFAULT :: f32(5.0e-3)
+NVG_D_MIN_DEFAULT :: f32(0.001)
+NVG_TAU_ATTACK_DEFAULT :: f32(0.010)
+NVG_TAU_RELEASE_DEFAULT :: f32(0.100)
+NVG_GATE_NOISE_DEFAULT :: f32(0.5)
+NVG_RESOLUTION_LP_DEFAULT :: f32(68.0)
+NVG_DECAY_MS_DEFAULT :: f32(3.0)
+NVG_ION_STRIKE_SENSITIVITY_DEFAULT :: f32(0.35)
+NVG_AUTOGATE_ENABLED_DEFAULT :: true
+NVG_GATE_FLICKER_DEFAULT :: f32(0.05)
+NVG_FLICKER_HZ_DEFAULT :: f32(18.0)
+NVG_GATE_HUNTING_DEFAULT :: f32(0.12)
+NVG_BRIGHT_THRESHOLD_DEFAULT :: f32(0.85)
+NVG_BLACKOUT_STRENGTH_DEFAULT :: f32(0.75)
+NVG_HALO_STRENGTH_DEFAULT :: f32(0.35)
+NVG_FIXED_PATTERN_DEFAULT :: f32(0.35)
+NVG_GRAIN_SIZE_DEFAULT :: f32(1.0)
+NVG_BLEMISH_STRENGTH_DEFAULT :: f32(0.25)
+NVG_TUBE_MASK_RADIUS_DEFAULT :: f32(0.46)
+NVG_TUBE_MASK_SOFTNESS_DEFAULT :: f32(0.035)
+NVG_EYE_ADAPT_SECONDS_DEFAULT :: f32(1.5)
+NVG_OUTSIDE_DARKEN_DEFAULT :: f32(0.75)
+NVG_AFTERIMAGE_STRENGTH_DEFAULT :: f32(1.0)
+
+THERMAL_MODE_DEFAULT :: Thermal_Overlay_Mode.Off
+THERMAL_POLARITY_DEFAULT :: Thermal_Polarity.White_Hot
+// Centered inset covering 40% of the screen area (0.75 * 0.5333 = 0.40).
+THERMAL_RECT_DEFAULT :: [4]f32{0.125, 0.2333333, 0.75, 0.5333333}
+THERMAL_COLOR_DEFAULT :: [3]f32{1.0, 0.6, 0.0}
+THERMAL_OUTLINE_THRESHOLD_DEFAULT :: f32(0.08)
+THERMAL_OUTLINE_THICKNESS_DEFAULT :: f32(1.0)
+THERMAL_PATROL_THRESHOLD_DEFAULT :: f32(0.25)
+THERMAL_PATROL_BAND_DEFAULT :: f32(0.15)
+THERMAL_FUSION_BLEND_DEFAULT :: f32(0.65)
+THERMAL_GAIN_DEFAULT :: f32(1.0)
+THERMAL_MISALIGNMENT_DEFAULT :: f32(0.0)
+THERMAL_SENSOR_NOISE_DEFAULT :: f32(0.03)
+THERMAL_COLUMN_NOISE_DEFAULT :: f32(0.02)
+THERMAL_DEAD_PIXELS_DEFAULT :: f32(0.0005)
+THERMAL_NUC_INTERVAL_DEFAULT :: f32(8.0)
+THERMAL_NUC_FLASH_DEFAULT :: f32(0.35)
 
 // Relative depth jump (fraction of nearer depth) above which neighbours count
 // as a silhouette; lower detects more edges (more AA, more halo risk).
@@ -158,6 +273,60 @@ post_settings_default :: #force_inline proc() -> Post_Settings {
 		color_tint       = COLOR_TINT_DEFAULT,
 		vignette_intensity = VIGNETTE_INTENSITY_DEFAULT,
 		vignette_radius    = VIGNETTE_RADIUS_DEFAULT,
+		anti_gamma_black_floor = ANTI_GAMMA_BLACK_FLOOR_DEFAULT,
+		anti_gamma_noise_strength = ANTI_GAMMA_NOISE_STRENGTH_DEFAULT,
+		anti_gamma_noise_knee = ANTI_GAMMA_NOISE_KNEE_DEFAULT,
+		nvg_overlay = false,
+		nvg_preset = NVG_PRESET_DEFAULT,
+		nvg_phosphor = NVG_PHOSPHOR_DEFAULT,
+		nvg_gain = NVG_GAIN_DEFAULT,
+		nvg_gain_nominal = NVG_GAIN_NOMINAL_DEFAULT,
+		nvg_snr = NVG_SNR_DEFAULT,
+		nvg_ebi_lux = NVG_EBI_LUX_DEFAULT,
+		nvg_black_floor = NVG_BLACK_FLOOR_DEFAULT,
+		nvg_output_max = NVG_OUTPUT_MAX_DEFAULT,
+		nvg_autogate_knee = NVG_AUTOGATE_KNEE_DEFAULT,
+		nvg_input_scale = NVG_INPUT_SCALE_DEFAULT,
+		nvg_dc_input_max = NVG_DC_INPUT_MAX_DEFAULT,
+		nvg_d_min = NVG_D_MIN_DEFAULT,
+		nvg_tau_attack = NVG_TAU_ATTACK_DEFAULT,
+		nvg_tau_release = NVG_TAU_RELEASE_DEFAULT,
+		nvg_gate_noise = NVG_GATE_NOISE_DEFAULT,
+		nvg_resolution_lp = NVG_RESOLUTION_LP_DEFAULT,
+		nvg_decay_ms = NVG_DECAY_MS_DEFAULT,
+		nvg_ion_strike_sensitivity = NVG_ION_STRIKE_SENSITIVITY_DEFAULT,
+		nvg_autogate_enabled = NVG_AUTOGATE_ENABLED_DEFAULT,
+		nvg_gate_flicker = NVG_GATE_FLICKER_DEFAULT,
+		nvg_flicker_hz = NVG_FLICKER_HZ_DEFAULT,
+		nvg_gate_hunting = NVG_GATE_HUNTING_DEFAULT,
+		nvg_bright_threshold = NVG_BRIGHT_THRESHOLD_DEFAULT,
+		nvg_blackout_strength = NVG_BLACKOUT_STRENGTH_DEFAULT,
+		nvg_halo_strength = NVG_HALO_STRENGTH_DEFAULT,
+		nvg_fixed_pattern = NVG_FIXED_PATTERN_DEFAULT,
+		nvg_grain_size = NVG_GRAIN_SIZE_DEFAULT,
+		nvg_blemish_strength = NVG_BLEMISH_STRENGTH_DEFAULT,
+		nvg_tube_mask_radius = NVG_TUBE_MASK_RADIUS_DEFAULT,
+		nvg_tube_mask_softness = NVG_TUBE_MASK_SOFTNESS_DEFAULT,
+		nvg_eye_adapt_seconds = NVG_EYE_ADAPT_SECONDS_DEFAULT,
+		nvg_outside_darken = NVG_OUTSIDE_DARKEN_DEFAULT,
+		nvg_afterimage_strength = NVG_AFTERIMAGE_STRENGTH_DEFAULT,
+		thermal_mode = THERMAL_MODE_DEFAULT,
+		thermal_polarity = THERMAL_POLARITY_DEFAULT,
+		thermal_rect_enabled = false,
+		thermal_rect = THERMAL_RECT_DEFAULT,
+		thermal_color = THERMAL_COLOR_DEFAULT,
+		thermal_outline_threshold = THERMAL_OUTLINE_THRESHOLD_DEFAULT,
+		thermal_outline_thickness = THERMAL_OUTLINE_THICKNESS_DEFAULT,
+		thermal_patrol_threshold = THERMAL_PATROL_THRESHOLD_DEFAULT,
+		thermal_patrol_band = THERMAL_PATROL_BAND_DEFAULT,
+		thermal_fusion_blend = THERMAL_FUSION_BLEND_DEFAULT,
+		thermal_gain = THERMAL_GAIN_DEFAULT,
+		thermal_misalignment = THERMAL_MISALIGNMENT_DEFAULT,
+		thermal_sensor_noise = THERMAL_SENSOR_NOISE_DEFAULT,
+		thermal_column_noise = THERMAL_COLUMN_NOISE_DEFAULT,
+		thermal_dead_pixels = THERMAL_DEAD_PIXELS_DEFAULT,
+		thermal_nuc_interval = THERMAL_NUC_INTERVAL_DEFAULT,
+		thermal_nuc_flash = THERMAL_NUC_FLASH_DEFAULT,
 	}
 }
 
@@ -247,6 +416,95 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 	out.vignette_intensity = clamp(out.vignette_intensity, 0.0, 1.0)
 	if !(out.vignette_radius >= 0.0) do out.vignette_radius = VIGNETTE_RADIUS_DEFAULT
 	out.vignette_radius = clamp(out.vignette_radius, 0.0, 0.99)
+	if !(out.anti_gamma_black_floor >= 0.0) do out.anti_gamma_black_floor = ANTI_GAMMA_BLACK_FLOOR_DEFAULT
+	out.anti_gamma_black_floor = clamp(out.anti_gamma_black_floor, 0.0, 1.0)
+	if !(out.anti_gamma_noise_strength >= 0.0) do out.anti_gamma_noise_strength = ANTI_GAMMA_NOISE_STRENGTH_DEFAULT
+	out.anti_gamma_noise_strength = clamp(out.anti_gamma_noise_strength, 0.0, 1.0)
+	if !(out.anti_gamma_noise_knee > 0.0) do out.anti_gamma_noise_knee = ANTI_GAMMA_NOISE_KNEE_DEFAULT
+	out.anti_gamma_noise_knee = clamp(out.anti_gamma_noise_knee, 0.0, 1.0)
+	if out.anti_gamma_noise_knee <= out.anti_gamma_black_floor {
+		out.anti_gamma_noise_knee = min(out.anti_gamma_black_floor + 0.01, 1.0)
+	}
+	switch out.nvg_phosphor {
+	case .P43_Green, .P45_White, .P20_Legacy, .P45_Blue:
+	case:
+		out.nvg_phosphor = NVG_PHOSPHOR_DEFAULT
+	}
+	switch out.nvg_preset {
+	case .Gen2_Plus, .Gen3_Filmed, .Gen3_Filmless, .Gen3_White, .Legacy_P20, .Gen3_White_Blue, .Custom:
+	case:
+		out.nvg_preset = NVG_PRESET_DEFAULT
+	}
+	if !(out.nvg_gain > 0.0 && out.nvg_gain <= 200000.0) do out.nvg_gain = NVG_GAIN_DEFAULT
+	if !(out.nvg_gain_nominal > 0.0 && out.nvg_gain_nominal <= 200000.0) do out.nvg_gain_nominal = NVG_GAIN_NOMINAL_DEFAULT
+	if !(out.nvg_snr > 0.0 && out.nvg_snr <= 200.0) do out.nvg_snr = NVG_SNR_DEFAULT
+	if !(out.nvg_ebi_lux >= 0.0 && out.nvg_ebi_lux <= 1.0e-6) do out.nvg_ebi_lux = NVG_EBI_LUX_DEFAULT
+	if !(out.nvg_black_floor >= 0.0) do out.nvg_black_floor = NVG_BLACK_FLOOR_DEFAULT
+	out.nvg_black_floor = clamp(out.nvg_black_floor, 0.0, 1.0)
+	if !(out.nvg_output_max > 0.0 && out.nvg_output_max <= 100000.0) do out.nvg_output_max = NVG_OUTPUT_MAX_DEFAULT
+	if !(out.nvg_autogate_knee > 0.0 && out.nvg_autogate_knee <= 1.0) do out.nvg_autogate_knee = NVG_AUTOGATE_KNEE_DEFAULT
+	out.nvg_autogate_knee = clamp(out.nvg_autogate_knee, 0.05, 0.98)
+	if !(out.nvg_input_scale > 0.0 && out.nvg_input_scale <= 1000.0) do out.nvg_input_scale = NVG_INPUT_SCALE_DEFAULT
+	if !(out.nvg_dc_input_max > 0.0 && out.nvg_dc_input_max <= 100.0) do out.nvg_dc_input_max = NVG_DC_INPUT_MAX_DEFAULT
+	if !(out.nvg_d_min > 0.0 && out.nvg_d_min <= 0.5) do out.nvg_d_min = NVG_D_MIN_DEFAULT
+	if !(out.nvg_tau_attack > 0.0 && out.nvg_tau_attack <= 2.0) do out.nvg_tau_attack = NVG_TAU_ATTACK_DEFAULT
+	if !(out.nvg_tau_release > 0.0 && out.nvg_tau_release <= 2.0) do out.nvg_tau_release = NVG_TAU_RELEASE_DEFAULT
+	if !(out.nvg_gate_noise >= 0.0 && out.nvg_gate_noise <= 4.0) do out.nvg_gate_noise = NVG_GATE_NOISE_DEFAULT
+	if !(out.nvg_resolution_lp > 0.0 && out.nvg_resolution_lp <= 200.0) do out.nvg_resolution_lp = NVG_RESOLUTION_LP_DEFAULT
+	out.nvg_resolution_lp = clamp(out.nvg_resolution_lp, 1.0, 200.0)
+	if !(out.nvg_decay_ms >= 0.0 && out.nvg_decay_ms <= 500.0) do out.nvg_decay_ms = NVG_DECAY_MS_DEFAULT
+	if !(out.nvg_ion_strike_sensitivity >= 0.0 && out.nvg_ion_strike_sensitivity <= 1.0) do out.nvg_ion_strike_sensitivity = NVG_ION_STRIKE_SENSITIVITY_DEFAULT
+	if !(out.nvg_gate_flicker >= 0.0 && out.nvg_gate_flicker <= 1.0) do out.nvg_gate_flicker = NVG_GATE_FLICKER_DEFAULT
+	if !(out.nvg_flicker_hz >= 0.0 && out.nvg_flicker_hz <= 200.0) do out.nvg_flicker_hz = NVG_FLICKER_HZ_DEFAULT
+	if !(out.nvg_gate_hunting >= 0.0 && out.nvg_gate_hunting <= 1.0) do out.nvg_gate_hunting = NVG_GATE_HUNTING_DEFAULT
+	if !(out.nvg_bright_threshold > 0.0 && out.nvg_bright_threshold <= 4.0) do out.nvg_bright_threshold = NVG_BRIGHT_THRESHOLD_DEFAULT
+	if !(out.nvg_blackout_strength >= 0.0 && out.nvg_blackout_strength <= 1.0) do out.nvg_blackout_strength = NVG_BLACKOUT_STRENGTH_DEFAULT
+	if !(out.nvg_halo_strength >= 0.0 && out.nvg_halo_strength <= 4.0) do out.nvg_halo_strength = NVG_HALO_STRENGTH_DEFAULT
+	if !(out.nvg_fixed_pattern >= 0.0 && out.nvg_fixed_pattern <= 1.0) do out.nvg_fixed_pattern = NVG_FIXED_PATTERN_DEFAULT
+	if !(out.nvg_grain_size > 0.0 && out.nvg_grain_size <= 8.0) do out.nvg_grain_size = NVG_GRAIN_SIZE_DEFAULT
+	if !(out.nvg_blemish_strength >= 0.0 && out.nvg_blemish_strength <= 1.0) do out.nvg_blemish_strength = NVG_BLEMISH_STRENGTH_DEFAULT
+	if !(out.nvg_tube_mask_radius > 0.0 && out.nvg_tube_mask_radius <= 1.5) do out.nvg_tube_mask_radius = NVG_TUBE_MASK_RADIUS_DEFAULT
+	out.nvg_tube_mask_radius = clamp(out.nvg_tube_mask_radius, 0.05, 1.5)
+	if !(out.nvg_tube_mask_softness >= 0.0 && out.nvg_tube_mask_softness <= 0.5) do out.nvg_tube_mask_softness = NVG_TUBE_MASK_SOFTNESS_DEFAULT
+	if !(out.nvg_eye_adapt_seconds >= 0.0 && out.nvg_eye_adapt_seconds <= 10.0) do out.nvg_eye_adapt_seconds = NVG_EYE_ADAPT_SECONDS_DEFAULT
+	if !(out.nvg_outside_darken >= 0.0 && out.nvg_outside_darken <= 1.0) do out.nvg_outside_darken = NVG_OUTSIDE_DARKEN_DEFAULT
+	if !(out.nvg_afterimage_strength >= 0.0 && out.nvg_afterimage_strength <= 2.0) do out.nvg_afterimage_strength = NVG_AFTERIMAGE_STRENGTH_DEFAULT
+	if !(out.thermal_sensor_noise >= 0.0 && out.thermal_sensor_noise <= 1.0) do out.thermal_sensor_noise = THERMAL_SENSOR_NOISE_DEFAULT
+	if !(out.thermal_column_noise >= 0.0 && out.thermal_column_noise <= 1.0) do out.thermal_column_noise = THERMAL_COLUMN_NOISE_DEFAULT
+	if !(out.thermal_dead_pixels >= 0.0 && out.thermal_dead_pixels <= 0.1) do out.thermal_dead_pixels = THERMAL_DEAD_PIXELS_DEFAULT
+	if !(out.thermal_nuc_interval >= 0.0 && out.thermal_nuc_interval <= 120.0) do out.thermal_nuc_interval = THERMAL_NUC_INTERVAL_DEFAULT
+	if !(out.thermal_nuc_flash >= 0.0 && out.thermal_nuc_flash <= 1.0) do out.thermal_nuc_flash = THERMAL_NUC_FLASH_DEFAULT
+	switch out.thermal_mode {
+	case .Off, .Full_Thermal, .Patrol, .Outline:
+	case:
+		out.thermal_mode = THERMAL_MODE_DEFAULT
+	}
+	switch out.thermal_polarity {
+	case .White_Hot, .Black_Hot:
+	case:
+		out.thermal_polarity = THERMAL_POLARITY_DEFAULT
+	}
+	default_rect := THERMAL_RECT_DEFAULT
+	for i in 0 ..< len(out.thermal_rect) {
+		v := out.thermal_rect[i]
+		if !(v >= 0.0 && v <= 1.0) do v = default_rect[i]
+		out.thermal_rect[i] = clamp(v, 0.0, 1.0)
+	}
+	if out.thermal_rect_enabled && out.thermal_rect[2] <= 0.0 do out.thermal_rect[2] = default_rect[2]
+	if out.thermal_rect_enabled && out.thermal_rect[3] <= 0.0 do out.thermal_rect[3] = default_rect[3]
+	default_thermal_color := THERMAL_COLOR_DEFAULT
+	for i in 0 ..< len(out.thermal_color) {
+		c := out.thermal_color[i]
+		if !(c >= 0.0 && c <= 4.0) do c = default_thermal_color[i]
+		out.thermal_color[i] = clamp(c, 0.0, 4.0)
+	}
+	if !(out.thermal_outline_threshold > 0.0 && out.thermal_outline_threshold <= 1.0) do out.thermal_outline_threshold = THERMAL_OUTLINE_THRESHOLD_DEFAULT
+	if !(out.thermal_outline_thickness >= 0.0 && out.thermal_outline_thickness <= 8.0) do out.thermal_outline_thickness = THERMAL_OUTLINE_THICKNESS_DEFAULT
+	if !(out.thermal_patrol_threshold >= 0.0 && out.thermal_patrol_threshold <= 1.0) do out.thermal_patrol_threshold = THERMAL_PATROL_THRESHOLD_DEFAULT
+	if !(out.thermal_patrol_band > 0.0 && out.thermal_patrol_band <= 1.0) do out.thermal_patrol_band = THERMAL_PATROL_BAND_DEFAULT
+	if !(out.thermal_fusion_blend >= 0.0 && out.thermal_fusion_blend <= 1.0) do out.thermal_fusion_blend = THERMAL_FUSION_BLEND_DEFAULT
+	if !(out.thermal_gain > 0.0 && out.thermal_gain <= 100.0) do out.thermal_gain = THERMAL_GAIN_DEFAULT
+	if !(out.thermal_misalignment >= 0.0 && out.thermal_misalignment <= 1.0) do out.thermal_misalignment = THERMAL_MISALIGNMENT_DEFAULT
 	return out
 }
 
@@ -290,6 +548,60 @@ post_settings_from_core :: proc(settings: Core.Renderer_Post_Settings) -> Post_S
 		color_tint       = settings.color_tint,
 		vignette_intensity = settings.vignette_intensity,
 		vignette_radius    = settings.vignette_radius,
+		anti_gamma_black_floor = settings.anti_gamma_black_floor,
+		anti_gamma_noise_strength = settings.anti_gamma_noise_strength,
+		anti_gamma_noise_knee = settings.anti_gamma_noise_knee,
+		nvg_overlay = settings.nvg_overlay,
+		nvg_preset = NVG_Tube_Preset(settings.nvg_preset),
+		nvg_phosphor = NVG_Phosphor(settings.nvg_phosphor),
+		nvg_gain = settings.nvg_gain,
+		nvg_gain_nominal = settings.nvg_gain_nominal,
+		nvg_snr = settings.nvg_snr,
+		nvg_ebi_lux = settings.nvg_ebi_lux,
+		nvg_black_floor = settings.nvg_black_floor,
+		nvg_output_max = settings.nvg_output_max,
+		nvg_autogate_knee = settings.nvg_autogate_knee,
+		nvg_input_scale = settings.nvg_input_scale,
+		nvg_dc_input_max = settings.nvg_dc_input_max,
+		nvg_d_min = settings.nvg_d_min,
+		nvg_tau_attack = settings.nvg_tau_attack,
+		nvg_tau_release = settings.nvg_tau_release,
+		nvg_gate_noise = settings.nvg_gate_noise,
+		nvg_resolution_lp = settings.nvg_resolution_lp,
+		nvg_decay_ms = settings.nvg_decay_ms,
+		nvg_ion_strike_sensitivity = settings.nvg_ion_strike_sensitivity,
+		nvg_autogate_enabled = settings.nvg_autogate_enabled,
+		nvg_gate_flicker = settings.nvg_gate_flicker,
+		nvg_flicker_hz = settings.nvg_flicker_hz,
+		nvg_gate_hunting = settings.nvg_gate_hunting,
+		nvg_bright_threshold = settings.nvg_bright_threshold,
+		nvg_blackout_strength = settings.nvg_blackout_strength,
+		nvg_halo_strength = settings.nvg_halo_strength,
+		nvg_fixed_pattern = settings.nvg_fixed_pattern,
+		nvg_grain_size = settings.nvg_grain_size,
+		nvg_blemish_strength = settings.nvg_blemish_strength,
+		nvg_tube_mask_radius = settings.nvg_tube_mask_radius,
+		nvg_tube_mask_softness = settings.nvg_tube_mask_softness,
+		nvg_eye_adapt_seconds = settings.nvg_eye_adapt_seconds,
+		nvg_outside_darken = settings.nvg_outside_darken,
+		nvg_afterimage_strength = settings.nvg_afterimage_strength,
+		thermal_mode = Thermal_Overlay_Mode(settings.thermal_mode),
+		thermal_polarity = Thermal_Polarity(settings.thermal_polarity),
+		thermal_rect_enabled = settings.thermal_rect_enabled,
+		thermal_rect = settings.thermal_rect,
+		thermal_color = settings.thermal_color,
+		thermal_outline_threshold = settings.thermal_outline_threshold,
+		thermal_outline_thickness = settings.thermal_outline_thickness,
+		thermal_patrol_threshold = settings.thermal_patrol_threshold,
+		thermal_patrol_band = settings.thermal_patrol_band,
+		thermal_fusion_blend = settings.thermal_fusion_blend,
+		thermal_gain = settings.thermal_gain,
+		thermal_misalignment = settings.thermal_misalignment,
+		thermal_sensor_noise = settings.thermal_sensor_noise,
+		thermal_column_noise = settings.thermal_column_noise,
+		thermal_dead_pixels = settings.thermal_dead_pixels,
+		thermal_nuc_interval = settings.thermal_nuc_interval,
+		thermal_nuc_flash = settings.thermal_nuc_flash,
 	})
 }
 
@@ -326,6 +638,59 @@ post_settings_to_core :: proc(settings: Post_Settings) -> Core.Renderer_Post_Set
 		color_tint       = settings.color_tint,
 		vignette_intensity = settings.vignette_intensity,
 		vignette_radius    = settings.vignette_radius,
+		anti_gamma_black_floor = settings.anti_gamma_black_floor,
+		anti_gamma_noise_strength = settings.anti_gamma_noise_strength,
+		anti_gamma_noise_knee = settings.anti_gamma_noise_knee,
+		nvg_overlay = settings.nvg_overlay,
+		nvg_preset = Core.NVG_Tube_Preset(settings.nvg_preset),
+		nvg_phosphor = Core.NVG_Phosphor(settings.nvg_phosphor),
+		nvg_gain = settings.nvg_gain,
+		nvg_snr = settings.nvg_snr,
+		nvg_ebi_lux = settings.nvg_ebi_lux,
+		nvg_black_floor = settings.nvg_black_floor,
+		nvg_output_max = settings.nvg_output_max,
+		nvg_autogate_knee = settings.nvg_autogate_knee,
+		nvg_input_scale = settings.nvg_input_scale,
+		nvg_dc_input_max = settings.nvg_dc_input_max,
+		nvg_d_min = settings.nvg_d_min,
+		nvg_tau_attack = settings.nvg_tau_attack,
+		nvg_tau_release = settings.nvg_tau_release,
+		nvg_gate_noise = settings.nvg_gate_noise,
+		nvg_resolution_lp = settings.nvg_resolution_lp,
+		nvg_decay_ms = settings.nvg_decay_ms,
+		nvg_ion_strike_sensitivity = settings.nvg_ion_strike_sensitivity,
+		nvg_autogate_enabled = settings.nvg_autogate_enabled,
+		nvg_gate_flicker = settings.nvg_gate_flicker,
+		nvg_flicker_hz = settings.nvg_flicker_hz,
+		nvg_gate_hunting = settings.nvg_gate_hunting,
+		nvg_bright_threshold = settings.nvg_bright_threshold,
+		nvg_blackout_strength = settings.nvg_blackout_strength,
+		nvg_halo_strength = settings.nvg_halo_strength,
+		nvg_fixed_pattern = settings.nvg_fixed_pattern,
+		nvg_grain_size = settings.nvg_grain_size,
+		nvg_blemish_strength = settings.nvg_blemish_strength,
+		nvg_tube_mask_radius = settings.nvg_tube_mask_radius,
+		nvg_tube_mask_softness = settings.nvg_tube_mask_softness,
+		nvg_eye_adapt_seconds = settings.nvg_eye_adapt_seconds,
+		nvg_outside_darken = settings.nvg_outside_darken,
+		nvg_afterimage_strength = settings.nvg_afterimage_strength,
+		thermal_mode = Core.Thermal_Overlay_Mode(settings.thermal_mode),
+		thermal_polarity = Core.Thermal_Polarity(settings.thermal_polarity),
+		thermal_rect_enabled = settings.thermal_rect_enabled,
+		thermal_rect = settings.thermal_rect,
+		thermal_color = settings.thermal_color,
+		thermal_outline_threshold = settings.thermal_outline_threshold,
+		thermal_outline_thickness = settings.thermal_outline_thickness,
+		thermal_patrol_threshold = settings.thermal_patrol_threshold,
+		thermal_patrol_band = settings.thermal_patrol_band,
+		thermal_fusion_blend = settings.thermal_fusion_blend,
+		thermal_gain = settings.thermal_gain,
+		thermal_misalignment = settings.thermal_misalignment,
+		thermal_sensor_noise = settings.thermal_sensor_noise,
+		thermal_column_noise = settings.thermal_column_noise,
+		thermal_dead_pixels = settings.thermal_dead_pixels,
+		thermal_nuc_interval = settings.thermal_nuc_interval,
+		thermal_nuc_flash = settings.thermal_nuc_flash,
 	}
 }
 
@@ -351,6 +716,7 @@ Post_Chain_State :: struct {
 	pipeline_fxaa:       rawptr,
 	pipeline_exposure_histogram: rawptr,
 	pipeline_exposure_adapt:     rawptr,
+	pipeline_nvg_autogate:       rawptr,
 
 	post_vertex_shader:    rawptr,
 	post_sky_shader:       rawptr,
@@ -362,6 +728,7 @@ Post_Chain_State :: struct {
 	post_fxaa_shader:      rawptr,
 	post_exposure_histogram_shader: rawptr,
 	post_exposure_adapt_shader:     rawptr,
+	post_nvg_autogate_shader:       rawptr,
 
 	// HDR and bloom are bindless; AO, AO raw and LDR are sampled through the
 	// chain's static descriptor set.
@@ -375,6 +742,11 @@ Post_Chain_State :: struct {
 	hdr_msaa: Post_Target,
 	// Debug overdraw target (R16_UNORM, additive); DEBUG only.
 	overdraw: Post_Target,
+	// Normalised temperature field written by the dedicated thermal pass.
+	thermal: Post_Target,
+	// Previous final frame for phosphor persistence; LDR format, blit-updated.
+	nvg_history: Post_Target,
+	nvg_history_ready: bool,
 
 	// Internal render extent (swapchain extent scaled by render_scale).
 	render_extent: vk.Extent2D,
@@ -385,21 +757,27 @@ Post_Chain_State :: struct {
 
 	// One static combined-sampler set per frame in flight. Bindings:
 	//   0 HDR, 1 bloom, 2 environment sky, 3 scene depth, 4 AO, 5 LDR, 6 raw AO,
-	//   7 Hi-Z pyramid, 8 shadow map, 9 overdraw.
+	//   7 Hi-Z pyramid, 8 shadow map, 9 overdraw, 10 thermal, 11 NVG history,
+	//   12 scope display texture.
 	post_static_layout: vk.DescriptorSetLayout,
 	post_static_pool:   vk.DescriptorPool,
 	post_sets:          [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet,
+	// Scope resolve source set: HDR/depth point at the scope targets in
+	// auxiliary mode and fall back to the main scene targets in screen-space mode.
+	scope_sets:         [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet,
 	post_env_valid:     bool,
 
-	// One-time seed uploads for auto-exposure buffers.
-	exposure_seeded: bool,
+	// One-time seed uploads for auto-exposure and NVG autogate buffers.
+	exposure_seeded:      bool,
+	nvg_autogate_seeded:  bool,
 
 	initialized: bool,
 }
 
 POST_STATIC_SET_COUNT :: MAX_FRAMES_IN_FLIGHT
-// Bindings 0..6 are the scene targets and 7..9 the debug views.
-POST_STATIC_BINDING_COUNT :: 10
+// Bindings 0..6 are the scene targets, 7..9 debug views, 10 thermal, 11 NVG history,
+// 12 scope display texture.
+POST_STATIC_BINDING_COUNT :: 13
 
 // Mirrors Shaders/Includes/PushConstants/PostPassPC.glsl.
 PC_Post_Pass :: struct {
@@ -423,9 +801,27 @@ PC_Post_Pass :: struct {
 	color_tint_r:                     f32,
 	color_tint_g:                     f32,
 	color_tint_b:                     f32,
+	anti_gamma_black_floor:           f32,
+	anti_gamma_noise_strength:        f32,
+	anti_gamma_noise_knee:            f32,
+	scope_center_x:                   f32,
+	scope_center_y:                   f32,
+	scope_radius:                     f32,
+	scope_softness:                   f32,
+	scope_magnification:              f32,
+	scope_pad:                        f32,
 }
 
-#assert(size_of(PC_Post_Pass) == 88)
+#assert(size_of(PC_Post_Pass) == 120)
+
+// Mirrors Shaders/Includes/PushConstants/PostNVGPC.glsl.
+PC_NVG_Autogate :: struct {
+	frame_global_context_buffer_addr: u64,
+	src_texture:                      u32,
+	dt:                               f32,
+}
+
+#assert(size_of(PC_NVG_Autogate) == 16)
 
 // Push-constant block shared by the exposure histogram / adaptation compute pair.
 PC_Exposure :: struct {
@@ -459,6 +855,10 @@ POST_FLAG_DEBUG_BLOOM   :: u32(1 << 1)
 POST_FLAG_AO_ACTIVE     :: u32(1 << 2)
 POST_FLAG_BLOOM_ACTIVE  :: u32(1 << 3)
 POST_FLAG_FXAA_LOW      :: u32(1 << 4)
+POST_FLAG_NVG           :: u32(1 << 5)
+POST_FLAG_NVG_HISTORY   :: u32(1 << 6)
+POST_FLAG_SCOPE         :: u32(1 << 7)
+POST_FLAG_SCOPE_OVERLAY :: u32(1 << 8)
 
 
 
@@ -494,6 +894,8 @@ vulkan_post_chain_init :: proc() -> bool {
 		return false
 	}
 	post_chain_seed_exposure()
+	post_chain_build_nvg_autogate_pipeline()
+	post_chain_seed_nvg_autogate()
 
 	// Spatial pass over LDR, resident after init; switching AA modes needs no
 	// rebuild. Failure disables SMAA.
@@ -694,6 +1096,29 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		}
 	}
 
+	thermal, thermal_ok := post_chain_create_target(
+		.R16_Unorm,
+		Image_Extent_2D{width = extent.width, height = extent.height},
+		{.Color_Attachment, .Sampled},
+	)
+	if !thermal_ok {
+		log.warn("[BF_GPU/Vulkan] post chain: thermal target unavailable; thermal overlay disabled")
+	}
+
+	nvg_history := Post_Target{}
+	if ldr_ok {
+		history, history_ok := post_chain_create_target(
+			ldr_format,
+			Image_Extent_2D{width = extent.width, height = extent.height},
+			{.Color_Attachment, .Sampled, .Transfer_Dst},
+		)
+		if history_ok {
+			nvg_history = history
+		} else {
+			log.warn("[BF_GPU/Vulkan] post chain: NVG history target unavailable; phosphor decay disabled")
+		}
+	}
+
 	sampler_desc := sampler_description_default()
 	sampler_desc.address_u = .Clamp_To_Edge
 	sampler_desc.address_v = .Clamp_To_Edge
@@ -703,6 +1128,8 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	if sampler == GPU_SAMPLER_INVALID || sampler == Gpu_Sampler_Handle(0) {
 		sampler = vulkan_backend_create_sampler(sampler_desc)
 		if sampler == GPU_SAMPLER_INVALID {
+			post_chain_destroy_target(&nvg_history)
+			post_chain_destroy_target(&thermal)
 			post_chain_destroy_target(&overdraw)
 			post_chain_destroy_target(&ldr)
 			post_chain_destroy_target(&ao_raw)
@@ -723,6 +1150,9 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	st.ldr = ldr
 	st.hdr_msaa = hdr_msaa
 	st.overdraw = overdraw
+	st.thermal = thermal
+	st.nvg_history = nvg_history
+	st.nvg_history_ready = false
 	st.render_extent = vk.Extent2D{width = extent.width, height = extent.height}
 	st.post_sampler = sampler
 
@@ -737,6 +1167,8 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		depth_sampler_desc.max_lod = 0.0
 		depth_sampler := vulkan_backend_create_sampler(depth_sampler_desc)
 		if depth_sampler == GPU_SAMPLER_INVALID {
+			post_chain_destroy_target(&nvg_history)
+			post_chain_destroy_target(&thermal)
 			post_chain_destroy_target(&overdraw)
 			post_chain_destroy_target(&ldr)
 			post_chain_destroy_target(&ao_raw)
@@ -822,6 +1254,8 @@ post_chain_destroy_targets :: proc(keep_bindless: bool) {
 		if st.hdr.handle != Gpu_Image_Handle(0) do vulkan_descriptor_unbind_texture(st.hdr.handle)
 		if st.bloom.handle != Gpu_Image_Handle(0) do vulkan_descriptor_unbind_texture(st.bloom.handle)
 	}
+	post_chain_destroy_target(&st.nvg_history)
+	post_chain_destroy_target(&st.thermal)
 	post_chain_destroy_target(&st.overdraw)
 	post_chain_destroy_target(&st.hdr_msaa)
 	post_chain_destroy_target(&st.ldr)
@@ -880,11 +1314,11 @@ post_chain_create_static :: proc() -> bool {
 	}
 
 	pool_size := [1]vk.DescriptorPoolSize {
-		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = u32(POST_STATIC_SET_COUNT * POST_STATIC_BINDING_COUNT)},
+		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = u32(POST_STATIC_SET_COUNT * POST_STATIC_BINDING_COUNT * 2)},
 	}
 	pool_info := vk.DescriptorPoolCreateInfo {
 		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
-		maxSets       = POST_STATIC_SET_COUNT,
+		maxSets       = POST_STATIC_SET_COUNT * 2,
 		poolSizeCount = 1,
 		pPoolSizes    = &pool_size[0],
 	}
@@ -907,6 +1341,11 @@ post_chain_create_static :: proc() -> bool {
 		post_chain_destroy_static()
 		return false
 	}
+	if vk.AllocateDescriptorSets(BF_GPU_STATE.vulkan.device, &alloc_info, &st.scope_sets[0]) != .SUCCESS {
+		log.error("[BF_GPU/Vulkan] post static: scope set allocation failed")
+		post_chain_destroy_static()
+		return false
+	}
 	return true
 }
 
@@ -922,6 +1361,7 @@ post_chain_destroy_static :: proc() {
 	st.post_static_pool = {}
 	st.post_static_layout = {}
 	st.post_sets = {}
+	st.scope_sets = {}
 }
 
 // Refreshes this frame slot's static set before the slot's command buffer records.
@@ -988,6 +1428,12 @@ post_chain_write_sets :: proc(slot: int) {
 	}
 	overdraw_view := st.overdraw.view
 	if overdraw_view == {} do overdraw_view = st.hdr.view
+	thermal_view := st.thermal.view
+	if thermal_view == {} do thermal_view = st.hdr.view
+	history_view := st.nvg_history.view
+	if history_view == {} do history_view = st.hdr.view
+	scope_view := scope_view_display_view()
+	if scope_view == {} do scope_view = st.hdr.view
 
 	infos := [POST_STATIC_BINDING_COUNT]vk.DescriptorImageInfo {
 		{sampler = sampler, imageView = st.hdr.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
@@ -1002,6 +1448,9 @@ post_chain_write_sets :: proc(slot: int) {
 		{sampler = hiz_sampler, imageView = hiz_view, imageLayout = hiz_layout},
 		{sampler = shadow_sampler, imageView = shadow_view, imageLayout = shadow_layout},
 		{sampler = sampler, imageView = overdraw_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = thermal_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = history_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = scope_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
 	for i in 0 ..< POST_STATIC_BINDING_COUNT {
@@ -1015,6 +1464,28 @@ post_chain_write_sets :: proc(slot: int) {
 		}
 	}
 	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(len(writes)), &writes[0], 0, nil)
+
+	if st.scope_sets[slot] != {} {
+		scope_infos := infos
+		if view, depth, _, ok := scope_view_source_views(); ok {
+			scope_infos[0] = {sampler = sampler, imageView = view, imageLayout = .SHADER_READ_ONLY_OPTIMAL}
+			scope_infos[3] = {sampler = depth_sampler, imageView = depth, imageLayout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL}
+		}
+		if thermal_view := scope_view_thermal_view(); thermal_view != {} {
+			scope_infos[10] = {sampler = sampler, imageView = thermal_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL}
+		}
+		for i in 0 ..< POST_STATIC_BINDING_COUNT {
+			writes[i] = vk.WriteDescriptorSet {
+				sType           = .WRITE_DESCRIPTOR_SET,
+				dstSet          = st.scope_sets[slot],
+				dstBinding      = u32(i),
+				descriptorCount = 1,
+				descriptorType  = .COMBINED_IMAGE_SAMPLER,
+				pImageInfo      = &scope_infos[i],
+			}
+		}
+		vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(len(writes)), &writes[0], 0, nil)
+	}
 }
 
 
@@ -1252,7 +1723,7 @@ post_chain_destroy_pipelines :: proc() {
 	for p in ([]rawptr{
 		st.pipeline_sky, st.pipeline_bloom, st.pipeline_composite, st.pipeline_ssao,
 		st.pipeline_gtao, st.pipeline_gtao_denoise, st.pipeline_fxaa,
-		st.pipeline_exposure_histogram, st.pipeline_exposure_adapt,
+		st.pipeline_exposure_histogram, st.pipeline_exposure_adapt, st.pipeline_nvg_autogate,
 	}) {
 		if p != nil do vulkan_backend_destroy_pipeline_impl(p)
 	}
@@ -1261,6 +1732,7 @@ post_chain_destroy_pipelines :: proc() {
 		st.post_composite_shader, st.post_ssao_shader,
 		st.post_gtao_shader, st.post_gtao_denoise_shader, st.post_fxaa_shader,
 		st.post_exposure_histogram_shader, st.post_exposure_adapt_shader,
+		st.post_nvg_autogate_shader,
 	}) {
 		if s != nil do vulkan_backend_destroy_shader_impl(s)
 	}
@@ -1340,6 +1812,12 @@ post_chain_record :: proc(
 	if settings.exposure_mode == .Auto {
 		exposure_state_addr = post_chain_record_exposure(cmd, frame_ctx, settings)
 	}
+	// Run the tube state machine every frame so eye adaptation decays after the
+	// NVG overlay is turned off.
+	post_chain_seed_nvg_autogate()
+	if st.pipeline_nvg_autogate != nil {
+		_ = post_chain_record_nvg_autogate(cmd, frame_ctx)
+	}
 
 	debug_flags := post_chain_debug_flags()
 	// Geometry debug views replace the shaded image; skip AO / bloom.
@@ -1415,6 +1893,16 @@ post_chain_record :: proc(
 		post_chain_transition_color(cmd, st.overdraw.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
 		st.overdraw.layout = .SHADER_READ_ONLY_OPTIMAL
 	}
+	if st.thermal.image != {} && st.thermal.layout == .UNDEFINED {
+		post_chain_transition_color(cmd, st.thermal.image, .UNDEFINED, .COLOR_ATTACHMENT_OPTIMAL)
+		post_chain_transition_color(cmd, st.thermal.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+		st.thermal.layout = .SHADER_READ_ONLY_OPTIMAL
+	}
+	if st.nvg_history.image != {} && st.nvg_history.layout == .UNDEFINED {
+		post_chain_transition_color(cmd, st.nvg_history.image, .UNDEFINED, .COLOR_ATTACHMENT_OPTIMAL)
+		post_chain_transition_color(cmd, st.nvg_history.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+		st.nvg_history.layout = .SHADER_READ_ONLY_OPTIMAL
+	}
 
 	// Every spatial AA path resolves from LDR; scaled render without AA reuses
 	// LDR + a hardware blit.
@@ -1424,7 +1912,9 @@ post_chain_record :: proc(
 	aa_active := fxaa_active || smaa_active || cmaa2_active
 	scaled := st.render_extent.width != BF_GPU_STATE.vulkan.swapchain.extent.width ||
 	          st.render_extent.height != BF_GPU_STATE.vulkan.swapchain.extent.height
-	use_ldr := (scaled || aa_active) && st.ldr.image != {}
+	history_active := settings.nvg_overlay && settings.nvg_decay_ms > 0.0 &&
+	                  st.nvg_history.image != {} && st.ldr.image != {}
+	use_ldr := (scaled || aa_active || history_active) && st.ldr.image != {}
 
 	composite_view: vk.ImageView
 	composite_extent: vk.Extent2D
@@ -1443,6 +1933,10 @@ post_chain_record :: proc(
 	flags := debug_flags
 	if ao_active do flags |= POST_FLAG_AO_ACTIVE
 	if bloom_available do flags |= POST_FLAG_BLOOM_ACTIVE
+	if settings.nvg_overlay do flags |= POST_FLAG_NVG
+	if history_active && st.nvg_history_ready do flags |= POST_FLAG_NVG_HISTORY
+	if scope_view_overlay_active() do flags |= POST_FLAG_SCOPE_OVERLAY
+	scope_cx, scope_cy, scope_radius, scope_softness := scope_view_overlay_lens()
 	diag_record_post_state(settings, settings.exposure_mode == .Auto ? 0.0 : exposure)
 
 	composite_pipeline, composite_layout := vulkan_pipeline_vk(st.pipeline_composite)
@@ -1467,8 +1961,25 @@ post_chain_record :: proc(
 		color_tint_r                     = settings.color_tint[0],
 		color_tint_g                     = settings.color_tint[1],
 		color_tint_b                     = settings.color_tint[2],
+		anti_gamma_black_floor           = settings.anti_gamma_black_floor,
+		anti_gamma_noise_strength        = settings.anti_gamma_noise_strength,
+		anti_gamma_noise_knee            = settings.anti_gamma_noise_knee,
+		scope_center_x                   = scope_cx,
+		scope_center_y                   = scope_cy,
+		scope_radius                     = scope_radius,
+		scope_softness                   = scope_softness,
+		scope_magnification              = 1.0,
+		// 1.0 means the target is sampled 1:1 with displayed screen pixels.
+		scope_pad                        = 1.0,
 	})
 	vk.CmdEndRendering(cmd)
+
+	if history_active {
+		post_chain_capture_nvg_history(cmd)
+		st.nvg_history_ready = true
+	} else {
+		st.nvg_history_ready = false
+	}
 
 	// Fold retained UI into this pass when composite wrote swapchain directly.
 	// Skipped when the meshlet pass runs: it re-targets swapchain after post.
@@ -1822,6 +2333,89 @@ post_chain_record_exposure :: proc(
 EXPOSURE_HISTOGRAM_GROUPS :: u32(8)
 
 @(private)
+post_chain_build_nvg_autogate_pipeline :: proc() {
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if st.pipeline_nvg_autogate != nil do return
+	shader := vulkan_backend_compile_shader_impl(
+		cstring_source("Passes/Post/NVG_Autogate.comp"),
+		cstring_source("compute"),
+	)
+	if shader == nil {
+		log.warn("[BF_GPU/Vulkan] post chain: NVG autogate shader unavailable; duty cycle stays 1")
+		return
+	}
+	desc := Compute_Pipeline_Description {
+		name                   = "BF_GPU.Post.NVGAutogate",
+		compute_shader         = shader,
+		push_constant_size     = u32(size_of(PC_NVG_Autogate)),
+		descriptor_set_layouts = vulkan_descriptor_pipeline_layouts(),
+	}
+	pipeline := vulkan_create_compute_pipeline(&desc)
+	if pipeline == nil {
+		vulkan_backend_destroy_shader_impl(shader)
+		log.warn("[BF_GPU/Vulkan] post chain: NVG autogate pipeline unavailable; duty cycle stays 1")
+		return
+	}
+	st.post_nvg_autogate_shader = shader
+	st.pipeline_nvg_autogate = pipeline
+}
+
+@(private)
+post_chain_nvg_state_buffer :: proc() -> (state: Gpu_Buffer_Entry, ok: bool) {
+	fc := &BF_GPU_STATE.module.frame_ctx
+	state = fc.buffers[Gpu_Buffer_Kind.NVG_Autogate_State]
+	ok = state.handle != Gpu_Buffer_Handle(0) && state.device_addr != 0
+	return
+}
+
+@(private)
+post_chain_seed_nvg_autogate :: proc() {
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if st.nvg_autogate_seeded do return
+	state, ok := post_chain_nvg_state_buffer()
+	if !ok do return
+	if BF_GPU_STATE.module.backend == nil || BF_GPU_STATE.module.backend.upload_buffer_immediate == nil do return
+	initial := Gpu_NVG_Autogate_State {
+		duty_cycle        = 1.0,
+		average_luminance = 0.0,
+		target_duty_cycle = 1.0,
+	}
+	st.nvg_autogate_seeded = BF_GPU_STATE.module.backend.upload_buffer_immediate(
+		state.handle, &initial, u64(size_of(Gpu_NVG_Autogate_State)))
+}
+
+// Updates the uniform tube duty cycle from the spatially averaged HDR luminance.
+@(private)
+post_chain_record_nvg_autogate :: proc(
+	cmd: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+) -> bool {
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if st.pipeline_nvg_autogate == nil do return false
+	pipeline, layout := vulkan_pipeline_vk(st.pipeline_nvg_autogate)
+	if pipeline == {} || layout == {} do return false
+	_, ok := post_chain_nvg_state_buffer()
+	if !ok do return false
+	fid := int(BF_GPU_STATE.vulkan.frame_index)
+	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT do return false
+	if vulkan_descriptor_backend() == .Set {
+		persistent := vulkan_descriptor_sets_get().persistent[fid]
+		if persistent == {} do return false
+	}
+	pc := PC_NVG_Autogate {
+		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+		src_texture                      = vulkan_descriptor_bindless_index(st.hdr.handle),
+		dt                               = 1.0 / 60.0,
+	}
+	vk.CmdBindPipeline(cmd, .COMPUTE, pipeline)
+	vulkan_descriptor_bind_sets(cmd, .COMPUTE, layout, 1, 1, fid)
+	vk.CmdPushConstants(cmd, layout, {.COMPUTE}, 0, u32(size_of(PC_NVG_Autogate)), transmute([^]u8)&pc)
+	vk.CmdDispatch(cmd, 1, 1, 1)
+	frame_recorder_compute_to_graphics_barrier(cmd)
+	return true
+}
+
+@(private)
 post_chain_compute_barrier :: proc(cmd: vk.CommandBuffer) {
 	barrier := vk.MemoryBarrier2 {
 		sType         = .MEMORY_BARRIER_2,
@@ -1838,6 +2432,83 @@ post_chain_compute_barrier :: proc(cmd: vk.CommandBuffer) {
 	vk.CmdPipelineBarrier2(cmd, &dep)
 }
 
+
+// Copies this frame's final LDR image into the NVG history target before the
+// next frame samples it for phosphor persistence.
+@(private)
+post_chain_capture_nvg_history :: proc(cmd: vk.CommandBuffer) {
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if st.ldr.image == {} || st.nvg_history.image == {} do return
+
+	post_chain_transition_ldr(cmd, st.ldr.layout, .TRANSFER_SRC_OPTIMAL)
+	st.ldr.layout = .TRANSFER_SRC_OPTIMAL
+
+	src_stage: vk.PipelineStageFlags2 = {.FRAGMENT_SHADER, .COMPUTE_SHADER}
+	src_access: vk.AccessFlags2 = {.SHADER_READ}
+	if st.nvg_history.layout == .UNDEFINED {
+		src_stage = {.TOP_OF_PIPE}
+		src_access = {}
+	}
+	vulkan_image_barrier(
+		cmd,
+		st.nvg_history.image,
+		src_stage,
+		src_access,
+		{.BLIT, .TRANSFER},
+		{.TRANSFER_WRITE},
+		st.nvg_history.layout,
+		.TRANSFER_DST_OPTIMAL,
+	)
+	st.nvg_history.layout = .TRANSFER_DST_OPTIMAL
+
+	region := vk.ImageBlit {
+		srcSubresource = vk.ImageSubresourceLayers {
+			aspectMask     = {.COLOR},
+			mipLevel       = 0,
+			baseArrayLayer = 0,
+			layerCount     = 1,
+		},
+		srcOffsets = {
+			vk.Offset3D{0, 0, 0},
+			vk.Offset3D{i32(st.render_extent.width), i32(st.render_extent.height), 1},
+		},
+		dstSubresource = vk.ImageSubresourceLayers {
+			aspectMask     = {.COLOR},
+			mipLevel       = 0,
+			baseArrayLayer = 0,
+			layerCount     = 1,
+		},
+		dstOffsets = {
+			vk.Offset3D{0, 0, 0},
+			vk.Offset3D{i32(st.render_extent.width), i32(st.render_extent.height), 1},
+		},
+	}
+	vk.CmdBlitImage(
+		cmd,
+		st.ldr.image,
+		.TRANSFER_SRC_OPTIMAL,
+		st.nvg_history.image,
+		.TRANSFER_DST_OPTIMAL,
+		1,
+		&region,
+		.NEAREST,
+	)
+
+	vulkan_image_barrier(
+		cmd,
+		st.nvg_history.image,
+		{.BLIT, .TRANSFER},
+		{.TRANSFER_WRITE},
+		{.FRAGMENT_SHADER, .COMPUTE_SHADER},
+		{.SHADER_READ},
+		.TRANSFER_DST_OPTIMAL,
+		.SHADER_READ_ONLY_OPTIMAL,
+	)
+	st.nvg_history.layout = .SHADER_READ_ONLY_OPTIMAL
+
+	post_chain_transition_ldr(cmd, .TRANSFER_SRC_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+	st.ldr.layout = .SHADER_READ_ONLY_OPTIMAL
+}
 
 // Upscales render-extent LDR to swapchain with one hardware blit (scaled
 // render path when FXAA is off).
@@ -1987,6 +2658,28 @@ post_chain_pass_decl :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Fra
 			true,
 		)
 	}
+	if BF_GPU_STATE.vulkan.post_chain.thermal.image != {} {
+		render_declare_image(
+			&pass,
+			BF_GPU_STATE.vulkan.post_chain.thermal.image,
+			{.COLOR},
+			.SHADER_READ_ONLY_OPTIMAL,
+			{.FRAGMENT_SHADER},
+			{.SHADER_READ},
+			false,
+		)
+	}
+	if BF_GPU_STATE.vulkan.post_chain.nvg_history.image != {} {
+		render_declare_image(
+			&pass,
+			BF_GPU_STATE.vulkan.post_chain.nvg_history.image,
+			{.COLOR},
+			.SHADER_READ_ONLY_OPTIMAL,
+			{.FRAGMENT_SHADER, .BLIT},
+			{.SHADER_READ, .TRANSFER_WRITE},
+			true,
+		)
+	}
 	if BF_GPU_STATE.vulkan.post_chain.ldr.image != {} {
 		render_declare_image(
 			&pass,
@@ -2011,6 +2704,7 @@ post_chain_pass_decl :: proc(ctx: ^Frame_Context_State, image_index: u32) -> Fra
 	}
 	render_declare_buffer(&pass, ctx, .Exposure_Histogram, true, {.COMPUTE_SHADER}, {.SHADER_WRITE})
 	render_declare_buffer(&pass, ctx, .Exposure_State, true, {.COMPUTE_SHADER}, {.SHADER_WRITE})
+	render_declare_buffer(&pass, ctx, .NVG_Autogate_State, true, {.COMPUTE_SHADER}, {.SHADER_WRITE})
 	return pass
 }
 

@@ -664,8 +664,9 @@ void main() {
     // that offset lands behind other parts, drove sky_visibility to ~0.1 and
     // crushed all IBL (the helmet looked black). It is removed; the directional
     // PCF shadow still occludes the direct sun at full quality.
-    uint envIdx = ctxRef.data.activeEnvironmentIndex;
-    float envMaxLod = 8.0; // ENV_CUBE_MIP_COUNT - 1 (256² cube, 9 levels)
+    	uint envIdx = ctxRef.data.activeEnvironmentIndex;
+    	float envMaxLod = 8.0; // ENV_CUBE_MIP_COUNT - 1 (256² cube, 9 levels)
+    	float ambient_scale = max(ctxRef.data.ambientStrength, 0.0);
     // A pure metal has no diffuse lobe, so skip the irradiance cube sample
     // entirely. `diffuse_color` is albedo * (1 - metallic).
     vec3 ambient = vec3(0.0);
@@ -673,7 +674,7 @@ void main() {
         vec3 irradiance = (envIdx == INVALID_INDEX)
             ? bf_env_cube(bfEnvironment, envIdx, n, envMaxLod)
             : texture(bfIrradiance, n).rgb;
-        ambient = diffuse_color * irradiance * ao;
+        		ambient = diffuse_color * irradiance * ao * ambient_scale;
     }
 
     // Specular IBL: prefiltered environment along the reflection vector,
@@ -683,7 +684,7 @@ void main() {
     vec3 R = reflect(-V, n);
     vec3 prefiltered = bf_env_cube(bfEnvironment, envIdx, R, roughness * envMaxLod);
     vec2 ab = env_brdf_approx(NoV, roughness);
-    vec3 specular_env = prefiltered * (F0 * ab.x + ab.y) * ao;
+    	vec3 specular_env = prefiltered * (F0 * ab.x + ab.y) * ao * ambient_scale;
 
     vec3 emissive = mat.emissiveColor * mat.emissiveIntensity;
     if (mat.emissiveIntensity > 0.0 && HAS_EMISSIVE_TEX(mat)) {

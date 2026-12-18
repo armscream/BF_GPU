@@ -1,0 +1,123 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// NVG autogate feedback loop. Samples a fixed 8x8 grid of the HDR target so
+// the duty cycle reacts to the spatially averaged scene luminance (the same
+// integral the tube's anode current sees), then moves the uniform duty cycle
+// toward its target with an asymmetric first-order lag: fast attack when the
+// scene brightens, slow release when it darkens. Also runs while the tube is
+// off so the eye adaptation / afterimage state can decay over time.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/PushConstants/PostNVGPC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    PostNVGPC pc;
+};
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    NVG_AutogateBuffer state = ctx.data.nvgAutogateStateBufferAddr;
+
+    // Defensive reset if the state buffer was never seeded or was corrupted.
+    if (!(state.dutyCycle > 0.0 && state.dutyCycle <= 1.0) ||
+        !(state.time >= 0.0 && state.time < 1.0e7)) {
+        state.dutyCycle = 1.0;
+        state.averageLuminance = 0.0;
+        state.targetDutyCycle = 1.0;
+        state.gateVelocity = 0.0;
+        state.brightExposure = 0.0;
+        state.flickerPhase = 0.0;
+        state.eyeAdaptation = 0.0;
+        state.afterimage = 0.0;
+        state.time = 0.0;
+    }
+
+    float sum = 0.0;
+    float peak = 0.0;
+    const int N = 8;
+    for (int y = 0; y < N; ++y) {
+        for (int x = 0; x < N; ++x) {
+            vec2 uv = (vec2(float(x), float(y)) + 0.5) / float(N);
+            vec3 hdr = texture(
+                sampler2D(
+                    bfTextures[pc.srcTexture & 0x00FFFFFFu],
+                    bfSamplers[pc.srcTexture >> 24u]),
+                uv).rgb;
+            float lum = max(dot(hdr, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+            sum += lum;
+            peak = max(peak, lum);
+        }
+    }
+    float avgLum = sum / float(N * N);
+    float sceneLux = avgLum * ctx.data.nvgInputScale;
+    float dt = max(pc.dt, 0.0);
+    float time = state.time + dt;
+
+    float target = 1.0;
+    if (ctx.data.nvgAutogateEnabled != 0u) {
+        target = clamp(
+            ctx.data.nvgDcInputMax / max(sceneLux, 1.0e-8),
+            ctx.data.nvgDMin, 1.0);
+        // Closed-loop hunting: the real feedback loop never sits perfectly on
+        // the target. A small low-frequency wobble around it is visible as
+        // gentle breathing on dark scenes.
+        float hunt = ctx.data.nvgGateHunting * 0.12 * sin(time * 7.3);
+        target = clamp(target * (1.0 + hunt), ctx.data.nvgDMin, 1.0);
+    }
+
+    float duty = state.dutyCycle;
+    if (duty <= 0.0) {
+        duty = 1.0;
+    }
+    float tau = target < duty ? ctx.data.nvgTauAttack : ctx.data.nvgTauRelease;
+    float alpha = 1.0 - exp(-dt / max(tau, 1.0e-4));
+    float prevDuty = duty;
+    duty = clamp(duty + alpha * (target - duty), ctx.data.nvgDMin, 1.0);
+    float velocity = dt > 0.0 ? (duty - prevDuty) / dt : 0.0;
+
+    // Bright-source exposure: a bright sample outside the averaged scene drives
+    // a short tube blackout / dimming pulse.
+    float bright = peak > ctx.data.nvgBrightThreshold ? 1.0 : 0.0;
+    float brightTau = bright > state.brightExposure ? 0.015 : 0.250;
+    float brightAlpha = 1.0 - exp(-dt / brightTau);
+    float brightExposure = clamp(
+        state.brightExposure + brightAlpha * (bright - state.brightExposure), 0.0, 1.0);
+
+    // Green-P43/P20 monocular adaptation: the surrounding view dims quickly
+    // while the tube is worn. The retinal afterimage accumulates separately
+    // with sustained viewing so short glances barely register and long sessions
+    // leave a stronger ghost that fades after removal.
+    float adaptSeconds = max(ctx.data.nvgEyeAdaptSeconds, 0.01);
+    bool greenActive = ctx.data.nvgActive != 0u &&
+        (ctx.data.nvgPhosphor == 0u || ctx.data.nvgPhosphor == 2u);
+    float eye = clamp(state.eyeAdaptation, 0.0, 1.0);
+    if (greenActive) {
+        eye = clamp(eye + dt / 0.20, 0.0, 1.0);
+    } else {
+        eye = clamp(eye - dt / adaptSeconds, 0.0, 1.0);
+    }
+
+    float afterimage = clamp(state.afterimage, 0.0, 1.0);
+    if (greenActive) {
+        afterimage = clamp(afterimage + dt / max(adaptSeconds * 3.0, 0.05), 0.0, 1.0);
+    } else {
+        afterimage = clamp(afterimage - dt / max(adaptSeconds * 2.0, 0.05), 0.0, 1.0);
+    }
+
+    float phase = state.flickerPhase + dt * ctx.data.nvgFlickerHz * 6.2831853;
+    phase = fract(phase / 6.2831853) * 6.2831853;
+
+    state.dutyCycle = duty;
+    state.averageLuminance = avgLum;
+    state.targetDutyCycle = target;
+    state.gateVelocity = velocity;
+    state.brightExposure = brightExposure;
+    state.flickerPhase = phase;
+    state.eyeAdaptation = eye;
+    state.afterimage = afterimage;
+    state.time = time;
+}

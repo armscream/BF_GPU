@@ -259,6 +259,8 @@ Gpu_Buffer_Kind :: enum {
 	// Post-processing: luminance histogram and adapted exposure state (GPU-only).
 	Exposure_Histogram,
 	Exposure_State,
+	// NVG autogate duty cycle and spatially averaged scene luminance (GPU-only).
+	NVG_Autogate_State,
 
 	// Host-written chunk-local -> render-slot mapping indexed by
 	// Static_Chunk_Data.first_entity_index.
@@ -304,7 +306,7 @@ Frame_Context_State :: struct {
 // graphics-queue only, so it stays single-buffered to keep cross-frame adaptation.
 gpu_buffer_is_per_slot :: proc(kind: Gpu_Buffer_Kind) -> bool {
 	#partial switch kind {
-	case .Exposure_Histogram, .Exposure_State, .COUNT:
+	case .Exposure_Histogram, .Exposure_State, .NVG_Autogate_State, .COUNT:
 		return false
 	}
 	return true
@@ -338,6 +340,8 @@ frame_context_init :: proc(state: ^Frame_Context_State, allocator := context.all
 	state.frame_idx = 0
 	// INVALID_INDEX means no environment cube (shader uses analytic sky); zero aliases slot 0.
 	state.frame_ctx.active_environment_index = INVALID_INDEX
+	state.frame_ctx.ambient_strength = 1.0
+	state.frame_ctx.emissive_strength = 1.0
 	for &b in state.buffers {
 		b = {}
 	}
@@ -417,6 +421,7 @@ GCTX_ADDRESS_FIELDS := []Gctx_Address_Field {
 	{.Global_Meshlet_Indirect_Command, offset_of(Gpu_Frame_Global_Context, global_meshlet_command_buffer_addr)},
 	{.Global_Meshlet_Draw_Descriptor, offset_of(Gpu_Frame_Global_Context, global_meshlet_draw_desc_buffer_addr)},
 	{.Global_Instance_Meta, offset_of(Gpu_Frame_Global_Context, global_instance_meta_buffer_addr)},
+	{.NVG_Autogate_State, offset_of(Gpu_Frame_Global_Context, nvg_autogate_state_buffer_addr)},
 }
 
 @(private)

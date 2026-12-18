@@ -49,5 +49,6 @@ void main() {
         }
     }
 
-    outColor = vec4(textureLod(skyEnvironment, dir, 0.0).rgb, 1.0);
+    	float ambient = max(ctx.data.ambientStrength, 0.0);
+    	outColor = vec4(textureLod(skyEnvironment, dir, 0.0).rgb * ambient, 1.0);
 }

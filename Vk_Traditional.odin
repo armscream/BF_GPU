@@ -31,6 +31,10 @@ Vulkan_Traditional_State :: struct {
 	// depth write off, so each covered pixel runs the full shader once.
 	pipeline_depth_prepass: rawptr,
 	depth_prepass_shader:   rawptr,
+	// Temperature G-buffer pass; single-sample, depth-tested against resolved depth.
+	pipeline_thermal:        rawptr,
+	pipeline_thermal_static: rawptr,
+	thermal_shader:          rawptr,
 	pipeline_opaque_no_depth: rawptr,
 	// Single-sided opaque variants with hardware backface culling. Compact list
 	// splits opaque draws into cull-back (single-sided) and no-cull
@@ -343,6 +347,8 @@ vulkan_traditional_destroy_pipelines :: proc() {
 		state.pipeline_opaque_no_depth,
 		state.pipeline_opaque_no_depth_cull_back,
 		state.pipeline_depth_prepass,
+		state.pipeline_thermal,
+		state.pipeline_thermal_static,
 		state.pipeline_opaque_static,
 		state.pipeline_opaque_cull_back_static,
 		state.pipeline_transparent_static,
@@ -362,6 +368,7 @@ vulkan_traditional_destroy_pipelines :: proc() {
 		state.vertex_shader_static,
 		state.fragment_shader,
 		state.depth_prepass_shader,
+		state.thermal_shader,
 		state.overdraw_shader,
 		state.outline_mark_shader,
 		state.outline_composite_vertex,
@@ -375,6 +382,9 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	state.pipeline_opaque_no_depth       = nil
 	state.pipeline_opaque_no_depth_cull_back = nil
 	state.pipeline_depth_prepass         = nil
+	state.pipeline_thermal               = nil
+	state.pipeline_thermal_static        = nil
+	state.thermal_shader                 = nil
 	state.pipeline_opaque_static         = nil
 	state.pipeline_opaque_cull_back_static = nil
 	state.pipeline_transparent_static      = nil
@@ -1412,7 +1422,9 @@ vulkan_traditional_build_overdraw_pipeline :: proc() -> bool {
 @(private) TR_BUILD_NO_DEPTH_STATIC            :: 9
 @(private) TR_BUILD_NO_DEPTH_CULL_BACK_STATIC  :: 10
 @(private) TR_BUILD_DEPTH_PREPASS_STATIC       :: 11
-@(private) TR_BUILD_JOB_COUNT                  :: 12
+@(private) TR_BUILD_THERMAL                   :: 12
+@(private) TR_BUILD_THERMAL_STATIC            :: 13
+@(private) TR_BUILD_JOB_COUNT                  :: 14
 
 // Compiles vert + frag and builds base graphics pipelines in parallel.
 // Outline / wireframe / overdraw variants are built lazily on demand.
@@ -1529,6 +1541,19 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	descs[TR_BUILD_NO_DEPTH_CULL_BACK] = no_depth_back_desc
 
 	depth_desc := base
+	thermal_frag: rawptr
+	thermal_fresh: bool
+	thermal_path := strings.clone_to_cstring(
+		"Passes/Shading/Traditional/Thermal.frag",
+		context.temp_allocator,
+	)
+	thermal_frag = vulkan_backend_compile_shader_impl(thermal_path, "fragment")
+	if thermal_frag == nil {
+		log.warn("[BF_GPU/Vulkan] traditional: thermal shader unavailable; thermal G-buffer disabled")
+	} else {
+		thermal_fresh = true
+	}
+
 	if depth_fresh {
 		depth_desc = Graphics_Pipeline_Description {
 			name                   = "BF_GPU.Traditional.DepthPrepass",
@@ -1548,6 +1573,17 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	}
 	descs[TR_BUILD_DEPTH_PREPASS] = depth_desc
 
+	thermal_formats := [1]vk.Format{.R16_UNORM}
+	thermal_desc := base
+	thermal_desc.name = "BF_GPU.Traditional.Thermal"
+	thermal_desc.fragment_shader = thermal_frag
+	thermal_desc.color_formats = thermal_formats[:]
+	thermal_desc.depth_write = false
+	thermal_desc.alpha_to_coverage = false
+	thermal_desc.samples = 1
+	if !thermal_fresh do thermal_desc.fragment_shader = frag
+	descs[TR_BUILD_THERMAL] = thermal_desc
+
 	// Static-vertex siblings. If TraditionalStatic.vert failed, descriptors stay
 	// valid with nil stored handles so the recorder falls back to full vertex.
 	static_opaque := base
@@ -1556,6 +1592,7 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	static_no_depth := no_depth_desc
 	static_no_depth_back := no_depth_back_desc
 	static_depth := depth_desc
+	static_thermal := thermal_desc
 	if vert_static != nil {
 		static_opaque.vertex_shader = vert_static
 		static_cull_back.vertex_shader = vert_static
@@ -1563,12 +1600,14 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		static_no_depth.vertex_shader = vert_static
 		static_no_depth_back.vertex_shader = vert_static
 		static_depth.vertex_shader = vert_static
+		static_thermal.vertex_shader = vert_static
 		static_opaque.name = "BF_GPU.Traditional.Opaque.Static"
 		static_cull_back.name = "BF_GPU.Traditional.Opaque.CullBack.Static"
 		static_transparent.name = "BF_GPU.Traditional.Transparent.Static"
 		static_no_depth.name = "BF_GPU.Traditional.Opaque.NoDepth.Static"
 		static_no_depth_back.name = "BF_GPU.Traditional.Opaque.NoDepth.CullBack.Static"
 		static_depth.name = "BF_GPU.Traditional.DepthPrepass.Static"
+		static_thermal.name = "BF_GPU.Traditional.Thermal.Static"
 	}
 	descs[TR_BUILD_OPAQUE_STATIC]             = static_opaque
 	descs[TR_BUILD_CULL_BACK_STATIC]          = static_cull_back
@@ -1576,6 +1615,8 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	descs[TR_BUILD_NO_DEPTH_STATIC]           = static_no_depth
 	descs[TR_BUILD_NO_DEPTH_CULL_BACK_STATIC] = static_no_depth_back
 	descs[TR_BUILD_DEPTH_PREPASS_STATIC]      = static_depth
+	descs[TR_BUILD_THERMAL]                   = thermal_desc
+	descs[TR_BUILD_THERMAL_STATIC]            = static_thermal
 
 	cache_data, _ := vulkan_load_pipeline_cache_file()
 	defer if cache_data != nil do delete(cache_data)
@@ -1598,6 +1639,17 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	state.pipeline_transparent                 = results[TR_BUILD_TRANSPARENT]
 	state.pipeline_opaque_no_depth             = results[TR_BUILD_NO_DEPTH]
 	state.pipeline_opaque_no_depth_cull_back   = results[TR_BUILD_NO_DEPTH_CULL_BACK]
+	if thermal_fresh {
+		state.pipeline_thermal = results[TR_BUILD_THERMAL]
+		state.pipeline_thermal_static = results[TR_BUILD_THERMAL_STATIC]
+		if state.pipeline_thermal != nil {
+			state.thermal_shader = thermal_frag
+		} else {
+			log.warn("[BF_GPU/Vulkan] traditional: thermal pipeline failed; thermal G-buffer disabled")
+			vulkan_backend_destroy_shader_impl(thermal_frag)
+		}
+	}
+
 	if depth_fresh {
 		state.pipeline_depth_prepass = results[TR_BUILD_DEPTH_PREPASS]
 		state.pipeline_depth_prepass_static = results[TR_BUILD_DEPTH_PREPASS_STATIC]
@@ -2167,10 +2219,26 @@ vulkan_record_traditional_passes :: proc(
 			log.error("[BF_GPU/Vulkan] traditional: MSAA resolve failed")
 			return false
 		}
+	}
+
+	thermal_ready := BF_GPU_STATE.module.settings.post.thermal_mode != .Off &&
+		st.thermal.image != {} &&
+		traditional_pick(VULKAN_TRADITIONAL_STATE.pipeline_thermal, VULKAN_TRADITIONAL_STATE.pipeline_thermal_static) != nil &&
+		VULKAN_TRADITIONAL_STATE.depth_image != {}
+	if msaa && thermal_ready {
+		vulkan_traditional_transition_depth(cmd_buffer, .DEPTH_STENCIL_READ_ONLY_OPTIMAL, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+	}
+	if thermal_ready && !vulkan_traditional_record_thermal(cmd_buffer, frame_ctx, base_pc, split_opaque) {
+		log.error("[BF_GPU/Vulkan] traditional: thermal pass failed")
+		return false
+	}
+
+	if msaa {
+		if thermal_ready {
+			vulkan_traditional_transition_depth(cmd_buffer, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+		}
 	} else {
 		vulkan_traditional_transition_depth(cmd_buffer, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .DEPTH_STENCIL_READ_ONLY_OPTIMAL)
-
-
 		post_chain_transition_color(cmd_buffer, st.hdr.image, st.hdr.layout, .SHADER_READ_ONLY_OPTIMAL)
 		st.hdr.layout = .SHADER_READ_ONLY_OPTIMAL
 	}
@@ -2183,6 +2251,105 @@ vulkan_record_traditional_passes :: proc(
 	}
 
 	_ = image_index
+	return true
+}
+
+// Dedicated temperature G-buffer pass over the opaque bucket. Runs after HDR
+// resolve so it can test the single-sample resolved depth.
+@(private)
+vulkan_traditional_record_thermal :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+	base_pc: PC_Traditional_Meshlet_Pass,
+	split_opaque: bool,
+) -> bool {
+	state := &VULKAN_TRADITIONAL_STATE
+	st := &BF_GPU_STATE.vulkan.post_chain
+	pipeline, layout := vulkan_pipeline_vk(traditional_pick(
+		state.pipeline_thermal, state.pipeline_thermal_static))
+	if pipeline == {} || layout == {} do return true
+
+	post_chain_transition_color(cmd_buffer, st.thermal.image, st.thermal.layout, .COLOR_ATTACHMENT_OPTIMAL)
+	st.thermal.layout = .COLOR_ATTACHMENT_OPTIMAL
+
+	color_attachment := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = st.thermal.view,
+		imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
+		loadOp      = .CLEAR,
+		storeOp     = .STORE,
+		clearValue  = vk.ClearValue{color = vk.ClearColorValue{float32 = [4]f32{0, 0, 0, 0}}},
+	}
+	depth_attachment := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = state.depth_image_view,
+		imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		loadOp      = .LOAD,
+		storeOp     = .STORE,
+		clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
+	}
+	rendering_info := vk.RenderingInfo {
+		sType = .RENDERING_INFO,
+		renderArea = vk.Rect2D {
+			offset = vk.Offset2D{x = 0, y = 0},
+			extent = st.render_extent,
+		},
+		layerCount           = 1,
+		colorAttachmentCount = 1,
+		pColorAttachments    = &color_attachment,
+		pDepthAttachment     = &depth_attachment,
+		pStencilAttachment   = &depth_attachment,
+	}
+	vk.CmdBeginRendering(cmd_buffer, &rendering_info)
+
+	viewport := vk.Viewport {
+		x = 0, y = 0,
+		width = f32(st.render_extent.width), height = f32(st.render_extent.height),
+		minDepth = 0, maxDepth = 1,
+	}
+	scissor := vk.Rect2D{offset = {0, 0}, extent = st.render_extent}
+	vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
+	vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
+
+	if BF_GPU_STATE.module.settings.post.thermal_mode != .Off {
+		if ib := traditional_index_buffer(); ib != {} {
+			vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
+		}
+		fid := int(BF_GPU_STATE.vulkan.frame_index)
+		if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
+			vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
+			ok := vulkan_traditional_draw_pass(
+				cmd_buffer, frame_ctx, pipeline, layout, base_pc,
+				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
+			)
+			if ok && split_opaque {
+				ok = vulkan_traditional_draw_pass(
+					cmd_buffer, frame_ctx, pipeline, layout, base_pc,
+					TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE,
+				)
+			}
+			if !ok {
+				vk.CmdEndRendering(cmd_buffer)
+				return false
+			}
+		}
+		// Heightfield temperature: draw the terrain into the thermal target with
+		// the generated or prototype temperature shader once the opaque scene
+		// has populated depth.
+		thermal_pipeline := rawptr(nil)
+		if DEBUG_STATE.terrain_generated && DEBUG_STATE.terrain_generated_thermal_pipeline != nil {
+			thermal_pipeline = DEBUG_STATE.terrain_generated_thermal_pipeline
+		} else if DEBUG_STATE.terrain_thermal_pipeline != nil {
+			thermal_pipeline = DEBUG_STATE.terrain_thermal_pipeline
+		}
+		if thermal_pipeline != nil {
+			_ = terrain_mesh_record_indirect(cmd_buffer, thermal_pipeline)
+		}
+	}
+
+	vk.CmdEndRendering(cmd_buffer)
+	post_chain_transition_color(cmd_buffer, st.thermal.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+	st.thermal.layout = .SHADER_READ_ONLY_OPTIMAL
 	return true
 }
 

@@ -194,6 +194,7 @@ sanitize_gpu_settings :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Set
 	out.particle_budget  = particle_budget_sanitize(settings.particle_budget)
 	out.particle_quality = particle_quality_sanitize(settings.particle_quality)
 	if out.terrain_view_distance < 0 do out.terrain_view_distance = 0
+	if !(out.ambient_light >= 0.0 && out.ambient_light <= 8.0) do out.ambient_light = 1.0
 	if out.frame_rate_limit > 1000 do out.frame_rate_limit = 1000
 	if out.lod_count == 0 do out.lod_count = DEFAULT_GPU_LOD_COUNT
 	return out
@@ -406,6 +407,7 @@ renderer_shutdown :: proc() {
 	gpu_completion_teardown()
 	readback_shutdown()
 	preview_render_shutdown()
+	scope_view_shutdown()
 	s.scheduler = nil
 	asset_loader_destroy(&s.asset_loader, s.backend)
 	gpu_environment_destroy(s.backend, &s.environment)
@@ -960,6 +962,7 @@ render_upload_scene_step :: proc(raw_ctx: rawptr) {
 	}
 
 	renderer_trace("upload")
+	scope_view_begin_upload()
 
 	s.gpu.settings = s.settings
 
@@ -1143,16 +1146,20 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	}
 
 	refresh_frame_addresses(&s.frame_ctx)
+	ambient := s.settings.ambient_light
+	if !(ambient >= 0.0 && ambient <= 8.0) do ambient = 1.0
+	s.frame_ctx.frame_ctx.ambient_strength = ambient
 	s.frame_ctx.frame_ctx.active_environment_index = s.environment.bindless
 	s.frame_ctx.frame_ctx.sun_dir_x = s.environment.sun_direction[0]
 	s.frame_ctx.frame_ctx.sun_dir_y = s.environment.sun_direction[1]
 	s.frame_ctx.frame_ctx.sun_dir_z = s.environment.sun_direction[2]
-	s.frame_ctx.frame_ctx.sun_radiance_x = s.environment.sun_radiance[0]
-	s.frame_ctx.frame_ctx.sun_radiance_y = s.environment.sun_radiance[1]
-	s.frame_ctx.frame_ctx.sun_radiance_z = s.environment.sun_radiance[2]
+	s.frame_ctx.frame_ctx.sun_radiance_x = s.environment.sun_radiance[0] * ambient
+	s.frame_ctx.frame_ctx.sun_radiance_y = s.environment.sun_radiance[1] * ambient
+	s.frame_ctx.frame_ctx.sun_radiance_z = s.environment.sun_radiance[2] * ambient
 
 	fc := &s.frame_ctx.frame_ctx
 	post := s.settings.post
+	fog_scale := environment_light_scale(&s.environment) * ambient
 	fc.fog_density      = post.fog_density
 	fc.fog_falloff      = post.fog_falloff
 	fc.fog_base_height  = post.fog_base_height
@@ -1160,9 +1167,76 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.fog_max_distance = post.fog_max_distance
 	fc.fog_sun_scatter  = post.fog_sun_scatter
 	fc.fog_anisotropy   = post.fog_anisotropy
-	fc.fog_color_r      = post.fog_color[0]
-	fc.fog_color_g      = post.fog_color[1]
-	fc.fog_color_b      = post.fog_color[2]
+	fc.fog_color_r      = post.fog_color[0] * fog_scale
+	fc.fog_color_g      = post.fog_color[1] * fog_scale
+	fc.fog_color_b      = post.fog_color[2] * fog_scale
+	fc.nvg_gain          = post.nvg_gain
+	fc.nvg_gain_nominal  = post.nvg_gain_nominal
+	fc.nvg_snr           = post.nvg_snr
+	fc.nvg_ebi_lux       = post.nvg_ebi_lux
+	fc.nvg_black_floor   = post.nvg_black_floor
+	fc.nvg_output_max    = post.nvg_output_max
+	fc.nvg_autogate_knee = post.nvg_autogate_knee
+	fc.nvg_input_scale   = post.nvg_input_scale
+	fc.nvg_dc_input_max  = post.nvg_dc_input_max
+	fc.nvg_d_min         = post.nvg_d_min
+	fc.nvg_tau_attack    = post.nvg_tau_attack
+	fc.nvg_tau_release   = post.nvg_tau_release
+	fc.nvg_gate_noise    = post.nvg_gate_noise
+	fc.nvg_resolution_lp = post.nvg_resolution_lp
+	fc.nvg_decay_ms      = post.nvg_decay_ms
+	fc.nvg_ion_strike_sensitivity = post.nvg_ion_strike_sensitivity
+	fc.nvg_autogate_enabled = post.nvg_autogate_enabled ? 1 : 0
+	fc.nvg_gate_flicker = post.nvg_gate_flicker
+	fc.nvg_flicker_hz = post.nvg_flicker_hz
+	fc.nvg_gate_hunting = post.nvg_gate_hunting
+	fc.nvg_bright_threshold = post.nvg_bright_threshold
+	fc.nvg_blackout_strength = post.nvg_blackout_strength
+	fc.nvg_halo_strength = post.nvg_halo_strength
+	fc.nvg_fixed_pattern = post.nvg_fixed_pattern
+	fc.nvg_grain_size = post.nvg_grain_size
+	fc.nvg_blemish_strength = post.nvg_blemish_strength
+	fc.nvg_tube_mask_radius = post.nvg_tube_mask_radius
+	fc.nvg_tube_mask_softness = post.nvg_tube_mask_softness
+	scope := FRAME_SCOPE.settings
+	fc.scope_vignette = scope.vignette
+	fc.scope_lens_distortion = scope.lens_distortion
+	fc.scope_chromatic_aberration = scope.chromatic_aberration
+	fc.scope_edge_blur = scope.edge_blur
+	fc.scope_focus = scope.focus
+	fc.scope_focus_distance = scope.focus_distance
+	fc.scope_motion_x = scope.motion[0]
+	fc.scope_motion_y = scope.motion[1]
+	fc.scope_eye_relief = scope.eye_relief
+	fc.scope_parallax = scope.parallax
+	fc.scope_reticle_brightness = scope.reticle_brightness
+	fc.nvg_eye_adapt_seconds = post.nvg_eye_adapt_seconds
+	fc.nvg_outside_darken = post.nvg_outside_darken
+	fc.nvg_afterimage_strength = post.nvg_afterimage_strength
+	fc.nvg_active = post.nvg_overlay ? 1 : 0
+	fc.nvg_phosphor      = u32(post.nvg_phosphor)
+	fc.thermal_mode              = u32(post.thermal_mode)
+	fc.thermal_polarity          = u32(post.thermal_polarity)
+	fc.thermal_rect_enabled      = post.thermal_rect_enabled ? 1 : 0
+	fc.thermal_rect_x            = post.thermal_rect[0]
+	fc.thermal_rect_y            = post.thermal_rect[1]
+	fc.thermal_rect_w            = post.thermal_rect[2]
+	fc.thermal_rect_h            = post.thermal_rect[3]
+	fc.thermal_color_r           = post.thermal_color[0]
+	fc.thermal_color_g           = post.thermal_color[1]
+	fc.thermal_color_b           = post.thermal_color[2]
+	fc.thermal_outline_threshold = post.thermal_outline_threshold
+	fc.thermal_outline_thickness = post.thermal_outline_thickness
+	fc.thermal_patrol_threshold  = post.thermal_patrol_threshold
+	fc.thermal_patrol_band       = post.thermal_patrol_band
+	fc.thermal_fusion_blend      = post.thermal_fusion_blend
+	fc.thermal_gain              = post.thermal_gain
+	fc.thermal_misalignment      = post.thermal_misalignment
+	fc.thermal_sensor_noise      = post.thermal_sensor_noise
+	fc.thermal_column_noise      = post.thermal_column_noise
+	fc.thermal_dead_pixels       = post.thermal_dead_pixels
+	fc.thermal_nuc_interval      = post.thermal_nuc_interval
+	fc.thermal_nuc_flash         = post.thermal_nuc_flash
 
 	diag_record_gpu_scene(s.frame_ctx.frame_idx, &s.gpu)
 	when ODIN_DEBUG {

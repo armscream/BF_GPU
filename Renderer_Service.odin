@@ -354,6 +354,16 @@ renderer_service_post_settings :: proc(out: ^Core.Renderer_Post_Settings) {
 	out^ = post_settings_to_core(BF_GPU_STATE.module.settings.post)
 }
 
+renderer_service_scope_settings :: proc(out: ^Core.Renderer_Scope_Settings) {
+	if out == nil do return
+	out^ = scope_view_get_settings()
+}
+
+renderer_service_set_scope_settings :: proc(settings: ^Core.Renderer_Scope_Settings) {
+	if settings == nil do return
+	scope_view_set_settings(settings^)
+}
+
 renderer_service_set_post_settings :: proc(settings: ^Core.Renderer_Post_Settings) {
 	if settings == nil do return
 	prev := BF_GPU_STATE.module.settings.post
@@ -419,6 +429,7 @@ graphics_settings_from_runtime :: proc(
 		terrain_lod_subdivide = rt.terrain_lod_subdivide,
 		terrain_lod_bias      = rt.terrain_lod_bias,
 		terrain_chunk_cells   = f32(rt.terrain_chunk_cells),
+		ambient_light         = rt.ambient_light,
 		gtao_slices        = rt.post.gtao_slices,
 		gtao_steps         = rt.post.gtao_steps,
 		hiz_occlusion      = rt.hiz_occlusion,
@@ -463,6 +474,7 @@ graphics_settings_to_runtime :: proc(
 	rt.terrain_lod_subdivide = gs.terrain_lod_subdivide
 	rt.terrain_chunk_cells   = u32(max(gs.terrain_chunk_cells, 0))
 	rt.terrain_lod_bias      = gs.terrain_lod_bias
+	rt.ambient_light         = gs.ambient_light
 	// Preserve the per-level post look; only user-facing graphics fields are taken.
 	rt.post = base.post
 	rt.post.gtao_slices    = gs.gtao_slices
@@ -808,6 +820,11 @@ renderer_service_set_terrain_depth_shader_source :: proc(source: [^]u8, len: u32
 	return terrain_set_generated_depth_source(string(source[:len]))
 }
 
+renderer_service_set_terrain_thermal_shader_source :: proc(source: [^]u8, len: u32) -> bool {
+	if source == nil || len == 0 do return false
+	return terrain_set_generated_thermal_source(string(source[:len]))
+}
+
 renderer_service_terrain_use_prototype :: proc() {
 	terrain_use_prototype()
 }
@@ -982,6 +999,8 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.get_debug_view    = renderer_get_debug_view
 	svc.post_settings      = renderer_service_post_settings
 	svc.set_post_settings  = renderer_service_set_post_settings
+	svc.scope_settings     = renderer_service_scope_settings
+	svc.set_scope_settings = renderer_service_set_scope_settings
 	svc.set_debug_settings = renderer_set_debug_settings
 	svc.graphics_settings     = renderer_service_graphics_settings
 	svc.set_graphics_settings = renderer_service_set_graphics_settings
@@ -1023,6 +1042,7 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.set_terrain_material = renderer_service_set_terrain_material
 	svc.set_terrain_shader_source = renderer_service_set_terrain_shader_source
 	svc.set_terrain_depth_shader_source = renderer_service_set_terrain_depth_shader_source
+	svc.set_terrain_thermal_shader_source = renderer_service_set_terrain_thermal_shader_source
 	svc.terrain_use_prototype = renderer_service_terrain_use_prototype
 	svc.texture_bindless_index = renderer_service_texture_bindless_index
 	svc.set_asset_lod       = renderer_service_set_asset_lod

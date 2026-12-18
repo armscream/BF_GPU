@@ -4163,7 +4163,7 @@ terrain_draw_source :: proc(
 // that instance's root header. The cull built each instance's args earlier this
 // frame.
 @(private)
-terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
+terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer, pipeline_override: rawptr = nil) -> bool {
 	st := &DEBUG_STATE
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
@@ -4183,17 +4183,31 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer) -> bool {
 	camera := &gpu.cameras.data[camera_index]
 
 	debug_code := terrain_debug_code()
-	layout, bound := terrain_mesh_bind_pipeline(cmd, slot, debug_code)
-	if !bound do return false
+	layout: vk.PipelineLayout
+	if pipeline_override != nil {
+		pipeline, override_layout := vulkan_pipeline_vk(pipeline_override)
+		if pipeline == {} || override_layout == {} do return false
+		vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+		layout = override_layout
+	} else {
+		bound_layout, bound := terrain_mesh_bind_pipeline(cmd, slot, debug_code)
+		if !bound do return false
+		layout = bound_layout
+	}
 
 	mat: Terrain_Material
 	terrain_material_snapshot(&mat)
+	ambient := BF_GPU_STATE.module.settings.ambient_light
+	if !(ambient >= 0.0 && ambient <= 8.0) do ambient = 1.0
+	light_scale := environment_light_scale(&BF_GPU_STATE.module.environment) * ambient
 	base := PC_Terrain {
 		eye_xy       = {camera.eye.x, camera.eye.y},
 		view_proj    = camera.view_proj_vulkan,
 		vertex_count = 0,
 		eye_z        = camera.eye.z,
-		debug_view   = u64(debug_code),
+		// Low 32 bits hold the debug view ordinal; high 32 bits carry the
+		// environment light scale read by the terrain shaders.
+		debug_view   = u64(debug_code) | (u64(transmute(u32)light_scale) << 32),
 		material0    = {mat.base_color.x, mat.base_color.y, mat.base_color.z, mat.grid_spacing},
 		material1    = {mat.grid_strength, TERRAIN_SUN.x, TERRAIN_SUN.y, TERRAIN_SUN.z},
 	}
