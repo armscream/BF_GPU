@@ -41,8 +41,12 @@ void main() {
             vec2 ndc = outUV * 2.0 - 1.0;
             float px = cam.projVulkan[0][0];
             float py = cam.projVulkan[1][1];
+            // Include the off-axis projection terms so an off-centre scope/NVG
+            // auxiliary camera keeps the sky aligned with the shifted geometry.
+            float ox = cam.projVulkan[2][0];
+            float oy = cam.projVulkan[2][1];
             if (abs(px) > 1e-6 && abs(py) > 1e-6) {
-                vec3 viewDir = normalize(vec3(ndc.x / px, ndc.y / py, -1.0));
+                vec3 viewDir = normalize(vec3((ndc.x + ox) / px, (ndc.y + oy) / py, -1.0));
                 vec3 worldDir = (cam.viewInv * vec4(viewDir, 0.0)).xyz;
                 if (dot(worldDir, worldDir) > 1e-12) dir = normalize(worldDir);
             }

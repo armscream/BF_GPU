@@ -131,6 +131,7 @@ Post_Settings :: struct {
 	thermal_fusion_blend:      f32,
 	thermal_gain:              f32,
 	thermal_misalignment:      f32,
+	thermal_misalignment_dir:  [2]f32,
 	thermal_sensor_noise:      f32,
 	thermal_column_noise:      f32,
 	thermal_dead_pixels:       f32,
@@ -222,6 +223,7 @@ THERMAL_PATROL_BAND_DEFAULT :: f32(0.15)
 THERMAL_FUSION_BLEND_DEFAULT :: f32(0.65)
 THERMAL_GAIN_DEFAULT :: f32(1.0)
 THERMAL_MISALIGNMENT_DEFAULT :: f32(0.0)
+THERMAL_MISALIGNMENT_DIR_DEFAULT :: [2]f32{0.8, -0.6}
 THERMAL_SENSOR_NOISE_DEFAULT :: f32(0.03)
 THERMAL_COLUMN_NOISE_DEFAULT :: f32(0.02)
 THERMAL_DEAD_PIXELS_DEFAULT :: f32(0.0005)
@@ -322,6 +324,7 @@ post_settings_default :: #force_inline proc() -> Post_Settings {
 		thermal_fusion_blend = THERMAL_FUSION_BLEND_DEFAULT,
 		thermal_gain = THERMAL_GAIN_DEFAULT,
 		thermal_misalignment = THERMAL_MISALIGNMENT_DEFAULT,
+		thermal_misalignment_dir = THERMAL_MISALIGNMENT_DIR_DEFAULT,
 		thermal_sensor_noise = THERMAL_SENSOR_NOISE_DEFAULT,
 		thermal_column_noise = THERMAL_COLUMN_NOISE_DEFAULT,
 		thermal_dead_pixels = THERMAL_DEAD_PIXELS_DEFAULT,
@@ -505,6 +508,8 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 	if !(out.thermal_fusion_blend >= 0.0 && out.thermal_fusion_blend <= 1.0) do out.thermal_fusion_blend = THERMAL_FUSION_BLEND_DEFAULT
 	if !(out.thermal_gain > 0.0 && out.thermal_gain <= 100.0) do out.thermal_gain = THERMAL_GAIN_DEFAULT
 	if !(out.thermal_misalignment >= 0.0 && out.thermal_misalignment <= 1.0) do out.thermal_misalignment = THERMAL_MISALIGNMENT_DEFAULT
+	if !(out.thermal_misalignment_dir[0] >= -1.0 && out.thermal_misalignment_dir[0] <= 1.0) do out.thermal_misalignment_dir[0] = 0.8
+	if !(out.thermal_misalignment_dir[1] >= -1.0 && out.thermal_misalignment_dir[1] <= 1.0) do out.thermal_misalignment_dir[1] = -0.6
 	return out
 }
 
@@ -597,6 +602,7 @@ post_settings_from_core :: proc(settings: Core.Renderer_Post_Settings) -> Post_S
 		thermal_fusion_blend = settings.thermal_fusion_blend,
 		thermal_gain = settings.thermal_gain,
 		thermal_misalignment = settings.thermal_misalignment,
+		thermal_misalignment_dir = settings.thermal_misalignment_dir,
 		thermal_sensor_noise = settings.thermal_sensor_noise,
 		thermal_column_noise = settings.thermal_column_noise,
 		thermal_dead_pixels = settings.thermal_dead_pixels,
@@ -645,6 +651,7 @@ post_settings_to_core :: proc(settings: Post_Settings) -> Core.Renderer_Post_Set
 		nvg_preset = Core.NVG_Tube_Preset(settings.nvg_preset),
 		nvg_phosphor = Core.NVG_Phosphor(settings.nvg_phosphor),
 		nvg_gain = settings.nvg_gain,
+		nvg_gain_nominal = settings.nvg_gain_nominal,
 		nvg_snr = settings.nvg_snr,
 		nvg_ebi_lux = settings.nvg_ebi_lux,
 		nvg_black_floor = settings.nvg_black_floor,
@@ -686,6 +693,7 @@ post_settings_to_core :: proc(settings: Post_Settings) -> Core.Renderer_Post_Set
 		thermal_fusion_blend = settings.thermal_fusion_blend,
 		thermal_gain = settings.thermal_gain,
 		thermal_misalignment = settings.thermal_misalignment,
+		thermal_misalignment_dir = settings.thermal_misalignment_dir,
 		thermal_sensor_noise = settings.thermal_sensor_noise,
 		thermal_column_noise = settings.thermal_column_noise,
 		thermal_dead_pixels = settings.thermal_dead_pixels,
@@ -710,6 +718,9 @@ Post_Chain_State :: struct {
 	pipeline_sky:        rawptr,
 	pipeline_bloom:      rawptr,
 	pipeline_composite:  rawptr,
+	// Specialized composite for the scope resolve pass (compile-time
+	// BF_COMPOSITE_SCOPE); falls back to pipeline_composite when unavailable.
+	pipeline_composite_scope: rawptr,
 	pipeline_ssao:       rawptr,
 	pipeline_gtao:       rawptr,
 	pipeline_gtao_denoise: rawptr,
@@ -722,6 +733,7 @@ Post_Chain_State :: struct {
 	post_sky_shader:       rawptr,
 	post_bloom_shader:     rawptr,
 	post_composite_shader: rawptr,
+	post_composite_scope_shader: rawptr,
 	post_ssao_shader:      rawptr,
 	post_gtao_shader:      rawptr,
 	post_gtao_denoise_shader: rawptr,
@@ -770,6 +782,17 @@ Post_Chain_State :: struct {
 	// One-time seed uploads for auto-exposure and NVG autogate buffers.
 	exposure_seeded:      bool,
 	nvg_autogate_seeded:  bool,
+	// Host-side idle tracking so the autogate compute can stop once the eye
+	// adaptation / afterimage state has fully decayed.
+	nvg_gate_idle_time:   f32,
+	nvg_gate_flushed:     bool,
+
+	// Cached descriptor bindings; sets are only rewritten when a target view,
+	// sampler or layout actually changes.
+	set_cache_valid:       [POST_STATIC_SET_COUNT]bool,
+	post_set_cache:        [POST_STATIC_SET_COUNT][POST_STATIC_BINDING_COUNT]vk.DescriptorImageInfo,
+	scope_set_cache_valid: [POST_STATIC_SET_COUNT]bool,
+	scope_set_cache:       [POST_STATIC_SET_COUNT][POST_STATIC_BINDING_COUNT]vk.DescriptorImageInfo,
 
 	initialized: bool,
 }
@@ -817,11 +840,14 @@ PC_Post_Pass :: struct {
 // Mirrors Shaders/Includes/PushConstants/PostNVGPC.glsl.
 PC_NVG_Autogate :: struct {
 	frame_global_context_buffer_addr: u64,
+	exposure_state_buffer_addr:       u64,
 	src_texture:                      u32,
 	dt:                               f32,
+	exposure:                         f32,
+	_pad:                             u32,
 }
 
-#assert(size_of(PC_NVG_Autogate) == 16)
+#assert(size_of(PC_NVG_Autogate) == 32)
 
 // Push-constant block shared by the exposure histogram / adaptation compute pair.
 PC_Exposure :: struct {
@@ -1362,6 +1388,8 @@ post_chain_destroy_static :: proc() {
 	st.post_static_layout = {}
 	st.post_sets = {}
 	st.scope_sets = {}
+	st.set_cache_valid = {}
+	st.scope_set_cache_valid = {}
 }
 
 // Refreshes this frame slot's static set before the slot's command buffer records.
@@ -1453,17 +1481,40 @@ post_chain_write_sets :: proc(slot: int) {
 		{sampler = sampler, imageView = scope_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
-	for i in 0 ..< POST_STATIC_BINDING_COUNT {
-		writes[i] = vk.WriteDescriptorSet {
-			sType           = .WRITE_DESCRIPTOR_SET,
-			dstSet          = st.post_sets[slot],
-			dstBinding      = u32(i),
-			descriptorCount = 1,
-			descriptorType  = .COMBINED_IMAGE_SAMPLER,
-			pImageInfo      = &infos[i],
+	if !st.set_cache_valid[slot] {
+		for i in 0 ..< POST_STATIC_BINDING_COUNT {
+			writes[i] = vk.WriteDescriptorSet {
+				sType           = .WRITE_DESCRIPTOR_SET,
+				dstSet          = st.post_sets[slot],
+				dstBinding      = u32(i),
+				descriptorCount = 1,
+				descriptorType  = .COMBINED_IMAGE_SAMPLER,
+				pImageInfo      = &infos[i],
+			}
+		}
+		vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(POST_STATIC_BINDING_COUNT), &writes[0], 0, nil)
+		st.post_set_cache[slot] = infos
+		st.set_cache_valid[slot] = true
+	} else {
+		n := 0
+		for i in 0 ..< POST_STATIC_BINDING_COUNT {
+			if st.post_set_cache[slot][i] != infos[i] {
+				writes[n] = vk.WriteDescriptorSet {
+					sType           = .WRITE_DESCRIPTOR_SET,
+					dstSet          = st.post_sets[slot],
+					dstBinding      = u32(i),
+					descriptorCount = 1,
+					descriptorType  = .COMBINED_IMAGE_SAMPLER,
+					pImageInfo      = &infos[i],
+				}
+				st.post_set_cache[slot][i] = infos[i]
+				n += 1
+			}
+		}
+		if n > 0 {
+			vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(n), &writes[0], 0, nil)
 		}
 	}
-	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(len(writes)), &writes[0], 0, nil)
 
 	if st.scope_sets[slot] != {} {
 		scope_infos := infos
@@ -1474,17 +1525,43 @@ post_chain_write_sets :: proc(slot: int) {
 		if thermal_view := scope_view_thermal_view(); thermal_view != {} {
 			scope_infos[10] = {sampler = sampler, imageView = thermal_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL}
 		}
-		for i in 0 ..< POST_STATIC_BINDING_COUNT {
-			writes[i] = vk.WriteDescriptorSet {
-				sType           = .WRITE_DESCRIPTOR_SET,
-				dstSet          = st.scope_sets[slot],
-				dstBinding      = u32(i),
-				descriptorCount = 1,
-				descriptorType  = .COMBINED_IMAGE_SAMPLER,
-				pImageInfo      = &scope_infos[i],
+		if history_view := scope_view_history_view(); history_view != {} {
+			scope_infos[11] = {sampler = sampler, imageView = history_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL}
+		}
+		if !st.scope_set_cache_valid[slot] {
+			for i in 0 ..< POST_STATIC_BINDING_COUNT {
+				writes[i] = vk.WriteDescriptorSet {
+					sType           = .WRITE_DESCRIPTOR_SET,
+					dstSet          = st.scope_sets[slot],
+					dstBinding      = u32(i),
+					descriptorCount = 1,
+					descriptorType  = .COMBINED_IMAGE_SAMPLER,
+					pImageInfo      = &scope_infos[i],
+				}
+			}
+			vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(POST_STATIC_BINDING_COUNT), &writes[0], 0, nil)
+			st.scope_set_cache[slot] = scope_infos
+			st.scope_set_cache_valid[slot] = true
+		} else {
+			n := 0
+			for i in 0 ..< POST_STATIC_BINDING_COUNT {
+				if st.scope_set_cache[slot][i] != scope_infos[i] {
+					writes[n] = vk.WriteDescriptorSet {
+						sType           = .WRITE_DESCRIPTOR_SET,
+						dstSet          = st.scope_sets[slot],
+						dstBinding      = u32(i),
+						descriptorCount = 1,
+						descriptorType  = .COMBINED_IMAGE_SAMPLER,
+						pImageInfo      = &scope_infos[i],
+					}
+					st.scope_set_cache[slot][i] = scope_infos[i]
+					n += 1
+				}
+			}
+			if n > 0 {
+				vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(n), &writes[0], 0, nil)
 			}
 		}
-		vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(len(writes)), &writes[0], 0, nil)
 	}
 }
 
@@ -1665,6 +1742,27 @@ post_chain_build_pipelines :: proc() -> bool {
 	st.pipeline_gtao_denoise = gtao_denoise_pipeline
 	st.pipeline_fxaa = fxaa_pipeline
 
+	// Scope-resolve composite specialization (optional; falls back to the main
+	// composite pipeline on failure).
+	scope_shader := vulkan_backend_compile_shader_impl_defines(
+		cstring_source("Passes/Post/Composite.frag"),
+		cstring_source("fragment"),
+		cstring_source("BF_COMPOSITE_SCOPE"),
+	)
+	if scope_shader != nil {
+		scope_desc := composite_desc
+		scope_desc.name = "BF_GPU.Post.CompositeScope"
+		scope_desc.fragment_shader = scope_shader
+		scope_pipeline := vulkan_create_graphics_pipeline(&scope_desc)
+		if scope_pipeline != nil {
+			st.pipeline_composite_scope = scope_pipeline
+			st.post_composite_scope_shader = scope_shader
+		} else {
+			vulkan_backend_destroy_shader_impl(scope_shader)
+			log.warn("[BF_GPU/Vulkan] post chain: scope composite variant unavailable; using main composite")
+		}
+	}
+
 	// Sample HDR through the bindless set, so they need the full layout triple.
 	compute_layouts := vulkan_descriptor_pipeline_layouts()
 	histogram_shader := vulkan_backend_compile_shader_impl(
@@ -1721,15 +1819,15 @@ post_chain_build_pipelines :: proc() -> bool {
 post_chain_destroy_pipelines :: proc() {
 	st := &BF_GPU_STATE.vulkan.post_chain
 	for p in ([]rawptr{
-		st.pipeline_sky, st.pipeline_bloom, st.pipeline_composite, st.pipeline_ssao,
-		st.pipeline_gtao, st.pipeline_gtao_denoise, st.pipeline_fxaa,
+		st.pipeline_sky, st.pipeline_bloom, st.pipeline_composite, st.pipeline_composite_scope,
+		st.pipeline_ssao, st.pipeline_gtao, st.pipeline_gtao_denoise, st.pipeline_fxaa,
 		st.pipeline_exposure_histogram, st.pipeline_exposure_adapt, st.pipeline_nvg_autogate,
 	}) {
 		if p != nil do vulkan_backend_destroy_pipeline_impl(p)
 	}
 	for s in ([]rawptr{
 		st.post_vertex_shader, st.post_sky_shader, st.post_bloom_shader,
-		st.post_composite_shader, st.post_ssao_shader,
+		st.post_composite_shader, st.post_composite_scope_shader, st.post_ssao_shader,
 		st.post_gtao_shader, st.post_gtao_denoise_shader, st.post_fxaa_shader,
 		st.post_exposure_histogram_shader, st.post_exposure_adapt_shader,
 		st.post_nvg_autogate_shader,
@@ -1800,6 +1898,8 @@ post_chain_record :: proc(
 
 	settings := post_settings_sanitize(BF_GPU_STATE.module.settings.post)
 	frame_addr := frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
+	dt := frame_ctx.frame_ctx.effect_dt
+	if !(dt > 0.0) do dt = 1.0 / 60.0
 
 	if render_probe_skip_post() {
 		// Keep the swapchain presentable when skipped for profiling.
@@ -1811,12 +1911,39 @@ post_chain_record :: proc(
 	exposure_state_addr: u64
 	if settings.exposure_mode == .Auto {
 		exposure_state_addr = post_chain_record_exposure(cmd, frame_ctx, settings)
+		if exposure_state_addr != 0 {
+			// Make the freshly adapted exposure visible to the autogate compute.
+			post_chain_compute_barrier(cmd)
+		}
 	}
-	// Run the tube state machine every frame so eye adaptation decays after the
-	// NVG overlay is turned off.
+	// The tube state machine runs while NVG is active and for a short window
+	// after it turns off so eye adaptation / afterimage decay to zero. Once it
+	// has fully decayed (and flushed), the dispatch is skipped.
 	post_chain_seed_nvg_autogate()
 	if st.pipeline_nvg_autogate != nil {
-		_ = post_chain_record_nvg_autogate(cmd, frame_ctx)
+		nvg_active := settings.nvg_overlay || scope_view_nvg_active()
+		run_gate := true
+		gate_dt := dt
+		if nvg_active {
+			st.nvg_gate_idle_time = 0.0
+			st.nvg_gate_flushed = false
+		} else {
+			st.nvg_gate_idle_time += dt
+			if st.nvg_gate_idle_time > 5.0 {
+				if st.nvg_gate_flushed {
+					run_gate = false
+				} else {
+					// One long step forces adaptation/afterimage to zero and reseats
+					// the gate before going fully idle.
+					gate_dt = 100.0
+					st.nvg_gate_flushed = true
+				}
+			}
+		}
+		if run_gate {
+			fallback_exposure := post_chain_resolved_exposure(settings, exposure_state_addr)
+			_ = post_chain_record_nvg_autogate(cmd, frame_ctx, gate_dt, exposure_state_addr, fallback_exposure)
+		}
 	}
 
 	debug_flags := post_chain_debug_flags()
@@ -1941,6 +2068,10 @@ post_chain_record :: proc(
 
 	composite_pipeline, composite_layout := vulkan_pipeline_vk(st.pipeline_composite)
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
+	// Post effects that size themselves in physical display pixels (NVG grain/PSF)
+	// convert through this target-to-display pixel ratio.
+	display_px_per_target_px := f32(max(BF_GPU_STATE.vulkan.swapchain.extent.height, 1)) /
+		f32(max(composite_extent.height, 1))
 	post_chain_begin_rendering(cmd, composite_view, .COLOR_ATTACHMENT_OPTIMAL, composite_extent, {0, 0, 0, 0})
 	vk.CmdBindPipeline(cmd, .GRAPHICS, composite_pipeline)
 	post_chain_set_viewport(cmd, composite_extent)
@@ -1948,6 +2079,7 @@ post_chain_record :: proc(
 		frame_global_context_buffer_addr = frame_addr,
 		exposure_state_buffer_addr       = exposure_state_addr,
 		param                            = bloom_available ? settings.bloom_strength : 0.0,
+		param2                           = display_px_per_target_px,
 		exposure                         = exposure,
 		tonemap                          = u32(settings.tonemap),
 		flags                            = flags,
@@ -2299,13 +2431,15 @@ post_chain_record_exposure :: proc(
 		if persistent == {} do return 0
 	}
 
+	dt := frame_ctx.frame_ctx.effect_dt
+	if !(dt > 0.0) do dt = 1.0 / 60.0
 	pc := PC_Exposure {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		histogram_buffer_addr            = histogram.device_addr,
 		exposure_state_buffer_addr       = state.device_addr,
 		src_texture                      = vulkan_descriptor_bindless_index(st.hdr.handle),
 		exposure_ev                      = settings.exposure_ev,
-		dt                               = 1.0 / 60.0,
+		dt                               = dt,
 	}
 
 	histogram_pipeline, histogram_layout := vulkan_pipeline_vk(st.pipeline_exposure_histogram)
@@ -2389,6 +2523,9 @@ post_chain_seed_nvg_autogate :: proc() {
 post_chain_record_nvg_autogate :: proc(
 	cmd: vk.CommandBuffer,
 	frame_ctx: ^Frame_Context_State,
+	dt: f32 = 1.0 / 60.0,
+	exposure_state_addr: u64 = 0,
+	exposure_fallback: f32 = 1.0,
 ) -> bool {
 	st := &BF_GPU_STATE.vulkan.post_chain
 	if st.pipeline_nvg_autogate == nil do return false
@@ -2402,10 +2539,18 @@ post_chain_record_nvg_autogate :: proc(
 		persistent := vulkan_descriptor_sets_get().persistent[fid]
 		if persistent == {} do return false
 	}
+	src_texture := vulkan_descriptor_bindless_index(st.hdr.handle)
+	if scope_view_nvg_active() {
+		if idx, idx_ok := scope_view_hdr_bindless(); idx_ok {
+			src_texture = idx
+		}
+	}
 	pc := PC_NVG_Autogate {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
-		src_texture                      = vulkan_descriptor_bindless_index(st.hdr.handle),
-		dt                               = 1.0 / 60.0,
+		exposure_state_buffer_addr       = exposure_state_addr,
+		src_texture                      = src_texture,
+		dt                               = dt,
+		exposure                         = exposure_fallback,
 	}
 	vk.CmdBindPipeline(cmd, .COMPUTE, pipeline)
 	vulkan_descriptor_bind_sets(cmd, .COMPUTE, layout, 1, 1, fid)

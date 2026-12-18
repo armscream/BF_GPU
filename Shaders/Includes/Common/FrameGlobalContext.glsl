@@ -460,6 +460,10 @@ struct FrameGlobalContext {
 	    float scopeFocusDistance;
 	    float scopeMotionX;
 	    float scopeMotionY;
+	    float effectDt;
+	    float effectTime;
+	    float thermalMisalignmentX;
+	    float thermalMisalignmentY;
 	};
 
 #ifndef __cplusplus

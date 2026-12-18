@@ -624,6 +624,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 			thermal_fusion_blend = THERMAL_FUSION_BLEND_DEFAULT,
 			thermal_gain = THERMAL_GAIN_DEFAULT,
 			thermal_misalignment = THERMAL_MISALIGNMENT_DEFAULT,
+			thermal_misalignment_dir = THERMAL_MISALIGNMENT_DIR_DEFAULT,
 			thermal_sensor_noise = THERMAL_SENSOR_NOISE_DEFAULT,
 			thermal_column_noise = THERMAL_COLUMN_NOISE_DEFAULT,
 			thermal_dead_pixels = THERMAL_DEAD_PIXELS_DEFAULT,

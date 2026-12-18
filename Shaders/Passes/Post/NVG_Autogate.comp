@@ -10,6 +10,7 @@
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/PostChain.glsl"
 #include "../../Includes/PushConstants/PostNVGPC.glsl"
 
 layout(push_constant) uniform PushConstants {
@@ -36,6 +37,15 @@ void main() {
         state.time = 0.0;
     }
 
+    // Match the composite's luminance: the scene is exposure-scaled before the
+    // intensifier transfer, so thresholds and gate targets use exposed values.
+    float exposure = pc.exposure;
+    if (BF_BUFFER_PRESENT(pc.exposureStateBufferAddr)) {
+        float adapted = pc.exposureStateBufferAddr.exposure;
+        if (adapted > 0.0) exposure = adapted;
+    }
+    if (!(exposure > 0.0)) exposure = 1.0;
+
     float sum = 0.0;
     float peak = 0.0;
     const int N = 8;
@@ -47,7 +57,7 @@ void main() {
                     bfTextures[pc.srcTexture & 0x00FFFFFFu],
                     bfSamplers[pc.srcTexture >> 24u]),
                 uv).rgb;
-            float lum = max(dot(hdr, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+            float lum = max(dot(hdr, vec3(0.2126, 0.7152, 0.0722)), 0.0) * exposure;
             sum += lum;
             peak = max(peak, lum);
         }

@@ -189,11 +189,12 @@ vec3 bf_phosphor_color(uint id) {
 // only so the area outside the eyepiece keeps the sharp scene.
 
 // Sparse ion-strike scintillation. Filmless tubes carry the highest sensitivity.
-float bf_ion_strike(vec2 fragCoord, float time, float sensitivity) {
+// Coordinates are in displayed pixels so the spot size is stable on screen.
+float bf_ion_strike(vec2 displayCoord, float time, float sensitivity) {
     if (!(sensitivity > 0.0)) return 0.0;
-    const float cellSize = 96.0;
-    vec2 cell = floor(fragCoord / cellSize);
-    vec2 local = fract(fragCoord / cellSize) - 0.5;
+    const float cellSize = 56.0;
+    vec2 cell = floor(displayCoord / cellSize);
+    vec2 local = fract(displayCoord / cellSize) - 0.5;
     float seed = bf_grain_hash(cell + 17.0);
     float chance = step(1.0 - sensitivity * 0.02, seed);
     vec2 jitter = vec2(bf_grain_hash(cell + 3.1), bf_grain_hash(cell + 7.7)) - 0.5;
@@ -233,8 +234,7 @@ float bf_nvg_blemish_mask(vec2 uv, FrameContextBuffer ctx) {
 }
 
 vec3 bf_nvg_apply_blemishes(vec3 color, vec2 uv, bool scopeFull, FrameContextBuffer ctx) {
-    float blemish = bf_nvg_blemish_mask(uv, ctx);
-    if (blemish <= 0.0) return color;
+    // Tube mask first so pixels outside the eyepiece skip the 5-hash blemish test.
     float tubeMask = 1.0;
     if (!scopeFull) {
         float aspect = ctx.data.screenWidth / max(ctx.data.screenHeight, 1.0);
@@ -243,6 +243,9 @@ vec3 bf_nvg_apply_blemishes(vec3 color, vec2 uv, bool scopeFull, FrameContextBuf
         vec2 pc = (uv - vec2(0.5)) * vec2(aspect, 1.0);
         tubeMask = 1.0 - smoothstep(radius - soft, radius + soft, length(pc));
     }
+    if (tubeMask <= 0.0) return color;
+    float blemish = bf_nvg_blemish_mask(uv, ctx);
+    if (blemish <= 0.0) return color;
     float strength = clamp(ctx.data.nvgBlemishStrength, 0.0, 1.0);
     return color * (1.0 - blemish * tubeMask * (0.65 + 0.30 * strength));
 }
@@ -260,22 +263,31 @@ float bf_nvg_scene_distance(vec2 src, FrameContextBuffer ctx) {
     return max(-viewPos.z, 0.05);
 }
 
-// Samples the scene through the tube's resolving limit (optical low-pass) and
-// the focus ring's depth of field. `invMag` maps lens-space UVs to the source
-// texture for screen-space scopes; auxiliary scopes and the full-screen overlay
-// use 1. Lens distortion and chromatic aberration intentionally live on the
-// scope overlay instead.
-vec3 bf_nvg_sample_scene(vec2 uv, FrameContextBuffer ctx, float exposure, float invMag) {
-    vec2 center = vec2(0.5);
-    vec2 p = uv - center;
-    vec2 src = clamp(center + p * invMag, vec2(0.001), vec2(0.999));
+// Maps target UV to source UV. Lens distortion and chromatic aberration live on
+// the scope overlay instead.
+vec2 bf_nvg_src_uv(vec2 uv, float invMag) {
+    return clamp(vec2(0.5) + (uv - vec2(0.5)) * invMag, vec2(0.001), vec2(0.999));
+}
 
+// Samples the scene through the tube's resolving limit (optical low-pass) and
+// the focus ring's depth of field. PSF and CoC are defined in displayed pixels
+// / display-height fractions and converted to target UV, so they stay stable
+// across the supersampled auxiliary target and the main view.
+vec3 bf_nvg_sample_scene(
+    vec2 uv, FrameContextBuffer ctx, float exposure, float invMag,
+    float display_px_per_target_px, float display_uv_scale
+) {
+    vec2 src = bf_nvg_src_uv(uv, invMag);
     vec3 col = texture(compositeSource, src).rgb;
+
     float lp = max(ctx.data.nvgResolutionLp, 1.0);
     vec2 texel = 1.0 / max(vec2(ctx.data.screenWidth, ctx.data.screenHeight), vec2(1.0));
-    float res_radius = clamp(32.0 / lp, 0.0, 1.5) * invMag;
-    vec2 step_uv = texel * res_radius;
-    if (step_uv.x > 0.0 || step_uv.y > 0.0) {
+    // 68 lp/mm reference resolves about one displayed pixel; lower lp/mm tubes
+    // widen the PSF inversely.
+    float psf_display_px = clamp(68.0 / lp, 0.45, 2.6) * 0.9;
+    float step_target_px = psf_display_px / max(display_px_per_target_px, 0.05);
+    vec2 step_uv = texel * step_target_px * invMag;
+    if (step_target_px > 0.05) {
         vec3 acc = col * 2.0;
         acc += texture(compositeSource, clamp(src + vec2(step_uv.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
         acc += texture(compositeSource, clamp(src - vec2(step_uv.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
@@ -284,32 +296,63 @@ vec3 bf_nvg_sample_scene(vec2 uv, FrameContextBuffer ctx, float exposure, float 
         col = acc / 6.0;
     }
 
-	    // Thin-lens depth of field. The focus plane distance comes from the scope
-	    // settings; defocus grows with the dioptre difference from it.
+    // Thin-lens depth of field: CoC diameter on the image plane is
+    // A * |1/d - 1/s| * s / (s - f); expressed as a fraction of image height
+    // for a tube-like 40 degree objective (f = 26 mm, f/1.2).
     float focusDistance = ctx.data.scopeFocusDistance;
     if (focusDistance > 0.0) {
         float sceneDistance = bf_nvg_scene_distance(src, ctx);
-        float diopter = abs(1.0 / max(sceneDistance, 0.05) - 1.0 / max(focusDistance, 0.05));
-        float generation = clamp((ctx.data.nvgSnr - 17.5) / 13.0, 0.0, 1.0);
-	        // Newer high-SNR tubes keep a sharper in-focus image and a tighter
-	        // transition, so the near/far separation reads clearly without
-	        // smearing the best tubes.
-	        float focusBand = mix(0.48, 0.26, generation);
-	        float coc = clamp(diopter / focusBand, 0.0, 1.0);
-	        float blur = coc * mix(0.048, 0.028, generation) * invMag;
-	        if (blur > 0.0001) {
-	            vec3 acc = col;
-	            for (int i = 0; i < 20; ++i) {
-	                float fi = float(i);
-	                float r = sqrt((fi + 0.5) / 20.0) * blur;
-	                float angle = fi * 2.39996323;
-	                vec2 off = vec2(cos(angle), sin(angle)) * r;
-	                acc += texture(compositeSource, clamp(src + off, vec2(0.001), vec2(0.999))).rgb;
-	            }
-	            col = acc / 21.0;
-	        }
+        const float FOCAL = 0.026;
+        const float APERTURE = 0.026 / 1.2;
+        const float HALF_FOV_TAN = 0.364;
+        float s = max(focusDistance, 0.05);
+        float d = max(sceneDistance, 0.05);
+        float diopt = abs(1.0 / d - 1.0 / s);
+        float coc_fraction = APERTURE * diopt * s /
+            (2.0 * HALF_FOV_TAN * max(s - FOCAL, 0.05));
+        // Radius in target UV (the target square maps to a lens circle of
+        // 2 * lens_radius display heights, captured by display_uv_scale).
+        float blur_uv = 0.5 * coc_fraction * display_uv_scale * invMag;
+        if (blur_uv > 0.00015) {
+            const int DOF_TAPS = 8;
+            vec3 acc = col;
+            for (int i = 0; i < DOF_TAPS; ++i) {
+                float fi = float(i) + 0.5;
+                float r = sqrt(fi / float(DOF_TAPS)) * blur_uv;
+                float angle = fi * 2.39996323;
+                vec2 off = vec2(cos(angle), sin(angle)) * r;
+                acc += texture(compositeSource, clamp(src + off, vec2(0.001), vec2(0.999))).rgb;
+            }
+            col = acc / float(DOF_TAPS + 1);
+        }
     }
     return col * exposure;
+}
+
+// Dedicated tube-space halo: bright sources scatter into a ring around
+// themselves. Uses a single display-sized ring of source taps instead of the
+// generic scene bloom, so it works identically inside the auxiliary scope.
+float bf_nvg_tube_halo(vec2 src, FrameContextBuffer ctx, float exposure, float display_uv_scale, float invMag) {
+    float strength = ctx.data.nvgHaloStrength;
+    if (strength <= 0.001) return 0.0;
+    float aspect = ctx.data.screenWidth / max(ctx.data.screenHeight, 1.0);
+    float r = 0.018 * display_uv_scale * invMag;
+    vec2 dx = vec2(r / aspect, 0.0);
+    vec2 dy = vec2(0.0, r);
+    vec2 dg = (dx + dy) * 0.70710678;
+    vec2 dh = (dx - dy) * 0.70710678;
+    vec3 lc = vec3(0.2126, 0.7152, 0.0722);
+    vec3 acc = vec3(0.0);
+    acc += texture(compositeSource, clamp(src + dx, vec2(0.001), vec2(0.999))).rgb;
+    acc += texture(compositeSource, clamp(src - dx, vec2(0.001), vec2(0.999))).rgb;
+    acc += texture(compositeSource, clamp(src + dy, vec2(0.001), vec2(0.999))).rgb;
+    acc += texture(compositeSource, clamp(src - dy, vec2(0.001), vec2(0.999))).rgb;
+    acc += texture(compositeSource, clamp(src + dg, vec2(0.001), vec2(0.999))).rgb;
+    acc += texture(compositeSource, clamp(src - dg, vec2(0.001), vec2(0.999))).rgb;
+    acc += texture(compositeSource, clamp(src + dh, vec2(0.001), vec2(0.999))).rgb;
+    acc += texture(compositeSource, clamp(src - dh, vec2(0.001), vec2(0.999))).rgb;
+    float lum = max(dot(acc * 0.125 * exposure, lc), 0.0);
+    return clamp(lum - 0.35, 0.0, 2.0);
 }
 
 // Image-intensifier transfer for the current duty cycle: scene lux -> cd/m2,
@@ -318,7 +361,7 @@ vec3 bf_nvg_sample_scene(vec2 uv, FrameContextBuffer ctx, float exposure, float 
 vec4 bf_nvg_overlay(
     vec2 uv, vec2 fragCoord, float time, float exposure,
     FrameContextBuffer ctx, NVG_AutogateBuffer gate, vec3 bloom,
-    bool scopeFull, float invMag
+    bool scopeFull, float invMag, float display_px_per_target_px, float display_uv_scale
 ) {
     float mask = 1.0;
     if (!scopeFull) {
@@ -329,7 +372,8 @@ vec4 bf_nvg_overlay(
         mask = 1.0 - smoothstep(radius - soft, radius + soft, length(pc));
     }
 
-    vec3 sceneCol = bf_nvg_sample_scene(uv, ctx, exposure, invMag);
+    vec3 sceneCol = bf_nvg_sample_scene(
+        uv, ctx, exposure, invMag, display_px_per_target_px, display_uv_scale);
     float lum = max(dot(sceneCol, vec3(0.2126, 0.7152, 0.0722)), 0.0);
     float sceneLux = lum * ctx.data.nvgInputScale + ctx.data.nvgEbiLux;
 
@@ -352,9 +396,12 @@ vec4 bf_nvg_overlay(
     // Bright-source autogate blackout: the whole tube dims briefly.
     outNorm *= 1.0 - clamp(gate.brightExposure * ctx.data.nvgBlackoutStrength, 0.0, 0.95);
 
-    // Halation / bloom from bright sources, plus the input scene bloom.
+    // Halation from bright sources: a dedicated tube-space ring plus the input
+    // scene bloom (when that pass is active for this target).
     float halo = max(dot(bloom, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-    outNorm += halo * ctx.data.nvgHaloStrength * 0.6;
+    float tubeHalo = bf_nvg_tube_halo(
+        bf_nvg_src_uv(uv, invMag), ctx, exposure, display_uv_scale, invMag);
+    outNorm += (halo * 0.6 + tubeHalo * 0.15) * ctx.data.nvgHaloStrength;
     outNorm = clamp(outNorm, 0.0, 1.0);
 
     float blackFloor = clamp(ctx.data.nvgBlackFloor, 0.0, 1.0);
@@ -364,15 +411,16 @@ vec4 bf_nvg_overlay(
     // than modern white ones. Sampling on integer cells keeps the quantum /
     // scintillation spots pixelated instead of a smooth film-grain overlay.
 	    float lp = max(ctx.data.nvgResolutionLp, 1.0);
-	    float resScale = clamp(64.0 / lp, 0.5, 2.5);
+	    float resScale = clamp(68.0 / lp, 0.45, 2.6);
 	    float greenTube = (ctx.data.nvgPhosphor == 0u || ctx.data.nvgPhosphor == 2u) ? 1.0 : 0.0;
 	    float legacyTube = ctx.data.nvgPhosphor == 2u ? 1.0 : 0.0;
 	    float grainSize = max(ctx.data.nvgGrainSize, 0.25);
-	    // Modern white tubes resolve a fine 1 px grain; green and legacy tubes
-	    // stay slightly coarser at 2 px so legacy P20 pixelation is a little finer.
-	    float grainCells = resScale * grainSize * mix(1.0, 1.35, greenTube);
-	    float block = clamp(floor(grainCells + 0.5), 1.0, 2.0);
-	    vec2 nCell = floor(fragCoord / block);
+	    // Grain is evaluated on the displayed pixel grid so it neither turns into
+	    // shimmering sub-pixel noise in the supersampled scope target nor changes
+	    // apparent size with target resolution.
+	    vec2 displayCoord = fragCoord * max(display_px_per_target_px, 0.05);
+	    float displayCellPx = max(resScale * grainSize * mix(1.0, 1.35, greenTube), 0.35);
+	    vec2 nCell = floor(displayCoord / displayCellPx);
     float frame = mod(floor(time * 60.0), 4096.0);
 
     // Intensifier noise stack: photon shot noise scales with sqrt(signal),
@@ -382,7 +430,7 @@ vec4 bf_nvg_overlay(
     float signal = max(outNorm, 0.0);
     float shotSigma = 0.18 * sqrt(signal) / snr;
     float floorSigma = blackFloor * 0.18;
-    float dimSigma = 0.0035 * (1.0 - signal) * max(resScale, 1.0);
+    float dimSigma = 0.006 * (1.0 - signal) * max(resScale, 1.0);
     float sigma = shotSigma + floorSigma + dimSigma;
     sigma *= 1.0 + legacyTube * 0.20 * resScale + greenTube * 0.07 * resScale;
     // Pulsed operation loses SNR as the gate closes.
@@ -390,13 +438,13 @@ vec4 bf_nvg_overlay(
 
     float grain = bf_grain_gaussian(nCell, frame);
     float fixedNoise = bf_nvg_fixed_pattern(nCell) * ctx.data.nvgFixedPattern;
-    float strike = bf_ion_strike(fragCoord, time, ctx.data.nvgIonStrikeSensitivity);
+    float strike = bf_ion_strike(displayCoord, time, ctx.data.nvgIonStrikeSensitivity);
 
 	    // Excess gain adds a modest amount of scintillation snow. Photon speckle is
 	    // always single-pixel and sparse, and newer high-SNR tubes show fewer events.
 	    sigma *= 1.0 + excessGain * 0.18;
 	    float generation = clamp((ctx.data.nvgSnr - 17.5) / 13.0, 0.0, 1.0);
-	    vec2 sparkCell = floor(fragCoord);
+	    vec2 sparkCell = floor(displayCoord);
 	    float sparkFrame = floor(time * 60.0);
 	    float sparkle = 0.0;
 	    if (excessGain > 0.001) {
@@ -457,25 +505,43 @@ vec3 bf_nvg_afterimage(
 }
 
 // Thermal overlay sampled from the dedicated temperature G-buffer with sensor
-// artifacts: temporal noise, column fixed-pattern and NUC flash. Dead/stuck
-// pixels are applied as fixed dots after palette/outline processing so the
-// same microbolometer defects read consistently in every overlay mode.
+// artifacts. All artifacts (noise, column FPN, dead/stuck pixels, NUC) are
+// evaluated on a simulated 320x240 microbolometer lattice so they stay tied to
+// the sensor instead of the render target resolution. Dead/stuck pixels are
+// applied as fixed dots after palette/outline processing so the same defects
+// read consistently in every overlay mode.
+const vec2 BF_THERMAL_SENSOR_GRID = vec2(320.0, 240.0);
+
+vec2 bf_thermal_snap_uv(vec2 uv) {
+    vec2 c = clamp(uv, vec2(0.0), vec2(1.0));
+    vec2 cell = floor(c * BF_THERMAL_SENSOR_GRID);
+    return clamp((cell + 0.5) / BF_THERMAL_SENSOR_GRID, vec2(0.001), vec2(0.999));
+}
+
 float bf_thermal_temperature_clean(vec2 uv, float gain) {
     return clamp(texture(compositeThermal, uv).r * max(gain, 0.01), 0.0, 1.0);
 }
 
 float bf_thermal_temperature(vec2 uv, float gain, FrameContextBuffer ctx) {
-    float t = bf_thermal_temperature_clean(uv, gain);
-    vec2 screen = max(vec2(ctx.data.screenWidth, ctx.data.screenHeight), vec2(1.0));
-    vec2 px = floor(uv * screen);
-    float time = ctx.data.particleTime;
-    float sensor = (bf_grain_hash(px + floor(time * 60.0) * 13.0) - 0.5) * ctx.data.thermalSensorNoise;
-    float column = (bf_grain_hash(vec2(floor(uv.x * 320.0), 7.0)) - 0.5) * ctx.data.thermalColumnNoise;
-    t += sensor + column;
+    vec2 snapped = bf_thermal_snap_uv(uv);
+    float t = bf_thermal_temperature_clean(snapped, gain);
+    vec2 sensor = floor(snapped * BF_THERMAL_SENSOR_GRID);
+    float time = ctx.data.effectTime;
+    // Temporal noise refreshes at the sensor cadence (COTI-class 30 Hz).
+    float sensorFrame = floor(time * 30.0);
+    float sensorNoise = (bf_grain_hash(sensor + sensorFrame * vec2(13.0, 7.0)) - 0.5) *
+        ctx.data.thermalSensorNoise;
+    float column = (bf_grain_hash(vec2(sensor.x, 7.0)) - 0.5) * ctx.data.thermalColumnNoise;
+    t += sensorNoise + column;
     if (ctx.data.thermalNucInterval > 0.0) {
         float phase = mod(time, ctx.data.thermalNucInterval);
-        float flash = phase < 0.10 ? (1.0 - phase / 0.10) : 0.0;
-        t += flash * ctx.data.thermalNucFlash * 0.12;
+        if (phase < 0.10) {
+            // Shutter/NUC calibration: briefly flattens the image toward
+            // mid-grey instead of adding a brightness pulse.
+            float shutter = 1.0 - phase / 0.10;
+            float flatten = clamp(ctx.data.thermalNucFlash, 0.0, 1.0) * 0.45 * shutter;
+            t = mix(t, 0.5, flatten);
+        }
     }
     return clamp(t, 0.0, 1.0);
 }
@@ -496,19 +562,25 @@ vec2 bf_thermal_defect_mask(vec2 uv, FrameContextBuffer ctx) {
     return vec2(dead, stuck) * dot;
 }
 
+// Local background estimate on the clean (un-noised) sensor field, sampled at
+// a fixed sensor-pixel radius so Patrol detection is stable and resolution
+// independent.
 float bf_thermal_background(vec2 uv, float gain, FrameContextBuffer ctx, vec2 screen) {
-    vec2 o = 18.0 / max(screen, vec2(1.0));
-    float avg = bf_thermal_temperature(uv + vec2(o.x, 0.0), gain, ctx)
-              + bf_thermal_temperature(uv - vec2(o.x, 0.0), gain, ctx)
-              + bf_thermal_temperature(uv + vec2(0.0, o.y), gain, ctx)
-              + bf_thermal_temperature(uv - vec2(0.0, o.y), gain, ctx);
+    vec2 o = 24.0 / BF_THERMAL_SENSOR_GRID;
+    float avg = bf_thermal_temperature_clean(bf_thermal_snap_uv(uv + vec2(o.x, 0.0)), gain)
+              + bf_thermal_temperature_clean(bf_thermal_snap_uv(uv - vec2(o.x, 0.0)), gain)
+              + bf_thermal_temperature_clean(bf_thermal_snap_uv(uv + vec2(0.0, o.y)), gain)
+              + bf_thermal_temperature_clean(bf_thermal_snap_uv(uv - vec2(0.0, o.y)), gain);
     return avg * 0.25;
 }
 
 float bf_thermal_rect_mask(vec2 uv, uint enabled, float x, float y, float w, float h) {
     if (enabled == 0u) return 1.0;
     vec2 p = (uv - vec2(x, y)) / max(vec2(w, h), vec2(1.0e-4));
-    return step(0.0, p.x) * step(p.x, 1.0) * step(0.0, p.y) * step(p.y, 1.0);
+    // Soft half-texel edges avoid staircase aliasing on the inset rectangle.
+    float aa = 0.0025;
+    return smoothstep(0.0, aa, p.x) * (1.0 - smoothstep(1.0 - aa, 1.0, p.x)) *
+           smoothstep(0.0, aa, p.y) * (1.0 - smoothstep(1.0 - aa, 1.0, p.y));
 }
 
 // `maskUV` uses the displayed target's coordinates for the inset masks;
@@ -535,7 +607,11 @@ vec3 bf_thermal_overlay(
         float half_w = half_h / aspect;
         vec2 c = vec2(0.5) - vec2(half_w, half_h);
         vec2 e = vec2(0.5) + vec2(half_w, half_h);
-        float rect = step(c.x, maskUV.x) * step(maskUV.x, e.x) * step(c.y, maskUV.y) * step(maskUV.y, e.y);
+        float aa = 0.003;
+        float rect = smoothstep(c.x - aa, c.x + aa, maskUV.x) *
+            (1.0 - smoothstep(e.x - aa, e.x + aa, maskUV.x)) *
+            smoothstep(c.y - aa, c.y + aa, maskUV.y) *
+            (1.0 - smoothstep(e.y - aa, e.y + aa, maskUV.y));
         float tubeMask = 1.0;
         if (!scopeFull) {
             vec2 pc_uv = (maskUV - vec2(0.5)) * vec2(aspect, 1.0);
@@ -561,30 +637,35 @@ vec3 bf_thermal_overlay(
     float misalignment = clamp(ctx.data.thermalMisalignment, 0.0, 1.0);
     if (misalignment > 0.0) {
         float distance = bf_nvg_scene_distance(sampleUV, ctx);
-        vec2 dir = normalize(vec2(0.8, -0.6));
+        vec2 dir = vec2(ctx.data.thermalMisalignmentX, ctx.data.thermalMisalignmentY);
+        float dirLen = length(dir);
+        dir = dirLen > 1.0e-4 ? dir / dirLen : normalize(vec2(0.8, -0.6));
         float shift = clamp(0.06 / max(distance, 1.0), 0.0, 0.02) * misalignment;
         thermalUV = clamp(sampleUV + dir * shift, vec2(0.001), vec2(0.999));
     }
 
     float gain = ctx.data.thermalGain;
-    float temp = bf_thermal_temperature(thermalUV, gain, ctx);
     float blend = clamp(ctx.data.thermalFusionBlend, 0.0, 1.0);
     bool blackHot = ctx.data.thermalPolarity == 1u;
     vec3 outlineColor = vec3(
         ctx.data.thermalColorR, ctx.data.thermalColorG, ctx.data.thermalColorB);
 
+    vec2 snappedUV = bf_thermal_snap_uv(thermalUV);
     if (ctx.data.thermalMode == 1u) {
         // Full thermal: polarity-mapped temperature image inside the mask.
+        float temp = bf_thermal_temperature(thermalUV, gain, ctx);
         float pal = blackHot ? 1.0 - temp : temp;
         color = mix(color, vec3(pal), mask * blend);
     } else if (ctx.data.thermalMode == 2u) {
-        // Patrol: warm objects above the local background threshold glow.
-        float bg = bf_thermal_background(thermalUV, gain, ctx, screen);
+        // Patrol: warm objects above the clean local background glow. Detection
+        // uses the clean field so temporal noise cannot flicker the mask.
+        float cleanTemp = bf_thermal_temperature_clean(snappedUV, gain);
+        float bg = bf_thermal_background(snappedUV, gain, ctx, screen);
         float glow = smoothstep(
             ctx.data.thermalPatrolThreshold,
             ctx.data.thermalPatrolThreshold + max(ctx.data.thermalPatrolBand, 1.0e-4),
-            temp - bg);
-        vec3 glowColor = blackHot ? vec3(0.0) : vec3(1.0);
+            cleanTemp - bg);
+        vec3 glowColor = blackHot ? vec3(0.0) : outlineColor;
         color = mix(color, glowColor, mask * glow * blend);
     } else if (ctx.data.thermalMode == 3u) {
         // Outline: Sobel edge on the clean temperature field over a fixed
@@ -608,8 +689,10 @@ vec3 bf_thermal_overlay(
         float tBL = bf_thermal_temperature_clean(thermalUV + vec2(-step_uv.x, -step_uv.y), gain);
         float tB  = bf_thermal_temperature_clean(thermalUV + vec2(0.0,         -step_uv.y), gain);
         float tBR = bf_thermal_temperature_clean(thermalUV + vec2( step_uv.x, -step_uv.y), gain);
-        float gx = ((tTR + 2.0 * tR + tBR) - (tTL + 2.0 * tL + tBL)) * 0.25;
-        float gy = ((tTL + 2.0 * tT + tTR) - (tBL + 2.0 * tB + tBR)) * 0.25;
+        // Scharr kernel: rotationally more accurate than Sobel at the same
+	        // fixed angular footprint.
+        float gx = ((3.0 * tTR + 10.0 * tR + 3.0 * tBR) - (3.0 * tTL + 10.0 * tL + 3.0 * tBL)) * 0.0625;
+        float gy = ((3.0 * tTL + 10.0 * tT + 3.0 * tTR) - (3.0 * tBL + 10.0 * tB + 3.0 * tBR)) * 0.0625;
         float edge = length(vec2(gx, gy));
         float edgeThreshold = max(ctx.data.thermalOutlineThreshold, 1.0e-4);
 	        float edgeMask = smoothstep(edgeThreshold * 0.85, edgeThreshold * 1.5, edge);
@@ -825,7 +908,7 @@ vec3 bf_scope_lens_color(vec2 lens, float px, FrameContextBuffer ctx) {
         // Reticle parallax is a transient eye-box effect: it reacts hard to
         // camera rotation/translation and footsteps, and settles to rest once
         // the view is still (no permanent offset).
-        vec2 drift = motion * (0.16 * parallax);
+        vec2 drift = motion * (0.32 * parallax);
         float ret = bf_scope_reticle(lens - drift, px);
         vec3 retColor = mix(vec3(0.01), vec3(1.0, 0.18, 0.07), brightness);
         col = mix(col, retColor, ret * 0.92);
@@ -835,7 +918,11 @@ vec3 bf_scope_lens_color(vec2 lens, float px, FrameContextBuffer ctx) {
     float r = sqrt(r2);
     float vig = smoothstep(0.48, 1.0, r);
     col *= 1.0 - clamp(ctx.data.scopeVignette, 0.0, 1.0) * vig * 0.92;
-    // Eye-relief shading is motion-only: the crescent tracks the direction the
+    // Subtle resting eye-relief crescent even with a still eye box.
+    float restShadow = smoothstep(0.25, 1.0, dot(lens, vec2(0.55, 0.83))) *
+        clamp(ctx.data.scopeEyeRelief, 0.0, 1.0) * 0.12;
+    col *= 1.0 - restShadow;
+    // Eye-relief shading is motion-driven: the crescent tracks the direction the
     // eye box is displaced and fades completely out when the view stabilises.
     vec2 shadowDir = motionMag > 1e-4 ? motion / motionMag : vec2(0.0);
     vec2 shadowLens = lens - motion * 0.14;
@@ -848,6 +935,7 @@ vec3 bf_scope_lens_color(vec2 lens, float px, FrameContextBuffer ctx) {
 }
 
 void main() {
+#ifndef BF_COMPOSITE_SCOPE
     // Geometry debug views are written into the HDR target by Traditional.frag;
     // they are already display-ready (normals remapped, albedo linear, ...).
     if (bf_is_geometry_debug(pc.debugView)) {
@@ -915,9 +1003,17 @@ void main() {
         outColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
+#endif
 
     FrameContextBuffer fogCtx = pc.frameGlobalContextBufferAddr;
+#ifdef BF_COMPOSITE_SCOPE
+    // Specialized scope-resolve variant: scopePass is a compile-time constant,
+    // which strips the main-only scope overlay/reticle path and all debug
+    // branches out of the shader, lowering register pressure.
+    bool scopePass = true;
+#else
     bool scopePass = (pc.flags & BF_POST_FLAG_SCOPE) != 0u;
+#endif
     vec2 sampleUV = outUV;
     if (scopePass) {
         float mag = max(pc.scopeMagnification, 1.0);
@@ -982,16 +1078,24 @@ void main() {
     // true black and adds low-luminance grain before intensification. With
     // NVG off the normal image is left untouched. NVG gain amplifies both the
     // signal and the grain, like an image intensifier.
-    float grainTime = fogCtx.data.particleTime;
+    float grainTime = fogCtx.data.effectTime;
     NVG_AutogateBuffer gate = fogCtx.data.nvgAutogateStateBufferAddr;
-    if ((pc.flags & BF_POST_FLAG_NVG) != 0u) {
+    bool mainNvg = (pc.flags & BF_POST_FLAG_NVG) != 0u;
+    bool nvgActive = fogCtx.data.nvgActive != 0u;
+    float green = (fogCtx.data.nvgPhosphor == 0u || fogCtx.data.nvgPhosphor == 2u) ? 1.0 : 0.0;
+    float outsideDim = 1.0 - clamp(fogCtx.data.nvgOutsideDarken * gate.eyeAdaptation * green, 0.0, 0.97);
+    float scope_inv_mag = scopePass ? 1.0 / max(pc.scopeMagnification, 1.0) : 1.0;
+    float display_uv_scale = scopePass ? max(pc.scopePad, 0.05) : 1.0;
+    float display_px_per_target_px = pc.param2 > 0.0 ? pc.param2 : 1.0;
+    if (mainNvg) {
         color = bf_anti_gamma(
             color, gl_FragCoord.xy, grainTime,
             pc.antiGammaBlackFloor, pc.antiGammaNoiseStrength, pc.antiGammaNoiseKnee);
-        float scope_inv_mag = scopePass ? 1.0 / max(pc.scopeMagnification, 1.0) : 1.0;
-        vec4 tube = bf_nvg_overlay(outUV, gl_FragCoord.xy, grainTime, exposure, fogCtx, gate, bloom, scopePass, scope_inv_mag);
+        vec4 tube = bf_nvg_overlay(
+            outUV, gl_FragCoord.xy, grainTime, exposure, fogCtx, gate, bloom,
+            scopePass, scope_inv_mag, display_px_per_target_px, display_uv_scale);
         if ((pc.flags & BF_POST_FLAG_NVG_HISTORY) != 0u) {
-            float dt = max(fogCtx.data.particleDt, 1.0e-4);
+            float dt = max(fogCtx.data.effectDt, 1.0e-4);
             float tau = max(fogCtx.data.nvgDecayMs * 0.001, 1.0e-5);
             float keep = exp(-dt / tau);
             vec3 prev = texture(compositeHistory, outUV).rgb;
@@ -999,17 +1103,22 @@ void main() {
         }
         // Outside the tube: the other eye is dark-adapted to the bright green
         // NVG image, so the surrounding view dims while the tube is worn.
-        float green = (fogCtx.data.nvgPhosphor == 0u || fogCtx.data.nvgPhosphor == 2u) ? 1.0 : 0.0;
-        float dim = 1.0 - clamp(fogCtx.data.nvgOutsideDarken * gate.eyeAdaptation * green, 0.0, 0.97);
-        vec3 outside = color * dim;
+        vec3 outside = color * outsideDim;
         color = mix(outside, tube.rgb, tube.a);
-    } else if (!scopePass) {
-        color = bf_nvg_afterimage(color, gl_FragCoord.xy, grainTime, fogCtx, gate);
+    } else {
+        if (!scopePass) {
+            color = bf_nvg_afterimage(color, gl_FragCoord.xy, grainTime, fogCtx, gate);
+            // Scoped NVG: dim the view outside the eyepiece once the eye has
+            // adapted to a green tube.
+            if (nvgActive) {
+                color *= outsideDim;
+            }
+        }
     }
-    bool mainNvg = (pc.flags & BF_POST_FLAG_NVG) != 0u;
     if ((pc.flags & BF_POST_FLAG_SCOPE_OVERLAY) == 0u) {
         color = bf_thermal_overlay(color, outUV, sampleUV, fogCtx, mainNvg, scopePass);
     }
+#ifndef BF_COMPOSITE_SCOPE
     if ((pc.flags & BF_POST_FLAG_SCOPE_OVERLAY) != 0u) {
         float aspect = fogCtx.data.screenWidth / max(fogCtx.data.screenHeight, 1.0);
         vec2 center = vec2(pc.scopeCenterX, pc.scopeCenterY);
@@ -1025,6 +1134,7 @@ void main() {
             color = mix(color, scopeColor, mask);
         }
     }
+#endif
     // Tube blemishes sit on the intensifier output screen, so they stay fixed
     // over both plain NVG and fused thermal imagery.
     if ((pc.flags & BF_POST_FLAG_NVG) != 0u &&

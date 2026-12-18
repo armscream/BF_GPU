@@ -89,6 +89,12 @@ Module_State :: struct {
 	upload_scene_ok: bool,
 	// Asset-loader node wall time, read by the submit probe.
 	asset_step_ms: f64,
+	// Wall-clock frame timing for temporal post effects. Kept separate from the
+	// fixed 60 Hz particle clock so captures stay deterministic.
+	last_upload_tick:  time.Tick,
+	have_upload_tick:  bool,
+	frame_dt:          f32,
+	frame_time:        f32,
 }
 
 Renderer_Runtime_State :: struct {
@@ -1100,6 +1106,24 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		fc.particle_dt            = 1.0 / 60.0
 	}
 
+	// Wall-clock delta for temporal post effects that should not run in slow
+	// motion on high-refresh displays or fast-forward on 30 Hz.
+	{
+		now := time.tick_now()
+		dt := f32(1.0 / 60.0)
+		if s.have_upload_tick {
+			dt = f32(time.duration_seconds(time.tick_since(s.last_upload_tick)))
+			dt = clamp(dt, 1.0 / 1000.0, 0.25)
+		}
+		s.last_upload_tick = now
+		s.have_upload_tick = true
+		s.frame_dt = dt
+		s.frame_time += dt
+		fc := &s.frame_ctx.frame_ctx
+		fc.effect_dt = dt
+		fc.effect_time = s.frame_time
+	}
+
 	if !hiz_camera_valid {
 		fc := &s.frame_ctx.frame_ctx
 		fc.enable_chunk_occlusion_culling      = 0
@@ -1213,7 +1237,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.nvg_eye_adapt_seconds = post.nvg_eye_adapt_seconds
 	fc.nvg_outside_darken = post.nvg_outside_darken
 	fc.nvg_afterimage_strength = post.nvg_afterimage_strength
-	fc.nvg_active = post.nvg_overlay ? 1 : 0
+	fc.nvg_active = (post.nvg_overlay || scope_view_nvg_active()) ? 1 : 0
 	fc.nvg_phosphor      = u32(post.nvg_phosphor)
 	fc.thermal_mode              = u32(post.thermal_mode)
 	fc.thermal_polarity          = u32(post.thermal_polarity)
@@ -1232,6 +1256,8 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.thermal_fusion_blend      = post.thermal_fusion_blend
 	fc.thermal_gain              = post.thermal_gain
 	fc.thermal_misalignment      = post.thermal_misalignment
+	fc.thermal_misalignment_x    = post.thermal_misalignment_dir[0]
+	fc.thermal_misalignment_y    = post.thermal_misalignment_dir[1]
 	fc.thermal_sensor_noise      = post.thermal_sensor_noise
 	fc.thermal_column_noise      = post.thermal_column_noise
 	fc.thermal_dead_pixels       = post.thermal_dead_pixels

@@ -1227,9 +1227,15 @@ Gpu_Frame_Global_Context :: struct {
 	scope_focus_distance:      f32,
 	scope_motion_x:            f32,
 	scope_motion_y:            f32,
+	// Wall-clock frame delta/time for temporal post effects (NVG/thermal).
+	// particle_dt/particle_time stay fixed at 60 Hz for deterministic sims.
+	effect_dt:                 f32,
+	effect_time:               f32,
+	thermal_misalignment_x:    f32,
+	thermal_misalignment_y:    f32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1824)
+#assert(size_of(Gpu_Frame_Global_Context) == 1840)
 // Offsets of the virtual-texture addresses the material shader reads through
 // FrameGlobalContext; must match FrameGlobalContext.glsl (std430).
 #assert(offset_of(Gpu_Frame_Global_Context, culling_stats_buffer_addr) == 1352)

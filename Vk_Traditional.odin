@@ -2221,7 +2221,12 @@ vulkan_record_traditional_passes :: proc(
 		}
 	}
 
-	thermal_ready := BF_GPU_STATE.module.settings.post.thermal_mode != .Off &&
+	// When the auxiliary scope view owns the visible thermal image, the main
+	// camera's thermal target is never sampled (the main composite skips thermal
+	// under POST_FLAG_SCOPE_OVERLAY), so skip the whole full-screen pass.
+	main_thermal_needed := !scope_view_frame_aux()
+	thermal_ready := main_thermal_needed &&
+		BF_GPU_STATE.module.settings.post.thermal_mode != .Off &&
 		st.thermal.image != {} &&
 		traditional_pick(VULKAN_TRADITIONAL_STATE.pipeline_thermal, VULKAN_TRADITIONAL_STATE.pipeline_thermal_static) != nil &&
 		VULKAN_TRADITIONAL_STATE.depth_image != {}

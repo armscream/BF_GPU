@@ -159,7 +159,7 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 	     .Global_Mesh_Allocation, .Material_Pool, .Material_Lookup,
 	     .Pipeline_Lookup:
 		return .Static
-	case .Camera_Pool, .Camera_Sparse_Map, .Scene_AABB, .Frame_Global_Context,
+	case .Camera_Pool, .Camera_Sparse_Map, .Scene_AABB, .Frame_Global_Context, .Scope_Frame_Global_Context,
 	     .Direction_Light_Pool, .Point_Light_Pool, .Spot_Light_Pool, .Light_Sparse_Map,
 	     .Particle_Emitter_Pool, .Particle_Instance, .Particle_Indirect,
 	     .Forward_Plus_Cluster_Range, .Forward_Plus_Cluster_Point_Indices,

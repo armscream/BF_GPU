@@ -255,6 +255,9 @@ Gpu_Buffer_Kind :: enum {
 
 	// Gpu_Frame_Global_Context SSBO pushed each frame from the host mirror.
 	Frame_Global_Context,
+	// Patched frame context for the auxiliary scope passes (uploaded once per
+	// frame when a scope view is active).
+	Scope_Frame_Global_Context,
 
 	// Post-processing: luminance histogram and adapted exposure state (GPU-only).
 	Exposure_Histogram,
