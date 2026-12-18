@@ -131,7 +131,7 @@ preview_viewport_view_proj :: proc(vp: ^Preview_Viewport) -> [16]f32 {
 	if !inv_ok do view = mth.MAT4_IDENTITY
 	aspect := f32(vp.width) / f32(max(vp.height, 1))
 	fov_rad := vp.camera.fov_degrees * f32(math.PI / 180.0)
-	projection := mat4_perspective(fov_rad, aspect, vp.camera.near_plane, vp.camera.far_plane)
+	projection := mat4_y_flip(mat4_perspective(fov_rad, aspect, vp.camera.near_plane, vp.camera.far_plane))
 	vp16 := mat4_mul(projection, view)
 	return vp16
 }
