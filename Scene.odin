@@ -735,6 +735,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 			if len(alias) > 0 do delete(alias, gpu.allocator)
 		}
 		if source.joint_aliases != nil do delete(source.joint_aliases, gpu.allocator)
+		if source.sockets != nil do skin_source_sockets_destroy(source.sockets, gpu.allocator)
 	}
 	delete(gpu.skin_sources)
 	delete(gpu.skin_models)

@@ -298,6 +298,27 @@ skin_rig_apply_rest_fix :: proc(fix: Skin_Rig_Basis_Fix, skel: ^formats.Bsk_View
 	}
 }
 
+// skin_rig_fix_socket_local adjusts a socket transform attached to `joint` for
+// the skeleton basis fix. The root socket local is already carried by the
+// premultiplied root transform; a socket on the head is a virtual child of the
+// head frame, which was post-multiplied by Q, so its local is premultiplied by
+// Q^-1 (== Q) to keep the same visible attachment.
+skin_rig_fix_socket_local :: proc(
+	fix: Skin_Rig_Basis_Fix,
+	joint: int,
+	position: ^[3]f32,
+	rotation: ^[4]f32,
+) {
+	if !fix.flip || joint < 0 || joint != fix.head do return
+	if position == nil || rotation == nil do return
+	q := skin_rig_flip_quat()
+	p := mth.Vec3{position[0], position[1], position[2]}
+	p = skin_rig_rotate_vec(q, p)
+	position^ = {p[0], p[1], p[2]}
+	r := skin_rig_quat_from_xyzw(rotation^)
+	rotation^ = skin_rig_quat_to_xyzw(mth.quat_mul(q, r))
+}
+
 // skin_rig_fix_clip_frames applies the same local-frame edits to every frame
 // of a decoded clip.
 skin_rig_fix_clip_frames :: proc(fix: Skin_Rig_Basis_Fix, frames: []Gpu_Clip_Frame, joint_count: int) {

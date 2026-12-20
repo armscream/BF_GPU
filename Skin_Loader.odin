@@ -315,6 +315,7 @@ loader_load_skin :: proc(
 			source.joint_aliases[i] = strings.clone(alias, gpu.allocator)
 		}
 	}
+	source.sockets = skin_source_sockets_from_bsk(&skel, basis_fix, gpu.allocator)
 	append(&gpu.skin_sources, source)
 
 	gpu_scene_mark_asset_dirty(gpu, .Skin_Model)

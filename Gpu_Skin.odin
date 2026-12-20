@@ -133,6 +133,9 @@ Skin_Model_Source :: struct {
 	// joint_aliases holds each joint's pre-rename name (empty when none), so
 	// socket lookups from before an armature rename keep resolving.
 	joint_aliases: []string,
+	// sockets are authored named local transforms attached to a joint or the
+	// mesh root (parent == ASSET_SOCKET_ROOT). Names are owned.
+	sockets:       []Socket_Source,
 }
 
 // Skin_Playback is the authored per-entity state. The graph runtime writes

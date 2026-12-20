@@ -238,6 +238,7 @@ preview_actor_free_assets :: proc(actor: ^Preview_Actor) {
 	for alias in actor.skeleton.joint_aliases do if len(alias) > 0 do delete(alias, a)
 	delete(actor.skeleton.joint_names)
 	delete(actor.skeleton.joint_aliases)
+	if actor.skeleton.sockets != nil do skin_source_sockets_destroy(actor.skeleton.sockets, a)
 	delete(actor.skeleton.joint_parent)
 	delete(actor.skeleton.rest)
 	actor.skeleton = {}

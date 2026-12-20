@@ -2072,6 +2072,58 @@ Decoded_Model :: struct {
 	meshlet_draws:       []formats.Gpu_Meshlet_Draw_Descriptor,
 }
 
+// loader_merge_bmesh_sockets appends authored static sockets from the parsed
+// mesh views to the model's named-node table. Duplicate names keep the first
+// entry (model nodes win, then earlier mesh slots).
+@(private)
+loader_merge_bmesh_sockets :: proc(
+	decoded: ^Decoded_Model,
+	slots: []Model_Slot,
+	allocator: runtime.Allocator,
+) {
+	any := false
+	for &slot in slots {
+		if len(slot.view.sockets) > 0 {
+			any = true
+			break
+		}
+	}
+	if !any do return
+
+	nodes := make([dynamic]Socket_Node, 0, len(decoded.socket_nodes) + 4, allocator)
+	for node in decoded.socket_nodes do append(&nodes, node)
+	if decoded.socket_nodes != nil do delete(decoded.socket_nodes, allocator)
+
+	for &slot in slots {
+		view := &slot.view
+		for sock in view.sockets {
+			name := formats.asset_socket_name(view.strings, sock)
+			if len(name) == 0 do continue
+			duplicate := false
+			for existing in nodes {
+				if existing.name == name {
+					duplicate = true
+					break
+				}
+			}
+			if duplicate do continue
+			append(&nodes, Socket_Node {
+				name  = strings.clone(name, allocator),
+				local = mth.mat4_from_trs(
+					{sock.position[0], sock.position[1], sock.position[2]},
+					quaternion(w = sock.rotation[3], x = sock.rotation[0], y = sock.rotation[1], z = sock.rotation[2]),
+					{sock.scale[0], sock.scale[1], sock.scale[2]},
+				),
+			})
+		}
+	}
+
+	out := make([]Socket_Node, len(nodes), allocator)
+	runtime.mem_copy(raw_data(out), raw_data(nodes[:]), len(nodes) * size_of(Socket_Node))
+	delete(nodes)
+	decoded.socket_nodes = out
+}
+
 // model_slots_destroy frees the per-slot owned strings and any owned view, then
 // the array itself. Used both by a finished decode and by its failure paths so a
 // partially built slot list never leaks its clones.
@@ -2297,6 +2349,8 @@ loader_decode_model :: proc(
 		decoded.total_bytes = total_bytes
 		return
 	}
+
+	loader_merge_bmesh_sockets(&decoded, slots[:], loader.allocator)
 
 	// Mesh shader models need cooked meshlet clusters. When the .bmesh has none
 	// the mesh registers on the traditional pipeline.

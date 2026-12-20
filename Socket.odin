@@ -18,9 +18,11 @@ package BF_GPU
 
 import "base:runtime"
 import "core:math"
+import "core:strings"
 
 import Core "../../Core"
 import mth "../../Core/BF_Math"
+import formats "../../Shared/Asset_Formats"
 import ECS "../BF_ECS"
 import ode "../BF_ECS/ode_ecs/src"
 
@@ -31,12 +33,66 @@ Socket_Node :: struct {
 	local: mth.Mat4,
 }
 
+// SOCKET_SOURCE_ROOT mirrors asset_formats.ASSET_SOCKET_ROOT.
+SOCKET_SOURCE_ROOT :: u32(0xFFFFFFFF)
+
+// Socket_Source is one authored skeletal socket loaded from a `.bSK` SOCKETS
+// section: a named local transform on a joint, or on the model root.
+Socket_Source :: struct {
+	name:  string,
+	joint: u32,
+	local: mth.Mat4,
+}
+
 // socket_nodes_destroy frees a node table. Safe on nil.
 socket_nodes_destroy :: proc(nodes: []Socket_Node, allocator: runtime.Allocator) {
 	for &node in nodes {
 		if len(node.name) > 0 do delete(node.name, allocator)
 	}
 	if nodes != nil do delete(nodes, allocator)
+}
+
+// skin_source_sockets_from_bsk builds the CPU socket table for one parsed
+// skeleton. Sockets with an empty name are skipped.
+skin_source_sockets_from_bsk :: proc(
+	skel: ^formats.Bsk_View,
+	fix: Skin_Rig_Basis_Fix,
+	allocator: runtime.Allocator,
+) -> []Socket_Source {
+	if skel == nil || len(skel.sockets) == 0 do return nil
+	count := 0
+	for socket in skel.sockets {
+		name := formats.asset_socket_name(skel.strings, socket)
+		if len(name) > 0 do count += 1
+	}
+	if count == 0 do return nil
+	out := make([]Socket_Source, count, allocator)
+	at := 0
+	for socket in skel.sockets {
+		name := formats.asset_socket_name(skel.strings, socket)
+		if len(name) == 0 do continue
+		pos := socket.position
+		rot := socket.rotation
+		skin_rig_fix_socket_local(fix, int(socket.parent), &pos, &rot)
+		out[at] = Socket_Source {
+			name  = strings.clone(name, allocator),
+			joint = socket.parent,
+			local = mth.mat4_from_trs(
+				{pos[0], pos[1], pos[2]},
+				quaternion(w = rot[3], x = rot[0], y = rot[1], z = rot[2]),
+				{socket.scale[0], socket.scale[1], socket.scale[2]},
+			),
+		}
+		at += 1
+	}
+	return out[:at]
+}
+
+skin_source_sockets_destroy :: proc(sockets: []Socket_Source, allocator: runtime.Allocator) {
+	for &socket in sockets {
+		if len(socket.name) > 0 do delete(socket.name, allocator)
+	}
+	if sockets != nil do delete(sockets, allocator)
 }
 
 @(private)
@@ -493,6 +549,32 @@ socket_blended_local :: proc(
 	return mth.mat4_from_trs(position, socket_quat(rot), scl)
 }
 
+// socket_joint_world composes the blended local chain for one joint, matching
+// the palette pass's global bone transform.
+@(private)
+socket_joint_world :: proc(
+	src: ^Skin_Model_Source,
+	clips: []Skin_Clip,
+	slots: []Socket_Slot,
+	rate: f32,
+	now: f32,
+	joint, joint_count: int,
+	override_ptr: ^Look_At_Overrides,
+) -> mth.Mat4 {
+	global := socket_blended_local(src, clips, slots, rate, now, joint, joint_count, override_ptr)
+	parent := src.joint_parent[joint]
+	for guard := 0; guard < joint_count && int(parent) < joint_count; guard += 1 {
+		global = mth.mat4_mul(
+			socket_blended_local(
+				src, clips, slots, rate, now, int(parent), joint_count, override_ptr,
+			),
+			global,
+		)
+		parent = src.joint_parent[parent]
+	}
+	return global
+}
+
 // socket_eval_world resolves `socket` on the model bound to `entity` and returns
 // its world matrix. `instance_world` is the entity's world transform.
 @(private)
@@ -521,14 +603,23 @@ socket_eval_world :: proc(
 	}
 
 	src := &gpu.skin_sources[skin_index]
-	joint := -1
-	for name, i in src.joint_names {
-		if name == socket {
-			joint = i
+	authored := -1
+	for sock, i in src.sockets {
+		if sock.name == socket {
+			authored = i
 			break
 		}
 	}
-	if joint < 0 {
+	joint := -1
+	if authored < 0 {
+		for name, i in src.joint_names {
+			if name == socket {
+				joint = i
+				break
+			}
+		}
+	}
+	if authored < 0 && joint < 0 {
 		for alias, i in src.joint_aliases {
 			if alias == socket {
 				joint = i
@@ -536,12 +627,24 @@ socket_eval_world :: proc(
 			}
 		}
 	}
-	if joint < 0 do return false
+	if authored < 0 && joint < 0 do return false
 	if int(skin_index) >= len(gpu.skin_model_clips) do return false
+
+	if authored >= 0 && src.sockets[authored].joint == SOCKET_SOURCE_ROOT {
+		out^ = mth.mat4_mul(instance_world, src.sockets[authored].local)
+		return true
+	}
 
 	clips := gpu.skin_model_clips[skin_index].clips[:]
 	joint_count := int(gpu.skin_models[skin_index].joint_count)
 	if joint_count <= 0 do return false
+
+	if authored >= 0 {
+		joint = int(src.sockets[authored].joint)
+		if joint < 0 || joint >= joint_count do return false
+	} else if joint < 0 || joint >= joint_count {
+		return false
+	}
 
 	now := gpu_skin_now(gpu)
 	pb, found := gpu.skin_playbacks[u32(entity.ix)]
@@ -567,17 +670,8 @@ socket_eval_world :: proc(
 	}
 	override_ptr := has_overrides ? &overrides : nil
 
-	global := socket_blended_local(src, clips, resolved[:], rate, now, joint, joint_count, override_ptr)
-	parent := src.joint_parent[joint]
-	for guard := 0; guard < joint_count && int(parent) < joint_count; guard += 1 {
-		global = mth.mat4_mul(
-			socket_blended_local(
-				src, clips, resolved[:], rate, now, int(parent), joint_count, override_ptr,
-			),
-			global,
-		)
-		parent = src.joint_parent[parent]
-	}
+	global := socket_joint_world(src, clips, resolved[:], rate, now, joint, joint_count, override_ptr)
+	if authored >= 0 do global = mth.mat4_mul(global, src.sockets[authored].local)
 
 	out^ = mth.mat4_mul(instance_world, global)
 	return true
