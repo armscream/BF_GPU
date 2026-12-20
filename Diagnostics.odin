@@ -1135,31 +1135,6 @@ diag_maybe_tick :: proc(frame_index: u64) {
 	   (frame_index > 0 && (frame_index % DIAG_LOG_DUMP_PERIOD) == 0) {
 		diag_baseline_update()
 		diag_dump_to_file()
-
-		// The same numbers on one log line. `total` tracking `gpu_wait` means
-		// the GPU owns the frame; `submit` tracking `total` means the host is
-		// spending the frame recording / blocking in the submit step.
-		d := &BF_GPU_STATE.diagnostics
-		// `fps` is the latest frame only; `fps_p50` is the rolling-window
-		// median, the number to read for real throughput.
-		median_ms := f64(ring_stats(d.cpu.total_frame).p50) / 1_000_000.0
-		fmt.printfln(
-			"[BF_GPU/PERF] frame=%d fps=%.1f fps_p50=%.1f cpu_ms[extract=%.2f upload=%.2f submit=%.2f present=%.2f total=%.2f gpu_wait=%.2f] gpu_ms[culling=%.2f upload=%.2f traditional=%.2f render=%.2f total=%.2f]",
-			frame_index,
-			latest_cpu_fps(d.cpu.total_frame),
-			median_ms > 0 ? 1000.0 / median_ms : 0,
-			ms_at(d.cpu.scene_extract),
-			ms_at(d.cpu.upload),
-			ms_at(d.cpu.submit),
-			ms_at(d.cpu.frame_present),
-			ms_at(d.cpu.total_frame),
-			ms_at(d.cpu.gpu_wait),
-			ms_at(d.gpu.culling_ns),
-			ms_at(d.gpu.upload_ns),
-			ms_at(d.gpu.traditional_ns),
-			ms_at(d.gpu.render_ns),
-			ms_at(d.gpu.total_ns),
-		)
 	}
 }
 

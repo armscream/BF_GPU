@@ -2076,7 +2076,9 @@ gpu_scene_update_lights :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 				},
 			)
 			light_sparse_assign(&gpu.light_sparse_map, u32(light.entity.ix), gpu_light_ref_pack(.Directional, index))
-		case .Point:
+		case .Point, .Area:
+			// Area lights use the point representation until the Forward+ pools
+			// gain a dedicated area kind.
 			index := u32(len(gpu.point_lights))
 			append(
 				&gpu.point_lights,
@@ -2099,8 +2101,6 @@ gpu_scene_update_lights :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 				},
 			)
 			light_sparse_assign(&gpu.light_sparse_map, u32(light.entity.ix), gpu_light_ref_pack(.Spot, index))
-		case .Area:
-			// No Forward+ representation yet.
 		}
 	}
 

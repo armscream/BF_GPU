@@ -592,6 +592,7 @@ render_pass_light_culling :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc 
 
 	stage: vk.PipelineStageFlags2 = {.COMPUTE_SHADER}
 	reads := []Gpu_Buffer_Kind {
+		.Frame_Global_Context,
 		.Camera_Pool,
 		.Camera_Sparse_Map,
 		.Point_Light_Pool,

@@ -68,6 +68,7 @@ light_type_from_desc :: proc(kind: Core.Light_Kind) -> ECS.Light_Type {
 	case .Directional: return .Directional
 	case .Point:       return .Point
 	case .Spot:        return .Spot
+	case .Area:        return .Area
 	}
 	return .Point
 }

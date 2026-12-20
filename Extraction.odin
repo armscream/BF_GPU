@@ -1191,9 +1191,6 @@ extract_render_light :: proc(
 	if !component_access_valid(bindings.light) do return
 	light := component_access_get(ECS.Light, bindings.light, entity)
 	if light == nil do return
-	// Area lights have no Forward+ representation; point/spot/directional do.
-	if light.type == .Area do return
-
 	range := light.range
 	if light.type != .Directional && range <= 0 do range = LIGHT_DEFAULT_RANGE
 
