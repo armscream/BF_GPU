@@ -34,15 +34,7 @@ struct PostPassPC {
     float colorTintR;
     float colorTintG;
     float colorTintB;
-    float antiGammaBlackFloor;
-    float antiGammaNoiseStrength;
-    float antiGammaNoiseKnee;
-    float scopeCenterX;
-    float scopeCenterY;
-    float scopeRadius;
-    float scopeSoftness;
-    float scopeMagnification;
-    float scopePad;
+    uint pad;
 };
 
 #endif

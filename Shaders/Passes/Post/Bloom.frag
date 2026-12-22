@@ -36,6 +36,7 @@ void main() {
     for (int y = -2; y <= 2; ++y) {
         for (int x = -2; x <= 2; ++x) {
             vec3 c = texture(bloomSource, outUV + vec2(x, y) * texel * 1.5).rgb;
+            c = clamp(c, vec3(0.0), vec3(60000.0));
             float l = max(max(c.r, c.g), c.b);
             c *= max(l - BLOOM_THRESHOLD, 0.0) / max(l, 1e-4);
             float w = exp(-float(x * x + y * y) * 0.25);

@@ -95,10 +95,10 @@ gather_models :: proc(
 	items := make([dynamic]Item, 0, needed, loader.allocator)
 	defer delete(items)
 
-	for &record in db.records {
+	for id in db.queued {
 		if len(items) >= needed do break
-		if record.state != .Queued || record.type != .Model do continue
-		if record.id == Core.ASSET_INVALID do continue
+		record := Core.asset_get(db, id)
+		if record == nil || record.state != .Queued || record.type != .Model do continue
 		if source_partition(record.source) != partition do continue
 		// Already decoded in this partition's list.
 		already := false
@@ -148,9 +148,10 @@ gather_asset_files :: proc(loader: ^Asset_Loader, db: ^Core.Asset_DB, partition:
 	if pending_count >= GATHER_PREFETCH_PENDING || pending_bytes >= GATHER_PREFETCH_BYTES do return
 
 	read_count := 0
-	for &record in db.records {
+	for id in db.queued {
 		if read_count >= GATHER_PREFETCH_FILES do break
-		if record.state != .Queued || record.id == Core.ASSET_INVALID do continue
+		record := Core.asset_get(db, id)
+		if record == nil || record.state != .Queued do continue
 		if !asset_type_is_prefetchable(record.type) do continue
 		if source_partition(record.source) != partition do continue
 		if loader_prefetch_has(loader, record.source) do continue

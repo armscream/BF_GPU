@@ -576,10 +576,9 @@ Gpu_Material :: struct {
 	specular_texture:      u32,
 	specular_color_texture: u32,
 	video_texture:         u32,
-	// Authored greyscale thermal mask. The normal shading path ignores it; only
-	// the thermal overlay pass samples it. Replaces the old trailing pad word,
-	// keeping the pre-thermal 144-byte layout binary compatible.
-	thermal_mask_texture:  u32,
+	// Generic extension material texture slot. The core shading path ignores it;
+	// extensions define its meaning and sample it through their own shaders.
+	custom_texture_0:      u32,
 }
 
 // Compile-time parity with Material.glsl::Material (std430 offsets; the struct
@@ -592,7 +591,7 @@ Gpu_Material :: struct {
 #assert(offset_of(Gpu_Material, ior) == 80)
 #assert(offset_of(Gpu_Material, albedo_texture) == 84)
 #assert(offset_of(Gpu_Material, video_texture) == 136)
-#assert(offset_of(Gpu_Material, thermal_mask_texture) == 140)
+#assert(offset_of(Gpu_Material, custom_texture_0) == 140)
 
 // Material flag bits (packed_flags).
 MATERIAL_FLAG_DOUBLE_SIDED :: 1 << 0
@@ -1154,90 +1153,9 @@ Gpu_Frame_Global_Context :: struct {
 	// the vertex must fall back to the sparse-map lookup there.
 	instance_meta_valid: u32,
 	_instance_meta_pad:  u32,
-
-	// NVG / thermal post settings mirrored from Post_Settings.
-	nvg_autogate_state_buffer_addr: u64,
-	nvg_gain:          f32,
-	nvg_gain_nominal:  f32,
-	nvg_snr:           f32,
-	nvg_ebi_lux:       f32,
-	nvg_black_floor:   f32,
-	nvg_output_max:    f32,
-	nvg_autogate_knee: f32,
-	nvg_input_scale:   f32,
-	nvg_dc_input_max:  f32,
-	nvg_d_min:         f32,
-	nvg_tau_attack:    f32,
-	nvg_tau_release:   f32,
-	nvg_gate_noise:    f32,
-	nvg_resolution_lp: f32,
-	nvg_decay_ms:      f32,
-	nvg_decay_slow_ms: f32,
-	nvg_decay_slow_mix: f32,
-	nvg_ion_strike_sensitivity: f32,
-	nvg_autogate_enabled: u32,
-	nvg_gate_flicker:  f32,
-	nvg_flicker_hz:    f32,
-	nvg_gate_hunting:  f32,
-	nvg_bright_threshold: f32,
-	nvg_blackout_strength: f32,
-	nvg_halo_strength: f32,
-	nvg_fixed_pattern: f32,
-	nvg_grain_size:    f32,
-	nvg_blemish_strength: f32,
-	nvg_tube_mask_radius: f32,
-	nvg_tube_mask_softness: f32,
-	// Scope lens effects live in the composite overlay; the NVG transfer does
-	// not warp or blur them. Same 7-float block the old NVG lens fields used so
-	// the host/GLSL struct layout stays unchanged.
-	scope_vignette:             f32,
-	scope_lens_distortion:      f32,
-	scope_chromatic_aberration: f32,
-	scope_edge_blur:            f32,
-	scope_eye_relief:           f32,
-	scope_parallax:             f32,
-	scope_reticle_brightness:   f32,
-	nvg_eye_adapt_seconds: f32,
-	nvg_outside_darken: f32,
-	nvg_afterimage_strength: f32,
-	nvg_active:        u32,
-	nvg_phosphor:      u32,
-	thermal_mode:              u32,
-	thermal_polarity:          u32,
-	thermal_rect_enabled:      u32,
-	thermal_rect_x:            f32,
-	thermal_rect_y:            f32,
-	thermal_rect_w:            f32,
-	thermal_rect_h:            f32,
-	thermal_color_r:           f32,
-	thermal_color_g:           f32,
-	thermal_color_b:           f32,
-	thermal_outline_threshold: f32,
-	thermal_outline_thickness: f32,
-	thermal_patrol_threshold:  f32,
-	thermal_patrol_band:       f32,
-	thermal_fusion_blend:      f32,
-	thermal_gain:              f32,
-	thermal_misalignment:      f32,
-	thermal_sensor_noise:      f32,
-	thermal_column_noise:      f32,
-	thermal_dead_pixels:       f32,
-	thermal_nuc_interval:      f32,
-	thermal_nuc_flash:         f32,
-	thermal_pad:               u32,
-	scope_focus:               f32,
-	scope_focus_distance:      f32,
-	scope_motion_x:            f32,
-	scope_motion_y:            f32,
-	// Wall-clock frame delta/time for temporal post effects (NVG/thermal).
-	// particle_dt/particle_time stay fixed at 60 Hz for deterministic sims.
-	effect_dt:                 f32,
-	effect_time:               f32,
-	thermal_misalignment_x:    f32,
-	thermal_misalignment_y:    f32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1848)
+#assert(size_of(Gpu_Frame_Global_Context) == 1544)
 // Offsets of the virtual-texture addresses the material shader reads through
 // FrameGlobalContext; must match FrameGlobalContext.glsl (std430).
 #assert(offset_of(Gpu_Frame_Global_Context, culling_stats_buffer_addr) == 1352)
@@ -1465,24 +1383,9 @@ Gpu_Exposure_State :: struct {
 
 #assert(size_of(Gpu_Exposure_State) == 16)
 
-// Mirrors NVG_AutogateBuffer in FrameGlobalContext.glsl. The autogate compute
-// pass updates duty_cycle from the spatially averaged scene luminance.
-Gpu_NVG_Autogate_State :: struct {
-	duty_cycle:        f32,
-	average_luminance: f32,
-	target_duty_cycle: f32,
-	gate_velocity:     f32,
-	bright_exposure:   f32,
-	flicker_phase:     f32,
-	eye_adaptation:    f32,
-	afterimage:        f32,
-	time:              f32,
-	_pad0:             f32,
-	_pad1:             f32,
-	_pad2:             f32,
-}
-
-#assert(size_of(Gpu_NVG_Autogate_State) == 48)
+// Mirrors the per-frame extension autogate/feedback buffer declared by the
+// optics extension. The core renderer only owns the host-struct definition
+// for compatibility tests; optics uses its own buffer layout.
 
 // Frame-level settings consumed at startup. `mesh_shaders` is not a project
 // setting; it is derived from whether BF_GPU_Mesh registered a meshlet pipeline.

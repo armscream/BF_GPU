@@ -159,7 +159,7 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 	     .Global_Mesh_Allocation, .Material_Pool, .Material_Lookup,
 	     .Pipeline_Lookup:
 		return .Static
-	case .Camera_Pool, .Camera_Sparse_Map, .Scene_AABB, .Frame_Global_Context, .Scope_Frame_Global_Context,
+	case .Camera_Pool, .Camera_Sparse_Map, .Scene_AABB, .Frame_Global_Context, .Extension_View_Frame_Context,
 	     .Direction_Light_Pool, .Point_Light_Pool, .Spot_Light_Pool, .Light_Sparse_Map,
 	     .Particle_Emitter_Pool, .Particle_Instance, .Particle_Indirect,
 	     .Forward_Plus_Cluster_Range, .Forward_Plus_Cluster_Point_Indices,
@@ -2007,7 +2007,7 @@ gpu_scene_update_cameras :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	// Split-view pane cameras use synthetic ids past every real camera so the
 	// shaders resolve them through the same camera sparse map.
 	view_panes_update_cameras(gpu, scene, max_entity + 1)
-	scope_view_update_cameras(gpu, scene, max_entity + u32(RENDER_MAX_VIEW_PANES) + 2)
+	_ = extension_hooks_on_scene_cameras(max_entity)
 
 	// CullingBounds freeze: append a synthetic camera with the freeze matrices
 	// and point culling at it. Shading still resolves activeCameraEntity, so the
@@ -2334,24 +2334,9 @@ gpu_texture_bindless_index :: proc(store: ^GPU_Resource_Store, id: GPU_Texture_I
 	return store.textures[u32(id)].bindless_index
 }
 
-// Copies store material into the shader-visible pool; returns dense index.
-gpu_scene_register_material :: proc(
-	gpu: ^GPU_Scene,
-	store: ^GPU_Resource_Store,
-	material_id: GPU_Material_ID,
-) -> u32 {
-	if dense, ok := gpu.material_dense[material_id]; ok do return dense
-	material := gpu_material_get(store, material_id)
-	if material == nil do return 0xFFFFFFFF
-
-	dense: u32
-	if len(gpu.material_free) > 0 {
-		dense = pop(&gpu.material_free)
-	} else {
-		dense = u32(len(gpu.materials.data))
-		append(&gpu.materials.data, Gpu_Material{})
-	}
-	gpu.materials.data[dense] = Gpu_Material {
+@(private)
+gpu_material_pool_entry :: proc(store: ^GPU_Resource_Store, material: ^GPU_Material) -> Gpu_Material {
+	return Gpu_Material {
 		color                 = material.base_colour,
 		emissive_color        = material.emissive_colour,
 		emissive_intensity    = material.emissive_intensity,
@@ -2376,8 +2361,37 @@ gpu_scene_register_material :: proc(
 		specular_texture          = INVALID_INDEX,
 		specular_color_texture    = INVALID_INDEX,
 		video_texture             = INVALID_INDEX,
-		thermal_mask_texture      = gpu_texture_bindless_index(store, material.texture_thermal_mask),
+		custom_texture_0      = gpu_texture_bindless_index(store, material.texture_custom_0),
 	}
+}
+
+// Copies store material into the shader-visible pool; returns dense index. An
+// existing dense slot is refreshed in place, which is how a rebaked material
+// updates instances that already reference its GPU material id.
+gpu_scene_register_material :: proc(
+	gpu: ^GPU_Scene,
+	store: ^GPU_Resource_Store,
+	material_id: GPU_Material_ID,
+) -> u32 {
+	material := gpu_material_get(store, material_id)
+	if material == nil do return 0xFFFFFFFF
+
+	if dense, ok := gpu.material_dense[material_id]; ok {
+		if int(dense) < len(gpu.materials.data) {
+			gpu.materials.data[dense] = gpu_material_pool_entry(store, material)
+			gpu_scene_mark_asset_dirty(gpu, .Material_Pool)
+			return dense
+		}
+	}
+
+	dense: u32
+	if len(gpu.material_free) > 0 {
+		dense = pop(&gpu.material_free)
+	} else {
+		dense = u32(len(gpu.materials.data))
+		append(&gpu.materials.data, Gpu_Material{})
+	}
+	gpu.materials.data[dense] = gpu_material_pool_entry(store, material)
 	gpu.materials.dense_used = u32(len(gpu.materials.data))
 	gpu.material_dense[material_id] = dense
 	gpu_scene_mark_asset_dirty(gpu, .Material_Pool)
@@ -2407,8 +2421,8 @@ gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resourc
 		if mat.texture_emissive == GPU_TEXTURE_INVALID && mat.source_emissive.id != 0 {
 			mat.texture_emissive = resolve_texture_ref(store, mat.source_emissive)
 		}
-		if mat.texture_thermal_mask == GPU_TEXTURE_INVALID && mat.source_thermal_mask.id != 0 {
-			mat.texture_thermal_mask = resolve_texture_ref(store, mat.source_thermal_mask)
+		if mat.texture_custom_0 == GPU_TEXTURE_INVALID && mat.source_custom_0.id != 0 {
+			mat.texture_custom_0 = resolve_texture_ref(store, mat.source_custom_0)
 		}
 		// Recompute virtual-texture flag: a VT binding after registration would
 		// otherwise leave bit 4 clear and skip VT sampling.
@@ -2431,13 +2445,13 @@ gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resourc
 		n := gpu_texture_bindless_index(store, mat.texture_normal)
 		o := gpu_texture_bindless_index(store, mat.texture_orm)
 		e := gpu_texture_bindless_index(store, mat.texture_emissive)
-		tm := gpu_texture_bindless_index(store, mat.texture_thermal_mask)
-		if m.albedo_texture != a || m.normal_texture != n || m.metallic_roughness_texture != o || m.emissive_texture != e || m.thermal_mask_texture != tm || flags_changed {
+		tm := gpu_texture_bindless_index(store, mat.texture_custom_0)
+		if m.albedo_texture != a || m.normal_texture != n || m.metallic_roughness_texture != o || m.emissive_texture != e || m.custom_texture_0 != tm || flags_changed {
 			m.albedo_texture = a
 			m.normal_texture = n
 			m.metallic_roughness_texture = o
 			m.emissive_texture = e
-			m.thermal_mask_texture = tm
+			m.custom_texture_0 = tm
 			changed = true
 		}
 	}

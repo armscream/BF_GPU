@@ -33,7 +33,30 @@ SKY_CUBE_FACE_SIZE :: 1024
 IRRADIANCE_CUBE_FACE_SIZE :: 32
 
 // Scene exposure key: average radiance is divided into this to derive exposure.
-ENV_EXPOSURE_KEY :: f32(0.39)
+// 0.18 targets middle grey; a higher key lifts every environment-derived scene.
+ENV_EXPOSURE_KEY :: f32(0.18)
+
+// RGBA16F is the bake format and its max finite value is 65504. HDR sun/moon
+// discs exceed that, so unbounded f16 conversion turns them into +inf; the
+// composite then evaluates inf/inf in ACES/bloom and paints black holes. Clamp
+// every radiance written to the cube to a finite half-float range.
+ENV_RADIANCE_MAX :: f32(60000.0)
+
+@(private)
+env_sanitize_radiance :: proc(c: [3]f32) -> [3]f32 {
+	out := c
+	for &v in out {
+		if !(v == v) || v < 0 do v = 0
+		else if v > ENV_RADIANCE_MAX do v = ENV_RADIANCE_MAX
+	}
+	return out
+}
+
+@(private)
+env_f16_sanitize :: proc(c: [3]f32) -> [3]f16 {
+	s := env_sanitize_radiance(c)
+	return {f16(s[0]), f16(s[1]), f16(s[2])}
+}
 
 // Scale for lights authored against the reference daylight sky (fog colour,
 // terrain key/ambient). Returns 1.0 when no environment is active so the
@@ -367,6 +390,72 @@ gpu_environment_destroy :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) {
 // Source resolution.
 // -------------------------------
 
+// Resolves a relative source path against the executable directory and the
+// project root next to it, so a launcher whose working directory differs (rune
+// runs from Project/rbs) still finds the project's files.
+@(private)
+env_resolve_relative :: proc(path: string) -> (resolved: string, ok: bool) {
+	if len(path) == 0 || filepath.is_abs(path) do return "", false
+
+	exe_dir, exe_err := os.get_executable_directory(context.allocator)
+	if exe_err != nil do return "", false
+	defer delete(exe_dir)
+
+	joined, join_err := filepath.join({exe_dir, path}, context.allocator)
+	if join_err == nil {
+		if os.exists(joined) {
+			return joined, true
+		}
+		delete(joined)
+	}
+
+	root, root_err := filepath.join({exe_dir, "..", ".."}, context.allocator)
+	if root_err != nil do return "", false
+	defer delete(root)
+
+	joined, join_err = filepath.join({root, path}, context.allocator)
+	if join_err == nil {
+		if os.exists(joined) {
+			return joined, true
+		}
+		delete(joined)
+	}
+	return "", false
+}
+
+@(private)
+env_scan_dir :: proc(dir: string) -> (path: string, ok: bool) {
+	if found, found_ok := env_find_image(dir); found_ok {
+		return found, true
+	}
+	if filepath.is_abs(dir) do return "", false
+
+	exe_dir, exe_err := os.get_executable_directory(context.allocator)
+	if exe_err != nil do return "", false
+	defer delete(exe_dir)
+
+	joined, join_err := filepath.join({exe_dir, dir}, context.allocator)
+	if join_err == nil {
+		if found, found_ok := env_find_image(joined); found_ok {
+			return found, true
+		}
+		delete(joined)
+	}
+
+	root, root_err := filepath.join({exe_dir, "..", ".."}, context.allocator)
+	if root_err != nil do return "", false
+	defer delete(root)
+
+	joined, join_err = filepath.join({root, dir}, context.allocator)
+	if join_err == nil {
+		if found, found_ok := env_find_image(joined); found_ok {
+			return found, true
+		}
+		delete(joined)
+	}
+	return "", false
+}
+
 // Picks the equirect HDR to bake from without decoding it, so a valid bake cache
 // can be reused. Accepts Radiance (.hdr) and OpenEXR (.exr). "" = procedural sky.
 @(private)
@@ -376,6 +465,9 @@ env_resolve_source_path :: proc() -> (path: string, ok: bool) {
 		if os.exists(p) {
 			return p, true
 		}
+		if resolved, resolved_ok := env_resolve_relative(p); resolved_ok {
+			return resolved, true
+		}
 		log.warnf("[BF_GPU] environment: BF_ENV_HDR=%q does not exist; falling back", p)
 	}
 
@@ -383,6 +475,9 @@ env_resolve_source_path :: proc() -> (path: string, ok: bool) {
 	if len(ENV_SOURCE_OVERRIDE) > 0 {
 		if os.exists(ENV_SOURCE_OVERRIDE) {
 			return ENV_SOURCE_OVERRIDE, true
+		}
+		if resolved, resolved_ok := env_resolve_relative(ENV_SOURCE_OVERRIDE); resolved_ok {
+			return resolved, true
 		}
 		log.warnf(
 			"[BF_GPU] environment: source %q does not exist; falling back",
@@ -400,7 +495,7 @@ env_resolve_source_path :: proc() -> (path: string, ok: bool) {
 		"import",
 	}
 	for dir in dirs {
-		if found, found_ok := env_find_image(dir); found_ok {
+		if found, found_ok := env_scan_dir(dir); found_ok {
 			return found, true
 		}
 	}
@@ -870,7 +965,7 @@ ENV_PREFILTER_SAMPLES :: 32
 
 // Bump whenever the prefiltered output changes (kernel, sample pattern, face
 // convention). The cache header also carries the bake parameters.
-ENV_BAKE_CACHE_VERSION :: 5
+ENV_BAKE_CACHE_VERSION :: 6
 
 // Arbitrary marker that rejects a truncated or foreign file sharing the name.
 ENV_BAKE_CACHE_MAGIC :: u64(0x4246454E56453131)
@@ -913,6 +1008,7 @@ env_build_base_cube :: proc(equirect: ^Env_Equirect) -> []f32 {
 				dir := env_cube_direction(face, u, v)
 				c := equirect != nil ? env_equirect_sample(equirect^, dir) : env_sky_radiance(dir)
 				o := (face * face_size * face_size + y * face_size + x) * 3
+				c = env_sanitize_radiance(c)
 				base[o + 0] = c[0]
 				base[o + 1] = c[1]
 				base[o + 2] = c[2]
@@ -1002,9 +1098,10 @@ env_build_mip_chain :: proc(base_mips: []Env_Base_Mip) -> []f16 {
 						c = env_prefilter_dir(base_mips, dir, roughness, base_lod)
 					}
 					o := cursor + (y * msize + x) * 4
-					out[o + 0] = f16(c[0])
-					out[o + 1] = f16(c[1])
-					out[o + 2] = f16(c[2])
+					h := env_f16_sanitize(c)
+					out[o + 0] = h[0]
+					out[o + 1] = h[1]
+					out[o + 2] = h[2]
 					out[o + 3] = f16(1.0)
 				}
 			}
@@ -1026,10 +1123,11 @@ env_build_sky_cube :: proc(equirect: ^Env_Equirect) -> []f16 {
 				v := (f32(y) + 0.5) / f32(size) * 2.0 - 1.0
 				dir := env_cube_direction(face, u, v)
 				c := equirect != nil ? env_equirect_sample(equirect^, dir) : env_sky_radiance(dir)
+				h := env_f16_sanitize(c)
 				o := ((face * size + y) * size + x) * 4
-				out[o + 0] = f16(c[0])
-				out[o + 1] = f16(c[1])
-				out[o + 2] = f16(c[2])
+				out[o + 0] = h[0]
+				out[o + 1] = h[1]
+				out[o + 2] = h[2]
 				out[o + 3] = f16(1.0)
 			}
 		}
@@ -1101,9 +1199,10 @@ env_build_irradiance_cube :: proc(base_mips: []Env_Base_Mip) -> []f16 {
 				}
 				inv_w := 1.0 / max(weight_sum, 1.0e-8)
 				o := ((face * size + y) * size + x) * 4
-				out[o + 0] = f16(acc[0] * inv_w)
-				out[o + 1] = f16(acc[1] * inv_w)
-				out[o + 2] = f16(acc[2] * inv_w)
+				h := env_f16_sanitize({acc[0] * inv_w, acc[1] * inv_w, acc[2] * inv_w})
+				out[o + 0] = h[0]
+				out[o + 1] = h[1]
+				out[o + 2] = h[2]
 				out[o + 3] = f16(1.0)
 			}
 		}

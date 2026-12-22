@@ -157,8 +157,8 @@ renderer_service_camera_update :: proc(handle: Core.Entity_Handle, desc: ^Core.C
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
 
-	transform := ode.table__get_component_by_entity(&s.world.builtin.transform, entity)
-	camera := ode.table__get_component_by_entity(&s.world.builtin.camera, entity)
+	transform := ECS.table_get_component(&s.world.builtin.transform, entity)
+	camera := ECS.table_get_component(&s.world.builtin.camera, entity)
 	if transform == nil || camera == nil do return false
 
 	transform.local.position = {desc.position[0], desc.position[1], desc.position[2]}
@@ -264,8 +264,8 @@ renderer_service_light_update :: proc(handle: Core.Entity_Handle, desc: ^Core.Li
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
 
-	transform := ode.table__get_component_by_entity(&s.world.builtin.transform, entity)
-	light := ode.table__get_component_by_entity(&s.world.builtin.light, entity)
+	transform := ECS.table_get_component(&s.world.builtin.transform, entity)
+	light := ECS.table_get_component(&s.world.builtin.light, entity)
 	if transform == nil || light == nil do return false
 
 	transform.local.position = {desc.position[0], desc.position[1], desc.position[2]}
@@ -338,8 +338,8 @@ renderer_service_particle_update :: proc(handle: Core.Entity_Handle, desc: ^Core
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
 
-	transform := ode.table__get_component_by_entity(&s.world.builtin.transform, entity)
-	emitter := ode.table__get_component_by_entity(&s.world.builtin.particle_emitter, entity)
+	transform := ECS.table_get_component(&s.world.builtin.transform, entity)
+	emitter := ECS.table_get_component(&s.world.builtin.particle_emitter, entity)
 	if transform == nil || emitter == nil do return false
 
 	transform.local.position = {desc.position[0], desc.position[1], desc.position[2]}
@@ -353,16 +353,6 @@ renderer_service_particle_update :: proc(handle: Core.Entity_Handle, desc: ^Core
 renderer_service_post_settings :: proc(out: ^Core.Renderer_Post_Settings) {
 	if out == nil do return
 	out^ = post_settings_to_core(BF_GPU_STATE.module.settings.post)
-}
-
-renderer_service_scope_settings :: proc(out: ^Core.Renderer_Scope_Settings) {
-	if out == nil do return
-	out^ = scope_view_get_settings()
-}
-
-renderer_service_set_scope_settings :: proc(settings: ^Core.Renderer_Scope_Settings) {
-	if settings == nil do return
-	scope_view_set_settings(settings^)
 }
 
 renderer_service_set_post_settings :: proc(settings: ^Core.Renderer_Post_Settings) {
@@ -535,8 +525,8 @@ renderer_service_active_camera_view_proj :: proc(
 
 	entity := s.scene.active_camera_entity
 	if entity == ECS.ENTITY_INVALID do return false
-	transform := ode.table__get_component_by_entity(&s.world.builtin.transform, entity)
-	camera := ode.table__get_component_by_entity(&s.world.builtin.camera, entity)
+	transform := ECS.table_get_component(&s.world.builtin.transform, entity)
+	camera := ECS.table_get_component(&s.world.builtin.camera, entity)
 	if transform == nil || camera == nil do return false
 
 	view := mth.MAT4_IDENTITY
@@ -821,11 +811,6 @@ renderer_service_set_terrain_depth_shader_source :: proc(source: [^]u8, len: u32
 	return terrain_set_generated_depth_source(string(source[:len]))
 }
 
-renderer_service_set_terrain_thermal_shader_source :: proc(source: [^]u8, len: u32) -> bool {
-	if source == nil || len == 0 do return false
-	return terrain_set_generated_thermal_source(string(source[:len]))
-}
-
 renderer_service_terrain_use_prototype :: proc() {
 	terrain_use_prototype()
 }
@@ -955,6 +940,47 @@ renderer_service_set_asset_lod_texture :: proc(
 	return true
 }
 
+// Finds the interned material container record for `source`: exact normalized
+// match first, then a unique basename match. Ambiguous matches fail.
+@(private)
+renderer_resolve_material_asset :: proc(db: ^Core.Asset_DB, source: string) -> Core.Asset_ID {
+	asset := Core.asset_find(db, .Material, source)
+	if asset != Core.ASSET_INVALID do return asset
+
+	base := model_source_basename(source)
+	if len(base) == 0 do return Core.ASSET_INVALID
+	found := Core.ASSET_INVALID
+	for &record in db.records {
+		if record.type != .Material do continue
+		if model_source_basename(record.source) != base do continue
+		if found != Core.ASSET_INVALID && found != record.id do return Core.ASSET_INVALID
+		found = record.id
+	}
+	return found
+}
+
+// Re-reads a material container on the render thread and updates its slots in
+// place so a material graph rebake reaches existing mesh instances.
+renderer_service_reload_material :: proc(path: [^]u8, len: u32) -> bool {
+	if path == nil || len == 0 do return false
+	db := BF_GPU_STATE.module.asset_db
+	if !Core.asset_db_is_valid(db) do return false
+
+	source := string(path[:len])
+	asset := renderer_resolve_material_asset(db, source)
+	if asset == Core.ASSET_INVALID {
+		// A brand-new container may not have been interned yet; request it so the
+		// loader registers it normally.
+		if !Core.asset_source_is_safe(source) do return false
+		asset = Core.asset_intern(db, .Material, source)
+		if asset == Core.ASSET_INVALID do return false
+		_ = Core.asset_request(db, asset)
+		return true
+	}
+	asset_loader_request_reload(&BF_GPU_STATE.module.asset_loader, asset)
+	return true
+}
+
 // Evicts a cooked model's GPU payload and requeues it so a re-cook is picked up
 // without restart. The eviction runs on the render thread.
 renderer_service_reload_asset :: proc(path: [^]u8, len: u32) -> bool {
@@ -1000,8 +1026,6 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.get_debug_view    = renderer_get_debug_view
 	svc.post_settings      = renderer_service_post_settings
 	svc.set_post_settings  = renderer_service_set_post_settings
-	svc.scope_settings     = renderer_service_scope_settings
-	svc.set_scope_settings = renderer_service_set_scope_settings
 	svc.set_debug_settings = renderer_set_debug_settings
 	svc.graphics_settings     = renderer_service_graphics_settings
 	svc.set_graphics_settings = renderer_service_set_graphics_settings
@@ -1043,12 +1067,12 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.set_terrain_material = renderer_service_set_terrain_material
 	svc.set_terrain_shader_source = renderer_service_set_terrain_shader_source
 	svc.set_terrain_depth_shader_source = renderer_service_set_terrain_depth_shader_source
-	svc.set_terrain_thermal_shader_source = renderer_service_set_terrain_thermal_shader_source
 	svc.terrain_use_prototype = renderer_service_terrain_use_prototype
 	svc.texture_bindless_index = renderer_service_texture_bindless_index
 	svc.set_asset_lod       = renderer_service_set_asset_lod
 	svc.set_asset_lod_texture = renderer_service_set_asset_lod_texture
 	svc.reload_asset       = renderer_service_reload_asset
+	svc.reload_material    = renderer_service_reload_material
 	svc.model_lod_levels   = renderer_service_model_lod_levels
 	svc.socket_world_transform     = renderer_service_socket_world_transform
 	svc.set_entity_world_transform = renderer_service_set_entity_world_transform

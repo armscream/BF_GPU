@@ -38,6 +38,7 @@ gpu_profile_rtx_3080_takes_modern_fast_paths :: proc(t: ^testing.T) {
 	testing.expect(t, p.prefer_big_shared_sort)
 	testing.expect(t, p.prefer_async_compute)
 	testing.expect_value(t, p.preferred_compute_workgroup, u32(32))
+	testing.expect(t, gpu_profile_prefers_fresh_hiz_prepass(p))
 }
 
 @(test)
@@ -68,6 +69,9 @@ gpu_profile_integrated_intel_opts_out_of_descriptor_buffer :: proc(t: ^testing.T
 	testing.expect(t, !p.discrete)
 	testing.expect(t, !p.prefer_descriptor_buffer)
 	testing.expect(t, !p.prefer_async_compute)
+	// Integrated parts skip the fresh Hi-Z prepass and stay on the temporal
+	// pyramid.
+	testing.expect(t, !gpu_profile_prefers_fresh_hiz_prepass(p))
 	// Subgroup sizes below 32 are clamped up; the workgroup stays a power of
 	// two.
 	testing.expect_value(t, p.preferred_compute_workgroup, u32(32))
@@ -80,6 +84,7 @@ gpu_profile_unknown_vendor_is_conservative :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.family, Gpu_Family.Unknown)
 	testing.expect(t, !p.prefer_descriptor_buffer)
 	testing.expect(t, !p.prefer_async_compute)
+	testing.expect(t, gpu_profile_prefers_fresh_hiz_prepass(p))
 }
 
 @(test)

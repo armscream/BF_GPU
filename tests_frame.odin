@@ -25,25 +25,24 @@ frame_recorder_compute_only_leads_the_frame :: proc(t: ^testing.T) {
 
 @(test)
 frame_recorder_add_pass_closes_the_segment_on_graphics :: proc(t: ^testing.T) {
-	recorder := Frame_Recorder {
-		begun                = true,
-		compute_cmd           = vk.CommandBuffer(rawptr(uintptr(1))),
-		compute_segment_open = true,
-	}
-	defer {recorder.begun = false}
+	recorder := new(Frame_Recorder)
+	defer free(recorder)
+	recorder.begun = true
+	recorder.compute_cmd = vk.CommandBuffer(rawptr(uintptr(1)))
+	recorder.compute_segment_open = true
 
 	first := Frame_Pass_Desc{name = "first", queue = .Compute}
-	testing.expect(t, frame_recorder_add_pass(&recorder, first))
-	testing.expect_value(t, frame_recorder_pass(&recorder, 0).queue, Frame_Queue.Compute)
+	testing.expect(t, frame_recorder_add_pass(recorder, first))
+	testing.expect_value(t, frame_recorder_pass(recorder, 0).queue, Frame_Queue.Compute)
 	testing.expect(t, recorder.compute_segment_open)
 
 	graphics := Frame_Pass_Desc{name = "graphics", queue = .Graphics}
-	testing.expect(t, frame_recorder_add_pass(&recorder, graphics))
+	testing.expect(t, frame_recorder_add_pass(recorder, graphics))
 	testing.expect(t, !recorder.compute_segment_open)
 
 	late := Frame_Pass_Desc{name = "late", queue = .Compute}
-	testing.expect(t, frame_recorder_add_pass(&recorder, late))
-	testing.expect_value(t, frame_recorder_pass(&recorder, 2).queue, Frame_Queue.Graphics)
+	testing.expect(t, frame_recorder_add_pass(recorder, late))
+	testing.expect_value(t, frame_recorder_pass(recorder, 2).queue, Frame_Queue.Graphics)
 }
 
 @(test)

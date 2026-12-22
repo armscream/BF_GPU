@@ -203,6 +203,16 @@ gpu_profile_resolve :: proc(
 	return p
 }
 
+// gpu_profile_prefers_fresh_hiz_prepass reports whether the auto Hi-Z path
+// should build a fresh depth prepass. Integrated GPUs pay a much larger share
+// of their frame for the extra prepass and re-cull than the tighter occlusion
+// saves, so they default to the previous-frame pyramid. An unresolved profile
+// keeps the historical prepass default.
+gpu_profile_prefers_fresh_hiz_prepass :: proc(p: Gpu_Profile) -> bool {
+	if p.vendor == .Unknown do return true
+	return p.discrete
+}
+
 // Returns the profile resolved at device creation.
 vulkan_gpu_profile :: proc() -> Gpu_Profile {
 	return BF_GPU_STATE.vulkan.profile

@@ -14,210 +14,55 @@ import CoreUI "../../Core/UI"
 // Window dimensions come from the engine-owned Project_Settings through
 // lib_context_query; Core globals are per-DLL zero copies.
 
-// Renderer_Extension_Point is the struct extensions receive from
-// service_find("Renderer.ExtensionPoint"). Every method takes the extension
-// point as its first argument so per-instance state can be added without
-// breaking ABI. `tracker` is renderer-private bookkeeping.
+// Renderer_Extension_Point is the service extensions resolve at register time.
+// Extensions pass a Renderer_Extension_Desc (from Extension.odin) and receive
+// the generic host vtable in on_renderer_init. The point itself only owns
+// registration bookkeeping; every feature hooks through the host.
 Renderer_Extension_Point :: struct {
-	attach:                proc(ep: ^Renderer_Extension_Point, extension_name: cstring),
-	detach:                proc(ep: ^Renderer_Extension_Point, extension_name: cstring),
-	register_compute_pass: proc(
-		ep: ^Renderer_Extension_Point,
-		pass_name: cstring,
-		pass_descriptor: rawptr,
-	) -> bool,
-	register_graphics_pass: proc(
-		ep: ^Renderer_Extension_Point,
-		pass_name: cstring,
-		pass_descriptor: rawptr,
-	) -> bool,
-	register_meshlet_pipeline: proc(
-		ep: ^Renderer_Extension_Point,
-		pipeline_name: cstring,
-		pipeline_descriptor: rawptr,
-	) -> bool,
-	register_material: proc(
-		ep: ^Renderer_Extension_Point,
-		material_name: cstring,
-		material_descriptor: rawptr,
-	) -> bool,
-	register_material_instance: proc(
-		ep: ^Renderer_Extension_Point,
-		instance_name: cstring,
-		parent_material: cstring,
-		overrides: rawptr,
-	) -> bool,
-	// Renderer-private bookkeeping. Extensions must not touch this.
-	tracker:               ^Attached_Extension_Tracker,
+	api_version:          u32,
+	register_extension:   proc(ep: ^Renderer_Extension_Point, desc: ^Renderer_Extension_Desc) -> bool,
+	unregister_extension: proc(ep: ^Renderer_Extension_Point, name: cstring) -> bool,
 }
 
 // The engine-wide name of the service exposing Renderer_Extension_Point.
 RENDERER_EXTENSION_POINT_SERVICE_NAME :: "Renderer.ExtensionPoint"
 
 @(private)
-renderer_ep_attach :: proc(ep: ^Renderer_Extension_Point, extension_name: cstring) {
-	tracker := attached_extension_tracker(ep)
-	attached_extension_add(tracker, extension_name)
-	log.infof("[Renderer] Extension attached: %s", extension_name)
-}
-
-@(private)
-renderer_ep_detach :: proc(ep: ^Renderer_Extension_Point, extension_name: cstring) {
-	tracker := attached_extension_tracker(ep)
-	attached_extension_remove(tracker, extension_name)
-	log.infof("[Renderer] Extension detached: %s", extension_name)
-}
-
-@(private)
-renderer_ep_register_compute_pass :: proc(
+renderer_ep_register_extension :: proc(
 	ep: ^Renderer_Extension_Point,
-	pass_name: cstring,
-	pass_descriptor: rawptr,
+	desc: ^Renderer_Extension_Desc,
 ) -> bool {
 	_ = ep
-	_ = pass_descriptor
-	log.infof("[Renderer] Compute pass registered: %s", pass_name)
-	return true
+	return extension_register(desc)
 }
 
 @(private)
-renderer_ep_register_graphics_pass :: proc(
-	ep: ^Renderer_Extension_Point,
-	pass_name: cstring,
-	pass_descriptor: rawptr,
-) -> bool {
+renderer_ep_unregister_extension :: proc(ep: ^Renderer_Extension_Point, name: cstring) -> bool {
 	_ = ep
-	_ = pass_descriptor
-	log.infof("[Renderer] Graphics pass registered: %s", pass_name)
-	return true
+	return extension_unregister(name)
 }
 
-@(private)
-renderer_ep_register_meshlet_pipeline :: proc(
-	ep: ^Renderer_Extension_Point,
-	pipeline_name: cstring,
-	pipeline_descriptor: rawptr,
-) -> bool {
-	_ = ep
-	if pipeline_name == nil do return false
-	// Keep the most recently registered descriptor so the BF_GPU_Mesh pipeline
-	// lookup has something to resolve; a second register call overwrites it.
-	MESHLET_PIPELINE_DESCRIPTOR_PTR = pipeline_descriptor
-	log.infof("[Renderer] Meshlet pipeline registered: %s", pipeline_name)
-	return true
-}
-
-@(private)
-renderer_ep_register_material :: proc(
-	ep: ^Renderer_Extension_Point,
-	material_name: cstring,
-	material_descriptor: rawptr,
-) -> bool {
-	_ = ep
-	_ = material_descriptor
-	log.infof("[Renderer] Material registered: %s", material_name)
-	return true
-}
-
-@(private)
-renderer_ep_register_material_instance :: proc(
-	ep: ^Renderer_Extension_Point,
-	instance_name: cstring,
-	parent_material: cstring,
-	overrides: rawptr,
-) -> bool {
-	_ = ep
-	_ = overrides
-	log.infof("[Renderer] Material instance '%s' of '%s' registered", instance_name, parent_material)
-	return true
-}
-
-// Allocates a Renderer_Extension_Point with the static stub implementations.
-// The caller registers it as a Core service in the renderer's register().
+// Allocates a Renderer_Extension_Point with the generic registration methods.
 new_renderer_extension_point :: proc(allocator := context.allocator) -> ^Renderer_Extension_Point {
 	ep := new(Renderer_Extension_Point, allocator)
-	ep.attach                    = renderer_ep_attach
-	ep.detach                    = renderer_ep_detach
-	ep.register_compute_pass     = renderer_ep_register_compute_pass
-	ep.register_graphics_pass    = renderer_ep_register_graphics_pass
-	ep.register_meshlet_pipeline = renderer_ep_register_meshlet_pipeline
-	ep.register_material         = renderer_ep_register_material
-	ep.register_material_instance = renderer_ep_register_material_instance
+	ep.api_version          = EXTENSION_ABI_VERSION
+	ep.register_extension   = renderer_ep_register_extension
+	ep.unregister_extension = renderer_ep_unregister_extension
 	return ep
 }
 
 @(private)
 destroy_renderer_extension_point :: proc(instance: rawptr) {
 	if instance == nil do return
-	destroy_attached_extension_tracker(cast(^Renderer_Extension_Point)instance)
 	free(cast(^Renderer_Extension_Point)instance, context.allocator)
 }
 
-
-// Attached extension tracking. The tracker lives behind the extension point's
-// `tracker` slot: attach adds a name (idempotently), detach removes it.
-
-@(private)
-Attached_Extension_Tracker :: struct {
-	names: [dynamic]string,
-}
-
-// Most recently registered Meshlet_Pipeline_Descriptor. Cleared when the
-// tracker is destroyed.
-@(private)
-MESHLET_PIPELINE_DESCRIPTOR_PTR: rawptr
-
-@(private)
-attached_extension_tracker :: proc(ep: ^Renderer_Extension_Point) -> ^Attached_Extension_Tracker {
-	if ep == nil do return nil
-	if ep.tracker == nil {
-		ep.tracker = new(Attached_Extension_Tracker, context.allocator)
-		ep.tracker.names = make([dynamic]string, 0, 4)
-	}
-	return ep.tracker
-}
-
-@(private)
-attached_extension_has :: proc(tracker: ^Attached_Extension_Tracker, name: cstring) -> bool {
-	if tracker == nil || name == nil do return false
-	target := string(name)
-	for existing in tracker.names {
-		if existing == target do return true
-	}
-	return false
-}
-
-@(private)
-attached_extension_add :: proc(tracker: ^Attached_Extension_Tracker, name: cstring) {
-	if tracker == nil || name == nil do return
-	target := string(name)
-	for existing in tracker.names {
-		if existing == target do return
-	}
-	append(&tracker.names, target)
-}
-
-@(private)
-attached_extension_remove :: proc(tracker: ^Attached_Extension_Tracker, name: cstring) {
-	if tracker == nil || name == nil do return
-	target := string(name)
-	for existing, i in tracker.names {
-		if existing == target {
-			ordered_remove(&tracker.names, i)
-			return
-		}
-	}
-}
-
-// Frees the tracker allocated on first attach; called when the extension point
-// service is torn down.
-@(private)
-destroy_attached_extension_tracker :: proc(ep: ^Renderer_Extension_Point) {
-	if ep == nil || ep.tracker == nil do return
-	delete(ep.tracker.names)
-	free(ep.tracker, context.allocator)
-	ep.tracker = nil
-	MESHLET_PIPELINE_DESCRIPTOR_PTR = nil
+// Returns the owned meshlet pipeline descriptor registered by BF_GPU_Mesh, or
+// nil. The host clones the extension strings so the descriptor outlives any
+// stack temporary on the extension side.
+meshlet_pipeline_descriptor_get :: proc() -> rawptr {
+	if !EXTENSION_HOST_STATE.meshlet_desc_valid do return nil
+	return rawptr(&EXTENSION_HOST_STATE.meshlet_desc)
 }
 
 // === MODULE_IDENTITY (parsed by rbs) ===
@@ -575,63 +420,6 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 			color_tint       = settings.color_tint,
 			vignette_intensity = settings.vignette_intensity,
 			vignette_radius    = settings.vignette_radius,
-			anti_gamma_black_floor = ANTI_GAMMA_BLACK_FLOOR_DEFAULT,
-			anti_gamma_noise_strength = ANTI_GAMMA_NOISE_STRENGTH_DEFAULT,
-			anti_gamma_noise_knee = ANTI_GAMMA_NOISE_KNEE_DEFAULT,
-			nvg_overlay = false,
-			nvg_preset = NVG_PRESET_DEFAULT,
-			nvg_phosphor = NVG_PHOSPHOR_DEFAULT,
-			nvg_gain = NVG_GAIN_DEFAULT,
-			nvg_gain_nominal = NVG_GAIN_NOMINAL_DEFAULT,
-			nvg_snr = NVG_SNR_DEFAULT,
-			nvg_ebi_lux = NVG_EBI_LUX_DEFAULT,
-			nvg_black_floor = NVG_BLACK_FLOOR_DEFAULT,
-			nvg_output_max = NVG_OUTPUT_MAX_DEFAULT,
-			nvg_autogate_knee = NVG_AUTOGATE_KNEE_DEFAULT,
-			nvg_input_scale = NVG_INPUT_SCALE_DEFAULT,
-			nvg_dc_input_max = NVG_DC_INPUT_MAX_DEFAULT,
-			nvg_d_min = NVG_D_MIN_DEFAULT,
-			nvg_tau_attack = NVG_TAU_ATTACK_DEFAULT,
-			nvg_tau_release = NVG_TAU_RELEASE_DEFAULT,
-			nvg_gate_noise = NVG_GATE_NOISE_DEFAULT,
-			nvg_resolution_lp = NVG_RESOLUTION_LP_DEFAULT,
-			nvg_decay_ms = NVG_DECAY_MS_DEFAULT,
-			nvg_decay_slow_ms = NVG_DECAY_SLOW_MS_DEFAULT,
-			nvg_decay_slow_mix = NVG_DECAY_SLOW_MIX_DEFAULT,
-			nvg_ion_strike_sensitivity = NVG_ION_STRIKE_SENSITIVITY_DEFAULT,
-			nvg_autogate_enabled = NVG_AUTOGATE_ENABLED_DEFAULT,
-			nvg_gate_flicker = NVG_GATE_FLICKER_DEFAULT,
-			nvg_flicker_hz = NVG_FLICKER_HZ_DEFAULT,
-			nvg_gate_hunting = NVG_GATE_HUNTING_DEFAULT,
-			nvg_bright_threshold = NVG_BRIGHT_THRESHOLD_DEFAULT,
-			nvg_blackout_strength = NVG_BLACKOUT_STRENGTH_DEFAULT,
-			nvg_halo_strength = NVG_HALO_STRENGTH_DEFAULT,
-			nvg_fixed_pattern = NVG_FIXED_PATTERN_DEFAULT,
-			nvg_grain_size = NVG_GRAIN_SIZE_DEFAULT,
-			nvg_blemish_strength = NVG_BLEMISH_STRENGTH_DEFAULT,
-			nvg_tube_mask_radius = NVG_TUBE_MASK_RADIUS_DEFAULT,
-			nvg_tube_mask_softness = NVG_TUBE_MASK_SOFTNESS_DEFAULT,
-			nvg_eye_adapt_seconds = NVG_EYE_ADAPT_SECONDS_DEFAULT,
-			nvg_outside_darken = NVG_OUTSIDE_DARKEN_DEFAULT,
-			nvg_afterimage_strength = NVG_AFTERIMAGE_STRENGTH_DEFAULT,
-			thermal_mode = THERMAL_MODE_DEFAULT,
-			thermal_polarity = THERMAL_POLARITY_DEFAULT,
-			thermal_rect_enabled = false,
-			thermal_rect = THERMAL_RECT_DEFAULT,
-			thermal_color = THERMAL_COLOR_DEFAULT,
-			thermal_outline_threshold = THERMAL_OUTLINE_THRESHOLD_DEFAULT,
-			thermal_outline_thickness = THERMAL_OUTLINE_THICKNESS_DEFAULT,
-			thermal_patrol_threshold = THERMAL_PATROL_THRESHOLD_DEFAULT,
-			thermal_patrol_band = THERMAL_PATROL_BAND_DEFAULT,
-			thermal_fusion_blend = THERMAL_FUSION_BLEND_DEFAULT,
-			thermal_gain = THERMAL_GAIN_DEFAULT,
-			thermal_misalignment = THERMAL_MISALIGNMENT_DEFAULT,
-			thermal_misalignment_dir = THERMAL_MISALIGNMENT_DIR_DEFAULT,
-			thermal_sensor_noise = THERMAL_SENSOR_NOISE_DEFAULT,
-			thermal_column_noise = THERMAL_COLUMN_NOISE_DEFAULT,
-			thermal_dead_pixels = THERMAL_DEAD_PIXELS_DEFAULT,
-			thermal_nuc_interval = THERMAL_NUC_INTERVAL_DEFAULT,
-			thermal_nuc_flash = THERMAL_NUC_FLASH_DEFAULT,
 		}),
 		particles_enabled = settings.particles_enabled,
 		particle_budget   = settings.particle_budget,
@@ -690,38 +478,8 @@ module_unload :: proc(ctx: ^Core.Lib_Context) {
 	log.info("[Renderer] unloaded")
 }
 
-// Returns true if the BF_GPU_Mesh extension attached to the extension point at
-// startup. Queried from the renderer's own registry, not a project setting.
+// Returns true if the BF_GPU_Mesh extension registered itself at startup.
 detect_mesh_shaders_extension :: proc(ctx: ^Core.Lib_Context) -> bool {
-	if ctx == nil do return false
-	raw := Core.lib_context_query(
-		ctx,
-		Core.CORE_LIB_INTERFACE_SERVICE_REGISTRY,
-		Core.SERVICE_REGISTRY_API_VERSION,
-	)
-	if raw == nil do return false
-	reg := cast(^Core.Service_Registry)raw
-
-	handle, found := Core.service_find(reg, RENDERER_EXTENSION_POINT_SERVICE_NAME)
-	if !found do return false
-	ep_raw := Core.service_get(reg, handle)
-	if ep_raw == nil do return false
-	ep := cast(^Renderer_Extension_Point)ep_raw
-
-	return meshlet_extension_attached(ep)
-}
-
-// Returns true if BF_GPU_Mesh is currently attached; the renderer uses this to
-// decide whether to build the meshlet (task + mesh) graphics pipeline.
-@(private)
-meshlet_extension_attached :: proc(ep: ^Renderer_Extension_Point) -> bool {
-	if ep == nil do return false
-	tracker := attached_extension_tracker(ep)
-	return attached_extension_has(tracker, "BF_GPU_Mesh")
-}
-
-// Returns the most recently registered Meshlet_Pipeline_Descriptor pointer, or
-// nil. The extension owns the descriptor's lifetime.
-meshlet_pipeline_descriptor_get :: proc() -> rawptr {
-	return MESHLET_PIPELINE_DESCRIPTOR_PTR
+	_ = ctx
+	return extension_is_registered("BF_GPU_Mesh")
 }

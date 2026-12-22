@@ -372,9 +372,9 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 	// Morton pipelines are expensive and only useful once the clustered set is
 	// large; built after the first presented frame.
 
-	// No-op without VK_EXT_mesh_shader or a BF_GPU_Mesh descriptor.
-	vulkan_meshlet_init()
-
+	// Meshlet pipeline creation is deferred until extensions have been
+	// notified (renderer_init), so BF_GPU_Mesh can register its descriptor
+	// through the generic extension host.
 	vulkan_defer_init()
 
 	BF_GPU_STATE.vulkan.initialized = true

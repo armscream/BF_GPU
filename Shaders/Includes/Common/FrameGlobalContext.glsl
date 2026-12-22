@@ -47,22 +47,7 @@ layout(buffer_reference, std430) buffer VtPageTableBuffer { VtPageState data[]; 
 // texture and `tilesX` its page columns, giving a tile's word and bit.
 layout(buffer_reference, std430) readonly buffer VtResidencyBuffer { uint data[]; };
 
-// NVG autogate state written by NVG_Autogate.comp once per frame (duty cycle is
-// uniform across the tube; composite reads it for effective gain and grain).
-layout(buffer_reference, std430) buffer NVG_AutogateBuffer {
-    float dutyCycle;
-    float averageLuminance;
-    float targetDutyCycle;
-    float gateVelocity;
-    float brightExposure;
-    float flickerPhase;
-    float eyeAdaptation;
-    float afterimage;
-    float time;
-    float pad0;
-    float pad1;
-    float pad2;
-};
+// NVG_AutogateBuffer and per-extension parameters are declared by extensions.
 
 struct FrameGlobalContext {
     uvec2 textureMetadataBufferAddr;
@@ -391,82 +376,7 @@ struct FrameGlobalContext {
 	InstanceMetaBuffer globalInstanceMetaBufferAddr;
 	uint instanceMetaValid;
 	uint instanceMetaPad;
-
-	NVG_AutogateBuffer nvgAutogateStateBufferAddr;
-	float nvgGain;
-	float nvgGainNominal;
-	float nvgSnr;
-	float nvgEbiLux;
-	float nvgBlackFloor;
-	float nvgOutputMax;
-	float nvgAutogateKnee;
-	float nvgInputScale;
-	float nvgDcInputMax;
-	float nvgDMin;
-	float nvgTauAttack;
-	    float nvgTauRelease;
-	    float nvgGateNoise;
-	    float nvgResolutionLp;
-	    float nvgDecayMs;
-	    float nvgDecaySlowMs;
-	    float nvgDecaySlowMix;
-	    float nvgIonStrikeSensitivity;
-	    uint nvgAutogateEnabled;
-	    float nvgGateFlicker;
-	    float nvgFlickerHz;
-	    float nvgGateHunting;
-	    float nvgBrightThreshold;
-	    float nvgBlackoutStrength;
-	    float nvgHaloStrength;
-	    float nvgFixedPattern;
-	    float nvgGrainSize;
-	    float nvgBlemishStrength;
-	    float nvgTubeMaskRadius;
-	    float nvgTubeMaskSoftness;
-	    float scopeVignette;
-	    float scopeLensDistortion;
-	    float scopeChromaticAberration;
-	    float scopeEdgeBlur;
-	    float scopeEyeRelief;
-	    float scopeParallax;
-	    float scopeReticleBrightness;
-	    float nvgEyeAdaptSeconds;
-	    float nvgOutsideDarken;
-	    float nvgAfterimageStrength;
-	    uint nvgActive;
-	    uint nvgPhosphor;
-		uint thermalMode;
-	uint thermalPolarity;
-	uint thermalRectEnabled;
-	float thermalRectX;
-	float thermalRectY;
-	float thermalRectW;
-	float thermalRectH;
-	float thermalColorR;
-	float thermalColorG;
-	float thermalColorB;
-	float thermalOutlineThreshold;
-	float thermalOutlineThickness;
-	float thermalPatrolThreshold;
-	float thermalPatrolBand;
-	    float thermalFusionBlend;
-	    float thermalGain;
-	    float thermalMisalignment;
-	    float thermalSensorNoise;
-	    float thermalColumnNoise;
-	    float thermalDeadPixels;
-	    float thermalNucInterval;
-	    float thermalNucFlash;
-	    uint thermalPad;
-	    float scopeFocus;
-	    float scopeFocusDistance;
-	    float scopeMotionX;
-	    float scopeMotionY;
-	    float effectDt;
-	    float effectTime;
-	    float thermalMisalignmentX;
-	    float thermalMisalignmentY;
-	};
+};
 
 #ifndef __cplusplus
 

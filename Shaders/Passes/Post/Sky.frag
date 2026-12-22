@@ -54,5 +54,9 @@ void main() {
     }
 
     	float ambient = max(ctx.data.ambientStrength, 0.0);
-    	outColor = vec4(textureLod(skyEnvironment, dir, 0.0).rgb * ambient, 1.0);
+    	vec3 sky = textureLod(skyEnvironment, dir, 0.0).rgb;
+    	// Guard against a stale/foreign environment cube containing non-finite
+    	// HDR texels: inf/inf in tonemap and bloom otherwise renders black spots.
+    	sky = clamp(sky, vec3(0.0), vec3(60000.0));
+    	outColor = vec4(sky * ambient, 1.0);
 }

@@ -255,15 +255,13 @@ Gpu_Buffer_Kind :: enum {
 
 	// Gpu_Frame_Global_Context SSBO pushed each frame from the host mirror.
 	Frame_Global_Context,
-	// Patched frame context for the auxiliary scope passes (uploaded once per
-	// frame when a scope view is active).
-	Scope_Frame_Global_Context,
+	// Patched frame context for extension secondary views, uploaded per view
+	// pass when an extension view is active.
+	Extension_View_Frame_Context,
 
 	// Post-processing: luminance histogram and adapted exposure state (GPU-only).
 	Exposure_Histogram,
 	Exposure_State,
-	// NVG autogate duty cycle and spatially averaged scene luminance (GPU-only).
-	NVG_Autogate_State,
 
 	// Host-written chunk-local -> render-slot mapping indexed by
 	// Static_Chunk_Data.first_entity_index.
@@ -309,7 +307,7 @@ Frame_Context_State :: struct {
 // graphics-queue only, so it stays single-buffered to keep cross-frame adaptation.
 gpu_buffer_is_per_slot :: proc(kind: Gpu_Buffer_Kind) -> bool {
 	#partial switch kind {
-	case .Exposure_Histogram, .Exposure_State, .NVG_Autogate_State, .COUNT:
+	case .Exposure_Histogram, .Exposure_State, .COUNT:
 		return false
 	}
 	return true
@@ -424,7 +422,6 @@ GCTX_ADDRESS_FIELDS := []Gctx_Address_Field {
 	{.Global_Meshlet_Indirect_Command, offset_of(Gpu_Frame_Global_Context, global_meshlet_command_buffer_addr)},
 	{.Global_Meshlet_Draw_Descriptor, offset_of(Gpu_Frame_Global_Context, global_meshlet_draw_desc_buffer_addr)},
 	{.Global_Instance_Meta, offset_of(Gpu_Frame_Global_Context, global_instance_meta_buffer_addr)},
-	{.NVG_Autogate_State, offset_of(Gpu_Frame_Global_Context, nvg_autogate_state_buffer_addr)},
 }
 
 @(private)

@@ -666,10 +666,6 @@ Terrain_Generated :: struct {
 	// prepass, so alpha-tested terrain discards the same texels there.
 	depth_length:  int,
 	depth_buffer:  [TERRAIN_GENERATED_MAX]u8,
-	// thermal_length/thermal_buffer hold the temperature-only fragment used by
-	// the thermal G-buffer pass, driven by the graph's Temperature channel.
-	thermal_length: int,
-	thermal_buffer: [TERRAIN_GENERATED_MAX]u8,
 }
 
 @(private)
@@ -700,20 +696,7 @@ terrain_set_generated_depth_source :: proc(source: string) -> bool {
 	return true
 }
 
-// terrain_set_generated_thermal_source queues the temperature-only sibling.
-// Call it before terrain_set_generated_source so one apply carries all three
-// terrain shaders.
-terrain_set_generated_thermal_source :: proc(source: string) -> bool {
-	if len(source) == 0 do return false
-	n := min(len(source), TERRAIN_GENERATED_MAX)
-	sync.mutex_lock(&TERRAIN_GENERATED.lock)
-	for i in 0 ..< n do TERRAIN_GENERATED.thermal_buffer[i] = source[i]
-	TERRAIN_GENERATED.thermal_length = n
-	sync.mutex_unlock(&TERRAIN_GENERATED.lock)
-	return true
-}
-
-// terrain_use_prototype asks the render thread to switch the terrain surface
+// terrain_use_prototype asks the render thread// terrain_use_prototype asks the render thread to switch the terrain surface
 // back to the built-in prototype shader after a graph material was applied.
 terrain_use_prototype :: proc() {
 	sync.mutex_lock(&TERRAIN_GENERATED.lock)
@@ -748,7 +731,7 @@ compile_generated_glsl :: proc(source: string, stage: cstring, tag: string) -> r
 // generated one. It waits for the device before destroying the old pipeline so
 // in-flight frames cannot reference it.
 @(private)
-terrain_rebuild_generated :: proc(source, depth_source, thermal_source: string) -> bool {
+terrain_rebuild_generated :: proc(source, depth_source: string) -> bool {
 	st := &DEBUG_STATE
 	if st.terrain_vertex_shader == nil do return false
 
@@ -759,11 +742,6 @@ terrain_rebuild_generated :: proc(source, depth_source, thermal_source: string) 
 	if len(depth_source) > 0 {
 		depth_frag = compile_generated_glsl(depth_source, "fragment", "terrain_depth")
 	}
-	temperature_frag: rawptr
-	if len(thermal_source) > 0 {
-		temperature_frag = compile_generated_glsl(thermal_source, "fragment", "terrain_thermal")
-	}
-
 	formats := [1]vk.Format{BF_GPU_STATE.vulkan.post_chain.hdr.format}
 	desc := Graphics_Pipeline_Description {
 		name                   = "BF_GPU.Terrain.Generated",
@@ -816,28 +794,7 @@ terrain_rebuild_generated :: proc(source, depth_source, thermal_source: string) 
 		}
 	}
 
-	// Temperature-only sibling for the thermal G-buffer pass. Single-sample,
-	// depth-equal against the resolved depth so it covers exactly the terrain.
-	temperature_pipeline: rawptr
-	if temperature_frag != nil {
-		tdesc := desc
-		tdesc.name              = "BF_GPU.Terrain.GeneratedThermal"
-		tdesc.fragment_shader   = temperature_frag
-		tformats := [1]vk.Format{.R16_UNORM}
-		tdesc.color_formats     = tformats[:]
-		tdesc.samples           = 1
-		tdesc.depth_write       = false
-		tdesc.depth_compare     = .LESS_OR_EQUAL
-		tdesc.depth_bias_constant = 0.0
-		tdesc.depth_bias_slope  = 0.0
-		temperature_pipeline = vulkan_create_graphics_pipeline(&tdesc)
-		if temperature_pipeline == nil {
-			vulkan_backend_destroy_shader_impl(temperature_frag)
-			temperature_frag = nil
-			log.warn("[BF_GPU/Vulkan] terrain: generated thermal pipeline build failed")
-		}
-	}
-
+	// Re-applying the same generated source hits the shader and pipeline caches,
 	// Re-applying the same generated source hits the shader and pipeline caches,
 	// returning the existing entries. Destroying them here would leave the stored
 	// handles dangling; only tear down pipelines that were actually replaced.
@@ -847,18 +804,12 @@ terrain_rebuild_generated :: proc(source, depth_source, thermal_source: string) 
 	if st.terrain_generated_depth_pipeline != nil && st.terrain_generated_depth_pipeline != depth_pipeline {
 		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_depth_pipeline)
 	}
-	if st.terrain_generated_thermal_pipeline != nil && st.terrain_generated_thermal_pipeline != temperature_pipeline {
-		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_thermal_pipeline)
-	}
 	if st.terrain_generated_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
 	if st.terrain_generated_depth_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_depth_fragment)
-	if st.terrain_generated_thermal_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_thermal_fragment)
 	st.terrain_generated_pipeline = pipeline
 	st.terrain_generated_fragment = frag
 	st.terrain_generated_depth_pipeline = depth_pipeline
 	st.terrain_generated_depth_fragment = depth_frag
-	st.terrain_generated_thermal_pipeline = temperature_pipeline
-	st.terrain_generated_thermal_fragment = temperature_frag
 	st.terrain_generated = true
 	log.info("[BF_GPU/Vulkan] terrain: graph material applied")
 	return true
@@ -891,14 +842,6 @@ terrain_consume_generated :: proc() {
 				vulkan_backend_destroy_shader_impl(st.terrain_generated_depth_fragment)
 				st.terrain_generated_depth_fragment = nil
 			}
-			if st.terrain_generated_thermal_pipeline != nil {
-				vulkan_backend_destroy_pipeline_impl(st.terrain_generated_thermal_pipeline)
-				st.terrain_generated_thermal_pipeline = nil
-			}
-			if st.terrain_generated_thermal_fragment != nil {
-				vulkan_backend_destroy_shader_impl(st.terrain_generated_thermal_fragment)
-				st.terrain_generated_thermal_fragment = nil
-			}
 			st.terrain_generated = false
 			log.info("[BF_GPU/Vulkan] terrain: prototype material restored")
 		}
@@ -908,8 +851,7 @@ terrain_consume_generated :: proc() {
 	TERRAIN_GENERATED.pending = false
 	source := string(TERRAIN_GENERATED.buffer[:TERRAIN_GENERATED.length])
 	depth := string(TERRAIN_GENERATED.depth_buffer[:TERRAIN_GENERATED.depth_length])
-	thermal := string(TERRAIN_GENERATED.thermal_buffer[:TERRAIN_GENERATED.thermal_length])
-	_ = terrain_rebuild_generated(source, depth, thermal)
+	_ = terrain_rebuild_generated(source, depth)
 }
 
 @(private)
@@ -1011,9 +953,6 @@ Debug_GPU_State :: struct {
 	// the heightfield feeds the current-frame occlusion pyramid.
 	terrain_depth_pipeline: rawptr,
 	terrain_depth_shader:   rawptr,
-	// Prototype temperature fragment for the thermal G-buffer pass.
-	terrain_thermal_pipeline: rawptr,
-	terrain_thermal_shader:   rawptr,
 	// Terrain replay into the additive overdraw target (Terrain.vert + a step
 	// fragment), so the heightfield contributes to the Overdraw view.
 	terrain_overdraw_pipeline: rawptr,
@@ -1026,8 +965,6 @@ Debug_GPU_State :: struct {
 	terrain_generated_fragment: rawptr,
 	terrain_generated_depth_pipeline: rawptr,
 	terrain_generated_depth_fragment: rawptr,
-	terrain_generated_thermal_pipeline: rawptr,
-	terrain_generated_thermal_fragment: rawptr,
 	// True when terrain_pipeline is the generated graph material, whose
 	// pipeline layout includes the bindless set (set 1).
 	terrain_generated:       bool,
@@ -1511,31 +1448,7 @@ vulkan_debug_init :: proc() -> bool {
 					}
 				}
 
-				// Prototype temperature-only pipeline for the thermal G-buffer pass.
-				if therm_frag := vulkan_backend_compile_shader_impl(
-					strings.clone_to_cstring("Passes/Terrain/TerrainThermal.frag", context.temp_allocator),
-					strings.clone_to_cstring("fragment", context.temp_allocator),
-				); therm_frag != nil {
-					therm_formats := [1]vk.Format{.R16_UNORM}
-					td := tdesc
-					td.name                   = "BF_GPU.Terrain.Thermal"
-					td.fragment_shader        = therm_frag
-					td.color_formats          = therm_formats[:]
-					td.samples                = 1
-					td.depth_write            = false
-					td.depth_compare          = .LESS_OR_EQUAL
-					td.depth_bias_constant    = 0.0
-					td.depth_bias_slope       = 0.0
-					if ttp := vulkan_create_graphics_pipeline(&td); ttp != nil {
-						st.terrain_thermal_pipeline = ttp
-						st.terrain_thermal_shader = therm_frag
-					} else {
-						vulkan_backend_destroy_shader_impl(therm_frag)
-						log.warn("[BF_GPU/Vulkan] terrain: thermal pipeline failed")
-					}
-				}
-
-				// Wireframe terrain for the viewport Wireframe view. It shares the
+				// Wireframe terrain for the viewport Wireframe view.				// Wireframe terrain for the viewport Wireframe view. It shares the
 				// prototype shaders and only flips the raster fill mode; it is absent
 				// when the device lacks fillModeNonSolid and the view degrades to lit.
 				if BF_GPU_STATE.vulkan.fill_mode_non_solid_available {
@@ -2033,12 +1946,6 @@ vulkan_debug_shutdown :: proc() {
 	if st.terrain_depth_shader != nil {
 		vulkan_backend_destroy_shader_impl(st.terrain_depth_shader)
 	}
-	if st.terrain_thermal_pipeline != nil {
-		vulkan_backend_destroy_pipeline_impl(st.terrain_thermal_pipeline)
-	}
-	if st.terrain_thermal_shader != nil {
-		vulkan_backend_destroy_shader_impl(st.terrain_thermal_shader)
-	}
 	if st.terrain_overdraw_pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.terrain_overdraw_pipeline)
 	}
@@ -2056,12 +1963,6 @@ vulkan_debug_shutdown :: proc() {
 	}
 	if st.terrain_generated_depth_fragment != nil {
 		vulkan_backend_destroy_shader_impl(st.terrain_generated_depth_fragment)
-	}
-	if st.terrain_generated_thermal_pipeline != nil {
-		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_thermal_pipeline)
-	}
-	if st.terrain_generated_thermal_fragment != nil {
-		vulkan_backend_destroy_shader_impl(st.terrain_generated_thermal_fragment)
 	}
 	st.terrain_generated = false
 	if st.terrain_fragment_shader != nil {
@@ -2096,7 +1997,7 @@ debug_lines_alloc_allowed :: proc() -> bool {
 	when ODIN_DEBUG {
 		return true
 	} else {
-		return Core.RUN_EDITOR
+		return Core.engine_is_editor()
 	}
 }
 

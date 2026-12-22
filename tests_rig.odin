@@ -275,6 +275,211 @@ rig_cpu_fabrik_chain_reaches_tip :: proc(t: ^testing.T) {
 		"FABRIK root stays pinned, got %v", world_pos[1])
 }
 
+@(private)
+rig_test_foot_ik_graph :: proc() -> BG.Graph {
+	graph: BG.Graph
+	graph.kind_name = strings.clone(BG.ANIM_KIND_RIG)
+	input := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Pose Input")
+	foot := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Foot IK")
+	output := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Pose Output")
+	BG.Graph_Set_Config_Value(&graph, foot, "upper_bone", BG.Graph_Value("upper"))
+	BG.Graph_Set_Config_Value(&graph, foot, "lower_bone", BG.Graph_Value("lower"))
+	BG.Graph_Set_Config_Value(&graph, foot, "foot_bone", BG.Graph_Value("tip"))
+	BG.Graph_Set_Config_Value(&graph, foot, "pelvis_bone", BG.Graph_Value("root"))
+	BG.Graph_Set_Config_Value(&graph, foot, "lock_weight", BG.Graph_Value(f32(0.5)))
+	BG.Graph_Set_Config_Value(&graph, foot, "foot_offset", BG.Graph_Value(f32(0.1)))
+	_ = rig_test_wire(&graph, input, "Pose", foot, "Pose")
+	_ = rig_test_wire(&graph, foot, "Pose", output, "Pose")
+	return graph
+}
+
+@(private)
+rig_test_ccd_graph :: proc() -> BG.Graph {
+	graph: BG.Graph
+	graph.kind_name = strings.clone(BG.ANIM_KIND_RIG)
+	input := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Pose Input")
+	ccd := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "CCD")
+	target := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Vector3 Input")
+	make := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Make Transform")
+	output := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Pose Output")
+	BG.Graph_Set_Config_Value(&graph, ccd, "chain", BG.Graph_Value("upper, lower, tip"))
+	BG.Graph_Set_Config_Value(&graph, ccd, "joint_limit", BG.Graph_Value(f32(30)))
+	_ = rig_test_wire(&graph, input, "Pose", ccd, "Pose")
+	_ = rig_test_wire(&graph, target, "Value", make, "Position")
+	_ = rig_test_wire(&graph, make, "Transform", ccd, "Target")
+	_ = rig_test_wire(&graph, ccd, "Pose", output, "Pose")
+	return graph
+}
+
+@(private)
+rig_test_wind_graph :: proc() -> BG.Graph {
+	graph: BG.Graph
+	graph.kind_name = strings.clone(BG.ANIM_KIND_RIG)
+	input := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Pose Input")
+	wind := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Wind")
+	wind_input := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Wind Input")
+	output := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Pose Output")
+	BG.Graph_Set_Config_Value(&graph, wind, "chain", BG.Graph_Value("upper, lower, tip"))
+	BG.Graph_Set_Config_Value(&graph, wind, "strength_scale", BG.Graph_Value(f32(0.75)))
+	BG.Graph_Set_Config_Value(&graph, wind, "max_angle", BG.Graph_Value(f32(30)))
+	BG.Graph_Set_Config_Value(&graph, wind, "reference_speed", BG.Graph_Value(f32(10)))
+	_ = rig_test_wire(&graph, input, "Pose", wind, "Pose")
+	_ = rig_test_wire(&graph, wind_input, "Direction", wind, "Direction")
+	_ = rig_test_wire(&graph, wind_input, "Strength", wind, "Strength")
+	_ = rig_test_wire(&graph, wind, "Pose", output, "Pose")
+	return graph
+}
+
+@(private)
+rig_test_look_direction_graph :: proc() -> BG.Graph {
+	graph: BG.Graph
+	graph.kind_name = strings.clone(BG.ANIM_KIND_RIG)
+	input := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Pose Input")
+	look := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Look At Direction")
+	direction := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Look Direction")
+	output := BG.Graph_Add_Anim_Node(&graph, BG.Animation_Catalog(), "Pose Output")
+	BG.Graph_Set_Config_Value(&graph, look, "bone", BG.Graph_Value("lower"))
+	_ = rig_test_wire(&graph, input, "Pose", look, "Pose")
+	_ = rig_test_wire(&graph, direction, "Direction", look, "Direction")
+	_ = rig_test_wire(&graph, look, "Pose", output, "Pose")
+	return graph
+}
+
+@(test)
+rig_cpu_foot_ik_places_foot_and_drops_pelvis :: proc(t: ^testing.T) {
+	graph := Gpu_Rig_Graph{command_count = 1}
+	graph.commands[0] = Gpu_Rig_Command {
+		kind        = RIG_CMD_FOOT_IK,
+		bone_a      = 1,
+		bone_b      = 2,
+		bone_c      = 3,
+		target_bone = 0,
+		flags       = RIG_CMD_FLAG_USE_QUERY | RIG_CMD_FLAG_PELVIS_DROP,
+		weight      = 1,
+	}
+	parents := [?]u32{0xFFFFFFFF, 0, 1, 2}
+	queries := [?]Gpu_Rig_Query_Result{
+		{position = {0, -2, 0, 0}, normal = {0, 1, 0, 0}, hit = 1, bone_index = 3},
+	}
+	inst := Gpu_Rig_Instance {
+		target_weight      = 1,
+		query_result_index = 0,
+		query_result_count = 1,
+	}
+	world_pos: [4]mth.Vec3
+	world_rot: [4]quaternion128
+	rig_test_base_pose(4, world_pos[:], world_rot[:])
+
+	gpu_rig_cpu_eval(&graph, inst, nil, parents[:], world_pos[:], world_rot[:], nil, queries[:])
+
+	testing.expectf(t, math.abs(world_pos[0].y + 1) < 1e-2,
+		"pelvis drops by the unreachable distance, got %v", world_pos[0])
+	testing.expectf(t, math.abs(world_pos[3].y + 2) < 1e-2 && math.abs(world_pos[3].x) < 1e-2,
+		"foot reaches the ground query, got %v", world_pos[3])
+
+	// Foot offset lifts the target along the query normal.
+	graph.commands[0].flags = RIG_CMD_FLAG_USE_QUERY
+	graph.commands[0].pole[0] = 0.1
+	queries[0].position = {0.5, 1, 0, 0}
+	rig_test_base_pose(4, world_pos[:], world_rot[:])
+	gpu_rig_cpu_eval(&graph, inst, nil, parents[:], world_pos[:], world_rot[:], nil, queries[:])
+	testing.expectf(t, math.abs(world_pos[3].x - 0.5) < 1e-2 && math.abs(world_pos[3].y - 1.1) < 1e-2,
+		"foot offset lifts the plant target, got %v", world_pos[3])
+}
+
+@(test)
+rig_cpu_ccd_respects_joint_limit :: proc(t: ^testing.T) {
+	graph := Gpu_Rig_Graph{command_count = 1}
+	chain := [?]u32{1, 2, 3}
+	parents := [?]u32{0xFFFFFFFF, 0, 1, 2}
+	inst := Gpu_Rig_Instance {
+		target_weight   = 1,
+		target_position = {2, 2, 0, 0},
+	}
+	limited_pos: [4]mth.Vec3
+	limited_rot: [4]quaternion128
+	rig_test_base_pose(4, limited_pos[:], limited_rot[:])
+	graph.commands[0] = Gpu_Rig_Command {
+		kind         = RIG_CMD_CCD,
+		chain_offset = 0,
+		chain_count  = 3,
+		iterations   = 1,
+		weight       = 1,
+		max_angle    = 5,
+	}
+	gpu_rig_cpu_eval(&graph, inst, chain[:], parents[:], limited_pos[:], limited_rot[:])
+
+	free_pos: [4]mth.Vec3
+	free_rot: [4]quaternion128
+	rig_test_base_pose(4, free_pos[:], free_rot[:])
+	graph.commands[0].max_angle = 180
+	gpu_rig_cpu_eval(&graph, inst, chain[:], parents[:], free_pos[:], free_rot[:])
+
+	target := mth.Vec3{2, 2, 0}
+	limited_dist := mth.vec3_len(mth.vec3_sub(target, limited_pos[3]))
+	free_dist := mth.vec3_len(mth.vec3_sub(target, free_pos[3]))
+	testing.expectf(t, free_dist < limited_dist,
+		"unconstrained CCD reaches closer than the 5 degree limited solve (%f vs %f)", free_dist, limited_dist)
+	testing.expectf(t, limited_dist < mth.vec3_len(mth.vec3_sub(target, {0, 3, 0})),
+		"limited CCD still makes progress toward the target")
+}
+
+@(test)
+rig_cpu_wind_bends_chain_along_cell_wind :: proc(t: ^testing.T) {
+	graph := Gpu_Rig_Graph{command_count = 1}
+	graph.commands[0] = Gpu_Rig_Command {
+		kind         = RIG_CMD_WIND,
+		chain_offset = 0,
+		chain_count  = 3,
+		weight       = 1,
+		max_angle    = 35,
+	}
+	graph.commands[0].pole[0] = 8
+	chain := [?]u32{1, 2, 3}
+	parents := [?]u32{0xFFFFFFFF, 0, 1, 2}
+	inst := Gpu_Rig_Instance{}
+	inst.wind = {8, 0, 0, 1}
+	world_pos: [4]mth.Vec3
+	world_rot: [4]quaternion128
+	rig_test_base_pose(4, world_pos[:], world_rot[:])
+
+	gpu_rig_cpu_eval(&graph, inst, chain[:], parents[:], world_pos[:], world_rot[:])
+
+	testing.expectf(t, world_pos[3].x > 0.1, "wind bends the chain toward +X, got %v", world_pos[3])
+	testing.expectf(t, math.abs(world_pos[1].x) < 1e-4 && math.abs(world_pos[1].y - 1) < 1e-4,
+		"wind keeps the chain root pinned, got %v", world_pos[1])
+
+	// Calm cells leave the pose untouched.
+	calm := Gpu_Rig_Instance{}
+	rig_test_base_pose(4, world_pos[:], world_rot[:])
+	gpu_rig_cpu_eval(&graph, calm, chain[:], parents[:], world_pos[:], world_rot[:])
+	testing.expectf(t, math.abs(world_pos[3].x) < 1e-4 && math.abs(world_pos[3].y - 3) < 1e-4,
+		"zero wind leaves the chain vertical, got %v", world_pos[3])
+}
+
+@(test)
+rig_cpu_look_at_uses_look_direction :: proc(t: ^testing.T) {
+	graph := Gpu_Rig_Graph{command_count = 1}
+	graph.commands[0] = Gpu_Rig_Command {
+		kind      = RIG_CMD_LOOK_AT,
+		bone_a    = 2,
+		flags     = RIG_CMD_FLAG_LOOK_DIRECTION,
+		max_angle = 180,
+		weight    = 1,
+	}
+	inst := Gpu_Rig_Instance{}
+	inst.look_direction = {1, 0, 0, 1}
+	parents := [?]u32{0xFFFFFFFF, 0, 1, 2}
+	world_pos: [4]mth.Vec3
+	world_rot: [4]quaternion128
+	rig_test_base_pose(4, world_pos[:], world_rot[:])
+
+	gpu_rig_cpu_eval(&graph, inst, nil, parents[:], world_pos[:], world_rot[:])
+
+	forward := rig_quat_rotate_vec(world_rot[2], mth.Vec3{0, 1, 0})
+	testing.expectf(t, forward.x > 0.999, "look direction aligns the bone with +X, got %v", forward)
+}
+
 @(test)
 rig_cpu_physics_pose_blends_weight :: proc(t: ^testing.T) {
 	graph := Gpu_Rig_Graph{command_count = 1}
@@ -364,6 +569,79 @@ gpu_rig_load_graph_lowers_rig_nodes :: proc(t: ^testing.T) {
 	defer BG.Graph_Free(&anim_graph)
 	_, wrong_ok := gpu_rig_load_graph(&gpu, &anim_graph, resolver)
 	testing.expect(t, !wrong_ok, "non-Rig graphs are rejected")
+}
+
+@(test)
+gpu_rig_load_graph_lowers_wind :: proc(t: ^testing.T) {
+	gpu := GPU_Scene{}
+	src := rig_test_skeleton()
+	defer rig_test_skeleton_destroy(&src)
+	resolver := rig_resolver_from_source(&src)
+	defer delete(gpu.rig_graphs)
+	defer delete(gpu.rig_chain_bones)
+
+	wind_graph := rig_test_wind_graph()
+	defer BG.Graph_Free(&wind_graph)
+	wind_index, wind_ok := gpu_rig_load_graph(&gpu, &wind_graph, resolver)
+	testing.expect(t, wind_ok, "Wind graph loads")
+	if wind_ok {
+		cmd := gpu.rig_graphs[wind_index].commands[0]
+		testing.expect_value(t, cmd.kind, RIG_CMD_WIND)
+		testing.expect_value(t, cmd.chain_count, u32(3))
+		testing.expect_value(t, cmd.weight, f32(0.75))
+		testing.expect_value(t, cmd.max_angle, f32(30))
+		testing.expect_value(t, cmd.pole[0], f32(10))
+	}
+}
+
+@(test)
+gpu_rig_load_graph_lowers_foot_ccd_and_look_direction :: proc(t: ^testing.T) {
+	gpu := GPU_Scene{}
+	src := rig_test_skeleton()
+	defer rig_test_skeleton_destroy(&src)
+	resolver := rig_resolver_from_source(&src)
+	defer delete(gpu.rig_graphs)
+	defer delete(gpu.rig_chain_bones)
+
+	foot_graph := rig_test_foot_ik_graph()
+	defer BG.Graph_Free(&foot_graph)
+	foot_index, foot_ok := gpu_rig_load_graph(&gpu, &foot_graph, resolver)
+	testing.expect(t, foot_ok, "Foot IK graph loads")
+	if foot_ok {
+		cmd := gpu.rig_graphs[foot_index].commands[0]
+		testing.expect_value(t, cmd.kind, RIG_CMD_FOOT_IK)
+		testing.expect(t, (cmd.flags & RIG_CMD_FLAG_USE_QUERY) != 0, "Foot IK uses the ground query")
+		testing.expect(t, (cmd.flags & RIG_CMD_FLAG_PELVIS_DROP) != 0, "Foot IK drops the pelvis")
+		testing.expect_value(t, cmd.bone_a, u32(1))
+		testing.expect_value(t, cmd.bone_b, u32(2))
+		testing.expect_value(t, cmd.bone_c, u32(3))
+		testing.expect_value(t, cmd.target_bone, u32(0))
+		testing.expect_value(t, cmd.weight, f32(0.5))
+		testing.expect_value(t, cmd.pole[0], f32(0.1))
+	}
+
+	ccd_graph := rig_test_ccd_graph()
+	defer BG.Graph_Free(&ccd_graph)
+	ccd_index, ccd_ok := gpu_rig_load_graph(&gpu, &ccd_graph, resolver)
+	testing.expect(t, ccd_ok, "CCD graph loads")
+	if ccd_ok {
+		cmd := gpu.rig_graphs[ccd_index].commands[0]
+		testing.expect_value(t, cmd.kind, RIG_CMD_CCD)
+		testing.expect_value(t, cmd.max_angle, f32(30))
+		testing.expect_value(t, cmd.chain_count, u32(3))
+	}
+
+	look_graph := rig_test_look_direction_graph()
+	defer BG.Graph_Free(&look_graph)
+	look_index, look_ok := gpu_rig_load_graph(&gpu, &look_graph, resolver)
+	testing.expect(t, look_ok, "Look At Direction graph loads")
+	if look_ok {
+		cmd := gpu.rig_graphs[look_index].commands[0]
+		testing.expect_value(t, cmd.kind, RIG_CMD_LOOK_AT)
+		testing.expect(t, (cmd.flags & RIG_CMD_FLAG_LOOK_DIRECTION) != 0,
+			"Look At Direction reads the runtime look direction")
+		testing.expect_value(t, cmd.bone_a, u32(2))
+	}
 }
 
 @(test)

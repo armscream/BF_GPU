@@ -66,23 +66,30 @@ VULKAN_PIPELINE_CACHE_TLS: vk.PipelineCache
 @(private)
 VULKAN_PIPELINE_CACHE_FILE: string = "bin/shader_cache/pipeline.cache"
 
-// Lookup order for a caller-supplied relative path; extension root lets
-// BF_GPU_Mesh hand its shaders over as relative paths.
+// Lookup order for a caller-supplied relative path. Extensions register their
+// own roots at runtime through Renderer_Extension_Host.register_shader_root;
+// the base renderer root is always present first.
 @(private)
-SHADER_ROOT_PATHS := []string {
-	"Engine/src/Modules/BF_GPU/Shaders/",
-	"Engine/src/Extensions/BF_GPU_Mesh/Shaders/",
-}
+SHADER_ROOT_PATHS: [dynamic]string
 
 // Pre-compiled SPIR-V roots, joined with the executable directory at lookup.
 @(private)
-PRECOMPILED_ROOT_PATHS := []string {
-	"shaders/Engine/src/Modules/BF_GPU/Shaders/",
-	"shaders/Engine/src/Extensions/BF_GPU_Mesh/Shaders/",
+PRECOMPILED_ROOT_PATHS: [dynamic]string
+
+@(private)
+SHADER_ROOTS_INITIALIZED: bool
+
+@(private)
+vulkan_shader_roots_ensure :: proc() {
+	if SHADER_ROOTS_INITIALIZED do return
+	SHADER_ROOTS_INITIALIZED = true
+	append(&SHADER_ROOT_PATHS, "Engine/src/Modules/BF_GPU/Shaders/")
+	append(&PRECOMPILED_ROOT_PATHS, "shaders/Engine/src/Modules/BF_GPU/Shaders/")
 }
 
 
 vulkan_shader_cache_init :: proc() -> bool {
+	vulkan_shader_roots_ensure()
 	if VULKAN_SHADER_MAP == nil {
 		VULKAN_SHADER_MAP = make(Vulkan_Shader_Map, 32)
 	}
@@ -230,6 +237,7 @@ vulkan_write_pipeline_cache_file :: proc(data: []byte) {
 // precompiled .spv so runtime can run without GLSL source. Canonical key must
 // stay stable across runs; returns ("", false) on miss.
 vulkan_resolve_shader_path :: proc(requested: string) -> (string, bool) {
+	vulkan_shader_roots_ensure()
 	if requested == "" do return "", false
 
 	if os.is_absolute_path(requested) {

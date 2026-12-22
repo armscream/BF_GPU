@@ -689,8 +689,8 @@ renderer_service_socket_world_transform :: proc(
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
 
-	transform := ode.table__get_component_by_entity(&s.world.builtin.transform, entity)
-	model := ode.table__get_component_by_entity(&s.world.builtin.render_model, entity)
+	transform := ECS.table_get_component(&s.world.builtin.transform, entity)
+	model := ECS.table_get_component(&s.world.builtin.render_model, entity)
 	if transform == nil || model == nil do return false
 
 	world := transform.world
@@ -721,7 +721,7 @@ renderer_service_set_entity_world_transform :: proc(
 	entity := entity_from_handle(handle)
 	if entity == ECS.ENTITY_INVALID do return false
 
-	transform := ode.table__get_component_by_entity(&s.world.builtin.transform, entity)
+	transform := ECS.table_get_component(&s.world.builtin.transform, entity)
 	if transform == nil do return false
 
 	next := world^

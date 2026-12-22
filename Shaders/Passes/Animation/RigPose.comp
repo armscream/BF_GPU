@@ -33,9 +33,13 @@
 #define RIG_CMD_STRETCH 6u
 #define RIG_CMD_PHYSICS_POSE 7u
 #define RIG_CMD_FULL_BODY_IK 8u
+#define RIG_CMD_FOOT_IK 9u
+#define RIG_CMD_WIND 10u
 
 #define RIG_CMD_FLAG_STRETCH 1u
 #define RIG_CMD_FLAG_USE_QUERY 2u
+#define RIG_CMD_FLAG_PELVIS_DROP 4u
+#define RIG_CMD_FLAG_LOOK_DIRECTION 8u
 
 #define RIG_INSTANCE_ENABLED 1u
 #define RIG_INSTANCE_CPU_PATH 2u
@@ -147,11 +151,14 @@ struct GpuRigInstance {
     uint physics_body_base;
     uint physics_body_count;
     uint query_result_index;
+    uint query_result_count;
     uint flags;
     float physics_weight;
     float target_weight;
     float target_position[4];
     float pole[4];
+    float look_direction[4];
+    float wind[4];
 };
 layout(buffer_reference, std430) readonly restrict buffer RigInstanceBuffer { GpuRigInstance data[]; };
 
@@ -495,22 +502,18 @@ float command_weight(GpuRigCommand cmd, GpuRigInstance rig) {
     return clamp(cmd.weight, 0.0, 1.0) * clamp(rig.target_weight, 0.0, 1.0);
 }
 
-void exec_two_bone_ik(
+void two_bone_solve(
     GpuRigCommand cmd, GpuRigInstance rig,
-    GpuSkinModel m, uint rig_base, uint joint_count
+    GpuSkinModel m, uint rig_base, uint joint_count,
+    uint a, uint b, uint c, vec3 target, float weight
 ) {
-    float weight = command_weight(cmd, rig);
-    if (weight <= 0.0) return;
-    if (cmd.bone_a >= joint_count || cmd.bone_b >= joint_count || cmd.bone_c >= joint_count) return;
-
-    vec3 pa = bone_position(rig_base, cmd.bone_a);
-    vec3 pb = bone_position(rig_base, cmd.bone_b);
-    vec3 pc_pos = bone_position(rig_base, cmd.bone_c);
+    if (a >= joint_count || b >= joint_count || c >= joint_count) return;
+    vec3 pa = bone_position(rig_base, a);
+    vec3 pb = bone_position(rig_base, b);
+    vec3 pc_pos = bone_position(rig_base, c);
     float l1 = length(pb - pa);
     float l2 = length(pc_pos - pb);
     if (l1 <= 1e-5 || l2 <= 1e-5) return;
-
-    vec3 target = command_target(cmd, rig);
     vec3 to_target = target - pa;
     float dist = length(to_target);
     if (dist <= 1e-5) return;
@@ -535,22 +538,93 @@ void exec_two_bone_ik(
     vec3 end = pa + direction * dist_clamped;
 
     vec4 root_delta = quat_scaled(quat_between(pb - pa, mid - pa), weight);
-    rotate_subtree(m, rig_base, joint_count, cmd.bone_a, pa, root_delta);
-    vec3 pb_new = bone_position(rig_base, cmd.bone_b);
-    vec3 pc_new = bone_position(rig_base, cmd.bone_c);
+    rotate_subtree(m, rig_base, joint_count, a, pa, root_delta);
+    vec3 pb_new = bone_position(rig_base, b);
+    vec3 pc_new = bone_position(rig_base, c);
     vec4 mid_delta = quat_scaled(quat_between(pc_new - pb_new, end - pb_new), weight);
-    rotate_subtree(m, rig_base, joint_count, cmd.bone_b, pb_new, mid_delta);
+    rotate_subtree(m, rig_base, joint_count, b, pb_new, mid_delta);
+}
+
+void exec_two_bone_ik(
+    GpuRigCommand cmd, GpuRigInstance rig,
+    GpuSkinModel m, uint rig_base, uint joint_count
+) {
+    float weight = command_weight(cmd, rig);
+    if (weight <= 0.0) return;
+    two_bone_solve(cmd, rig, m, rig_base, joint_count, cmd.bone_a, cmd.bone_b, cmd.bone_c, command_target(cmd, rig), weight);
+}
+
+void exec_foot_ik(
+    GpuRigCommand cmd, GpuRigInstance rig,
+    GpuSkinModel m, uint rig_base, uint joint_count
+) {
+    float weight = clamp(cmd.weight, 0.0, 1.0) * clamp(rig.target_weight, 0.0, 1.0);
+    if (weight <= 0.0) return;
+    if (cmd.bone_a >= joint_count || cmd.bone_b >= joint_count || cmd.bone_c >= joint_count) return;
+    float l1 = length(bone_position(rig_base, cmd.bone_b) - bone_position(rig_base, cmd.bone_a));
+    float l2 = length(bone_position(rig_base, cmd.bone_c) - bone_position(rig_base, cmd.bone_b));
+    if (l1 <= 1e-5 || l2 <= 1e-5) return;
+
+    vec3 target = vec3(0.0);
+    vec3 normal = vec3(0.0, 1.0, 0.0);
+    bool hit = false;
+    bool have_target = false;
+    uint base = rig.query_result_index;
+    uint count = rig.query_result_count;
+    if (count == 0u && base < pc.query_count) count = 1u;
+    uint first_hit = 0xFFFFFFFFu;
+    uint matched = 0xFFFFFFFFu;
+    for (uint i = 0u; i < count; ++i) {
+        uint q_index = base + i;
+        if (q_index >= pc.query_count) break;
+        GpuRigQueryResult q = pc.queries.data[q_index];
+        if (q.hit == 0u) continue;
+        if (first_hit == 0xFFFFFFFFu) first_hit = q_index;
+        if (q.bone_index == cmd.bone_c) { matched = q_index; break; }
+    }
+    uint chosen = matched != 0xFFFFFFFFu ? matched : first_hit;
+    if (chosen != 0xFFFFFFFFu) {
+        GpuRigQueryResult q = pc.queries.data[chosen];
+        target = vec3(q.position[0], q.position[1], q.position[2]);
+        normal = vec3(q.normal[0], q.normal[1], q.normal[2]);
+        if (length(normal) <= 1e-5) normal = vec3(0.0, 1.0, 0.0);
+        normal = normalize(normal);
+        hit = true;
+        have_target = true;
+    } else if (rig.target_weight > 0.0) {
+        target = vec3(rig.target_position[0], rig.target_position[1], rig.target_position[2]);
+        have_target = true;
+    }
+    if (!have_target) return;
+    float offset = cmd.pole.x;
+    if (offset != 0.0) target += (hit ? normal : vec3(0.0, 1.0, 0.0)) * offset;
+    if ((cmd.flags & RIG_CMD_FLAG_PELVIS_DROP) != 0u && cmd.target_bone < 0xFFFFFFFFu && cmd.target_bone < joint_count) {
+        float dist = length(target - bone_position(rig_base, cmd.bone_a));
+        float excess = dist - (l1 + l2);
+        if (excess > 1e-4) translate_subtree(m, rig_base, joint_count, cmd.target_bone, vec3(0.0, -excess, 0.0));
+    }
+    two_bone_solve(cmd, rig, m, rig_base, joint_count, cmd.bone_a, cmd.bone_b, cmd.bone_c, target, weight);
 }
 
 void exec_look_at(
     GpuRigCommand cmd, GpuRigInstance rig,
     GpuSkinModel m, uint rig_base, uint joint_count
 ) {
-    float weight = command_weight(cmd, rig);
-    if (weight <= 0.0) return;
     if (cmd.bone_a >= joint_count) return;
     vec3 bone_pos = bone_position(rig_base, cmd.bone_a);
-    vec3 to_target = command_target(cmd, rig) - bone_pos;
+    vec3 to_target;
+    float weight;
+    if ((cmd.flags & RIG_CMD_FLAG_LOOK_DIRECTION) != 0u) {
+        vec3 direction = vec3(rig.look_direction[0], rig.look_direction[1], rig.look_direction[2]);
+        if (length(direction) <= 1e-5) return;
+        weight = clamp(cmd.weight, 0.0, 1.0) * clamp(rig.look_direction[3], 0.0, 1.0);
+        if (weight <= 0.0) return;
+        to_target = normalize(direction) * 1000.0;
+    } else {
+        weight = command_weight(cmd, rig);
+        if (weight <= 0.0) return;
+        to_target = command_target(cmd, rig) - bone_pos;
+    }
     if (length(to_target) <= 1e-5) return;
     vec3 forward = quat_rotate(bone_rotation(rig_base, cmd.bone_a), vec3(0.0, 1.0, 0.0));
     vec4 delta = quat_between(forward, to_target);
@@ -565,6 +639,49 @@ void exec_look_at(
         }
     }
     rotate_subtree(m, rig_base, joint_count, cmd.bone_a, bone_pos, quat_scaled(delta, weight));
+}
+
+void exec_ccd(
+    GpuRigCommand cmd, GpuRigInstance rig,
+    GpuSkinModel m, uint rig_base, uint joint_count
+) {
+    float weight = command_weight(cmd, rig);
+    if (weight <= 0.0) return;
+    int count = int(min(cmd.chain_count, RIG_MAX_CHAIN_BONES));
+    uint start = cmd.chain_offset;
+    if (count < 2) return;
+    uint chain[RIG_MAX_CHAIN_BONES];
+    for (int i = 0; i < count; ++i) {
+        uint bone = pc.chains.data[start + uint(i)];
+        if (bone >= joint_count) return;
+        chain[i] = bone;
+    }
+    vec3 target = command_target(cmd, rig);
+    uint tip = chain[count - 1];
+    int iters = int(clamp(cmd.iterations, 1u, 32u));
+    float max_angle = cmd.max_angle > 0.0 ? radians(cmd.max_angle) : 0.0;
+    for (int iter = 0; iter < iters; ++iter) {
+        for (int i = count - 2; i >= 0; --i) {
+            uint joint = chain[i];
+            vec3 joint_pos = bone_position(rig_base, joint);
+            vec3 tip_pos = bone_position(rig_base, tip);
+            vec3 to_target = target - joint_pos;
+            if (length(to_target) <= 1e-5) continue;
+            vec4 delta = quat_between(tip_pos - joint_pos, to_target);
+            if (max_angle > 0.0) {
+                vec4 q = quat_norm(delta);
+                if (q.w < 0.0) q = -q;
+                float vlen = length(q.xyz);
+                if (vlen > 1e-7) {
+                    float angle = 2.0 * atan(vlen, q.w);
+                    if (angle > max_angle) delta = quat_from_axis_angle(q.xyz / vlen, max_angle);
+                }
+            }
+            delta = quat_scaled(delta, weight);
+            rotate_subtree(m, rig_base, joint_count, joint, joint_pos, delta);
+        }
+        if (length(target - bone_position(rig_base, tip)) <= 0.001) break;
+    }
 }
 
 void exec_fabrik(
@@ -626,6 +743,52 @@ void exec_fabrik(
         vec3 want_dir = normalize(positions[i + 1] - positions[i]);
         vec4 delta = quat_scaled(quat_between(cur_dir, want_dir), weight);
         rotate_subtree(m, rig_base, joint_count, bone, cur, delta);
+    }
+}
+
+void exec_wind(
+    GpuRigCommand cmd, GpuRigInstance rig,
+    GpuSkinModel m, uint rig_base, uint joint_count
+) {
+    if (cmd.weight <= 0.0) return;
+    vec3 wind = vec3(rig.wind[0], rig.wind[1], rig.wind[2]);
+    float speed = length(wind);
+    if (speed <= 1e-5) return;
+    int count = int(min(cmd.chain_count, RIG_MAX_CHAIN_BONES));
+    uint start = cmd.chain_offset;
+    if (count < 2) return;
+    uint chain[RIG_MAX_CHAIN_BONES];
+    for (int i = 0; i < count; ++i) {
+        uint bone = pc.chains.data[start + uint(i)];
+        if (bone >= joint_count) return;
+        chain[i] = bone;
+    }
+    float reference = cmd.pole.x > 0.0 ? cmd.pole.x : 8.0;
+    float response = clamp(speed / reference, 0.0, 1.0) * clamp(cmd.weight, 0.0, 1.0);
+    if (response <= 0.0) return;
+    float max_angle = cmd.max_angle > 0.0 ? radians(cmd.max_angle) : 0.0;
+    if (max_angle <= 0.0) return;
+    float per_joint = max_angle * response / float(count - 1);
+    if (per_joint <= 0.0) return;
+    vec3 wdir = wind / speed;
+    for (int i = 0; i < count - 1; ++i) {
+        uint bone = chain[i];
+        uint child = chain[i + 1];
+        vec3 bone_pos = bone_position(rig_base, bone);
+        vec3 cur = bone_position(rig_base, child) - bone_pos;
+        if (length(cur) <= 1e-5) continue;
+        vec4 delta = quat_between(cur, wdir);
+        vec4 q = quat_norm(delta);
+        if (q.w < 0.0) q = -q;
+        float vlen = length(q.xyz);
+        if (vlen > 1e-7) {
+            float angle = 2.0 * atan(vlen, q.w);
+            if (angle > per_joint) delta = quat_from_axis_angle(q.xyz / vlen, per_joint);
+            else delta = q;
+        } else {
+            delta = vec4(0.0, 0.0, 0.0, 1.0);
+        }
+        rotate_subtree(m, rig_base, joint_count, bone, bone_pos, delta);
     }
 }
 
@@ -699,9 +862,14 @@ void main() {
     case RIG_CMD_LOOK_AT:
         exec_look_at(cmd, rig, m, rig.bone_pose_base, joint_count);
         break;
+    case RIG_CMD_FOOT_IK:
+        exec_foot_ik(cmd, rig, m, rig.bone_pose_base, joint_count);
+        break;
     case RIG_CMD_FABRIK:
-    case RIG_CMD_CCD:
         exec_fabrik(cmd, rig, m, rig.bone_pose_base, joint_count);
+        break;
+    case RIG_CMD_CCD:
+        exec_ccd(cmd, rig, m, rig.bone_pose_base, joint_count);
         break;
     case RIG_CMD_FULL_BODY_IK:
         if (cmd.chain_count >= 2u) {
@@ -712,6 +880,9 @@ void main() {
         break;
     case RIG_CMD_PHYSICS_POSE:
         exec_physics_pose(cmd, rig, m, rig.bone_pose_base, joint_count);
+        break;
+    case RIG_CMD_WIND:
+        exec_wind(cmd, rig, m, rig.bone_pose_base, joint_count);
         break;
     case RIG_CMD_TWIST:
     case RIG_CMD_SPRING:

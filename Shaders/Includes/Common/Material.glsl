@@ -34,7 +34,7 @@ struct Material {
     // Authored greyscale thermal mask, sampled only by the thermal overlay pass.
     // Keeps the pre-thermal 144-byte Material layout (this slot replaces the old
     // trailing padding word), so cached shaders stay binary compatible.
-    uint thermalMaskTexture;
+    uint customTexture0;
 };
 
 layout(buffer_reference, std430) readonly restrict buffer MaterialBuffer { Material data[]; };
@@ -111,6 +111,6 @@ vec4 sample_material_texture(uint packedVal, vec2 uv) {
 #define HAS_SPECULAR_TEX(mat)           HAS_VALID_TEXTURE((mat).specularTexture)
 #define HAS_SPECULAR_COLOR_TEX(mat)     HAS_VALID_TEXTURE((mat).specularColorTexture)
 #define HAS_VIDEO_TEX(mat)              HAS_VALID_TEXTURE((mat).videoTexture)
-#define HAS_THERMAL_MASK_TEX(mat)       HAS_VALID_TEXTURE((mat).thermalMaskTexture)
+#define HAS_CUSTOM_TEXTURE_0(mat)       HAS_VALID_TEXTURE((mat).customTexture0)
 
 #endif

@@ -17,6 +17,7 @@ package BF_GPU
 import "core:math"
 import "core:strings"
 
+import Core "../../Core"
 import mth "../../Core/BF_Math"
 import BG "../BF_Graph"
 
@@ -37,10 +38,14 @@ RIG_CMD_SPRING :: u32(5)
 RIG_CMD_STRETCH :: u32(6)
 RIG_CMD_PHYSICS_POSE :: u32(7)
 RIG_CMD_FULL_BODY_IK :: u32(8)
+RIG_CMD_FOOT_IK :: u32(9)
+RIG_CMD_WIND :: u32(10)
 
 // Command flags.
 RIG_CMD_FLAG_STRETCH :: u32(1 << 0)
 RIG_CMD_FLAG_USE_QUERY :: u32(1 << 1)
+RIG_CMD_FLAG_PELVIS_DROP :: u32(1 << 2)
+RIG_CMD_FLAG_LOOK_DIRECTION :: u32(1 << 3)
 
 // Rig instance flags.
 RIG_INSTANCE_ENABLED :: u32(1 << 0)
@@ -82,20 +87,23 @@ Gpu_Rig_Graph :: struct {
 
 // Gpu_Rig_Instance mirrors RigPose.comp::GpuRigInstance. The trailing vec4
 // fields are declared as scalar arrays in GLSL so std430 does not round the
-// 72-byte struct up to 80.
+// struct up; keep the field order in sync with the shader.
 Gpu_Rig_Instance :: struct {
-	rig_graph_index:    u32,
-	bone_pose_base:     u32,
-	cpu_pose_base:      u32,
-	joint_count:        u32,
-	physics_body_base:  u32,
-	physics_body_count: u32,
-	query_result_index: u32,
-	flags:              u32,
-	physics_weight:     f32,
-	target_weight:      f32,
-	target_position:    [4]f32,
-	pole:               [4]f32,
+	rig_graph_index:     u32,
+	bone_pose_base:      u32,
+	cpu_pose_base:       u32,
+	joint_count:         u32,
+	physics_body_base:   u32,
+	physics_body_count:  u32,
+	query_result_index:  u32,
+	query_result_count:  u32,
+	flags:               u32,
+	physics_weight:      f32,
+	target_weight:       f32,
+	target_position:     [4]f32,
+	pole:                [4]f32,
+	look_direction:      [4]f32,
+	wind:                [4]f32, // xyz world wind velocity for RIG_CMD_WIND
 }
 
 // Gpu_Bone_Pose stores a world transform matrix for one joint. It is written by
@@ -125,7 +133,7 @@ Gpu_Rig_Query_Result :: struct {
 
 #assert(size_of(Gpu_Rig_Command) == 80)
 #assert(size_of(Gpu_Rig_Graph) == 16 + RIG_MAX_COMMANDS * 80)
-#assert(size_of(Gpu_Rig_Instance) == 72)
+#assert(size_of(Gpu_Rig_Instance) == 108)
 #assert(size_of(Gpu_Bone_Pose) == 64)
 #assert(size_of(Gpu_Rig_Physics_Body) == 40)
 #assert(size_of(Gpu_Rig_Query_Result) == 48)
@@ -334,12 +342,25 @@ gpu_rig_load_graph :: proc(
 			} else if chain, found := rig_find_program_chain(&result.program, node_index); found && len(chain.bones) > 0 {
 				cmd.bone_a = rig_resolve_name(&res_copy, chain.bones[0])
 			}
+			if rig_cfg_string(graph, node.source_id, "target_mode", "position") != "position" {
+				cmd.flags |= RIG_CMD_FLAG_LOOK_DIRECTION
+			}
+			cmd.max_angle = rig_cfg_float(graph, node.source_id, "max_angle", 60)
+			include = cmd.bone_a < RIG_BONE_INVALID
+
+		case .Look_At_Direction:
+			cmd.kind = RIG_CMD_LOOK_AT
+			cmd.flags |= RIG_CMD_FLAG_LOOK_DIRECTION
+			cmd.bone_a = rig_resolve_name(&res_copy, rig_cfg_string(graph, node.source_id, "bone", ""))
 			cmd.max_angle = rig_cfg_float(graph, node.source_id, "max_angle", 60)
 			include = cmd.bone_a < RIG_BONE_INVALID
 
 		case .FABRIK, .CCD:
 			cmd.kind = node.kind == .CCD ? RIG_CMD_CCD : RIG_CMD_FABRIK
 			cmd.iterations = u32(clamp(rig_cfg_int(graph, node.source_id, "iterations", 8), 1, 32))
+			if node.kind == .CCD {
+				cmd.max_angle = rig_cfg_float(graph, node.source_id, "joint_limit", 45)
+			}
 			if chain, found := rig_find_program_chain(&result.program, node_index); found {
 				include = rig_append_chain(&cmd, chain.bones[:], &res_copy, &local_chains, global_chain_base)
 			}
@@ -365,11 +386,22 @@ gpu_rig_load_graph :: proc(
 			}
 
 		case .Foot_IK:
-			cmd.kind = RIG_CMD_TWO_BONE_IK
+			cmd.kind = RIG_CMD_FOOT_IK
 			cmd.flags |= RIG_CMD_FLAG_USE_QUERY
-			cmd.bone_a = rig_resolve_name(&res_copy, rig_cfg_string(graph, node.source_id, "hip_bone"))
-			cmd.bone_b = rig_resolve_name(&res_copy, rig_cfg_string(graph, node.source_id, "pelvis_bone"))
-			cmd.bone_c = rig_resolve_name(&res_copy, rig_cfg_string(graph, node.source_id, "foot_bone"))
+			upper := rig_cfg_string(graph, node.source_id, "upper_bone", "")
+			lower := rig_cfg_string(graph, node.source_id, "lower_bone", "")
+			cmd.bone_a = rig_resolve_name(&res_copy, upper)
+			cmd.bone_b = rig_resolve_name(&res_copy, lower)
+			cmd.bone_c = rig_resolve_name(&res_copy, rig_cfg_string(graph, node.source_id, "foot_bone", ""))
+			pelvis := rig_resolve_name(&res_copy, rig_cfg_string(graph, node.source_id, "pelvis_bone", ""))
+			if pelvis < RIG_BONE_INVALID {
+				cmd.target_bone = pelvis
+				if rig_cfg_bool(graph, node.source_id, "pelvis_drop", true) {
+					cmd.flags |= RIG_CMD_FLAG_PELVIS_DROP
+				}
+			}
+			cmd.weight = rig_cfg_float(graph, node.source_id, "lock_weight", 1)
+			cmd.pole[0] = rig_cfg_float(graph, node.source_id, "foot_offset", 0)
 			include = cmd.bone_a < RIG_BONE_INVALID && cmd.bone_b < RIG_BONE_INVALID && cmd.bone_c < RIG_BONE_INVALID
 
 		case .Hand_IK:
@@ -385,7 +417,16 @@ gpu_rig_load_graph :: proc(
 				include = rig_append_chain(&cmd, chain.bones[:], &res_copy, &local_chains, global_chain_base)
 			}
 
-		case .Spring_Bone, .Inertia, .Wind:
+		case .Wind:
+			cmd.kind = RIG_CMD_WIND
+			cmd.weight = rig_cfg_float(graph, node.source_id, "strength_scale", 1)
+			cmd.max_angle = rig_cfg_float(graph, node.source_id, "max_angle", 35)
+			cmd.pole[0] = rig_cfg_float(graph, node.source_id, "reference_speed", 8)
+			if chain, found := rig_find_program_chain(&result.program, node_index); found {
+				include = rig_append_chain(&cmd, chain.bones[:], &res_copy, &local_chains, global_chain_base)
+			}
+
+		case .Spring_Bone, .Inertia:
 			cmd.kind = RIG_CMD_SPRING
 			cmd.weight = rig_cfg_float(graph, node.source_id, "stiffness", 80)
 			cmd.max_angle = rig_cfg_float(graph, node.source_id, "damping", 12)
@@ -505,6 +546,7 @@ gpu_entity_set_rig_queries :: proc(
 	if state == nil do return false
 	clear(&state.queries)
 	if len(results) > 0 do append(&state.queries, ..results)
+	if len(results) > 0 && state.target_weight <= 0 do state.target_weight = 1
 	return true
 }
 
@@ -662,19 +704,52 @@ rig_command_target :: proc(
 }
 
 @(private = "file")
-rig_cpu_two_bone_ik :: proc(
+rig_foot_target :: proc(
 	cmd: ^Gpu_Rig_Command,
 	inst: ^Gpu_Rig_Instance,
-	parents: []u32,
 	queries: []Gpu_Rig_Query_Result,
+) -> (position: mth.Vec3, normal: mth.Vec3, hit: bool, ok: bool) {
+	base := int(inst.query_result_index)
+	count := int(inst.query_result_count)
+	if count <= 0 && base >= 0 && base < len(queries) do count = 1
+	first_hit := -1
+	matched := -1
+	for i in 0 ..< count {
+		q_index := base + i
+		if q_index < 0 || q_index >= len(queries) do break
+		q := queries[q_index]
+		if q.hit == 0 do continue
+		if first_hit < 0 do first_hit = q_index
+		if q.bone_index == cmd.bone_c {
+			matched = q_index
+			break
+		}
+	}
+	chosen := matched >= 0 ? matched : first_hit
+	if chosen >= 0 {
+		q := queries[chosen]
+		normal = {q.normal[0], q.normal[1], q.normal[2]}
+		if mth.vec3_len(normal) <= 1e-5 do normal = {0, 1, 0}
+		return {q.position[0], q.position[1], q.position[2]}, mth.vec3_norm(normal), true, true
+	}
+	if inst.target_weight > 0 {
+		return {inst.target_position[0], inst.target_position[1], inst.target_position[2]}, {0, 1, 0}, false, true
+	}
+	return {}, {0, 1, 0}, false, false
+}
+
+@(private = "file")
+rig_two_bone_solve :: proc(
+	parents: []u32,
 	world_pos: []mth.Vec3,
 	world_rot: []quaternion128,
+	a, b, c: int,
+	target: mth.Vec3,
+	weight: f32,
+	stretch: bool,
+	max_stretch: f32,
+	pole: mth.Vec3,
 ) {
-	weight := rig_clamp01(cmd.weight) * rig_clamp01(inst.target_weight)
-	if weight <= 0 do return
-	a := int(cmd.bone_a)
-	b := int(cmd.bone_b)
-	c := int(cmd.bone_c)
 	if a >= len(world_pos) || b >= len(world_pos) || c >= len(world_pos) do return
 	pa := world_pos[a]
 	pb := world_pos[b]
@@ -682,21 +757,16 @@ rig_cpu_two_bone_ik :: proc(
 	l1 := mth.vec3_len(mth.vec3_sub(pb, pa))
 	l2 := mth.vec3_len(mth.vec3_sub(pc, pb))
 	if l1 <= 1e-5 || l2 <= 1e-5 do return
-	target, target_ok := rig_command_target(cmd, inst, queries)
-	if !target_ok do return
 	to_target := mth.vec3_sub(target, pa)
 	dist := mth.vec3_len(to_target)
 	max_len := l1 + l2
 	min_len := abs(l1 - l2) + 1e-4
-	if cmd.flags & RIG_CMD_FLAG_STRETCH != 0 {
-		max_len = max_len * max(cmd.max_angle, f32(1))
-	}
+	if stretch do max_len = max_len * max(max_stretch, f32(1))
 	if dist <= 1e-5 do return
 	direction := rig_vec3_scale(to_target, 1.0 / dist)
 	dist_clamped := clamp(dist, min_len, max_len - 1e-4)
 	if dist_clamped <= 1e-5 do dist_clamped = 1e-5
 
-	pole := mth.Vec3{inst.pole[0], inst.pole[1], inst.pole[2]}
 	dot_pole := pole.x * direction.x + pole.y * direction.y + pole.z * direction.z
 	pole_perp := mth.vec3_sub(pole, rig_vec3_scale(direction, dot_pole))
 	if mth.vec3_len(pole_perp) <= 1e-5 {
@@ -723,15 +793,71 @@ rig_cpu_two_bone_ik :: proc(
 		rig_quat_between(mth.vec3_sub(pb, pa), mth.vec3_sub(mid, pa)),
 		weight,
 	)
-	rig_rotate_subtree(parents, cmd.bone_a, pa, root_delta, world_pos, world_rot)
+	rig_rotate_subtree(parents, u32(a), pa, root_delta, world_pos, world_rot)
 	pb_new := world_pos[b]
 	pc_new := world_pos[c]
 	mid_delta := rig_quat_scaled(
 		rig_quat_between(mth.vec3_sub(pc_new, pb_new), mth.vec3_sub(end, pb_new)),
 		weight,
 	)
-	rig_rotate_subtree(parents, cmd.bone_b, pb_new, mid_delta, world_pos, world_rot)
-	_ = pc
+	rig_rotate_subtree(parents, u32(b), pb_new, mid_delta, world_pos, world_rot)
+}
+
+@(private = "file")
+rig_cpu_two_bone_ik :: proc(
+	cmd: ^Gpu_Rig_Command,
+	inst: ^Gpu_Rig_Instance,
+	parents: []u32,
+	queries: []Gpu_Rig_Query_Result,
+	world_pos: []mth.Vec3,
+	world_rot: []quaternion128,
+) {
+	weight := rig_clamp01(cmd.weight) * rig_clamp01(inst.target_weight)
+	if weight <= 0 do return
+	target, target_ok := rig_command_target(cmd, inst, queries)
+	if !target_ok do return
+	pole := mth.Vec3{inst.pole[0], inst.pole[1], inst.pole[2]}
+	rig_two_bone_solve(
+		parents, world_pos, world_rot,
+		int(cmd.bone_a), int(cmd.bone_b), int(cmd.bone_c),
+		target, weight,
+		(cmd.flags & RIG_CMD_FLAG_STRETCH) != 0, cmd.max_angle, pole,
+	)
+}
+
+@(private = "file")
+rig_cpu_foot_ik :: proc(
+	cmd: ^Gpu_Rig_Command,
+	inst: ^Gpu_Rig_Instance,
+	parents: []u32,
+	queries: []Gpu_Rig_Query_Result,
+	world_pos: []mth.Vec3,
+	world_rot: []quaternion128,
+) {
+	weight := rig_clamp01(cmd.weight) * rig_clamp01(inst.target_weight)
+	if weight <= 0 do return
+	a := int(cmd.bone_a)
+	b := int(cmd.bone_b)
+	c := int(cmd.bone_c)
+	if a >= len(world_pos) || b >= len(world_pos) || c >= len(world_pos) do return
+	l1 := mth.vec3_len(mth.vec3_sub(world_pos[b], world_pos[a]))
+	l2 := mth.vec3_len(mth.vec3_sub(world_pos[c], world_pos[b]))
+	if l1 <= 1e-5 || l2 <= 1e-5 do return
+	target, normal, hit, ok := rig_foot_target(cmd, inst, queries)
+	if !ok do return
+	if offset := cmd.pole[0]; offset != 0 {
+		up := hit ? normal : mth.Vec3{0, 1, 0}
+		target = rig_vec3_add(target, rig_vec3_scale(up, offset))
+	}
+	if (cmd.flags & RIG_CMD_FLAG_PELVIS_DROP) != 0 && cmd.target_bone < RIG_BONE_INVALID {
+		dist := mth.vec3_len(mth.vec3_sub(target, world_pos[a]))
+		excess := dist - (l1 + l2)
+		if excess > 1e-4 {
+			rig_translate_subtree(parents, cmd.target_bone, {0, -excess, 0}, world_pos)
+		}
+	}
+	pole := mth.Vec3{inst.pole[0], inst.pole[1], inst.pole[2]}
+	rig_two_bone_solve(parents, world_pos, world_rot, a, b, c, target, weight, false, 1, pole)
 }
 
 @(private = "file")
@@ -743,12 +869,22 @@ rig_cpu_look_at :: proc(
 	world_pos: []mth.Vec3,
 	world_rot: []quaternion128,
 ) {
-	weight := rig_clamp01(cmd.weight) * rig_clamp01(inst.target_weight)
-	if weight <= 0 do return
 	bone := int(cmd.bone_a)
 	if bone >= len(world_pos) do return
-	target, target_ok := rig_command_target(cmd, inst, queries)
-	if !target_ok do return
+	weight := rig_clamp01(cmd.weight) * rig_clamp01(inst.target_weight)
+	target: mth.Vec3
+	if (cmd.flags & RIG_CMD_FLAG_LOOK_DIRECTION) != 0 {
+		direction := mth.Vec3{inst.look_direction[0], inst.look_direction[1], inst.look_direction[2]}
+		if mth.vec3_len(direction) <= 1e-5 do return
+		weight = rig_clamp01(cmd.weight) * rig_clamp01(inst.look_direction[3])
+		if weight <= 0 do return
+		target = rig_vec3_add(world_pos[bone], rig_vec3_scale(mth.vec3_norm(direction), 1000))
+	} else {
+		if weight <= 0 do return
+		target_ok: bool
+		target, target_ok = rig_command_target(cmd, inst, queries)
+		if !target_ok do return
+	}
 	to_target := mth.vec3_sub(target, world_pos[bone])
 	if mth.vec3_len(to_target) <= 1e-5 do return
 	forward := rig_quat_rotate_vec(world_rot[bone], {0, 1, 0})
@@ -770,6 +906,103 @@ rig_cpu_look_at :: proc(
 		parents, cmd.bone_a, world_pos[bone],
 		rig_quat_scaled(delta, weight), world_pos, world_rot,
 	)
+}
+
+@(private = "file")
+rig_quat_clamp_angle :: proc(q: quaternion128, max_radians: f32) -> quaternion128 {
+	if max_radians <= 0 do return q
+	qn := rig_quart_norm(q)
+	if qn.w < 0 do qn = quaternion(w = -qn.w, x = -qn.x, y = -qn.y, z = -qn.z)
+	vlen := f32(math.sqrt(f64(qn.x * qn.x + qn.y * qn.y + qn.z * qn.z)))
+	if vlen <= 1e-7 do return quaternion(w = 1, x = 0, y = 0, z = 0)
+	angle := f32(2 * math.atan2(f64(vlen), f64(qn.w)))
+	if angle <= max_radians do return qn
+	axis := mth.Vec3{qn.x / vlen, qn.y / vlen, qn.z / vlen}
+	return rig_quat_from_axis_angle(axis, max_radians)
+}
+
+@(private = "file")
+rig_cpu_ccd :: proc(
+	cmd: ^Gpu_Rig_Command,
+	inst: ^Gpu_Rig_Instance,
+	chains: []u32,
+	parents: []u32,
+	queries: []Gpu_Rig_Query_Result,
+	world_pos: []mth.Vec3,
+	world_rot: []quaternion128,
+) {
+	weight := rig_clamp01(cmd.weight) * rig_clamp01(inst.target_weight)
+	if weight <= 0 do return
+	count := int(min(cmd.chain_count, u32(RIG_MAX_CHAIN_BONES)))
+	start := int(cmd.chain_offset)
+	if count < 2 || start < 0 || start + count > len(chains) do return
+	chain: [RIG_MAX_CHAIN_BONES]int
+	for i in 0 ..< count {
+		bone := int(chains[start + i])
+		if bone >= len(world_pos) do return
+		chain[i] = bone
+	}
+	target, target_ok := rig_command_target(cmd, inst, queries)
+	if !target_ok do return
+	tip := chain[count - 1]
+	iters := int(clamp(cmd.iterations, u32(1), u32(32)))
+	max_angle := cmd.max_angle > 0 ? cmd.max_angle * (math.PI / 180.0) : f32(0)
+	for _ in 0 ..< iters {
+		for i := count - 2; i >= 0; i -= 1 {
+			joint := chain[i]
+			joint_pos := world_pos[joint]
+			if mth.vec3_len(mth.vec3_sub(target, joint_pos)) <= 1e-5 do continue
+			delta := rig_quat_between(
+				mth.vec3_sub(world_pos[tip], joint_pos),
+				mth.vec3_sub(target, joint_pos),
+			)
+			if max_angle > 0 do delta = rig_quat_clamp_angle(delta, max_angle)
+			delta = rig_quat_scaled(delta, weight)
+			rig_rotate_subtree(parents, u32(joint), joint_pos, delta, world_pos, world_rot)
+		}
+		if mth.vec3_len(mth.vec3_sub(target, world_pos[tip])) <= 0.001 do break
+	}
+}
+
+@(private = "file")
+rig_cpu_wind :: proc(
+	cmd: ^Gpu_Rig_Command,
+	inst: ^Gpu_Rig_Instance,
+	chains: []u32,
+	parents: []u32,
+	world_pos: []mth.Vec3,
+	world_rot: []quaternion128,
+) {
+	if cmd.weight <= 0 do return
+	wind := mth.Vec3{inst.wind[0], inst.wind[1], inst.wind[2]}
+	speed := mth.vec3_len(wind)
+	if speed <= 1e-5 do return
+	count := int(min(cmd.chain_count, u32(RIG_MAX_CHAIN_BONES)))
+	start := int(cmd.chain_offset)
+	if count < 2 || start < 0 || start + count > len(chains) do return
+	chain: [RIG_MAX_CHAIN_BONES]int
+	for i in 0 ..< count {
+		bone := int(chains[start + i])
+		if bone >= len(world_pos) do return
+		chain[i] = bone
+	}
+	reference := cmd.pole[0] > 0 ? cmd.pole[0] : f32(8)
+	response := clamp(speed / reference, f32(0), f32(1)) * rig_clamp01(cmd.weight)
+	if response <= 0 do return
+	max_angle := cmd.max_angle > 0 ? cmd.max_angle * (math.PI / 180.0) : f32(0)
+	if max_angle <= 0 do return
+	per_joint := max_angle * response / f32(count - 1)
+	if per_joint <= 0 do return
+	wdir := rig_vec3_scale(wind, 1.0 / speed)
+	for i in 0 ..< count - 1 {
+		bone := chain[i]
+		child := chain[i + 1]
+		cur := mth.vec3_sub(world_pos[child], world_pos[bone])
+		if mth.vec3_len(cur) <= 1e-5 do continue
+		delta := rig_quat_between(cur, wdir)
+		delta = rig_quat_clamp_angle(delta, per_joint)
+		rig_rotate_subtree(parents, u32(bone), world_pos[bone], delta, world_pos, world_rot)
+	}
 }
 
 @(private = "file")
@@ -905,10 +1138,16 @@ gpu_rig_cpu_eval :: proc(
 		switch cmd.kind {
 		case RIG_CMD_TWO_BONE_IK:
 			rig_cpu_two_bone_ik(cmd, &inst_ptr, parents, queries, world_pos, world_rot)
+		case RIG_CMD_FOOT_IK:
+			rig_cpu_foot_ik(cmd, &inst_ptr, parents, queries, world_pos, world_rot)
 		case RIG_CMD_LOOK_AT:
 			rig_cpu_look_at(cmd, &inst_ptr, parents, queries, world_pos, world_rot)
-		case RIG_CMD_FABRIK, RIG_CMD_CCD:
+		case RIG_CMD_FABRIK:
 			rig_cpu_fabrik(cmd, &inst_ptr, chains, parents, queries, world_pos, world_rot)
+		case RIG_CMD_CCD:
+			rig_cpu_ccd(cmd, &inst_ptr, chains, parents, queries, world_pos, world_rot)
+		case RIG_CMD_WIND:
+			rig_cpu_wind(cmd, &inst_ptr, chains, parents, world_pos, world_rot)
 		case RIG_CMD_FULL_BODY_IK:
 			if cmd.chain_count >= 2 {
 				rig_cpu_fabrik(cmd, &inst_ptr, chains, parents, queries, world_pos, world_rot)
@@ -1012,6 +1251,25 @@ gpu_rig_cpu_eval_slot :: proc(
 	}
 }
 
+// rig_sample_entity_wind reads the chunk-cell wind for one render instance.
+// Chunk membership is preferred; preview or out-of-world instances fall back
+// to position sampling so authored wind still previews.
+@(private = "file")
+rig_sample_entity_wind :: proc(scene: ^Render_Scene, instance: Render_Instance) -> [4]f32 {
+	sample: [3]f32
+	if Core.engine_ecs_sample_wind(handle_from_entity(instance.entity), &sample) {
+		return {sample[0], sample[1], sample[2], 1}
+	}
+	if scene != nil && int(instance.transform_index) < len(scene.transforms) {
+		world := scene.transforms[instance.transform_index].world
+		position := [3]f32{world[12], world[13], world[14]}
+		if Core.engine_ecs_sample_wind_at_position(position, &sample) {
+			return {sample[0], sample[1], sample[2], 1}
+		}
+	}
+	return {}
+}
+
 // gpu_rig_update fills the per-slot rig instance table, reserves GPU bone-pose
 // blocks and evaluates cpu_required graphs into the host-uploaded CPU pose
 // buffer. Called once per frame after gpu_skin_update.
@@ -1063,11 +1321,19 @@ gpu_rig_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 			append(&gpu.rig_physics_bodies, ..entity_state.physics_bodies[:inst.physics_body_count])
 		}
 		inst.query_result_index = u32(len(gpu.rig_query_results))
+		inst.query_result_count = u32(len(entity_state.queries))
 		if len(entity_state.queries) > 0 do append(&gpu.rig_query_results, ..entity_state.queries[:])
 		inst.physics_weight = entity_state.physics_weight
 		inst.target_weight = entity_state.target_weight
 		inst.target_position = entity_state.target_position
 		inst.pole = entity_state.pole
+		inst.wind = rig_sample_entity_wind(scene, instance)
+		if look_state, has_look := gpu.look_at_states[entity_index]; has_look && look_state.active {
+			inst.look_direction = {
+				look_state.direction[0], look_state.direction[1], look_state.direction[2],
+				look_state.weight,
+			}
+		}
 
 		if graph.command_count > gpu.rig_max_commands do gpu.rig_max_commands = graph.command_count
 		if joint_count > gpu.rig_max_joints do gpu.rig_max_joints = joint_count

@@ -20,7 +20,7 @@ layout(buffer_reference, std430) buffer ExposureStateBuffer {
 #define BF_EXPOSURE_LOG_MAX  8.0
 
 // Scene-exposure key, matching ENV_EXPOSURE_KEY in Environment.odin.
-#define BF_EXPOSURE_KEY 0.39
+#define BF_EXPOSURE_KEY 0.18
 
 // Post PC flag bits (see PC_Post_Pass in Post_Chain.odin).
 #define BF_POST_FLAG_DEBUG_AO    (1u << 0)
@@ -29,8 +29,6 @@ layout(buffer_reference, std430) buffer ExposureStateBuffer {
 #define BF_POST_FLAG_BLOOM_ACTIVE (1u << 3)
 // FXAA uses a shorter edge search on integrated GPUs (see Fxaa.frag).
 #define BF_POST_FLAG_FXAA_LOW    (1u << 4)
-// Composite replaces the graded image with the PVS-14 style NVG overlay.
-#define BF_POST_FLAG_NVG         (1u << 5)
-#define BF_POST_FLAG_NVG_HISTORY (1u << 6)
+
 
 #endif

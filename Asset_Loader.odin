@@ -351,9 +351,9 @@ asset_loader_pin_texture :: proc(loader: ^Asset_Loader, asset: Core.Asset_ID) {
 	sync.mutex_unlock(&loader.pin_lock)
 }
 
-// asset_loader_request_reload queues a model asset for a forced reload on the
-// render thread. A re-cook rewrites the .bmodel/.bmesh in place, so the old GPU
-// payload has to be evicted before the loader will read the new files.
+// asset_loader_request_reload queues an asset for a forced reload on the render
+// thread. A model reload evicts its GPU payload and requeues it; a material
+// reload re-reads the .bmat container and updates its slots in place.
 asset_loader_request_reload :: proc(loader: ^Asset_Loader, asset: Core.Asset_ID) {
 	if loader == nil || !loader.initialized || asset == Core.ASSET_INVALID do return
 	sync.mutex_lock(&loader.reload_lock)
@@ -386,7 +386,14 @@ asset_loader_drain_reloads :: proc(
 	sync.mutex_unlock(&loader.reload_lock)
 	defer delete(reloads)
 
+	had_model_reload := false
 	for asset in reloads {
+		record := Core.asset_get(loader.db, asset)
+		if record != nil && record.type == .Material {
+			_ = loader_reload_material(loader, store, gpu, asset)
+			continue
+		}
+		had_model_reload = true
 		_ = asset_evict_model(loader, store, backend, gpu, asset)
 		// A live instance keeps its old GPU model id until it is touched; clear it
 		// so extraction re-resolves onto the freshly loaded model next frame.
@@ -404,6 +411,7 @@ asset_loader_drain_reloads :: proc(
 			_ = Core.asset_request(loader.db, asset)
 		}
 	}
+	if !had_model_reload do return
 
 	// The re-cooked mesh may share its .bmesh with models that are still
 	// resident; drop the decode cache so the next load reads the new bytes.
@@ -747,7 +755,7 @@ asset_residency_evict_materials_and_textures :: proc(
 		if mat.texture_normal      != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_normal] = frame
 		if mat.texture_orm         != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_orm] = frame
 		if mat.texture_emissive    != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_emissive] = frame
-		if mat.texture_thermal_mask != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_thermal_mask] = frame
+		if mat.texture_custom_0 != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_custom_0] = frame
 	}
 
 	tex: [dynamic]Core.Asset_ID
@@ -1689,7 +1697,7 @@ loader_request_material_textures :: proc(
 		mat.source_normal,
 		mat.source_orm,
 		mat.source_emissive,
-		mat.source_thermal_mask,
+		mat.source_custom_0,
 	}
 	for ref in refs {
 		if ref.id == Core.ASSET_INVALID do continue
@@ -1701,42 +1709,27 @@ loader_request_material_textures :: proc(
 }
 
 @(private)
-loader_load_material :: proc(
+loader_apply_material_container :: proc(
 	loader: ^Asset_Loader,
 	store: ^GPU_Resource_Store,
 	gpu: ^GPU_Scene,
-	record: ^Core.Asset_Record,
-) -> (result: Loader_Result, bytes: u64) {
-	// Snapshot identity up front: interning the referenced textures appends to
-	// db.records, which can reallocate / dangle `record`.
-	record_id := record.id
-	record_source := record.source
-
-	if gpu_material_find(store, record_id) != GPU_MATERIAL_INVALID {
-		return .Ready, 0
-	}
-
+	record_id: Core.Asset_ID,
+	record_source: string,
+	request_textures: bool,
+) -> (registered: int, bytes: u64, err: string) {
 	data, path, read_ok := read_asset_file(loader, record_source)
-	if !read_ok {
-		loader_fail(loader, record_id, record_source, "could not read material file")
-		return .Failed, 0
-	}
+	if !read_ok do return 0, 0, "could not read material file"
 	defer delete(data, loader.allocator)
 	defer delete(path, loader.allocator)
 
 	view, parsed := formats.bmat_view_parse(data, loader.allocator)
-	if !parsed || len(view.materials) == 0 {
-		loader_fail(loader, record_id, record_source, "invalid .bmat payload")
-		return .Failed, u64(len(data))
-	}
+	if !parsed || len(view.materials) == 0 do return 0, u64(len(data)), "invalid .bmat payload"
 	defer formats.bmat_view_destroy(&view)
 
 	// Intern every texture referenced by every material in the container so the
-	// source refs resolve, but do not request them here. A .bmat is shared by the
-	// whole cooked map and can reference hundreds of textures; requesting them at
-	// registration loaded the entire file's texture set even when a scene used one
-	// material. loader_request_material_textures pulls a material's textures once
-	// a model (or override) actually binds it.
+	// source refs resolve. Requesting is deferred: a shared .bmat can reference
+	// hundreds of textures, and a fresh load pulls only the textures its bound
+	// materials use. A reload requests them for the already-bound materials.
 	texture_refs := make(
 		[][formats.BMAT_SLOT_COUNT]Core.Asset_Ref,
 		len(view.materials),
@@ -1754,7 +1747,6 @@ loader_load_material :: proc(
 		}
 	}
 
-	registered := 0
 	for &material, material_index in view.materials {
 		name := formats.bmat_material_name(&view, &material)
 		cooked := Cooked_Material_Asset {
@@ -1785,7 +1777,7 @@ loader_load_material :: proc(
 			normal_texture      = texture_refs[material_index][formats.BMAT_SLOT_NORMAL],
 			orm_texture         = texture_refs[material_index][formats.BMAT_SLOT_METALLIC_ROUGHNESS],
 			emissive_texture    = texture_refs[material_index][formats.BMAT_SLOT_EMISSIVE],
-			thermal_mask_texture = texture_refs[material_index][formats.BMAT_SLOT_THERMAL_MASK],
+			custom_texture_0    = texture_refs[material_index][formats.BMAT_SLOT_CUSTOM_0],
 			async_load          = material.async_load != 0,
 		}
 		id := gpu_asset_sync_material_slot(
@@ -1793,13 +1785,107 @@ loader_load_material :: proc(
 		)
 		if id == GPU_MATERIAL_INVALID do continue
 		_ = gpu_scene_register_material(gpu, store, id)
+		if request_textures {
+			loader_request_material_textures(loader, store, id)
+			loader_refresh_material_allocations(store, gpu, id)
+		}
 		registered += 1
 	}
-	if registered == 0 {
-		loader_fail(loader, record_id, record_source, "material registration failed")
-		return .Failed, u64(len(data))
+	if registered == 0 do return 0, u64(len(data)), "material registration failed"
+	return registered, u64(len(data)), ""
+}
+
+// material_compact_class mirrors the compact draw class computed when a model's
+// mesh allocations are built, so a material flag change can update in place.
+@(private)
+material_compact_class :: proc(flags: u32) -> u32 {
+	if flags & MATERIAL_FLAG_TRANSPARENT != 0 do return COMPACT_CLASS_TRANSPARENT
+	if flags & MATERIAL_FLAG_DOUBLE_SIDED != 0 do return COMPACT_CLASS_OPAQUE_NONE
+	return COMPACT_CLASS_OPAQUE_BACK
+}
+
+// loader_refresh_material_allocations updates the compact material class of
+// every mesh allocation that references `material_id`. Used when a rebaked
+// material toggles transparent/double-sided on already-loaded models.
+@(private)
+loader_refresh_material_allocations :: proc(
+	store: ^GPU_Resource_Store,
+	gpu: ^GPU_Scene,
+	material_id: GPU_Material_ID,
+) {
+	material := gpu_material_get(store, material_id)
+	if material == nil do return
+	new_class := material_compact_class(material.flags)
+	changed := false
+	for &model_alloc, alloc_index in gpu.model_allocations.data {
+		model := gpu_model_get(store, GPU_Model_ID(alloc_index + 1))
+		if model == nil || model.meshes_count == 0 do continue
+		if model_alloc.mesh_alloc_count < ASSET_LOD_SLOTS do continue
+		mesh_end := min(model.meshes_offset + model.meshes_count, u32(len(store.meshes)))
+		for mesh_id in model.meshes_offset ..< mesh_end {
+			if store.meshes[u32(mesh_id)].material != material_id do continue
+			slot := u32(mesh_id - model.meshes_offset)
+			base := int(model_alloc.mesh_alloc_offset) + int(slot) * ASSET_LOD_SLOTS
+			for lod in 0 ..< ASSET_LOD_SLOTS {
+				index := base + lod
+				if index >= len(gpu.mesh_allocations.data) do break
+				alloc := &gpu.mesh_allocations.data[index]
+				if alloc.material_class != new_class {
+					alloc.material_class = new_class
+					changed = true
+				}
+			}
+		}
 	}
-	return .Ready, u64(len(data))
+	if changed do gpu_scene_mark_asset_dirty(gpu, .Global_Mesh_Allocation)
+}
+
+@(private)
+loader_reload_material :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	gpu: ^GPU_Scene,
+	asset: Core.Asset_ID,
+) -> bool {
+	record := Core.asset_get(loader.db, asset)
+	if record == nil || record.type != .Material do return false
+	record_source := record.source
+	_, _, err := loader_apply_material_container(
+		loader, store, gpu, asset, record_source, true,
+	)
+	if len(err) > 0 {
+		fmt.printfln("[BF_GPU] material reload failed for %q: %s", record_source, err)
+		return false
+	}
+	delete_key(&loader.failed_generation, asset)
+	_ = Core.asset_mark_ready(loader.db, asset)
+	return true
+}
+
+@(private)
+loader_load_material :: proc(
+	loader: ^Asset_Loader,
+	store: ^GPU_Resource_Store,
+	gpu: ^GPU_Scene,
+	record: ^Core.Asset_Record,
+) -> (result: Loader_Result, bytes: u64) {
+	// Snapshot identity up front: interning the referenced textures appends to
+	// db.records, which can reallocate / dangle `record`.
+	record_id := record.id
+	record_source := record.source
+
+	if gpu_material_find(store, record_id) != GPU_MATERIAL_INVALID {
+		return .Ready, 0
+	}
+
+	_, loaded_bytes, err := loader_apply_material_container(
+		loader, store, gpu, record_id, record_source, false,
+	)
+	if len(err) > 0 {
+		loader_fail(loader, record_id, record_source, err)
+		return .Failed, loaded_bytes
+	}
+	return .Ready, loaded_bytes
 }
 
 // -------------------------------
@@ -2334,6 +2420,10 @@ loader_decode_model :: proc(
 		}
 		model_slot_bind_submesh(&slot)
 		slot.material_name = strings.clone(slot.material_name, loader.allocator)
+		if material_source := formats.bmesh_material_source(&mesh_view);
+		   len(material_source) > 0 {
+			slot.material_source = strings.clone(material_source, loader.allocator)
+		}
 		slot.mesh_key = strings.clone(record_source, loader.allocator)
 		slot.bounds_min = mth.Vec3{slot.submesh_collider.aabb_min.x, slot.submesh_collider.aabb_min.y, slot.submesh_collider.aabb_min.z}
 		slot.bounds_max = mth.Vec3{slot.submesh_collider.aabb_max.x, slot.submesh_collider.aabb_max.y, slot.submesh_collider.aabb_max.z}

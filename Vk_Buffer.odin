@@ -167,12 +167,11 @@ vulkan_buffer_layout_init :: proc() {
 		.Morton_Chunk_Transforms_Index          = {capacity = 65_536, stride = 4},
 
 		.Frame_Global_Context                   = {capacity = 1, stride = size_of(Gpu_Frame_Global_Context)},
-		.Scope_Frame_Global_Context             = {capacity = 1, stride = size_of(Gpu_Frame_Global_Context)},
+		.Extension_View_Frame_Context          = {capacity = 1, stride = size_of(Gpu_Frame_Global_Context)},
 
 		// Post chain: 256 luminance bins plus sample counter; one exposure state.
 		.Exposure_Histogram                     = {capacity = 257, stride = 4},
 		.Exposure_State                         = {capacity = 1, stride = 16},
-		.NVG_Autogate_State                     = {capacity = 1, stride = 48},
 	}
 	if !vulkan_buffer_layout_validate() {
 		assert(false)

@@ -29,6 +29,9 @@ vec3 bf_env_cube(samplerCube envCube, uint envIdx, vec3 dir, float lod) {
 }
 
 vec3 bf_aces(vec3 x) {
+    // Keep the rational fit finite: inf inputs produce inf/inf = NaN and black
+    // spots on HDR sun/moon discs.
+    x = clamp(x, vec3(0.0), vec3(60000.0));
     const float a = 2.51;
     const float b = 0.03;
     const float c = 2.43;
