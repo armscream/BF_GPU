@@ -28,9 +28,14 @@ Module_State :: struct {
 	source:      Extraction_Source,
 	// Explicit camera / light registries. The renderer owns which entities are
 	// cameras / lights and which camera is active; extraction never guesses.
-	cameras:     [dynamic]ECS.Entity,
+	cameras: [dynamic]ECS.Entity,
 	lights:      [dynamic]ECS.Entity,
 	particles:   [dynamic]ECS.Entity,
+	// Entity created by renderer_ensure_fallback_camera. While it is the only
+	// camera, it is re-framed from scene bounds so a loaded map is visible from
+	// above instead of the fixed origin-relative default.
+	fallback_camera:     ECS.Entity,
+	has_fallback_camera: bool,
 	stats:       Extraction_Stats,
 	// Extraction staging shared by the Plan / Stripe / Merge DAG systems. The
 	// plan and staging arrays persist so a steady frame does not reallocate.
@@ -80,10 +85,15 @@ Module_State :: struct {
 	// Consecutive submit frames skipped while the initial asset queue drains.
 	bootstrap_skips: u32,
 	// True when this frame's submit step did not record/present GPU work
-	// (occluded, bootstrapping, or a failed record). The present step then
-	// carries the last real frame into the fps ring instead of timing a
-	// near-empty frame, which otherwise spikes fps into the thousands.
+	// (occluded, bootstrapping, a busy swapchain, or a failed record). The
+	// present step then carries the last real frame into the fps ring instead
+	// of timing a near-empty frame, which otherwise spikes fps into the
+	// thousands.
 	frame_skipped: bool,
+	// Count of frames that actually reached present. The window title samples
+	// this instead of pump iterations so skipped/occluded frames cannot inflate
+	// the displayed FPS.
+	presented_frames: u64,
 	// Set by the scene-mirror node; the frame-mirror node skips its work when
 	// the GPU scene update failed this frame.
 	upload_scene_ok: bool,
@@ -758,6 +768,7 @@ renderer_update_scene_bounds :: proc(s: ^Module_State) {
 	if found {
 		s.scene_bounds_min = lo
 		s.scene_bounds_max = hi
+		renderer_frame_fallback_camera(s)
 		if bounds_debug_enabled() {
 			if !BOUNDS_DEBUG_EARLY_DONE {
 				BOUNDS_DEBUG_EARLY_DONE = true
@@ -1316,6 +1327,14 @@ render_submit_step :: proc(raw_ctx: rawptr) {
 		time.sleep(time.Millisecond)
 		return
 	}
+	if s.frame_skipped {
+		// record_frame skipped presentation (busy swapchain / out-of-date).
+		// Pace the retry instead of spinning the editor loop at hundreds of Hz.
+		render_skip_pause(s)
+		frame_context_advance(&s.frame_ctx)
+		diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
+		return
+	}
 
 	frame_context_advance(&s.frame_ctx)
 
@@ -1493,6 +1512,7 @@ frame_present_step :: proc(raw_ctx: rawptr) {
 			diag_record_frame_skipped(frame_id)
 		} else {
 			diag_record_frame_finish(frame_id, frame_begin)
+			s.presented_frames += 1
 		}
 		BF_GPU_STATE.diagnostics.frames_completion_anchor_ns = 0
 

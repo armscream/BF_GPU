@@ -257,7 +257,10 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		// A resize can fail transiently (minimised / mid-drag); retry next frame.
 		// On success keep going so the new swapchain presents this frame; returning
 		// early starves presentation while the user drags the window border.
-		if !vulkan_recreate_swapchain() do return true
+		if !vulkan_recreate_swapchain() {
+			BF_GPU_STATE.module.frame_skipped = true
+			return true
+		}
 	}
 	vulkan_sync_extent_targets()
 	image_index: u32
@@ -274,13 +277,18 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		if !vulkan_recreate_swapchain() do return vulkan_frame_fail_code("acquire-out-of-date-recreate", i32(acquire_result))
 		vulkan_sync_extent_targets()
 		image_index, acquire_result = vulkan_acquire_next_image(frame)
-		if acquire_result == .ERROR_OUT_OF_DATE_KHR do return true
+		if acquire_result == .ERROR_OUT_OF_DATE_KHR {
+			BF_GPU_STATE.module.frame_skipped = true
+			return true
+		}
 	}
 	if acquire_result == .TIMEOUT || acquire_result == .NOT_READY {
 		// No image available yet (busy / presenting / minimised). Some drivers
 		// (Intel UHD on Windows) return NOT_READY instead of TIMEOUT; skip without
-		// failing the graph. Popup panels still get their frame.
+		// failing the graph. Popup panels still get their frame. Mark the frame
+		// skipped so diagnostics and the title FPS do not count it as presented.
 		BF_GPU_STATE.vulkan.acquire_skip_count += 1
+		BF_GPU_STATE.module.frame_skipped = true
 		gpu_ui_present_targets()
 		return true
 	}

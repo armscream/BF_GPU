@@ -1398,13 +1398,16 @@ vulkan_destroy_swapchain :: proc() {
 }
 vulkan_acquire_next_image :: proc(frame: ^Vulkan_Frame) -> (u32, vk.Result) {
 	image_index: u32
-	// Always non-blocking: Windows WSI (DXGI) can stall on acquire timeout when
-	// occluded/minimised, starving the asset loader; skipped frames retry next tick.
-	ACQUIRE_TIMEOUT_NS :: u64(0)
+	// Visible windows block briefly for an image so the loop paces with the
+	// presentation engine instead of spinning on skipped frames. Occluded or
+	// hidden windows stay non-blocking: Windows WSI (DXGI) can stall on an
+	// acquire timeout there, starving the asset loader.
+	ACQUIRE_TIMEOUT_VISIBLE_NS :: u64(50_000_000)
+	timeout := window_is_occluded() ? u64(0) : ACQUIRE_TIMEOUT_VISIBLE_NS
 	result := vk.AcquireNextImageKHR(
 		BF_GPU_STATE.vulkan.device,
 		BF_GPU_STATE.vulkan.swapchain.handle,
-		ACQUIRE_TIMEOUT_NS,
+		timeout,
 		frame.image_available,
 		{},
 		&image_index,

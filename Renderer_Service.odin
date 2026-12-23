@@ -222,7 +222,51 @@ renderer_ensure_fallback_camera :: proc(state: ^Module_State) {
 	active.value = true
 
 	append(&state.cameras, entity)
+	state.fallback_camera = entity
+	state.has_fallback_camera = true
 	fmt.printfln("[BF_GPU] created fallback camera entity")
+}
+
+// renderer_frame_fallback_camera keeps the renderer-owned default camera at
+// the active map's player spawn while no authored camera exists. A fixed
+// origin-relative default sits underground on maps whose terrain is authored
+// above the origin, which reads as an upside-down world during load transitions.
+renderer_frame_fallback_camera :: proc(state: ^Module_State) {
+	if state == nil || state.world == nil || !state.has_fallback_camera do return
+	if len(state.cameras) != 1 || state.cameras[0] != state.fallback_camera do return
+
+	node := Core.engine_spawn_node_find_player_spawn()
+	if node == Core.ENTITY_HANDLE_INVALID do return
+	tr: Core.Map_DB_Transform
+	if !Core.engine_ecs_get_transform(node, &tr) do return
+
+	eye := tr.position + [3]f32{0, 1.6, 0}
+	forward := [3]f32{0, 0, -1}
+	m := mth.mat4_from_trs({}, tr.rotation, {1, 1, 1})
+	candidate := mth.Vec3{-m[8], -m[9], -m[10]}
+	if mth.vec3_len(candidate) > 1e-5 {
+		forward = mth.vec3_norm(candidate)
+	}
+	desc := Core.Camera_Desc {
+		position    = eye,
+		target      = eye + forward,
+		up          = {0, 1, 0},
+		fov_y       = 60.0 * 3.141592653589793 / 180.0,
+		near_plane  = 0.1,
+		far_plane   = 2000,
+		make_active = true,
+		make_main   = true,
+	}
+	transform := ECS.table_get_component(&state.world.builtin.transform, state.fallback_camera)
+	camera := ECS.table_get_component(&state.world.builtin.camera, state.fallback_camera)
+	if transform == nil || camera == nil do return
+	transform.local.position = desc.position
+	transform.previous_world = transform.world
+	transform.world = camera_world_from_desc(&desc)
+	transform.dirty = false
+	camera.fov_y = desc.fov_y
+	camera.near_plane = desc.near_plane
+	camera.far_plane = desc.far_plane
 }
 
 renderer_service_light_create :: proc(desc: ^Core.Light_Desc) -> Core.Entity_Handle {

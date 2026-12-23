@@ -50,9 +50,10 @@ Frame_Samples :: struct {
 	head:            int, // next write slot
 	tail:            int, // oldest live slot
 	count:           int,
-	last_tick:       time.Tick,
+	last_tick:       time.Tick, // tick of the last presented frame sample
 	last_title_tick: time.Tick,
-	has_last:        bool,
+	last_presented:  u64, // renderer presented_frames at last sample
+	has_presented:   bool,
 	has_title:       bool,
 }
 
@@ -181,7 +182,8 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 	st.ui_event_read     = 0
 	st.ui_event_write    = 0
 	st.stats.last_tick = time.tick_now()
-	st.stats.has_last  = true
+	st.stats.last_presented = 0
+	st.stats.has_presented  = false
 	st.popups = make([dynamic]^Window_Popup, 0, 4, allocator)
 
 	// Project.toml may omit the window size; fall back to a sane default.
@@ -315,14 +317,23 @@ sdl3_pump_sdl_events :: proc() {
 	}
 }
 
-// window_record_frame appends the current frame's wall time to the
-// rolling sample ring and drops samples that left the 3 second window.
+// window_record_frame appends the wall time between actually presented frames
+// to the rolling sample ring and drops samples that left the 3 second window.
+// Pump iterations that skipped presentation (busy swapchain, occlusion) are
+// not frames, so counting them would report a fake FPS while the editor lags.
 @(private = "file")
 window_record_frame :: proc(st: ^Window_State) {
 	s := &st.stats
+	presented := BF_GPU_STATE.module.presented_frames
 	now := time.tick_now()
-	if s.has_last {
+	if !s.has_presented {
+		s.has_presented = true
+		s.last_presented = presented
+		s.last_tick = now
+	} else if presented != s.last_presented {
+		frames := i64(presented - s.last_presented)
 		dt := time.tick_diff(s.last_tick, now)
+		if frames > 1 do dt /= time.Duration(frames)
 		if dt > 0 {
 			s.ns[s.head]   = u64(dt)
 			s.tick[s.head] = now
@@ -333,9 +344,9 @@ window_record_frame :: proc(st: ^Window_State) {
 				s.count += 1
 			}
 		}
+		s.last_tick = now
+		s.last_presented = presented
 	}
-	s.last_tick = now
-	s.has_last  = true
 
 	for s.count > 0 && time.tick_since(s.tick[s.tail]) > TITLE_WINDOW {
 		s.tail = (s.tail + 1) % TITLE_SAMPLE_CAP
@@ -349,7 +360,7 @@ window_record_frame :: proc(st: ^Window_State) {
 window_update_title :: proc(st: ^Window_State) {
 	if st.window == nil do return
 	s := &st.stats
-	if s.count == 0 do return
+	if s.count == 0 && !s.has_presented do return
 	if s.has_title && time.tick_since(s.last_title_tick) < TITLE_UPDATE_INTERVAL do return
 	s.last_title_tick = time.tick_now()
 	s.has_title       = true
@@ -358,7 +369,8 @@ window_update_title :: proc(st: ^Window_State) {
 	for i in 0 ..< s.count {
 		sum += s.ns[(s.tail + i) % TITLE_SAMPLE_CAP]
 	}
-	avg_ms := f64(sum) / f64(s.count) / 1e6
+	avg_ms := f64(0)
+	if s.count > 0 do avg_ms = f64(sum) / f64(s.count) / 1e6
 	fps := f64(0)
 	if avg_ms > 0 do fps = 1000.0 / avg_ms
 
