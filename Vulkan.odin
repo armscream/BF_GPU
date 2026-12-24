@@ -1174,7 +1174,15 @@ vulkan_choose_swapchain_extent :: proc(
 	capabilities: vk.SurfaceCapabilitiesKHR,
 	width, height: u32,
 ) -> vk.Extent2D {
-	// currentExtent == 0xFFFFFFFF means choose one, clamped to supported range.
+	// A caller-supplied size wins over capabilities.currentExtent: the surface
+	// can already report a newer size than the frame's UI snapshot during a live
+	// resize, and the swapchain must match the frame the UI laid out.
+	if width > 0 && height > 0 {
+		return vk.Extent2D {
+			width  = clamp(width, capabilities.minImageExtent.width, capabilities.maxImageExtent.width),
+			height = clamp(height, capabilities.minImageExtent.height, capabilities.maxImageExtent.height),
+		}
+	}
 	if capabilities.currentExtent.width != 0xFFFFFFFF do return capabilities.currentExtent
 	return vk.Extent2D {
 		width  = clamp(width, capabilities.minImageExtent.width, capabilities.maxImageExtent.width),

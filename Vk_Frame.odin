@@ -253,7 +253,11 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	diag_maybe_tick(BF_GPU_STATE.module.frame_ctx.frame_idx)
 	if prof do p3 = time.tick_now()
 
-	if window_resize_pending() {
+	window := window_get_handle()
+	swap_extent := BF_GPU_STATE.vulkan.swapchain.extent
+	if window_resize_pending() ||
+	   (window.width > 0 && window.height > 0 &&
+	    (swap_extent.width != window.width || swap_extent.height != window.height)) {
 		// A resize can fail transiently (minimised / mid-drag); retry next frame.
 		// On success keep going so the new swapchain presents this frame; returning
 		// early starves presentation while the user drags the window border.

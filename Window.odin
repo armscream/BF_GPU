@@ -104,6 +104,15 @@ Window_State :: struct {
 	width:          u32,
 	height:         u32,
 	resize_pending: bool,
+	// Per-frame window size snapshot. The pump samples the window once per drain
+	// so the UI Resized event and the swapchain extent always describe the same
+	// size; re-reading mid-frame during a live resize lets the two disagree.
+	frame_pixel_w, frame_pixel_h:     u32,
+	frame_logical_w, frame_logical_h: u32,
+	// Stable DPI scale from the window's display. SDL's pixel density is
+	// pixels/logical and flickers while the window manager resizes the window,
+	// so it must not drive UI layout or its point-to-pixel scaling.
+	display_scale:  f32,
 	stats:          Frame_Samples,
 	// Engine_State (via lib_context_query); BF_GPU owns the close-button
 	// translation and sets engine_state.quit_requested from the pump.
@@ -181,6 +190,11 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 	st.events_drained    = false
 	st.ui_event_read     = 0
 	st.ui_event_write    = 0
+	st.frame_pixel_w     = 0
+	st.frame_pixel_h     = 0
+	st.frame_logical_w   = 0
+	st.frame_logical_h   = 0
+	st.display_scale     = 1
 	st.stats.last_tick = time.tick_now()
 	st.stats.last_presented = 0
 	st.stats.has_presented  = false
@@ -253,12 +267,29 @@ window_init :: proc(st: ^Window_State, title: cstring, w, h: u32, allocator := c
 
 	st.initialized = true
 
+	// Snapshot the created window once; the UI seed and the initial swapchain
+	// both read this snapshot.
+	if scale := sdl.GetWindowDisplayScale(st.window); scale > 0 {
+		st.display_scale = scale
+	}
+	if pw, ph, lw, lh, ok := win_sample_frame_size(st); ok {
+		st.frame_pixel_w   = pw
+		st.frame_pixel_h   = ph
+		st.frame_logical_w = lw
+		st.frame_logical_h = lh
+	} else {
+		st.frame_pixel_w   = st.width
+		st.frame_pixel_h   = st.height
+		st.frame_logical_w = st.width
+		st.frame_logical_h = st.height
+	}
+
 	// Seed the UI input ring with the initial drawable size; BF_UI contexts
 	// created during activation otherwise keep their default until a resize.
 	win_ui_event_enqueue(CoreUI.UI_Input_Event {
 		kind   = .Resized,
-		width  = f32(st.width),
-		height = f32(st.height),
+		width  = f32(st.frame_logical_w),
+		height = f32(st.frame_logical_h),
 	})
 
 	// Close-button pump: runs once per frame on the engine main thread before
@@ -421,21 +452,64 @@ window_destroy :: proc(st: ^Window_State) {
 }
 
 //* Accessors
+// window_get_handle returns the window's per-frame pixel size snapshot. Sampling
+// once per frame keeps the swapchain extent stable while the UI lays out from
+// the same snapshot.
 window_get_handle :: proc() -> Window_Handle {
 	st := &WINDOW_STATE_VALUE
-	width, height := st.width, st.height
-	if st.window != nil {
-		w, h: c.int
-		if sdl.GetWindowSizeInPixels(st.window, &w, &h) && w > 0 && h > 0 {
-			width = u32(w)
-			height = u32(h)
-		}
+	width, height := st.frame_pixel_w, st.frame_pixel_h
+	if width == 0 || height == 0 {
+		width, height = st.width, st.height
 	}
 	return Window_Handle{
 		handle = st.window,
 		width  = width,
 		height = height,
 	}
+}
+
+// win_sample_frame_size reads the live window once: drawable pixels for the
+// swapchain, and the logical size those pixels map to at the display scale.
+@(private = "file")
+win_sample_frame_size :: proc(st: ^Window_State) -> (pw, ph, lw, lh: u32, ok: bool) {
+	if st == nil || st.window == nil do return 0, 0, 0, 0, false
+	w, h: c.int
+	if !sdl.GetWindowSizeInPixels(st.window, &w, &h) || w <= 0 || h <= 0 do return 0, 0, 0, 0, false
+	scale := st.display_scale
+	if !(scale > 0) do scale = 1
+	pw, ph = u32(w), u32(h)
+	lw = u32(max(i32(f32(pw) / scale + 0.5), 1))
+	lh = u32(max(i32(f32(ph) / scale + 0.5), 1))
+	return pw, ph, lw, lh, true
+}
+
+// win_refresh_frame_size publishes a new snapshot when the window changed,
+// latching resize_pending and queueing one UI Resized event with the matching
+// logical size.
+@(private = "file")
+win_refresh_frame_size :: proc(st: ^Window_State) {
+	if st == nil || st.window == nil do return
+	scale := sdl.GetWindowDisplayScale(st.window)
+	if !(scale > 0) do scale = st.display_scale
+	if !(scale > 0) do scale = 1
+	if scale != st.display_scale {
+		st.display_scale = scale
+	}
+	pw, ph, lw, lh, ok := win_sample_frame_size(st)
+	if !ok do return
+	pixel_changed := pw != st.frame_pixel_w || ph != st.frame_pixel_h
+	if !pixel_changed && lw == st.frame_logical_w && lh == st.frame_logical_h do return
+	st.frame_pixel_w   = pw
+	st.frame_pixel_h   = ph
+	st.frame_logical_w = lw
+	st.frame_logical_h = lh
+	if pixel_changed do st.resize_pending = true
+	win_ui_event_enqueue(CoreUI.UI_Input_Event {
+		kind      = .Resized,
+		width     = f32(lw),
+		height    = f32(lh),
+		window_id = st.window_id,
+	})
 }
 
 window_get_surface :: proc() -> u64 { return WINDOW_STATE_VALUE.surface }
@@ -514,19 +588,25 @@ gpu_ui_input_set_capture :: proc(instance: rawptr, wants_pointer, wants_keyboard
 	st.ui_capture_keyboard = wants_keyboard
 }
 
-// gpu_ui_input_display_scale is the drawable pixels per logical point.
+// gpu_ui_input_display_scale is the cached display DPI scale, stable across
+// live resizes (see Window_State.display_scale).
 gpu_ui_input_display_scale :: proc(instance: rawptr) -> f32 {
 	st := cast(^Window_State)instance
-	if st == nil || st.window == nil do return 1
-	scale := sdl.GetWindowPixelDensity(st.window)
-	if !(scale > 0) do return 1
-	return scale
+	if st == nil || !(st.display_scale > 0) do return 1
+	return st.display_scale
 }
 
-// gpu_ui_input_window_size is the logical client size in points.
+// gpu_ui_input_window_size is the logical client size in points, from the
+// per-frame snapshot so it matches the swapchain extent the frame renders into.
 gpu_ui_input_window_size :: proc(instance: rawptr, width, height: ^i32) -> bool {
 	st := cast(^Window_State)instance
-	if st == nil || st.window == nil || width == nil || height == nil do return false
+	if st == nil || width == nil || height == nil do return false
+	if st.frame_logical_w > 0 && st.frame_logical_h > 0 {
+		width^  = i32(st.frame_logical_w)
+		height^ = i32(st.frame_logical_h)
+		return true
+	}
+	if st.window == nil do return false
 	w, h: c.int
 	if !sdl.GetWindowSize(st.window, &w, &h) do return false
 	width^  = i32(w)
@@ -745,7 +825,7 @@ win_popup_sync_pending :: proc() {
 		}
 
 		if p.window != nil {
-			density := sdl.GetWindowPixelDensity(p.window)
+			density := sdl.GetWindowDisplayScale(p.window)
 			if density > 0 && density != p.density {
 				p.density = density
 				// Re-pack the float at the new density and repaint its window.
@@ -966,16 +1046,9 @@ win_drain_sdl_events :: proc() {
 				}
 				break
 			}
-			// Latched so the swapchain rebuild sees the new size next frame.
-			st.resize_pending = true
-			w, h: c.int
-			_ = sdl.GetWindowSize(st.window, &w, &h)
-			win_ui_event_enqueue(CoreUI.UI_Input_Event {
-				kind      = .Resized,
-				width     = f32(w),
-				height    = f32(h),
-				window_id = st.window_id,
-			})
+			// Main-window size is sampled once after the whole queue drains, so
+			// every resize signal in this frame publishes one consistent size.
+			break
 		case .WINDOW_FOCUS_LOST:
 			popup, window_id := win_source_window(st, ev.window.windowID)
 			// Focus moving between our own windows is not a drag end; only focus
@@ -1170,6 +1243,7 @@ win_drain_sdl_events :: proc() {
 			win_ui_event_enqueue(e)
 		}
 	}
+	win_refresh_frame_size(st)
 }
 
 @(private = "file")
