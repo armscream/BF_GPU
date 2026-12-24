@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Bakes the camera-altitude sky-view LUT (RGBA16F, transfer per unit sun
+// illuminance). The y axis maps above/below horizon; x maps azimuth relative
+// to the sun. Rebuilt when the sun, atmosphere or camera altitude changes.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Atmosphere.glsl"
+#include "../../Includes/PushConstants/AtmospherePC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    AtmospherePC pc;
+};
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D transLut;
+layout(set = 0, binding = 1) uniform sampler2D multiLut;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D skyViewOut;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(pc.width) || pixel.y >= int(pc.height)) return;
+
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
+    bool low = (pc.flags & 1u) != 0u;
+
+    vec2 res = vec2(float(pc.width), float(pc.height));
+    vec2 uv = (vec2(pixel) + 0.5) / res;
+    float viewRadius = BF_PLANET_RADIUS + max(pc.cameraAltitude, 0.0);
+
+    float viewZenithCos;
+    float lightViewCos;
+    bf_skyview_uv_to_params(uv, res, viewRadius, viewZenithCos, lightViewCos);
+
+    // Local atmosphere frame: Y is up, +X points toward the sun's azimuth.
+    float sunZenithCos = clamp(a.sunDir.y, -1.0, 1.0);
+    float sinSunZenith = sqrt(max(1.0 - sunZenithCos * sunZenithCos, 0.0));
+    vec3 sunDir = vec3(sinSunZenith, sunZenithCos, 0.0);
+
+    float sinViewZenith = sqrt(max(1.0 - viewZenithCos * viewZenithCos, 0.0));
+    float sinAz = sqrt(max(1.0 - lightViewCos * lightViewCos, 0.0));
+    vec3 dir = vec3(sinViewZenith * lightViewCos, viewZenithCos, sinViewZenith * sinAz);
+
+    vec3 origin = vec3(0.0, viewRadius, 0.0);
+    int sampleCount = low ? 12 : 24;
+    Bf_Integrate r = bf_atmo_integrate(
+        origin, dir, sunDir, a,
+        transLut, multiLut,
+        true, true, false, sampleCount, 0.0);
+    imageStore(skyViewOut, pixel, vec4(clamp(r.L, vec3(0.0), vec3(60000.0)), 1.0));
+}

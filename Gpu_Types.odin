@@ -1153,9 +1153,62 @@ Gpu_Frame_Global_Context :: struct {
 	// the vertex must fall back to the sparse-map lookup there.
 	instance_meta_valid: u32,
 	_instance_meta_pad:  u32,
+
+	// Per-map atmosphere / sky controls. sky_mode: 0 = HDRI, 1 = hybrid
+	// (HDRI background + procedural aerial perspective), 2 = procedural Hillaire-style sky.
+	sky_mode:             u32,
+	sky_rayleigh:         f32,
+	sky_mie:              f32,
+	sky_ozone:            f32,
+	sky_haze:             f32,
+	sky_sun_intensity:    f32,
+	sky_cloud_coverage:   f32,
+	sky_cloud_density:    f32,
+	sky_cloud_altitude:   f32,
+	sky_ground_albedo:    f32,
+	sky_time:             f32,
+	sky_pad:              u32,
+
+	// Froxel volumetric fog grid (GPU storage buffer written by Froxel.comp).
+	froxel_grid_buffer_addr: u64,
+	froxel_width:            u32,
+	froxel_height:           u32,
+	froxel_slices:           u32,
+	froxel_pad:              u32,
+
+	// Per-map volumetric fog tuning.
+	fog_density_scale:      f32,
+	fog_sun_scatter_scale:  f32,
+	fog_height_fog_blend:   f32,
+	fog_filter_strength:    f32,
+	// Local fog volume entities (layout matches FogVolume.glsl).
+	fog_volume_buffer_addr: u64,
+	fog_volume_count:       u32,
+	_fog_volume_pad:        u32,
+
+	// Resolved procedural-sky ambient radiance and flags (bit0 low tier,
+	// bit1 procedural ambient active).
+	sky_ambient:     [3]f32,
+	sky_flags:       u32,
+	// Per-map time of day and macro wind vector (metres/second, world XZ).
+	sky_time_of_day: f32,
+	sky_wind_x:      f32,
+	sky_wind_z:      f32,
+	sky_wind_speed:  f32,
+	// Three configurable cloud layers. A = coverage, density, altitude, speed;
+	// B = scale, kind, seed, unused.
+	sky_cloud_layer_a: [3][4]f32,
+	sky_cloud_layer_b: [3][4]f32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1544)
+#assert(size_of(Gpu_Frame_Global_Context) == 1776)
+#assert(offset_of(Gpu_Frame_Global_Context, fog_density_scale) == 1616)
+#assert(offset_of(Gpu_Frame_Global_Context, fog_volume_buffer_addr) == 1632)
+#assert(offset_of(Gpu_Frame_Global_Context, fog_volume_count) == 1640)
+#assert(offset_of(Gpu_Frame_Global_Context, sky_ambient) == 1648)
+#assert(offset_of(Gpu_Frame_Global_Context, sky_time_of_day) == 1664)
+#assert(offset_of(Gpu_Frame_Global_Context, sky_cloud_layer_a) == 1680)
+#assert(offset_of(Gpu_Frame_Global_Context, sky_cloud_layer_b) == 1728)
 // Offsets of the virtual-texture addresses the material shader reads through
 // FrameGlobalContext; must match FrameGlobalContext.glsl (std430).
 #assert(offset_of(Gpu_Frame_Global_Context, culling_stats_buffer_addr) == 1352)
@@ -1391,6 +1444,11 @@ Gpu_Exposure_State :: struct {
 // setting; it is derived from whether BF_GPU_Mesh registered a meshlet pipeline.
 GPU_Runtime_Settings :: struct {
 	mesh_shaders:        bool, // auto-detected from BF_GPU_Mesh extension presence
+	// Hardware-aware quality tier requested by project/menu settings. Auto
+	// resolves to Low on integrated/low devices and preserves authored values on
+	// discrete GPUs; quality_preset_resolved records the effective tier.
+	quality_preset:          Core.Quality_Preset,
+	quality_preset_resolved: Core.Quality_Preset,
 	hiz_occlusion:       bool,
 	frustum_culling:     bool,
 	cone_culling:        bool,
@@ -1443,6 +1501,11 @@ GPU_Runtime_Settings :: struct {
 	// Terrain draw distance / LOD override (see Core.Graphics_Settings).
 	// terrain_quality is a Core.Terrain_Quality value; .Off hides terrain.
 	terrain_quality:       u8,
+	// Authored terrain view distance in world chunks and metres-per-chunk. The
+	// effective `terrain_view_distance` is derived from these and the resolved
+	// quality preset fraction.
+	terrain_view_distance_chunks: f32,
+	terrain_view_chunk_edge:      f32,
 	terrain_view_distance: f32,
 	// Quadtree subdivide ratio (Core.Graphics_Settings.terrain_lod_subdivide).
 	terrain_lod_subdivide: f32,

@@ -360,8 +360,22 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	// Morton only when it wins (the default).
 	morton_mode := morton_mode_from_env(string(os.get_env_alloc("BF_GPU_MORTON", context.temp_allocator)))
 
+	// View distance is authored in world chunks. Older projects only stored the
+	// metre value, so derive the chunk count from the project's chunk edge.
+	chunk_edge: f32 = 0
+	if ps := Core.project_settings_from_lib(ctx); ps != nil {
+		chunk_edge = Core.spatial_chunk_edge(ps.spatial_settings.chunk_size, ps.spatial_settings.cell_size)
+	}
+	base_chunks := settings.terrain_view_distance_chunks
+	if base_chunks <= 0 && chunk_edge > 0 && settings.terrain_view_distance > 0 {
+		base_chunks = settings.terrain_view_distance / chunk_edge
+	}
+
 	gpu_settings := GPU_Runtime_Settings {
 		mesh_shaders       = detect_mesh_shaders_extension(ctx),
+		quality_preset     = settings.quality_preset,
+		terrain_view_distance_chunks = base_chunks,
+		terrain_view_chunk_edge = chunk_edge,
 		hiz_occlusion      = false,
 		frustum_culling    = true,
 		cone_culling       = true,

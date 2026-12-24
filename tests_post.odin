@@ -474,6 +474,171 @@ level_post_settings_codec_round_trips_and_reads_legacy :: proc(t: ^testing.T) {
 }
 
 @(test)
+atmosphere_and_fog_settings_codec_round_trip :: proc(t: ^testing.T) {
+	atmosphere := Core.Atmosphere_Settings {
+		mode              = .Procedural,
+		rayleigh          = 1.25,
+		mie               = 0.75,
+		ozone             = 1.1,
+		haze              = 0.2,
+		sun_intensity     = 2.5,
+		time_of_day       = 7.25,
+		sun_azimuth       = 0.9,
+		ground_albedo     = 0.18,
+		cloud_time_offset = 125.0,
+		wind_direction    = 1.3,
+		wind_speed        = 22.0,
+		cloud_layers      = {
+			{coverage = 0.6, density = 0.8, altitude = 3200.0, speed = 0.4, scale = 1.2, kind = .Stratus},
+			{coverage = 0.3, density = 0.4, altitude = 6000.0, speed = 1.1, scale = 0.9, kind = .Altocumulus},
+			{coverage = 0.2, density = 0.2, altitude = 9000.0, speed = 1.7, scale = 0.7, kind = .Cirrus},
+		},
+	}
+	encoded_atmo := Core.atmosphere_settings_encode(atmosphere)
+	decoded_atmo, atmo_ok := Core.atmosphere_settings_decode(encoded_atmo[:])
+	testing.expect(t, atmo_ok)
+	testing.expect_value(t, decoded_atmo, atmosphere)
+
+	// Time-of-day drives the sun: noon is high, midnight is below the horizon.
+	noon := atmosphere
+	noon.time_of_day = 12.0
+	noon_dir := Core.atmosphere_sun_direction(noon)
+	testing.expect(t, noon_dir[1] > 0.7)
+	midnight := atmosphere
+	midnight.time_of_day = 0.0
+	testing.expect(t, Core.atmosphere_sun_direction(midnight)[1] < -0.5)
+	testing.expect(t, Core.atmosphere_sun_transmittance(Core.atmosphere_sun_direction(midnight), midnight)[0] == 0)
+	noon_tr := Core.atmosphere_sun_transmittance(noon_dir, noon)
+	testing.expect(t, noon_tr[1] > 0.4)
+	// Macro wind is deterministic per cell but varies from the global vector.
+	w0 := Core.atmosphere_wind_at(atmosphere, {10, 0, 10})
+	w1 := Core.atmosphere_wind_at(atmosphere, {10, 0, 10})
+	testing.expect_value(t, w0, w1)
+	testing.expect(t, w0[0] != 0 || w0[2] != 0)
+	// Does not run on two far-apart cells.
+	far := Core.atmosphere_wind_at(atmosphere, {9000, 0, -7000})
+	testing.expect(t, w0 != far)
+
+	fog := Core.Volumetric_Fog_Settings {
+		enabled           = true,
+		density_scale     = 1.5,
+		sun_scatter_scale = 2.0,
+		filter_strength   = 0.75,
+		height_fog_blend  = 0.25,
+	}
+	encoded_fog := Core.volumetric_fog_settings_encode(fog)
+	decoded_fog, fog_ok := Core.volumetric_fog_settings_decode(encoded_fog[:])
+	testing.expect(t, fog_ok)
+	testing.expect_value(t, decoded_fog, fog)
+
+	// Short payloads are rejected instead of decoding partial settings.
+	_, short_atmo := Core.atmosphere_settings_decode(encoded_atmo[:len(encoded_atmo) - 1])
+	testing.expect(t, !short_atmo)
+	_, short_fog := Core.volumetric_fog_settings_decode(encoded_fog[:len(encoded_fog) - 1])
+	testing.expect(t, !short_fog)
+}
+
+@(test)
+quality_preset_applies_low_tier_budget :: proc(t: ^testing.T) {
+	s: GPU_Runtime_Settings
+	s.post = post_settings_default()
+	s.post.aa = .SmaaDepth
+	s.post.ao_mode = .Cortao
+	s.post.gtao_slices = 8
+	s.post.gtao_steps = 12
+	s.terrain_view_distance_chunks = 80
+	s.terrain_view_chunk_edge = 64
+	s.render_scale = 1.0
+
+	apply_quality_preset_values(&s, .Auto, true)
+	testing.expect_value(t, s.quality_preset, Core.Quality_Preset.Auto)
+	testing.expect_value(t, s.quality_preset_resolved, Core.Quality_Preset.Low)
+	testing.expect_value(t, s.render_scale, f32(0.75))
+	testing.expect_value(t, s.shadow_pcf_taps, u32(1))
+	testing.expect_value(t, s.depth_prepass, false)
+	testing.expect_value(t, s.terrain_quality, u8(Core.Terrain_Quality.Low))
+	testing.expect_value(t, s.terrain_lod_bias, f32(-2))
+	testing.expect_value(t, s.post.aa, Anti_Aliasing_Mode.Fxaa)
+	testing.expect_value(t, s.post.ao_mode, Ambient_Occlusion_Mode.GTAO)
+	testing.expect_value(t, s.post.gtao_slices, GTAO_LOW_TIER_SLICES)
+	testing.expect_value(t, s.post.gtao_steps, GTAO_LOW_TIER_STEPS)
+	// 80 chunks * 0.35 * 64 m.
+	testing.expectf(
+		t, math.abs(s.terrain_view_distance - 80.0 * 0.35 * 64.0) < 1e-3,
+		"terrain view distance = %v", s.terrain_view_distance,
+	)
+	testing.expect_value(t, s.shadow_max_distance, s.terrain_view_distance)
+
+	// Re-applying from the authored count never compounds the fraction.
+	apply_quality_preset_values(&s, .Auto, true)
+	testing.expectf(
+		t, math.abs(s.terrain_view_distance - 80.0 * 0.35 * 64.0) < 1e-3,
+		"terrain view distance after reapply = %v", s.terrain_view_distance,
+	)
+
+	// Auto on a discrete device preserves the authored values.
+	discrete := GPU_Runtime_Settings{
+		post = post_settings_default(),
+		terrain_view_distance_chunks = 80,
+		terrain_view_chunk_edge = 64,
+		render_scale = 0.85,
+		shadow_pcf_taps = 9,
+	}
+	apply_quality_preset_values(&discrete, .Auto, false)
+	testing.expect_value(t, discrete.quality_preset_resolved, Core.Quality_Preset.Custom)
+	testing.expect_value(t, discrete.render_scale, f32(0.85))
+	testing.expect_value(t, discrete.shadow_pcf_taps, u32(9))
+}
+
+@(test)
+low_tier_post_profile_clamps_expensive_paths :: proc(t: ^testing.T) {
+	old_read := GPU_LOW_TIER_OVERRIDE_READ
+	old_set := GPU_LOW_TIER_OVERRIDE_SET
+	old_value := GPU_LOW_TIER_OVERRIDE
+	defer {
+		GPU_LOW_TIER_OVERRIDE_READ = old_read
+		GPU_LOW_TIER_OVERRIDE_SET = old_set
+		GPU_LOW_TIER_OVERRIDE = old_value
+	}
+	GPU_LOW_TIER_OVERRIDE_READ = true
+	GPU_LOW_TIER_OVERRIDE_SET = true
+	GPU_LOW_TIER_OVERRIDE = true
+
+	settings := post_settings_default()
+	settings.aa = .SmaaDepth
+	settings.ao_mode = .Cortao
+	settings.gtao_slices = 8
+	settings.gtao_steps = 12
+	out := post_settings_for_profile(settings)
+	testing.expect_value(t, out.aa, Anti_Aliasing_Mode.Smaa)
+	testing.expect_value(t, out.ao_mode, Ambient_Occlusion_Mode.GTAO)
+	testing.expect_value(t, out.gtao_slices, GTAO_LOW_TIER_SLICES)
+	testing.expect_value(t, out.gtao_steps, GTAO_LOW_TIER_STEPS)
+
+	// High tier keeps the authored SMAA-depth and CORTAO paths intact.
+	GPU_LOW_TIER_OVERRIDE = false
+	high := post_settings_for_profile(settings)
+	testing.expect_value(t, high.aa, Anti_Aliasing_Mode.SmaaDepth)
+	testing.expect_value(t, high.ao_mode, Ambient_Occlusion_Mode.Cortao)
+	testing.expect_value(t, high.gtao_slices, u32(8))
+	testing.expect_value(t, high.gtao_steps, u32(12))
+}
+
+@(test)
+cortao_configuration_is_spatial_and_matches_reference :: proc(t: ^testing.T) {
+	testing.expect_value(t, CORTAO_PACKED_MIPS, u32(6))
+	testing.expect_value(t, CORTAO_LUT_SIZE, u32(24))
+	testing.expect_value(t, CORTAO_LUT_LAYERS, u32(16))
+	testing.expect_value(t, CORTAO_MAX_SCREENSPACE_RADIUS_RATIO, f32(0.20))
+	testing.expect_value(t, cortao_mip_count_for(1280, 720), u32(6))
+	testing.expect_value(t, cortao_mip_count_for(256, 256), u32(6))
+	// A 32 px side still fits the full 6-level chain (32 >> 5 == 1).
+	testing.expect_value(t, cortao_mip_count_for(32, 32), u32(6))
+	testing.expect_value(t, cortao_mip_count_for(4, 4), u32(3))
+	testing.expect_value(t, cortao_mip_count_for(1, 1), u32(1))
+}
+
+@(test)
 graphics_settings_vsync_toggle_maps_to_present_modes :: proc(t: ^testing.T) {
 	settings: Core.Graphics_Settings
 

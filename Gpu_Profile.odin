@@ -11,6 +11,7 @@ package BF_GPU
 import "core:log"
 import "core:os"
 import "core:strconv"
+import Core "../../Core"
 
 // PCI vendor IDs as reported in VkPhysicalDeviceProperties.vendorID.
 Gpu_Vendor :: enum u8 {
@@ -201,6 +202,42 @@ gpu_profile_resolve :: proc(
 	p.preferred_compute_workgroup = wg
 
 	return p
+}
+
+// gpu_profile_is_low_tier reports the shared integrated/low-end classification.
+// It gates the automatic quality preset, sky-cube size, low-tier post targets and
+// expensive optional passes. Discrete GPUs keep the authored settings.
+gpu_profile_is_low_tier :: proc(p: Gpu_Profile) -> bool {
+	if p.vendor == .Unknown do return false
+	if !p.discrete do return true
+	return p.family == .Intel_Legacy || p.family == .AMD_GCN
+}
+
+@(private)
+GPU_LOW_TIER_OVERRIDE_READ: bool
+@(private)
+GPU_LOW_TIER_OVERRIDE_SET: bool
+@(private)
+GPU_LOW_TIER_OVERRIDE: bool
+
+// gpu_low_tier is the runtime low-tier gate used by every renderer subsystem.
+// It follows the device profile, with BF_GPU_LOW_TIER=0/1 forcing the high or
+// low feature set for A/B verification on a single machine.
+gpu_low_tier :: proc() -> bool {
+	if !GPU_LOW_TIER_OVERRIDE_READ {
+		GPU_LOW_TIER_OVERRIDE_READ = true
+		env := os.get_env_alloc("BF_GPU_LOW_TIER", context.temp_allocator)
+		switch {
+		case env == "0" || env == "off" || env == "false":
+			GPU_LOW_TIER_OVERRIDE_SET = true
+			GPU_LOW_TIER_OVERRIDE = false
+		case env == "1" || env == "on" || env == "true":
+			GPU_LOW_TIER_OVERRIDE_SET = true
+			GPU_LOW_TIER_OVERRIDE = true
+		}
+	}
+	if GPU_LOW_TIER_OVERRIDE_SET do return GPU_LOW_TIER_OVERRIDE
+	return gpu_profile_is_low_tier(BF_GPU_STATE.vulkan.profile)
 }
 
 // gpu_profile_prefers_fresh_hiz_prepass reports whether the auto Hi-Z path

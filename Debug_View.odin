@@ -753,8 +753,8 @@ terrain_rebuild_generated :: proc(source, depth_source: string) -> bool {
 		depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
 		depth_test             = true,
 		depth_write            = true,
-		// Match the prototype surface: do not overwrite coplanar scene geometry.
-		depth_compare          = .LESS,
+		// Match the prototype surface: equal depth passes vs the prepared depth.
+		depth_compare          = .LESS_OR_EQUAL,
 		depth_bias_constant    = 1.0,
 		depth_bias_slope       = 1.0,
 		cull_mode              = {},
@@ -869,6 +869,8 @@ Debug_GPU_State :: struct {
 	// Solid editor mesh (terrain): dedicated surface shaders, triangle topology
 	// and depth.
 	mesh_pipeline:           rawptr,
+	// Vertex-colour previews on the overlay mesh layer always shown on top.
+	preview_pipeline:        rawptr,
 	mesh_buffers:            [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	mesh_mapped:             [MAX_FRAMES_IN_FLIGHT]rawptr,
 	// Indexed terrain: one shared LOD index buffer, one indirect args buffer, and
@@ -1107,9 +1109,12 @@ OVERLAY_MESH: Overlay_Mesh_State
 
 // Editor tools share the viewport through mesh layers, mirroring the line
 // layers. Layer 0 is the terrain surface (its own material); layers 1..7 are
-// generic vertex-colour previews drawn with the solid debug pipeline.
+// generic vertex-colour previews drawn with the solid debug pipeline. Layer 4
+// is drawn without depth testing so socket preview meshes stay visible through
+// enclosing geometry.
 OVERLAY_MESH_LAYER_COUNT :: 8
 OVERLAY_MESH_EXTRA_COUNT :: OVERLAY_MESH_LAYER_COUNT - 1
+OVERLAY_MESH_OVERLAY_LAYER :: u32(4)
 
 @(private)
 Preview_Mesh_State :: struct {
@@ -1202,12 +1207,13 @@ overlay_preview_mesh_count :: proc() -> int {
 	return total
 }
 
-// overlay_preview_mesh_copy concatenates every preview layer into `dst`. The
-// caller owns dst and checks the returned count.
+// overlay_preview_mesh_copy_except concatenates every preview layer but
+// `exclude_layer` into `dst`. The caller owns dst and checks the count.
 @(private)
-overlay_preview_mesh_copy :: proc(dst: [^]Debug_Line_Vertex) -> int {
+overlay_preview_mesh_copy_except :: proc(dst: [^]Debug_Line_Vertex, exclude_layer: u32) -> int {
 	count := 0
-	for &state in OVERLAY_LAYER_MESH {
+	for &state, i in OVERLAY_LAYER_MESH {
+		if u32(i + 1) == exclude_layer do continue
 		sync.mutex_lock(&state.lock)
 		for i in 0 ..< state.count {
 			if count >= PREVIEW_MESH_MAX_VERTICES do break
@@ -1218,6 +1224,21 @@ overlay_preview_mesh_copy :: proc(dst: [^]Debug_Line_Vertex) -> int {
 		if count >= PREVIEW_MESH_MAX_VERTICES do break
 	}
 	return count
+}
+
+@(private)
+overlay_preview_mesh_copy_layer_into :: proc(
+	dst: [^]Debug_Line_Vertex,
+	start: int,
+	layer: u32,
+) -> int {
+	state := overlay_layer_mesh_state(layer)
+	if state == nil || start < 0 || start >= PREVIEW_MESH_MAX_VERTICES do return 0
+	sync.mutex_lock(&state.lock)
+	n := min(state.count, PREVIEW_MESH_MAX_VERTICES - start)
+	for i in 0 ..< n do dst[start + i] = state.verts[i]
+	sync.mutex_unlock(&state.lock)
+	return n
 }
 
 @(private)
@@ -1384,6 +1405,15 @@ vulkan_debug_init :: proc() -> bool {
 		} else {
 			log.warn("[BF_GPU/Vulkan] debug: solid mesh pipeline build failed; terrain surface disabled")
 		}
+		preview_desc := mesh_desc
+		preview_desc.name        = "BF_GPU.Debug.Preview"
+		preview_desc.depth_test  = false
+		preview_desc.depth_write = false
+		if preview := vulkan_create_graphics_pipeline(&preview_desc); preview != nil {
+			st.preview_pipeline = preview
+		} else {
+			log.warn("[BF_GPU/Vulkan] debug: overlay preview pipeline build failed")
+		}
 
 		// Dedicated terrain surface pipeline: a real material shader (prototype
 		// base colour + world-aligned grid) rather than the debug line shaders.
@@ -1406,11 +1436,11 @@ vulkan_debug_init :: proc() -> bool {
 				depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
 				depth_test             = true,
 				depth_write            = true,
-				// Strict LESS: scene geometry is recorded before the editor surface, so
-				// a model that overlaps the terrain must win depth ties instead of the
-				// terrain overwriting it (the editor-only flicker/vanishing bug).
-				// The bias pushes the surface behind geometry that rests on it.
-				depth_compare          = .LESS,
+				// Equal depth must pass: the depth prepass already wrote this surface's
+				// depth with the same bias, so strict LESS would reject the whole
+				// terrain and leave a black silhouette. Positive bias still pushes the
+				// surface behind scene geometry that rests on it.
+				depth_compare          = .LESS_OR_EQUAL,
 				depth_bias_constant    = 1.0,
 				depth_bias_slope       = 1.0,
 				cull_mode              = {},
@@ -1439,6 +1469,9 @@ vulkan_debug_init :: proc() -> bool {
 					dd.fragment_shader = depth_frag
 					dd.color_formats   = nil
 					dd.samples         = 1
+					// The prepass writes the terrain depth the color pass later compares
+					// equal against, so it keeps strict LESS against the cleared target.
+					dd.depth_compare   = .LESS
 					if dp := vulkan_create_graphics_pipeline(&dd); dp != nil {
 						st.terrain_depth_pipeline = dp
 						st.terrain_depth_shader = depth_frag
@@ -1974,6 +2007,9 @@ vulkan_debug_shutdown :: proc() {
 	if st.mesh_pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.mesh_pipeline)
 	}
+	if st.preview_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.preview_pipeline)
+	}
 	if st.pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.pipeline)
 	}
@@ -2286,29 +2322,59 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
 		}
 	}
 
-	// Layers 1..7: generic preview meshes.
-	if st.preview_mapped[slot] != nil && st.mesh_pipeline != nil {
-		pn := overlay_preview_mesh_copy(cast([^]Debug_Line_Vertex)st.preview_mapped[slot])
-		if pn >= 3 {
+	// Layers 1..7: generic preview meshes. Layer 4 is the editor overlay layer
+	// drawn without depth testing so socket previews stay visible through the
+	// enclosing mesh; the other layers keep the depth-tested solid pipeline.
+	if st.preview_mapped[slot] != nil {
+		mapped := cast([^]Debug_Line_Vertex)st.preview_mapped[slot]
+		pn_other := 0
+		if st.mesh_pipeline != nil {
+			pn_other = overlay_preview_mesh_copy_except(mapped, OVERLAY_MESH_OVERLAY_LAYER)
+		}
+		pn_overlay := 0
+		if st.preview_pipeline != nil {
+			pn_overlay = overlay_preview_mesh_copy_layer_into(
+				mapped, pn_other, OVERLAY_MESH_OVERLAY_LAYER,
+			)
+		}
+		if pn_other >= 3 || pn_overlay >= 3 {
 			_ = vma.FlushAllocation(
 				BF_GPU_STATE.vulkan.allocator,
 				st.preview_buffers[slot].allocation,
 				0,
 				vk.DeviceSize(vk.WHOLE_SIZE),
 			)
-			pipeline, layout := vulkan_pipeline_vk(st.mesh_pipeline)
-			if pipeline != {} && layout != {} {
-				vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
-				pc := PC_Debug_Lines {
-					vertex_buffer_addr = u64(st.preview_buffers[slot].device_address),
-					view_proj          = view_proj,
-					vertex_count       = u32(pn),
+			if pn_other >= 3 {
+				pipeline, layout := vulkan_pipeline_vk(st.mesh_pipeline)
+				if pipeline != {} && layout != {} {
+					vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+					pc := PC_Debug_Lines {
+						vertex_buffer_addr = u64(st.preview_buffers[slot].device_address),
+						view_proj          = view_proj,
+						vertex_count       = u32(pn_other),
+					}
+					vk.CmdPushConstants(
+						cmd, layout, {.VERTEX, .FRAGMENT}, 0,
+						u32(size_of(PC_Debug_Lines)), transmute([^]u8)&pc,
+					)
+					vk.CmdDraw(cmd, u32(pn_other), 1, 0, 0)
 				}
-				vk.CmdPushConstants(
-					cmd, layout, {.VERTEX, .FRAGMENT}, 0,
-					u32(size_of(PC_Debug_Lines)), transmute([^]u8)&pc,
-				)
-				vk.CmdDraw(cmd, u32(pn), 1, 0, 0)
+			}
+			if pn_overlay >= 3 {
+				pipeline, layout := vulkan_pipeline_vk(st.preview_pipeline)
+				if pipeline != {} && layout != {} {
+					vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+					pc := PC_Debug_Lines {
+						vertex_buffer_addr = u64(st.preview_buffers[slot].device_address),
+						view_proj          = view_proj,
+						vertex_count       = u32(pn_overlay),
+					}
+					vk.CmdPushConstants(
+						cmd, layout, {.VERTEX, .FRAGMENT}, 0,
+						u32(size_of(PC_Debug_Lines)), transmute([^]u8)&pc,
+					)
+					vk.CmdDraw(cmd, u32(pn_overlay), 1, u32(pn_other), 0)
+				}
 			}
 		}
 	}

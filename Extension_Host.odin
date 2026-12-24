@@ -1607,7 +1607,7 @@ extension_host_composite_view :: proc(desc: ^Extension_Composite_Desc) -> bool {
 		depth_view = depth.sample_view
 		depth_layout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL
 	}
-	// Bindings mirror the core post static set (0..9).
+	// Bindings mirror the core post static set (0..13).
 	infos := [POST_STATIC_BINDING_COUNT]vk.DescriptorImageInfo {
 		{sampler = sampler, imageView = src.sample_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = fallback_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
@@ -1619,6 +1619,10 @@ extension_host_composite_view :: proc(desc: ^Extension_Composite_Desc) -> bool {
 		{sampler = sampler, imageView = fallback_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = fallback_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = fallback_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = vulkan_atmosphere_view_trans(), imageLayout = .GENERAL},
+		{sampler = sampler, imageView = vulkan_atmosphere_view_multi(), imageLayout = .GENERAL},
+		{sampler = sampler, imageView = vulkan_atmosphere_view_sky(), imageLayout = .GENERAL},
+		{sampler = sampler, imageView = vulkan_atmosphere_view_aerial(), imageLayout = .GENERAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
 	for i in 0 ..< POST_STATIC_BINDING_COUNT {

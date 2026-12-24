@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Bakes the isotropic multiple-scattering transfer LUT (RGBA16F) following
+// Hillaire's geometric-series approximation. Each texel integrates single
+// scattering over a uniform sphere of directions, computes f_ms (MultiScatAs1),
+// and stores InScatteredLuminance / (1 - MultiScatAs1). Independent of the
+// current sun direction: the LUT is parameterised by sun zenith angle.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Atmosphere.glsl"
+#include "../../Includes/PushConstants/AtmospherePC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    AtmospherePC pc;
+};
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D transLut;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D multiOut;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(pc.width) || pixel.y >= int(pc.height)) return;
+
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
+    bool low = (pc.flags & 1u) != 0u;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(float(pc.width), float(pc.height));
+    float cosSunZenith = clamp(uv.x * 2.0 - 1.0, -1.0, 1.0);
+    float altitude = clamp(uv.y * BF_ATMOSPHERE_HEIGHT, 1.0, BF_ATMOSPHERE_HEIGHT - 1.0);
+
+    vec3 origin = bf_atmo_planet_origin(altitude);
+    float sinSun = sqrt(max(1.0 - cosSunZenith * cosSunZenith, 0.0));
+    vec3 sunDir = vec3(sinSun, cosSunZenith, 0.0);
+
+    int grid = low ? 4 : 8;
+    int count = grid * grid;
+    int raySamples = low ? 8 : 16;
+
+    vec3 sumL = vec3(0.0);
+    vec3 sumMulti = vec3(0.0);
+
+    for (int j = 0; j < 8; ++j) {
+        if (j >= grid) break;
+        for (int i = 0; i < 8; ++i) {
+            if (i >= grid) break;
+            float randA = (float(i) + 0.5) / float(grid);
+            float randB = (float(j) + 0.5) / float(grid);
+            float theta = 2.0 * PI * randA;
+            float phi = acos(clamp(1.0 - 2.0 * randB, -1.0, 1.0));
+            float sinPhi = sin(phi);
+            // Y is up; theta sweeps the horizontal plane.
+            vec3 dir = vec3(cos(theta) * sinPhi, cos(phi), sin(theta) * sinPhi);
+
+            Bf_Integrate r = bf_atmo_integrate(
+                origin, dir, sunDir, a,
+                transLut, transLut,
+                false, false, true, raySamples, 0.0);
+            sumL += r.L;
+            sumMulti += r.multiAs1;
+        }
+    }
+
+    vec3 avgL = sumL / float(count);
+    vec3 avgMulti = sumMulti / float(count);
+    // Geometric series sum of all scattering orders; clamp for stability under
+    // extreme hand-authored coefficients.
+    vec3 denom = max(vec3(1.0) - clamp(avgMulti, vec3(0.0), vec3(0.95)), vec3(0.05));
+    vec3 result = clamp(avgL / denom, vec3(0.0), vec3(60000.0));
+    imageStore(multiOut, pixel, vec4(result, 1.0));
+}

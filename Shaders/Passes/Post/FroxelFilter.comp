@@ -1,0 +1,60 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Spatial-only 3x3x3 bilateral filter over the froxel grid. Transmittance is
+// the edge-stopping signal so dense local fog volumes stay crisp while noise
+// from sparse light/shadow sampling is smoothed. No temporal history.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    FroxelGridBuffer srcAddr;
+    FroxelGridBuffer dstAddr;
+    uint width;
+    uint height;
+    uint slices;
+    float strength;
+    float pad0;
+    float pad1;
+} pc;
+
+vec4 fetch(in FroxelGridBuffer grid, int x, int y, int z) {
+    x = clamp(x, 0, int(pc.width) - 1);
+    y = clamp(y, 0, int(pc.height) - 1);
+    z = clamp(z, 0, int(pc.slices) - 1);
+    return grid.cells[(uint(z) * pc.height + uint(y)) * pc.width + uint(x)];
+}
+
+void main() {
+    ivec3 cell = ivec3(gl_GlobalInvocationID);
+    if (cell.x >= int(pc.width) || cell.y >= int(pc.height) || cell.z >= int(pc.slices)) return;
+    uint idx = (uint(cell.z) * pc.height + uint(cell.y)) * pc.width + uint(cell.x);
+
+    vec4 center = pc.srcAddr.cells[idx];
+    float strength = clamp(pc.strength, 0.0, 1.0);
+    if (strength <= 0.0) {
+        pc.dstAddr.cells[idx] = center;
+        return;
+    }
+
+    vec4 sum = center;
+    float weightSum = 1.0;
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0 && dz == 0) continue;
+                vec4 s = fetch(pc.srcAddr, cell.x + dx, cell.y + dy, cell.z + dz);
+                float spatial = exp(-float(dx * dx + dy * dy + dz * dz) * 0.45);
+                float transDiff = abs(s.a - center.a);
+                float edge = exp(-transDiff * 14.0 * strength);
+                float w = spatial * edge;
+                sum += s * w;
+                weightSum += w;
+            }
+        }
+    }
+    pc.dstAddr.cells[idx] = sum / weightSum;
+}

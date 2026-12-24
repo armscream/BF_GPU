@@ -9,6 +9,7 @@ import "core:log"
 import "core:math"
 import "core:strings"
 import "../../Core"
+import vma "../../dependencies/odin-vma"
 import vk "vendor:vulkan"
 
 // Aliases of the public SDK types so Renderer_Service can exchange them.
@@ -193,7 +194,7 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 		CMAA2_EDGE_THRESHOLD_MAX,
 	)
 	switch out.ao_mode {
-	case .Off, .SSAO, .GTAO:
+	case .Off, .SSAO, .GTAO, .Cortao:
 	case:
 		out.ao_mode = .Off
 	}
@@ -248,6 +249,20 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 	out.vignette_intensity = clamp(out.vignette_intensity, 0.0, 1.0)
 	if !(out.vignette_radius >= 0.0) do out.vignette_radius = VIGNETTE_RADIUS_DEFAULT
 	out.vignette_radius = clamp(out.vignette_radius, 0.0, 0.99)
+	return out
+}
+
+// post_settings_for_profile applies the hardware profile's post-feature guards.
+// Low-tier devices skip the SMAA depth silhouette pass and the CORTAO/LUT AO
+// path regardless of the requested preset.
+post_settings_for_profile :: proc(settings: Post_Settings) -> Post_Settings {
+	out := settings
+	if gpu_low_tier() {
+		if out.aa == .SmaaDepth do out.aa = .Smaa
+		if out.ao_mode == .Cortao do out.ao_mode = .GTAO
+		out.gtao_slices = min(out.gtao_slices, GTAO_LOW_TIER_SLICES)
+		out.gtao_steps = min(out.gtao_steps, GTAO_LOW_TIER_STEPS)
+	}
 	return out
 }
 
@@ -352,6 +367,8 @@ Post_Chain_State :: struct {
 	pipeline_fxaa:       rawptr,
 	pipeline_exposure_histogram: rawptr,
 	pipeline_exposure_adapt:     rawptr,
+	pipeline_froxel:             rawptr,
+	pipeline_froxel_filter:      rawptr,
 
 	post_vertex_shader:    rawptr,
 	post_sky_shader:       rawptr,
@@ -364,6 +381,8 @@ Post_Chain_State :: struct {
 	post_fxaa_shader:      rawptr,
 	post_exposure_histogram_shader: rawptr,
 	post_exposure_adapt_shader:     rawptr,
+	post_froxel_shader:             rawptr,
+	post_froxel_filter_shader:      rawptr,
 
 	// HDR and bloom are bindless; AO, AO raw, LDR, Hi-Z and shadow are sampled
 	// through the chain's static descriptor set.
@@ -387,7 +406,8 @@ Post_Chain_State :: struct {
 
 	// One static combined-sampler set per frame in flight. Bindings:
 	//   0 HDR, 1 bloom, 2 environment sky, 3 scene depth, 4 AO, 5 LDR, 6 raw AO,
-	//   7 Hi-Z pyramid, 8 shadow map, 9 overdraw.
+	//   7 Hi-Z pyramid, 8 shadow map, 9 overdraw, 10 transmittance LUT,
+	//   11 multiscatter LUT, 12 sky-view LUT, 13 aerial-perspective volume.
 	post_static_layout: vk.DescriptorSetLayout,
 	post_static_pool:   vk.DescriptorPool,
 	post_sets:          [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet,
@@ -395,6 +415,18 @@ Post_Chain_State :: struct {
 
 	// One-time seed uploads for auto-exposure.
 	exposure_seeded:    bool,
+
+	// Volumetric fog grids: Froxel.comp writes the raw grid, FroxelFilter.comp
+	// writes the filtered grid sampled by Composite.
+	froxel_grid:          Vulkan_Buffer,
+	froxel_grid_addr:     u64,
+	froxel_filtered:      Vulkan_Buffer,
+	froxel_filtered_addr: u64,
+
+	// Hillaire atmosphere LUTs + compute bakes (Atmosphere.odin).
+	atmosphere:         Atmosphere_State,
+	// CORTAO occlusion targets, descriptors and pipelines (Cortao.odin).
+	cortao:             Cortao_State,
 
 	// Cached descriptor bindings; sets are only rewritten when a target view,
 	// sampler or layout actually changes.
@@ -405,9 +437,15 @@ Post_Chain_State :: struct {
 }
 
 POST_STATIC_SET_COUNT :: MAX_FRAMES_IN_FLIGHT
-// Bindings 0..9: scene targets, environment, depth, AO, LDR, Hi-Z, shadow and
-// overdraw. Extension post effects sample their own targets through bindless.
-POST_STATIC_BINDING_COUNT :: 10
+// Bindings 0..13: scene targets, environment, depth, AO, LDR, Hi-Z, shadow,
+// overdraw and the four atmosphere LUTs. Extension post effects sample their
+// own targets through bindless.
+POST_STATIC_BINDING_COUNT :: 14
+
+// Froxel grid dimensions. The buffer is 128 * 72 * 64 * RGBA16F (~9 MiB).
+FROXEL_GRID_WIDTH  :: u32(128)
+FROXEL_GRID_HEIGHT :: u32(72)
+FROXEL_GRID_SLICES :: u32(64)
 
 // Mirrors Shaders/Includes/PushConstants/PostPassPC.glsl.
 PC_Post_Pass :: struct {
@@ -448,6 +486,35 @@ PC_Exposure :: struct {
 }
 
 #assert(size_of(PC_Exposure) == 40)
+
+// Push constants for the froxel fog compute pass.
+PC_Froxel :: struct {
+	frame_global_context_buffer_addr: u64,
+	shadow_cascade_buffer_addr:       u64,
+	froxel_buffer_addr:               u64,
+	width:                            u32,
+	height:                           u32,
+	slices:                           u32,
+	near_z:                           f32,
+	far_z:                            f32,
+	_pad:                             u32,
+}
+
+#assert(size_of(PC_Froxel) == 48)
+
+// Spatial froxel filter push constants.
+PC_FroxelFilter :: struct {
+	src_addr: u64,
+	dst_addr: u64,
+	width:    u32,
+	height:   u32,
+	slices:   u32,
+	strength: f32,
+	pad0:     f32,
+	pad1:     f32,
+}
+
+#assert(size_of(PC_FroxelFilter) == 40)
 
 // Dedicated smaller block for the GTAO and GTAO-denoise fragment passes.
 PC_GTAO :: struct {
@@ -501,6 +568,23 @@ vulkan_post_chain_init :: proc() -> bool {
 		vulkan_post_chain_shutdown()
 		return false
 	}
+	// Froxel grid storage buffer: one allocation, written by Froxel.comp and read
+	// by Composite through a buffer_reference.
+	froxel_size := vk.DeviceSize(FROXEL_GRID_WIDTH) * vk.DeviceSize(FROXEL_GRID_HEIGHT) * vk.DeviceSize(FROXEL_GRID_SLICES) * vk.DeviceSize(size_of([4]f32))
+	if grid, grid_ok := vulkan_create_buffer(froxel_size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY); grid_ok {
+		st.froxel_grid = grid
+		st.froxel_grid_addr = u64(grid.device_address)
+	}
+	if filtered, filtered_ok := vulkan_create_buffer(froxel_size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY); filtered_ok {
+		st.froxel_filtered = filtered
+		st.froxel_filtered_addr = u64(filtered.device_address)
+	}
+	if !vulkan_atmosphere_init() {
+		log.warn("[BF_GPU/Vulkan] post chain: atmosphere LUTs unavailable; procedural sky disabled")
+	}
+	// CORTAO is optional; on low-tier devices or unsupported formats the AO
+	// mode falls back to GTAO without touching geometry pipelines.
+	_ = vulkan_cortao_init()
 	post_chain_seed_exposure()
 
 	// Spatial pass over LDR, resident after init; switching AA modes needs no
@@ -528,10 +612,14 @@ vulkan_post_chain_shutdown :: proc() {
 	st := &BF_GPU_STATE.vulkan.post_chain
 	vulkan_smaa_shutdown()
 	vulkan_cmaa2_shutdown()
+	vulkan_cortao_shutdown()
 	// A partially initialized chain may still own targets / pipelines.
 	post_chain_destroy_pipelines()
 	post_chain_destroy_targets(false)
 	post_chain_destroy_static()
+	vulkan_atmosphere_shutdown()
+	if st.froxel_grid.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_grid)
+	if st.froxel_filtered.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_filtered)
 	st^ = {}
 }
 
@@ -544,6 +632,7 @@ vulkan_post_chain_recreate :: proc() {
 	old_hdr := st.hdr.handle
 	old_bloom := st.bloom.handle
 	old_ldr := st.ldr.handle
+	vulkan_cortao_destroy_targets()
 	post_chain_destroy_targets(true)
 	if !post_chain_create_targets(false) {
 		log.error("[BF_GPU/Vulkan] post chain: target recreation failed")
@@ -576,6 +665,10 @@ vulkan_post_chain_recreate :: proc() {
 	post_chain_rebind_target(&st.hdr, old_hdr)
 	post_chain_rebind_target(&st.bloom, old_bloom)
 	post_chain_rebind_target(&st.ldr, old_ldr)
+
+	// CORTAO rebuilds its extent-bound packed/raw targets and re-points its
+	// descriptor set at the new AO view.
+	vulkan_cortao_recreate_targets()
 }
 
 // Recreates only the multisampled colour target for the current geometry sample
@@ -641,9 +734,10 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	)
 	if !hdr_ok do return false
 
+	bloom_divisor := u32(gpu_low_tier() ? 8 : 4)
 	bloom_extent := Image_Extent_2D {
-		width  = max(1, extent.width / 4),
-		height = max(1, extent.height / 4),
+		width  = max(1, extent.width / bloom_divisor),
+		height = max(1, extent.height / bloom_divisor),
 	}
 	bloom, bloom_ok := post_chain_create_target(hdr_format, bloom_extent, {.Color_Attachment, .Sampled})
 	if !bloom_ok {
@@ -655,7 +749,11 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		width  = max(1, extent.width / 2),
 		height = max(1, extent.height / 2),
 	}
-	ao, ao_ok := post_chain_create_target(.R8_Unorm, ao_extent, {.Color_Attachment, .Sampled})
+	ao_usage := Image_Usage{.Color_Attachment, .Sampled}
+	if !gpu_low_tier() && vulkan_format_supports_storage(.R8_Unorm) {
+		ao_usage += {.Storage}
+	}
+	ao, ao_ok := post_chain_create_target(.R8_Unorm, ao_extent, ao_usage)
 	if !ao_ok {
 		post_chain_destroy_target(&bloom)
 		post_chain_destroy_target(&hdr)
@@ -1022,6 +1120,10 @@ post_chain_write_sets :: proc(slot: int) {
 		{sampler = hiz_sampler, imageView = hiz_view, imageLayout = hiz_layout},
 		{sampler = shadow_sampler, imageView = shadow_view, imageLayout = shadow_layout},
 		{sampler = sampler, imageView = overdraw_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = vulkan_atmosphere_view_trans(), imageLayout = .GENERAL},
+		{sampler = sampler, imageView = vulkan_atmosphere_view_multi(), imageLayout = .GENERAL},
+		{sampler = sampler, imageView = vulkan_atmosphere_view_sky(), imageLayout = .GENERAL},
+		{sampler = sampler, imageView = vulkan_atmosphere_view_aerial(), imageLayout = .GENERAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
 	if !st.set_cache_valid[slot] {
@@ -1327,6 +1429,52 @@ post_chain_build_pipelines :: proc() -> bool {
 	st.post_exposure_adapt_shader     = adapt_shader
 	st.pipeline_exposure_histogram    = histogram_pipeline
 	st.pipeline_exposure_adapt        = adapt_pipeline
+
+	froxel_shader := vulkan_backend_compile_shader_impl(
+		cstring_source("Passes/Post/Froxel.comp"),
+		cstring_source("compute"),
+	)
+	if froxel_shader == nil {
+		log.warn("[BF_GPU/Vulkan] post chain: froxel fog shader unavailable; analytic fog only")
+		return true
+	}
+	froxel_desc := Compute_Pipeline_Description {
+		name                   = "BF_GPU.Post.Froxel",
+		compute_shader         = froxel_shader,
+		push_constant_size     = u32(size_of(PC_Froxel)),
+		descriptor_set_layouts = compute_layouts,
+	}
+	froxel_pipeline := vulkan_create_compute_pipeline(&froxel_desc)
+	if froxel_pipeline == nil {
+		vulkan_backend_destroy_shader_impl(froxel_shader)
+		log.warn("[BF_GPU/Vulkan] post chain: froxel fog pipeline unavailable; analytic fog only")
+		return true
+	}
+	st.post_froxel_shader = froxel_shader
+	st.pipeline_froxel    = froxel_pipeline
+
+	filter_shader := vulkan_backend_compile_shader_impl(
+		cstring_source("Passes/Post/FroxelFilter.comp"),
+		cstring_source("compute"),
+	)
+	if filter_shader == nil {
+		log.warn("[BF_GPU/Vulkan] post chain: froxel filter shader unavailable; analytic fog only")
+		return true
+	}
+	filter_desc := Compute_Pipeline_Description {
+		name                   = "BF_GPU.Post.FroxelFilter",
+		compute_shader         = filter_shader,
+		push_constant_size     = u32(size_of(PC_FroxelFilter)),
+		descriptor_set_layouts = nil,
+	}
+	filter_pipeline := vulkan_create_compute_pipeline(&filter_desc)
+	if filter_pipeline == nil {
+		vulkan_backend_destroy_shader_impl(filter_shader)
+		log.warn("[BF_GPU/Vulkan] post chain: froxel filter pipeline unavailable; analytic fog only")
+		return true
+	}
+	st.post_froxel_filter_shader = filter_shader
+	st.pipeline_froxel_filter    = filter_pipeline
 	return true
 }
 
@@ -1336,7 +1484,8 @@ post_chain_destroy_pipelines :: proc() {
 	for p in ([]rawptr{
 		st.pipeline_sky, st.pipeline_editor_grid, st.pipeline_bloom, st.pipeline_composite,
 		st.pipeline_ssao, st.pipeline_gtao, st.pipeline_gtao_denoise, st.pipeline_fxaa,
-		st.pipeline_exposure_histogram, st.pipeline_exposure_adapt,
+		st.pipeline_exposure_histogram, st.pipeline_exposure_adapt, st.pipeline_froxel,
+		st.pipeline_froxel_filter,
 	}) {
 		if p != nil do vulkan_backend_destroy_pipeline_impl(p)
 	}
@@ -1344,7 +1493,8 @@ post_chain_destroy_pipelines :: proc() {
 		st.post_vertex_shader, st.post_sky_shader, st.post_editor_grid_shader, st.post_bloom_shader,
 		st.post_composite_shader, st.post_ssao_shader,
 		st.post_gtao_shader, st.post_gtao_denoise_shader, st.post_fxaa_shader,
-		st.post_exposure_histogram_shader, st.post_exposure_adapt_shader,
+		st.post_exposure_histogram_shader, st.post_exposure_adapt_shader, st.post_froxel_shader,
+		st.post_froxel_filter_shader,
 	}) {
 		if s != nil do vulkan_backend_destroy_shader_impl(s)
 	}
@@ -1358,7 +1508,7 @@ cstring_source :: proc(value: string) -> cstring {
 
 
 // Called from the geometry pass while its rendering scope is open.
-post_chain_draw_sky :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_State) {
+	post_chain_draw_sky :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_State) {
 	st := &BF_GPU_STATE.vulkan.post_chain
 	if !st.initialized do return
 	if st.pipeline_sky == nil || !st.post_env_valid || render_probe_skip_sky() do return
@@ -1431,7 +1581,7 @@ post_chain_record :: proc(
 		return true
 	}
 
-	settings := post_settings_sanitize(BF_GPU_STATE.module.settings.post)
+	settings := post_settings_for_profile(post_settings_sanitize(BF_GPU_STATE.module.settings.post))
 	frame_addr := frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
 	dt := BF_GPU_STATE.module.frame_dt
 	if !(dt > 0.0) do dt = 1.0 / 60.0
@@ -1448,6 +1598,10 @@ post_chain_record :: proc(
 		if exposure_state_addr != 0 {
 			post_chain_compute_barrier(cmd)
 		}
+	}
+	exposure := post_chain_resolved_exposure(settings, exposure_state_addr)
+	if !debug_view_raw_geometry() {
+		_ = post_chain_record_froxel(cmd, frame_ctx, settings)
 	}
 
 	debug_flags := post_chain_debug_flags()
@@ -1469,6 +1623,15 @@ post_chain_record :: proc(
 				post_chain_record_gtao(cmd, frame_addr, settings)
 				ao_active = true
 			}
+		case .Cortao:
+			if !gpu_low_tier() && vulkan_cortao_record(cmd, frame_ctx, settings) {
+				ao_active = true
+			} else if st.pipeline_gtao != nil && st.pipeline_gtao_denoise != nil && st.ao_raw.image != {} {
+				// Low-tier devices and devices without CORTAO storage support keep
+				// the GTAO path.
+				post_chain_record_gtao(cmd, frame_addr, settings)
+				ao_active = true
+			}
 		case .Off:
 		}
 	}
@@ -1486,8 +1649,10 @@ post_chain_record :: proc(
 		post_chain_set_viewport(cmd, st.bloom.extent)
 		post_chain_draw_fullscreen(cmd, bloom_layout, st.post_sets[slot], PC_Post_Pass {
 			frame_global_context_buffer_addr = frame_addr,
+			exposure_state_buffer_addr       = exposure_state_addr,
 			param  = 1.0 / f32(st.render_extent.width),
 			param2 = 1.0 / f32(st.render_extent.height),
+			exposure = exposure,
 		})
 		vk.CmdEndRendering(cmd)
 
@@ -1538,7 +1703,6 @@ post_chain_record :: proc(
 		composite_extent = BF_GPU_STATE.vulkan.swapchain.extent
 	}
 
-	exposure := post_chain_resolved_exposure(settings, exposure_state_addr)
 	flags := debug_flags
 	if ao_active do flags |= POST_FLAG_AO_ACTIVE
 	if bloom_available do flags |= POST_FLAG_BLOOM_ACTIVE
@@ -1753,13 +1917,13 @@ post_chain_record_ssao :: proc(cmd: vk.CommandBuffer, frame_addr: u64) {
 // Caps AO cost on integrated GPUs without mutating the user's configured values.
 @(private)
 gtao_effective_slices :: proc(slices: u32) -> u32 {
-	if BF_GPU_STATE.vulkan.profile.discrete do return slices
+	if !gpu_low_tier() do return slices
 	return min(slices, GTAO_LOW_TIER_SLICES)
 }
 
 @(private)
 gtao_effective_steps :: proc(steps: u32) -> u32 {
-	if BF_GPU_STATE.vulkan.profile.discrete do return steps
+	if !gpu_low_tier() do return steps
 	return min(steps, GTAO_LOW_TIER_STEPS)
 }
 
@@ -1931,6 +2095,83 @@ post_chain_record_exposure :: proc(
 
 // Grid of 8x8 16x16 workgroups covers a 128x128 sample grid.
 EXPOSURE_HISTOGRAM_GROUPS :: u32(8)
+
+// Dispatches the froxel fog injection pass. The grid is built every frame from
+// the clustered forward+ light ranges and the directional shadow map; there is
+// no temporal history. Low-tier devices keep the analytic height-fog fallback.
+@(private)
+post_chain_record_froxel :: proc(
+	cmd: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+	settings: Post_Settings,
+) -> bool {
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if st.pipeline_froxel == nil || st.pipeline_froxel_filter == nil ||
+	   st.froxel_grid.buffer == {} || st.froxel_grid_addr == 0 ||
+	   st.froxel_filtered.buffer == {} || st.froxel_filtered_addr == 0 {
+		return false
+	}
+	if gpu_low_tier() do return false
+	vfog := BF_GPU_STATE.module.volumetric_fog
+	if !vfog.enabled do return false
+	if settings.fog_density * vfog.density_scale <= 0.0 && BF_GPU_STATE.module.fog_volume_count == 0 {
+		return false
+	}
+
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
+	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
+	pipeline, layout := vulkan_pipeline_vk(st.pipeline_froxel)
+	if pipeline == {} || layout == {} do return false
+
+	near_z := frame_ctx.frame_ctx.cluster_near
+	far_z := frame_ctx.frame_ctx.cluster_far
+	if !(near_z > 0.0) do near_z = 0.1
+	if !(far_z > near_z) do far_z = max(near_z * 64.0, 512.0)
+
+	pc := PC_Froxel {
+		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(slot),
+		froxel_buffer_addr               = st.froxel_grid_addr,
+		width                            = FROXEL_GRID_WIDTH,
+		height                           = FROXEL_GRID_HEIGHT,
+		slices                           = FROXEL_GRID_SLICES,
+		near_z                           = near_z,
+		far_z                            = far_z,
+	}
+
+	vk.CmdBindPipeline(cmd, .COMPUTE, pipeline)
+	vulkan_descriptor_bind_sets(cmd, .COMPUTE, layout, 0, 3, slot)
+	vk.CmdPushConstants(cmd, layout, {.COMPUTE}, 0, u32(size_of(PC_Froxel)), transmute([^]u8)&pc)
+	vk.CmdDispatch(
+		cmd,
+		(FROXEL_GRID_WIDTH + 7) / 8,
+		(FROXEL_GRID_HEIGHT + 7) / 8,
+		FROXEL_GRID_SLICES,
+	)
+	post_chain_compute_barrier(cmd)
+
+	filter_pipeline, filter_layout := vulkan_pipeline_vk(st.pipeline_froxel_filter)
+	if filter_pipeline != {} && filter_layout != {} {
+		fpc := PC_FroxelFilter {
+			src_addr = st.froxel_grid_addr,
+			dst_addr = st.froxel_filtered_addr,
+			width    = FROXEL_GRID_WIDTH,
+			height   = FROXEL_GRID_HEIGHT,
+			slices   = FROXEL_GRID_SLICES,
+			strength = clamp(vfog.filter_strength, 0.0, 1.0),
+		}
+		vk.CmdBindPipeline(cmd, .COMPUTE, filter_pipeline)
+		vk.CmdPushConstants(cmd, filter_layout, {.COMPUTE}, 0, u32(size_of(PC_FroxelFilter)), transmute([^]u8)&fpc)
+		vk.CmdDispatch(
+			cmd,
+			(FROXEL_GRID_WIDTH + 7) / 8,
+			(FROXEL_GRID_HEIGHT + 7) / 8,
+			FROXEL_GRID_SLICES,
+		)
+	}
+	frame_recorder_compute_to_graphics_barrier(cmd)
+	return true
+}
 
 @(private)
 post_chain_compute_barrier :: proc(cmd: vk.CommandBuffer) {

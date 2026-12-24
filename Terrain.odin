@@ -531,9 +531,16 @@ Terrain_Root :: struct {
 	decal_list:      u64,
 	pad1:            u64,
 	decal_list_info: [4]f32,
+	// Per-frame lighting written before draw. lighting.xyz = resolved key-light
+	// radiance (ambient-scaled), .w = 1 for procedural-sky values.
+	// sky_ambient.xyz = procedural sky ambient radiance, .w = procedural flag.
+	// wind_time.xy = macro wind XZ (m/s), .z = seconds, .w = wind speed.
+	lighting:    [4]f32,
+	sky_ambient: [4]f32,
+	wind_time:   [4]f32,
 }
 
-#assert(size_of(Terrain_Root) == 176)
+#assert(size_of(Terrain_Root) == 224)
 
 // TerrainHzbCulling.comp push constant. The candidate count is published by
 // TerrainCull.comp and read from its buffer; the host dispatch is bounded by the
@@ -3462,6 +3469,10 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 		root.splat_info = {0, 0, 0, 0}
 		root.splat_params = {0, 0, 0, 0}
 	}
+	// The per-frame lighting/wind block is written by terrain_mesh_record_indirect
+	// after the frame slot is acquired. Do not touch it here: the upload step runs
+	// before the previous GPU submission on this slot has drained, so a differing
+	// value would flicker the still-executing frame.
 	_ = vma.FlushAllocation(
 		BF_GPU_STATE.vulkan.allocator,
 		st.terrain_root_buffers[slot].allocation,
@@ -4200,6 +4211,29 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer, pipeline_override: r
 	ambient := BF_GPU_STATE.module.settings.ambient_light
 	if !(ambient >= 0.0 && ambient <= 8.0) do ambient = 1.0
 	light_scale := environment_light_scale(&BF_GPU_STATE.module.environment) * ambient
+	sun := BF_GPU_STATE.module.resolved_sun_dir
+	if sun.x * sun.x + sun.y * sun.y + sun.z * sun.z <= 0.25 {
+		sun = BF_GPU_STATE.module.environment.sun_direction
+	}
+	if sun.x * sun.x + sun.y * sun.y + sun.z * sun.z <= 0.25 do sun = TERRAIN_SUN
+	sun_color := BF_GPU_STATE.module.resolved_sun_color
+	sun_intensity := max(BF_GPU_STATE.module.atmosphere.sun_intensity, 0.0)
+	sun_color = {sun_color[0] * sun_intensity, sun_color[1] * sun_intensity, sun_color[2] * sun_intensity}
+	sky_amb := BF_GPU_STATE.module.sky_ambient_color
+	procedural: f32 = BF_GPU_STATE.module.procedural_sky ? 1.0 : 0.0
+	if BF_GPU_STATE.module.procedural_sky {
+		// Saved generated terrain shaders from older maps shade with the scalar
+		// `light_scale` instead of the resolved key radiance. Map the procedural
+		// sun luminance into that scalar so those shaders respond to time of day
+		// instead of the (often night) HDRI exposure.
+		lum := 0.2126 * sun_color[0] + 0.7152 * sun_color[1] + 0.0722 * sun_color[2]
+		light_scale = clamp(lum * 0.6, 0.0, 8.0)
+	}
+	wind := Core.atmosphere_wind_vector(BF_GPU_STATE.module.atmosphere)
+	wind_time := [4]f32{
+		wind[0], wind[2], f32(BF_GPU_STATE.module.frame_ctx.frame_idx) / 60.0,
+		max(BF_GPU_STATE.module.atmosphere.wind_speed, 0.0),
+	}
 	base := PC_Terrain {
 		eye_xy       = {camera.eye.x, camera.eye.y},
 		view_proj    = camera.view_proj_vulkan,
@@ -4209,7 +4243,7 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer, pipeline_override: r
 		// environment light scale read by the terrain shaders.
 		debug_view   = u64(debug_code) | (u64(transmute(u32)light_scale) << 32),
 		material0    = {mat.base_color.x, mat.base_color.y, mat.base_color.z, mat.grid_spacing},
-		material1    = {mat.grid_strength, TERRAIN_SUN.x, TERRAIN_SUN.y, TERRAIN_SUN.z},
+		material1    = {mat.grid_strength, sun.x, sun.y, sun.z},
 	}
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
 
@@ -4227,6 +4261,19 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer, pipeline_override: r
 		if !ok do continue
 		pc := base
 		pc.terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
+		if st.terrain_root_mapped[slot] != nil {
+			root_off := terrain_instance_offset(TERRAIN_ROOT_BYTES, i)
+			root := cast(^Terrain_Root)rawptr(uintptr(st.terrain_root_mapped[slot]) + uintptr(root_off))
+			root.lighting = {sun_color[0], sun_color[1], sun_color[2], procedural}
+			root.sky_ambient = {sky_amb[0], sky_amb[1], sky_amb[2], procedural}
+			root.wind_time = wind_time
+			_ = vma.FlushAllocation(
+				BF_GPU_STATE.vulkan.allocator,
+				st.terrain_root_buffers[slot].allocation,
+				vk.DeviceSize(root_off),
+				TERRAIN_ROOT_BYTES,
+			)
+		}
 		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
 		vk.CmdDrawIndexedIndirectCount(
 			cmd,

@@ -15,6 +15,12 @@ layout(buffer_reference, std430) buffer ExposureStateBuffer {
     float pad;
 };
 
+// Volumetric fog froxel grid: xyz = in-scattered radiance, w = transmittance.
+// Storage is linear; the grid dimensions live in FrameGlobalContext.
+layout(buffer_reference, std430) buffer FroxelGridBuffer {
+    vec4 cells[];
+};
+
 // Luminance range mapped onto the 256 histogram bins.
 #define BF_EXPOSURE_LOG_MIN -8.0
 #define BF_EXPOSURE_LOG_MAX  8.0

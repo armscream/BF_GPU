@@ -45,6 +45,15 @@ Module_State :: struct {
 	extract_plan_ns:   u64,
 	extract_stage_ns:  u64,
 	settings:    GPU_Runtime_Settings,
+	// Per-map art direction pushed by BF_MapDB (or engine defaults).
+	atmosphere:      Core.Atmosphere_Settings,
+	volumetric_fog:  Core.Volumetric_Fog_Settings,
+	// Resolved per-frame key light (ambient-scaled, matching the frame context)
+	// and procedural-sky ambient, shared by terrain/shadows/shading.
+	resolved_sun_dir:   [3]f32,
+	resolved_sun_color: [3]f32,
+	sky_ambient_color:  [3]f32,
+	procedural_sky:     bool,
 	// BF_GPU_LIGHT_TILES A/B toggle; false skips tile culling and disables the
 	// fragment tile lookups.
 	light_tiles: bool,
@@ -94,6 +103,15 @@ Module_State :: struct {
 	// this instead of pump iterations so skipped/occluded frames cannot inflate
 	// the displayed FPS.
 	presented_frames: u64,
+	// Local fog volumes extracted from ECS authored `fog_volume` components.
+	fog_volume_buffer:   Vulkan_Buffer,
+	fog_volume_handle:   Gpu_Buffer_Handle,
+	fog_volume_addr:     u64,
+	fog_volume_count:    u32,
+	fog_volume_cache:         [FOG_VOLUME_MAX]Fog_Volume_GPU,
+	fog_volume_last_uploaded: [FOG_VOLUME_MAX]Fog_Volume_GPU,
+	fog_volume_cached_n:      u32,
+	fog_volume_uploaded:      bool,
 	// Set by the scene-mirror node; the frame-mirror node skips its work when
 	// the GPU scene update failed this frame.
 	upload_scene_ok: bool,
@@ -192,7 +210,120 @@ renderer_a_b_overrides :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Se
 		off := env == "0" || env == "off" || env == "false"
 		out.post.aa = off ? .Off : .Fxaa
 	}
+	if env := os.get_env_alloc("BF_GPU_AO_MODE", context.temp_allocator); len(env) > 0 {
+		switch {
+		case env == "0" || env == "off" || env == "false": out.post.ao_mode = .Off
+		case env == "ssao" || env == "SSAO":            out.post.ao_mode = .SSAO
+		case env == "gtao" || env == "GTAO":            out.post.ao_mode = .GTAO
+		case env == "cortao" || env == "CORTAO":        out.post.ao_mode = .Cortao
+		}
+	}
 	return out
+}
+
+// Recomputes the effective terrain view distance from the authored chunk count
+// and the resolved preset fraction. `terrain_view_chunk_edge` is metres per
+// world chunk; when a legacy project has no chunk edge the authored metre value
+// is used unchanged.
+@(private)
+apply_terrain_view_fraction :: proc(s: ^GPU_Runtime_Settings, preset: Core.Quality_Preset) {
+	fraction := Core.terrain_view_distance_fraction(preset)
+	if fraction <= 0 do fraction = 1.0
+	if s.terrain_view_distance_chunks > 0 && s.terrain_view_chunk_edge > 0 {
+		s.terrain_view_distance = s.terrain_view_distance_chunks * fraction * s.terrain_view_chunk_edge
+	} else if s.terrain_view_distance > 0 {
+		s.terrain_view_distance *= fraction
+	}
+}
+
+// Applies the requested quality preset to runtime settings. Shared by the
+// startup auto-resolution and the live Graphics_Settings setter.
+apply_quality_preset_values :: proc(s: ^GPU_Runtime_Settings, preset: Core.Quality_Preset, low_tier: bool) {
+	if s == nil do return
+	resolved := preset
+	if resolved == .Auto {
+		resolved = low_tier ? .Low : .Custom
+	}
+	s.quality_preset = preset
+	s.quality_preset_resolved = resolved
+
+	// Recompute from the authored chunks every time so switching tiers never
+	// compounds a previous fraction.
+	if s.terrain_view_distance_chunks > 0 && s.terrain_view_chunk_edge > 0 {
+		s.terrain_view_distance = s.terrain_view_distance_chunks * s.terrain_view_chunk_edge
+	}
+	apply_terrain_view_fraction(s, resolved)
+
+	switch resolved {
+	case .Low:
+		// 0.75 keeps the sky/terrain horizon readable after the upscale; 0.5 made
+		// the half-res sky and terrain edges visibly blurred on the low-tier iGPU.
+		s.render_scale = 0.75
+		s.shadow_pcf_taps = 1
+		s.depth_prepass = false
+		s.terrain_quality = u8(Core.Terrain_Quality.Low)
+		s.terrain_lod_bias = -2
+		s.post.aa = .Fxaa
+		s.post.gtao_slices = min(s.post.gtao_slices, GTAO_LOW_TIER_SLICES)
+		s.post.gtao_steps = min(s.post.gtao_steps, GTAO_LOW_TIER_STEPS)
+		if s.post.ao_mode == .Cortao do s.post.ao_mode = .GTAO
+	case .Medium:
+		s.render_scale = 0.75
+		s.shadow_pcf_taps = 4
+		s.depth_prepass = false
+		s.terrain_quality = u8(Core.Terrain_Quality.Medium)
+		s.terrain_lod_bias = -1
+		if s.post.aa == .SmaaDepth do s.post.aa = .Smaa
+	case .High:
+		s.render_scale = 1.0
+		s.shadow_pcf_taps = 4
+		s.terrain_quality = u8(Core.Terrain_Quality.High)
+		s.terrain_lod_bias = 0
+	case .Epic:
+		s.render_scale = 1.0
+		s.shadow_pcf_taps = 9
+		s.terrain_quality = u8(Core.Terrain_Quality.Custom)
+		s.terrain_lod_bias = 0
+	case .Auto, .Custom:
+	}
+	s.post = post_settings_for_profile(s.post)
+	if s.terrain_view_distance > 0 &&
+	   (s.shadow_max_distance <= 0 || s.shadow_max_distance > s.terrain_view_distance) {
+		s.shadow_max_distance = s.terrain_view_distance
+	}
+}
+
+// Applies the requested quality preset once the device profile is known.
+// Called from vulkan_init before device resources/post targets are created, so
+// every subsystem sees the resolved values.
+apply_auto_quality_preset :: proc() {
+	profile := BF_GPU_STATE.vulkan.profile
+	low := gpu_low_tier()
+	s := &BF_GPU_STATE.module.settings
+	preset := s.quality_preset
+	if env := os.get_env_alloc("BF_GPU_PRESET", context.temp_allocator); len(env) > 0 {
+		preset = Core.quality_preset_from_string(string(env))
+	}
+	if preset == .Auto && !low {
+		// Discrete GPUs preserve the authored project values; record the resolved
+		// tier for diagnostics and the options UI.
+		s.quality_preset = .Auto
+		s.quality_preset_resolved = .Custom
+		if s.terrain_view_distance_chunks > 0 && s.terrain_view_chunk_edge > 0 {
+			s.terrain_view_distance = s.terrain_view_distance_chunks * s.terrain_view_chunk_edge
+		}
+	} else {
+		apply_quality_preset_values(s, preset, low)
+	}
+	// Explicit per-knob BF_GPU_* overrides still win for A/B runs.
+	s^ = renderer_a_b_overrides(s^)
+	log.infof(
+		"[BF_GPU] quality preset resolved: requested=%v resolved=%v lowTier=%v renderScale=%.2f aa=%v shadowTaps=%d terrainDist=%.0f (%.1f chunks) lodBias=%.0f",
+		s.quality_preset, s.quality_preset_resolved, low, s.render_scale, s.post.aa,
+		s.shadow_pcf_taps, s.terrain_view_distance,
+		s.terrain_view_chunk_edge > 0 ? s.terrain_view_distance / s.terrain_view_chunk_edge : 0.0,
+		s.terrain_lod_bias,
+	)
 }
 
 // Clamps quality knobs to supported domains so hand-edited settings cannot
@@ -229,6 +360,8 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 	renderer_diagnostics_init()
 
 	s.allocator = allocator
+	s.atmosphere = Core.atmosphere_settings_default()
+	s.volumetric_fog = Core.volumetric_fog_settings_default()
 	s.settings  = sanitize_gpu_settings(settings)
 	s.settings = renderer_a_b_overrides(s.settings)
 	if env := os.get_env_alloc("BF_GPU_AO", context.temp_allocator); len(env) > 0 {
@@ -421,7 +554,13 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 
 renderer_shutdown :: proc() {
 	s := &BF_GPU_STATE.module
-	if !s.initialized do return
+	if !s.initialized {
+		// A failed renderer_init can leave a partially initialized Vulkan backend.
+		if BF_GPU_STATE.vulkan.device != nil || BF_GPU_STATE.vulkan.instance != nil {
+			vulkan_shutdown(&s.frame_ctx)
+		}
+		return
+	}
 
 	// The clipmap builders run on their own threads and execute module code; join
 	// them before the module (and its worker entry point) is unloaded.
@@ -429,7 +568,6 @@ renderer_shutdown :: proc() {
 
 	gpu_completion_teardown()
 	readback_shutdown()
-	preview_render_shutdown()
 	extension_host_shutdown()
 	s.scheduler = nil
 	asset_loader_destroy(&s.asset_loader, s.backend)
@@ -442,6 +580,10 @@ renderer_shutdown :: proc() {
 	extraction_plan_destroy(&s.extract_plan)
 	gpu_store_destroy(&s.store)
 	asset_sync_pending_destroy(&s.pending_destroys)
+
+	// Full backend teardown persists the pipeline cache before device destruction.
+	// preview_render_shutdown runs inside vulkan_shutdown.
+	vulkan_shutdown(&s.frame_ctx)
 	frame_context_destroy(&s.frame_ctx)
 	// Tear down last so final-frame dumps still see live data.
 	renderer_diagnostics_shutdown()
@@ -1190,18 +1332,57 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	refresh_frame_addresses(&s.frame_ctx)
 	ambient := s.settings.ambient_light
 	if !(ambient >= 0.0 && ambient <= 8.0) do ambient = 1.0
-	s.frame_ctx.frame_ctx.ambient_strength = ambient
+
+	// Per-map Hillaire atmosphere + cloud deck. Defaults are HDRI-only for legacy
+	// maps; the editor writes an ATMOSPHERE section for authored art direction.
+	atmo := s.atmosphere
+	if env := os.get_env_alloc("BF_GPU_TIME_OF_DAY", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do atmo.time_of_day = value
+	}
+	sky_mode_u := u32(atmo.mode)
+	if env := os.get_env_alloc("BF_GPU_SKY_MODE", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_uint(env); ok do sky_mode_u = u32(value)
+	}
+	if !vulkan_atmosphere_available() && sky_mode_u > 0 {
+		// Procedural/hybrid needs the baked LUTs; fall back to the authored HDRI.
+		sky_mode_u = 0
+	}
+	proc_mode := sky_mode_u == u32(Core.Atmosphere_Mode.Procedural)
+	// Procedural skies carry their own sun/ambient brightness (time of day and
+	// sun_intensity). The map's environment intensity scales an HDRI environment,
+	// so using a night-HDRI intensity here would leave a daytime procedural sun
+	// and terrain black. HDRI/Hybrid keep the environment multiplier.
+	light_ambient := proc_mode ? 1.0 : ambient
+	// Resolve the key light once: procedural skies derive the sun from the map's
+	// time of day, HDRI/Hybrid keep the environment's baked sun.
+	resolved_dir, resolved_color := Core.atmosphere_resolve_sun(
+		atmo,
+		proc_mode ? .Procedural : .HDRI,
+		s.environment.sun_direction,
+		s.environment.sun_radiance,
+		light_ambient,
+	)
+	s.resolved_sun_dir = resolved_dir
+	s.resolved_sun_color = resolved_color
+	sky_ambient := [3]f32{0, 0, 0}
+	if proc_mode {
+		a := Core.atmosphere_sky_ambient(resolved_dir, atmo)
+		sky_ambient = {a[0] * light_ambient, a[1] * light_ambient, a[2] * light_ambient}
+	}
+	s.sky_ambient_color = sky_ambient
+	s.procedural_sky = proc_mode
+	s.frame_ctx.frame_ctx.ambient_strength = light_ambient
 	s.frame_ctx.frame_ctx.active_environment_index = s.environment.bindless
-	s.frame_ctx.frame_ctx.sun_dir_x = s.environment.sun_direction[0]
-	s.frame_ctx.frame_ctx.sun_dir_y = s.environment.sun_direction[1]
-	s.frame_ctx.frame_ctx.sun_dir_z = s.environment.sun_direction[2]
-	s.frame_ctx.frame_ctx.sun_radiance_x = s.environment.sun_radiance[0] * ambient
-	s.frame_ctx.frame_ctx.sun_radiance_y = s.environment.sun_radiance[1] * ambient
-	s.frame_ctx.frame_ctx.sun_radiance_z = s.environment.sun_radiance[2] * ambient
+	s.frame_ctx.frame_ctx.sun_dir_x = resolved_dir[0]
+	s.frame_ctx.frame_ctx.sun_dir_y = resolved_dir[1]
+	s.frame_ctx.frame_ctx.sun_dir_z = resolved_dir[2]
+	s.frame_ctx.frame_ctx.sun_radiance_x = resolved_color[0]
+	s.frame_ctx.frame_ctx.sun_radiance_y = resolved_color[1]
+	s.frame_ctx.frame_ctx.sun_radiance_z = resolved_color[2]
 
 	fc := &s.frame_ctx.frame_ctx
 	post := s.settings.post
-	fog_scale := environment_light_scale(&s.environment) * ambient
+	fog_scale := environment_light_scale(&s.environment) * light_ambient
 	fc.fog_density      = post.fog_density
 	fc.fog_falloff      = post.fog_falloff
 	fc.fog_base_height  = post.fog_base_height
@@ -1212,6 +1393,68 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.fog_color_r      = post.fog_color[0] * fog_scale
 	fc.fog_color_g      = post.fog_color[1] * fog_scale
 	fc.fog_color_b      = post.fog_color[2] * fog_scale
+
+	fc.sky_mode = sky_mode_u
+	fc.sky_rayleigh = atmo.rayleigh
+	fc.sky_mie = atmo.mie
+	fc.sky_ozone = atmo.ozone
+	fc.sky_haze = atmo.haze
+	fc.sky_sun_intensity = atmo.sun_intensity
+	fc.sky_cloud_coverage = atmo.cloud_layers[0].coverage
+	fc.sky_cloud_density = atmo.cloud_layers[0].density
+	fc.sky_cloud_altitude = atmo.cloud_layers[0].altitude
+	fc.sky_ground_albedo = atmo.ground_albedo
+	fc.sky_time = f32(s.frame_ctx.frame_idx) / 60.0 + atmo.cloud_time_offset
+	fc.sky_time_of_day = atmo.time_of_day
+	wind := Core.atmosphere_wind_vector(atmo)
+	fc.sky_wind_x = wind[0]
+	fc.sky_wind_z = wind[2]
+	fc.sky_wind_speed = atmo.wind_speed
+	for i in 0 ..< 3 {
+		layer := atmo.cloud_layers[i]
+		fc.sky_cloud_layer_a[i] = {layer.coverage, layer.density, layer.altitude, layer.speed}
+		fc.sky_cloud_layer_b[i] = {layer.scale, f32(layer.kind), f32(i) * 17.0 + atmo.cloud_time_offset, 0.0}
+	}
+	fc.sky_ambient = sky_ambient
+	flags: u32 = 0
+	if gpu_low_tier() do flags |= 1
+	if proc_mode do flags |= 2
+	fc.sky_flags = flags
+
+	// Per-map volumetric fog tuning.
+	vfog := s.volumetric_fog
+	fc.fog_density_scale = vfog.density_scale
+	fc.fog_sun_scatter_scale = vfog.sun_scatter_scale
+	fc.fog_height_fog_blend = vfog.height_fog_blend
+	fc.fog_filter_strength = vfog.filter_strength
+	renderer_extract_fog_volumes(s)
+	if s.fog_volume_count > 0 && s.fog_volume_addr != 0 {
+		fc.fog_volume_buffer_addr = s.fog_volume_addr
+		fc.fog_volume_count = s.fog_volume_count
+	} else {
+		fc.fog_volume_buffer_addr = 0
+		fc.fog_volume_count = 0
+	}
+
+	// Expose the GPU froxel grid only when the high-tier compute pass is active.
+	st := &BF_GPU_STATE.vulkan.post_chain
+	froxel_on := !gpu_low_tier() &&
+	             vfog.enabled &&
+	             (s.settings.post.fog_density * vfog.density_scale > 0.0 ||
+	              s.fog_volume_count > 0) &&
+	             st.froxel_filtered_addr != 0 && st.pipeline_froxel != nil &&
+	             st.pipeline_froxel_filter != nil
+	if froxel_on {
+		fc.froxel_grid_buffer_addr = st.froxel_filtered_addr
+		fc.froxel_width = FROXEL_GRID_WIDTH
+		fc.froxel_height = FROXEL_GRID_HEIGHT
+		fc.froxel_slices = FROXEL_GRID_SLICES
+	} else {
+		fc.froxel_grid_buffer_addr = 0
+		fc.froxel_width = 0
+		fc.froxel_height = 0
+		fc.froxel_slices = 0
+	}
 
 	diag_record_gpu_scene(s.frame_ctx.frame_idx, &s.gpu)
 	when ODIN_DEBUG {
@@ -1716,6 +1959,7 @@ renderer_apply_settings :: proc(settings: GPU_Runtime_Settings) {
 		}
 	}
 	sanitized = renderer_a_b_overrides(sanitized)
+	sanitized.post = post_settings_for_profile(sanitized.post)
 
 	BF_GPU_STATE.module.settings = sanitized
 	// Activation feeds settings before the renderer exists; skip restart warnings then.

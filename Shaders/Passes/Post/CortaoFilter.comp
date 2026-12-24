@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// CORTAO spatial filter: edge-aware bilateral blur over the raw full-res AO.
+// Depth and packed-normal weights preserve creases and silhouettes. This is a
+// pure spatial pass; no history buffer is read or written.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/Cortao.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    float depthSensitivity;
+    float normalSensitivity;
+} pc;
+
+layout(set = 0, binding = 8) uniform usampler2D packedFull;
+layout(set = 0, binding = 10) uniform sampler2D rawAO;
+layout(set = 0, binding = 11, r8) uniform image2D outputAO;
+
+float filter_weight(
+    uint packedCenter, uint packedSample,
+    float centerDepth, float sampleDepth,
+    ivec2 centerNormal, ivec2 offset
+) {
+    if (packedSample == 0u) return 0.0;
+    float rel_depth = abs(sampleDepth - centerDepth) / max(centerDepth, 1e-4);
+    float depth_error = rel_depth * pc.depthSensitivity * 0.05;
+    ivec2 sampleNormal = cortao_unpack_normal5(packedSample);
+    vec2 normal_delta = vec2(sampleNormal - centerNormal) * (1.0 / 15.0);
+    float normal_error = dot(normal_delta, normal_delta) * pc.normalSensitivity * 0.1;
+    return exp2(-(depth_error + normal_error));
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(pc.width) || pixel.y >= int(pc.height)) return;
+
+    uint centerPacked = texelFetch(packedFull, pixel, 0).r;
+    if (centerPacked == 0u) {
+        imageStore(outputAO, pixel, vec4(1.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float centerDepth = uintBitsToFloat(centerPacked);
+    ivec2 centerNormal = cortao_unpack_normal5(centerPacked);
+    float centerAO = texelFetch(rawAO, pixel, 0).r;
+
+    const ivec2 offsets[7] = ivec2[7](
+        ivec2(0, 0),
+        ivec2(3, 0), ivec2(-3, 0),
+        ivec2(0, 3),  ivec2(0, -3),
+        ivec2(3, 3),  ivec2(-3, -3)
+    );
+
+    float sum = centerAO;
+    float weightSum = 1.0;
+    for (int i = 1; i < 7; ++i) {
+        ivec2 p = pixel + offsets[i];
+        if (p.x < 0 || p.y < 0 || p.x >= int(pc.width) || p.y >= int(pc.height)) continue;
+        uint samplePacked = texelFetch(packedFull, p, 0).r;
+        float sampleDepth = uintBitsToFloat(samplePacked);
+        float w = filter_weight(centerPacked, samplePacked, centerDepth, sampleDepth, centerNormal, offsets[i]);
+        if (w <= 0.0) continue;
+        float sampleAO = texelFetch(rawAO, p, 0).r;
+        sum += sampleAO * w;
+        weightSum += w;
+    }
+
+    float ao = sum / max(weightSum, 1e-4);
+    imageStore(outputAO, pixel, vec4(clamp(ao, 0.0, 1.0), 0.0, 0.0, 1.0));
+}

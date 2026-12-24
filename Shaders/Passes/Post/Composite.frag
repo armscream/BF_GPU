@@ -25,6 +25,7 @@
 #include "../../Includes/Common/PostChain.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../Includes/Common/Camera.glsl"
+#include "../../Includes/Common/Atmosphere.glsl"
 #include "../../Includes/Common/Light.glsl"
 #include "../../Includes/PushConstants/PostPassPC.glsl"
 
@@ -41,6 +42,7 @@ layout(set = 0, binding = 6) uniform sampler2D compositeAORaw;
 layout(set = 0, binding = 7) uniform sampler2D compositeHiz;
 layout(set = 0, binding = 8) uniform sampler2DArray compositeShadow;
 layout(set = 0, binding = 9) uniform sampler2D compositeOverdraw;
+layout(set = 0, binding = 13) uniform sampler3D compositeAerial;
 
 layout(location = 0) in vec2 outUV;
 layout(location = 0) out vec4 outColor;
@@ -160,11 +162,54 @@ float bf_fog_phase(float cosTheta, float g) {
     return (1.0 - g * g) / (12.566370614 * pow(denom, 1.5));
 }
 
+vec4 bf_froxel_fetch(FroxelGridBuffer grid, int x, int y, int z, uint w, uint h) {
+    x = clamp(x, 0, int(w) - 1);
+    y = clamp(y, 0, int(h) - 1);
+    return grid.cells[(uint(z) * h + uint(y)) * w + uint(x)];
+}
+
+vec4 bf_froxel_sample(FrameContextBuffer ctx, vec2 uv, float viewDepth, float nearZ, float farZ) {
+    if (ctx.data.froxelWidth == 0u || ctx.data.froxelHeight == 0u ||
+        ctx.data.froxelSlices == 0u || !BF_BUFFER_PRESENT(ctx.data.froxelGridBufferAddr)) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    uint w = ctx.data.froxelWidth;
+    uint h = ctx.data.froxelHeight;
+    uint s = ctx.data.froxelSlices;
+    float d = clamp(viewDepth, nearZ * 1.001, farZ * 0.999);
+    float sliceF = log(d / max(nearZ, 1e-4)) / log(max(farZ, nearZ + 1.0) / max(nearZ, 1e-4)) * float(s) - 0.5;
+    sliceF = clamp(sliceF, 0.0, float(s) - 1.001);
+    int s0 = int(floor(sliceF));
+    int s1 = min(s0 + 1, int(s) - 1);
+    float fz = fract(sliceF);
+    vec2 cellF = uv * vec2(float(w), float(h)) - 0.5;
+    ivec2 c0 = ivec2(floor(cellF));
+    ivec2 c1 = c0 + 1;
+    vec2 fxy = fract(cellF);
+    FroxelGridBuffer grid = ctx.data.froxelGridBufferAddr;
+    vec4 v000 = bf_froxel_fetch(grid, c0.x, c0.y, s0, w, h);
+    vec4 v100 = bf_froxel_fetch(grid, c1.x, c0.y, s0, w, h);
+    vec4 v010 = bf_froxel_fetch(grid, c0.x, c1.y, s0, w, h);
+    vec4 v110 = bf_froxel_fetch(grid, c1.x, c1.y, s0, w, h);
+    vec4 v001 = bf_froxel_fetch(grid, c0.x, c0.y, s1, w, h);
+    vec4 v101 = bf_froxel_fetch(grid, c1.x, c0.y, s1, w, h);
+    vec4 v011 = bf_froxel_fetch(grid, c0.x, c1.y, s1, w, h);
+    vec4 v111 = bf_froxel_fetch(grid, c1.x, c1.y, s1, w, h);
+    vec4 v00 = mix(v000, v100, fxy.x);
+    vec4 v10 = mix(v010, v110, fxy.x);
+    vec4 v01 = mix(v001, v101, fxy.x);
+    vec4 v11 = mix(v011, v111, fxy.x);
+    vec4 v0 = mix(v00, v10, fxy.y);
+    vec4 v1 = mix(v01, v11, fxy.y);
+    return mix(v0, v1, fz);
+}
+
 // Scene-referred fog: attenuate the shaded colour and add the ambient + sun
 // in-scattering. Depth >= 1 is sky; the path is clamped to the configured
 // max distance so the sky gains aerial perspective without a finite hit.
-vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx) {
-    if (ctx.data.fogDensity <= 0.0) return scene;
+vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, float blend) {
+    float density = ctx.data.fogDensity * max(ctx.data.fogDensityScale, 0.0) * clamp(blend, 0.0, 1.0);
+    if (density <= 0.0) return scene;
     uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (dense == INVALID_INDEX) return scene;
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
@@ -177,7 +222,7 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx) {
 
     float od = bf_fog_optical_depth(
         cam.eye.y, dir.y, distance,
-        ctx.data.fogDensity, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
+        density, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
         ctx.data.fogStart, ctx.data.fogMaxDistance);
     float transmittance = exp(-max(od, 0.0));
 
@@ -195,7 +240,7 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx) {
 
     float phase = bf_fog_phase(dot(dir, keyL), ctx.data.fogAnisotropy);
     vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB);
-    vec3 inscatter = fogColour + keyRadiance * ctx.data.fogSunScatter * phase;
+    vec3 inscatter = fogColour + keyRadiance * ctx.data.fogSunScatter * max(ctx.data.fogSunScatterScale, 0.0) * phase;
     return scene * transmittance + inscatter * (1.0 - transmittance);
 }
 
@@ -329,8 +374,46 @@ void main() {
     }
 
     vec3 scene = hdr * ao;
-    if (fogCtx.data.fogDensity > 0.0) {
-        scene = bf_height_fog(scene, sampleUV, texture(compositeDepth, sampleUV).r, fogCtx);
+    float sceneDepth = texture(compositeDepth, sampleUV).r;
+    // Procedural/hybrid atmosphere aerial perspective on geometry. Sky pixels
+    // already evaluated the full atmosphere in the sky pass.
+    bool froxel_active = fogCtx.data.froxelWidth > 0u && fogCtx.data.froxelHeight > 0u &&
+                         fogCtx.data.froxelSlices > 0u && BF_BUFFER_PRESENT(fogCtx.data.froxelGridBufferAddr);
+    if ((fogCtx.data.skyMode >= 1u || froxel_active) && sceneDepth < 1.0) {
+        uint dense = GET_SPARSE_INDEX(fogCtx.data.cameraSparseMapBufferAddr, fogCtx.data.activeCameraEntity);
+        if (dense != INVALID_INDEX) {
+            CameraComponent cam = GET_CAMERA(fogCtx.data.cameraBufferAddr, dense);
+            vec3 worldPos = ReconstructWorldPosition(sampleUV, sceneDepth, cam.viewProjVulkanInv);
+            if (fogCtx.data.skyMode >= 1u) {
+                // Aerial perspective from the per-frame camera volume. Slice z is
+                // distributed by sqrt(distance / (slices * sliceMeters)).
+                float distance = length(worldPos - cam.eye.xyz);
+                float slices = max(float(textureSize(compositeAerial, 0).z), 1.0);
+                float slice = distance / BF_AERIAL_SLICE_METERS;
+                float weight = 1.0;
+                if (slice < 0.5) {
+                    weight = clamp(slice * 2.0, 0.0, 1.0);
+                    slice = 0.5;
+                }
+                float w = sqrt(clamp(slice / slices, 0.0, 1.0));
+                vec4 ap = textureLod(compositeAerial, vec3(sampleUV, w), 0.0);
+                ap.rgb *= weight;
+                ap.a = mix(1.0, ap.a, weight);
+                scene = scene * ap.a + ap.rgb;
+            }
+            if (froxel_active) {
+                float viewDepth = ConvertDepthToLinear(sceneDepth, cam.params.x, cam.params.y);
+                vec4 froxel = bf_froxel_sample(fogCtx, sampleUV, viewDepth, cam.params.x, cam.params.y);
+                scene = scene * froxel.a + froxel.rgb;
+            }
+        }
+    }
+    // Froxel fog owns the height medium when active; the analytic path is the
+    // integrated/low-tier fallback and handles the authored height-fog blend.
+    if (!froxel_active) {
+        scene = bf_height_fog(scene, sampleUV, sceneDepth, fogCtx, 1.0);
+    } else if (fogCtx.data.fogHeightFogBlend > 0.0) {
+        scene = bf_height_fog(scene, sampleUV, sceneDepth, fogCtx, fogCtx.data.fogHeightFogBlend);
     }
     vec3 sceneLinear = (scene + bloom * pc.param) * exposure;
     vec3 color = bf_tonemap(sceneLinear, pc.tonemap);

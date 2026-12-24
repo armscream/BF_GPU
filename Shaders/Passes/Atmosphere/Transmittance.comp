@@ -1,0 +1,41 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Bakes the atmosphere optical-depth transmittance LUT (RGBA16F). Parameterised
+// by view height and zenith angle following Hillaire / Bruneton 2017. Run only
+// when the atmosphere coefficients change.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Atmosphere.glsl"
+#include "../../Includes/PushConstants/AtmospherePC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    AtmospherePC pc;
+};
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D transOut;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(pc.width) || pixel.y >= int(pc.height)) return;
+
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(float(pc.width), float(pc.height));
+    float viewRadius;
+    float viewZenithCos;
+    bf_uv_to_lut_transmittance_params(uv, viewRadius, viewZenithCos);
+
+    vec3 origin = vec3(0.0, viewRadius, 0.0);
+    float sinZenith = sqrt(max(1.0 - viewZenithCos * viewZenithCos, 0.0));
+    vec3 dir = vec3(sinZenith, viewZenithCos, 0.0);
+
+    int sampleCount = (pc.flags & 1u) != 0u ? 16 : 40;
+    vec3 od = bf_atmo_optical_depth(origin, dir, a, sampleCount);
+    vec3 transmittance = exp(-od);
+    imageStore(transOut, pixel, vec4(transmittance, 1.0));
+}

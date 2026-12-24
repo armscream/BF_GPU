@@ -21,6 +21,7 @@ Vulkan_Image :: struct {
 	format:      vk.Format,
 	width:       u32,
 	height:      u32,
+	depth:       u32,
 	mip_count:   u32,
 	array_layers:u32,
 	usage:       vk.ImageUsageFlags,
@@ -69,6 +70,9 @@ image_format_to_vk :: proc(format: Image_Format) -> vk.Format {
 	case .R8_Unorm:              return .R8_UNORM
 	case .R8G8_Unorm:            return .R8G8_UNORM
 	case .R16_Unorm:             return .R16_UNORM
+	case .R16_Uint:              return .R16_UINT
+	case .R16G16_Unorm:          return .R16G16_UNORM
+	case .R32_Uint:              return .R32_UINT
 	case .B8G8R8A8_Unorm:        return .B8G8R8A8_UNORM
 	case .B8G8R8A8_Srgb:         return .B8G8R8A8_SRGB
 	case .R16G16B16A16_Sfloat:   return .R16G16B16A16_SFLOAT
@@ -121,6 +125,9 @@ vk_to_image_format :: proc(format: vk.Format) -> Image_Format {
 	case .R8_UNORM:           return .R8_Unorm
 	case .R8G8_UNORM:         return .R8G8_Unorm
 	case .R16_UNORM:          return .R16_Unorm
+	case .R16_UINT:           return .R16_Uint
+	case .R16G16_UNORM:       return .R16G16_Unorm
+	case .R32_UINT:           return .R32_Uint
 	case .B8G8R8A8_UNORM:     return .B8G8R8A8_Unorm
 	case .B8G8R8A8_SRGB:      return .B8G8R8A8_Srgb
 	case .R16G16B16A16_SFLOAT:return .R16G16B16A16_Sfloat
@@ -176,6 +183,13 @@ vulkan_validate_image_description :: proc(desc: Image_Description) -> cstring {
 	}
 	if desc.extent.width > 16384 || desc.extent.height > 16384 {
 		return "image extent exceeds the 16384 px VkPhysicalDeviceLimits minimum"
+	}
+	depth := max(desc.depth, u32(1))
+	if depth > 2048 {
+		return "image depth exceeds the 2048 layer VkPhysicalDeviceLimits minimum"
+	}
+	if depth > 1 && desc.array_layers > 1 {
+		return "3D images cannot also have array layers"
 	}
 	if desc.mip_count == 0 || desc.mip_count > 16 {
 		return "image mip_count must be in [1, 16]"
@@ -353,15 +367,16 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 	}
 
 	sharing_mode, sharing_count, sharing_families := vulkan_resource_sharing()
+	depth := max(desc.depth, u32(1))
 	create_info := vk.ImageCreateInfo {
 		sType                 = .IMAGE_CREATE_INFO,
 		flags                 = desc.cube ? vk.ImageCreateFlags{.CUBE_COMPATIBLE} : vk.ImageCreateFlags{},
-		imageType             = .D2,
+		imageType             = depth > 1 ? vk.ImageType.D3 : vk.ImageType.D2,
 		format                = vk_format,
 		extent                = vk.Extent3D{
 			width  = desc.extent.width,
 			height = desc.extent.height,
-			depth  = 1,
+			depth  = depth,
 		},
 		mipLevels             = mip_count,
 		arrayLayers           = desc.array_layers,
@@ -401,6 +416,7 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 	result.format       = vk_format
 	result.width        = desc.extent.width
 	result.height       = desc.extent.height
+	result.depth        = depth
 	result.mip_count    = mip_count
 	result.array_layers = desc.array_layers
 	result.usage        = vk_usage

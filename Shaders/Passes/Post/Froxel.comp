@@ -1,0 +1,208 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Froxel volumetric fog injection. Each 128x72x64 cell integrates exponential
+// height fog, local fog volume entities and Forward+ point/spot light in-scatter
+// along its depth slice. Spatial-only (no history); the filter pass smooths the
+// result afterwards. Slices map camera near/far exponentially, matching
+// bf_froxel_sample in Composite.frag.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Camera.glsl"
+#include "../../Includes/Common/ShadowCascade.glsl"
+#include "../../Includes/Common/Atmosphere.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    FrameContextBuffer frameGlobalContextBufferAddr;
+    ShadowCascadeBuffer shadowCascadeBufferAddr;
+    FroxelGridBuffer froxelBufferAddr;
+    uint width;
+    uint height;
+    uint slices;
+    float nearZ;
+    float farZ;
+    uint pad;
+} pc;
+
+layout(set = 2, binding = 1) uniform sampler2DArray bfShadowMap;
+
+float froxel_phase(float mu, float g) {
+    g = clamp(g, -0.95, 0.95);
+    float denom = max(1.0 + g * g - 2.0 * g * mu, 1e-4);
+    return (1.0 - g * g) / (12.566370614 * pow(denom, 1.5));
+}
+
+float froxel_shadow(vec3 worldPos, float viewDepth, ShadowCascadeBuffer scb) {
+    if (scb.data.params.x <= 0.0) return 1.0;
+    int cascade = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (float(i) < scb.data.params.x && viewDepth <= scb.data.splitDistance[i]) {
+            cascade = i;
+            break;
+        }
+    }
+    vec4 lp = scb.data.viewProj[cascade] * vec4(worldPos, 1.0);
+    if (abs(lp.w) < 1e-5) return 1.0;
+    vec3 p = lp.xyz / lp.w;
+    if (p.z < 0.0 || p.z > 1.0) return 1.0;
+    vec2 uv = p.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 1.0;
+    float d = textureLod(bfShadowMap, vec3(uv, float(cascade)), 0.0).r;
+    return d >= p.z - 0.0015 ? 1.0 : 0.0;
+}
+
+void main() {
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    ivec3 cell = ivec3(gl_GlobalInvocationID);
+    if (cell.x >= int(pc.width) || cell.y >= int(pc.height) || cell.z >= int(pc.slices)) return;
+    uint idx = (uint(cell.z) * pc.height + uint(cell.y)) * pc.width + uint(cell.x);
+    vec4 result = vec4(0.0, 0.0, 0.0, 1.0);
+
+    uint camDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    if (camDense == INVALID_INDEX) {
+        pc.froxelBufferAddr.cells[idx] = result;
+        return;
+    }
+    CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, camDense);
+
+    // Slice depth uses the camera near/far so geometry mapping is exact.
+    float sliceNear = max(cam.params.x, 1e-4);
+    float sliceFar = max(cam.params.y, sliceNear + 1.0);
+
+    vec2 uv = (vec2(cell.xy) + 0.5) / vec2(float(pc.width), float(pc.height));
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 vp = cam.projVulkanInv * vec4(ndc, 1.0, 1.0);
+    vec3 viewDir = normalize(vp.xyz / max(abs(vp.w), 1e-6));
+    float depth = sliceNear * pow(sliceFar / sliceNear, (float(cell.z) + 0.5) / float(pc.slices));
+    float scale = depth / max(-viewDir.z, 1e-4);
+    vec3 viewPos = viewDir * scale;
+    vec3 worldPos = (cam.viewInv * vec4(viewPos, 1.0)).xyz;
+    vec3 rayDir = normalize(worldPos - cam.eye.xyz);
+
+    float logRatio = log(sliceFar / sliceNear) / float(pc.slices);
+    float sliceLength = max(depth * (exp(logRatio) - 1.0), 0.02);
+
+    // Exponential height medium. heightFogBlend lets an authored map leave part
+    // of the height fog on the analytic path instead of the grid.
+    float densityScale = max(ctx.data.fogDensityScale, 0.0);
+    float heightBlend = clamp(ctx.data.fogHeightFogBlend, 0.0, 1.0);
+    float baseDensity = 0.0;
+    if (ctx.data.fogDensity > 0.0) {
+        baseDensity = ctx.data.fogDensity * densityScale *
+            exp(-ctx.data.fogFalloff * (worldPos.y - ctx.data.fogBaseHeight)) *
+            (1.0 - heightBlend);
+        baseDensity = max(baseDensity, 0.0);
+    }
+
+    // Local fog volume entities (world-space AABBs with soft edges).
+    float localDensity = 0.0;
+    vec3 localColourWeighted = vec3(0.0);
+    uint volumeCount = min(ctx.data.fogVolumeCount, 64u);
+    if (volumeCount > 0u && BF_BUFFER_PRESENT(ctx.data.fogVolumeBufferAddr)) {
+        FogVolumeBuffer volumes = ctx.data.fogVolumeBufferAddr;
+        for (uint vi = 0u; vi < 64u; ++vi) {
+            if (vi >= volumeCount) break;
+            FogVolume v = volumes.data[vi];
+            if (v.params.x <= 0.5) continue;
+            vec3 bmin = v.boxMinRadius.xyz;
+            vec3 bmax = v.boxMaxDensity.xyz;
+            if (worldPos.x <= bmin.x || worldPos.y <= bmin.y || worldPos.z <= bmin.z ||
+                worldPos.x >= bmax.x || worldPos.y >= bmax.y || worldPos.z >= bmax.z) continue;
+            vec3 ext = max(bmax - bmin, vec3(1e-4));
+            vec3 d = min(worldPos - bmin, bmax - worldPos);
+            float edge = clamp(min(min(d.x, d.y), d.z) / (0.15 * min(min(ext.x, ext.y), ext.z)), 0.0, 1.0);
+            edge = edge * edge * (3.0 - 2.0 * edge);
+            float centerY = 0.5 * (bmin.y + bmax.y);
+            float fall = exp(-max(v.colorFalloff.a, 0.0) * max(worldPos.y - centerY, 0.0));
+            float ld = max(v.boxMaxDensity.w, 0.0) * fall * edge;
+            if (ld <= 0.0) continue;
+            localDensity += ld;
+            localColourWeighted += v.colorFalloff.rgb * ld;
+        }
+    }
+
+    float density = clamp(baseDensity + localDensity, 0.0, 8.0);
+    if (density <= 0.0) {
+        pc.froxelBufferAddr.cells[idx] = result;
+        return;
+    }
+    float extinction = density;
+    float transmittance = exp(-extinction * sliceLength);
+    float absorbed = 1.0 - transmittance;
+
+    vec3 sunDir = vec3(ctx.data.sunDirX, ctx.data.sunDirY, ctx.data.sunDirZ);
+    if (dot(sunDir, sunDir) < 0.25) sunDir = normalize(vec3(0.55, 0.55, -0.45));
+    sunDir = normalize(sunDir);
+    vec3 sunRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
+    if (dot(sunRadiance, sunRadiance) < 1e-4) sunRadiance = vec3(1.0);
+    float mu = dot(rayDir, sunDir);
+    float phase = froxel_phase(mu, ctx.data.fogAnisotropy);
+    float shadow = froxel_shadow(worldPos, depth, pc.shadowCascadeBufferAddr);
+    float sunScale = max(ctx.data.fogSunScatterScale, 0.0);
+
+    vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB);
+    if (localDensity > 0.0) {
+        vec3 localColour = localColourWeighted / localDensity;
+        fogColour = mix(fogColour, localColour, clamp(localDensity / max(density, 1e-5), 0.0, 1.0));
+    }
+    vec3 source = fogColour + sunRadiance * ctx.data.fogSunScatter * sunScale * phase * shadow;
+
+    // Local point and spot lights reuse the Forward+ cluster ranges instead of
+    // running a second light-culling pass.
+    if (BF_BUFFER_PRESENT(ctx.data.forwardPlusClusterRangeBufferAddr) &&
+        (ctx.data.enableForwardPlusPointLights != 0u || ctx.data.enableForwardPlusSpotLights != 0u) &&
+        ctx.data.tileSize > 0u && ctx.data.clusterSliceCount > 0u) {
+        vec2 fragCoord = uv * vec2(ctx.data.screenWidth, ctx.data.screenHeight);
+        float clusterNear = pc.nearZ > 0.0 ? pc.nearZ : sliceNear;
+        float clusterFar = pc.farZ > clusterNear ? pc.farZ : sliceFar;
+        uint clusterIdx = ForwardPlusClusterIndex(
+            ctx.data.tileSize, ctx.data.tileCountX, ctx.data.tileCountY, ctx.data.clusterSliceCount,
+            fragCoord, depth, clusterNear, clusterFar);
+        ForwardPlusClusterRange cluster =
+            GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIdx);
+
+        if (ctx.data.enableForwardPlusPointLights != 0u) {
+            for (uint i = 0u; i < cluster.pointCount; ++i) {
+                uint li = GET_CLUSTER_POINT_INDEX(ctx.data.forwardPlusClusterPointIndexListBufferAddr, cluster.pointOffset + i);
+                GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, li);
+                vec3 toLight = light.positionRadius.xyz - worldPos;
+                float dist = length(toLight);
+                float range = light.positionRadius.w;
+                if (dist >= range || dist <= 1e-4) continue;
+                float d = dist / range;
+                float d2 = d * d;
+                float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
+                float atten = (window * window) / max(dist * dist, 1e-4);
+                source += light.colourIntensity.rgb * light.colourIntensity.w * atten * 0.07957747;
+            }
+        }
+        if (ctx.data.enableForwardPlusSpotLights != 0u) {
+            for (uint i = 0u; i < cluster.spotCount; ++i) {
+                uint li = GET_CLUSTER_SPOT_INDEX(ctx.data.forwardPlusClusterSpotIndexListBufferAddr, cluster.spotOffset + i);
+                GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, li);
+                vec3 toLight = light.positionRadius.xyz - worldPos;
+                float dist = length(toLight);
+                float range = light.positionRadius.w;
+                if (dist >= range || dist <= 1e-4) continue;
+                vec3 L = toLight / dist;
+                vec3 spotDir = normalize(light.directionCosOuter.xyz);
+                float cosTheta = dot(-L, spotDir);
+                float cosOuter = light.directionCosOuter.w;
+                float cosInner = light.coneParams.x;
+                float cone = clamp((cosTheta - cosOuter) / max(cosInner - cosOuter, 1e-4), 0.0, 1.0);
+                if (cone <= 0.0) continue;
+                float d = dist / range;
+                float d2 = d * d;
+                float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
+                float atten = (window * window) / max(dist * dist, 1e-4);
+                source += light.colourIntensity.rgb * light.colourIntensity.w * atten * cone * 0.07957747;
+            }
+        }
+    }
+
+    result = vec4(source * absorbed, transmittance);
+    pc.froxelBufferAddr.cells[idx] = result;
+}

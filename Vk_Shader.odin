@@ -64,7 +64,18 @@ VULKAN_PIPELINE_CACHE_TLS_SET: bool
 VULKAN_PIPELINE_CACHE_TLS: vk.PipelineCache
 
 @(private)
-VULKAN_PIPELINE_CACHE_FILE: string = "bin/shader_cache/pipeline.cache"
+VULKAN_PIPELINE_CACHE_FILE_FALLBACK :: "bin/shader_cache/pipeline.cache"
+
+// The cache lives beside the executable so it persists regardless of the
+// process working directory and survives packaging or launching from a shortcut.
+@(private)
+vulkan_pipeline_cache_file_path :: proc(allocator := context.temp_allocator) -> string {
+	exe_dir, err := os.get_executable_directory(allocator)
+	if err != nil do return VULKAN_PIPELINE_CACHE_FILE_FALLBACK
+	joined, join_err := os.join_path({exe_dir, "shader_cache", "pipeline.cache"}, allocator)
+	if join_err != nil do return VULKAN_PIPELINE_CACHE_FILE_FALLBACK
+	return joined
+}
 
 // Lookup order for a caller-supplied relative path. Extensions register their
 // own roots at runtime through Renderer_Extension_Host.register_shader_root;
@@ -211,7 +222,8 @@ vulkan_pipeline_cache_merge_sources :: proc(sources: []vk.PipelineCache) {
 }
 
 vulkan_load_pipeline_cache_file :: proc() -> ([]byte, int) {
-	data, err := os.read_entire_file_from_path(VULKAN_PIPELINE_CACHE_FILE, context.allocator)
+	path := vulkan_pipeline_cache_file_path()
+	data, err := os.read_entire_file_from_path(path, context.allocator)
 	if err != nil {
 		return nil, 0
 	}
@@ -221,11 +233,12 @@ vulkan_load_pipeline_cache_file :: proc() -> ([]byte, int) {
 vulkan_write_pipeline_cache_file :: proc(data: []byte) {
 	if len(data) == 0 do return
 
-	dir := os.dir(VULKAN_PIPELINE_CACHE_FILE)
+	path := vulkan_pipeline_cache_file_path()
+	dir := os.dir(path)
 	if dir != "" && dir != "." && dir != "/" {
 		os.make_directory_all(dir)
 	}
-	err := os.write_entire_file_from_bytes(VULKAN_PIPELINE_CACHE_FILE, data)
+	err := os.write_entire_file_from_bytes(path, data)
 	if err != nil {
 		log.warnf("[BF_GPU/Vulkan] failed to persist pipeline cache: %v", err)
 	}

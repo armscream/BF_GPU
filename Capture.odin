@@ -242,5 +242,8 @@ capture_finish :: proc(completion_value: u64) {
 	diag_dump_to_file()
 
 	fmt.printfln("[BF_GPU] capture written: %s (%dx%d)", CAPTURE_PATH, w, h)
+	// Capture exits directly, so flush the normal teardown path to persist the
+	// pipeline cache instead of leaving a cold cache for the next run.
+	renderer_shutdown()
 	os.exit(0)
 }

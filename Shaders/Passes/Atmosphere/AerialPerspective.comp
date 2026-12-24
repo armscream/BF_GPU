@@ -1,0 +1,69 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Bakes the camera aerial-perspective volume (RGBA16F 3D, x/y = screen UV,
+// z = squared-distributed distance slice). rgb = in-scattered radiance, a =
+// transmittance. Rebuilt per frame for the active camera; no temporal history.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Camera.glsl"
+#include "../../Includes/Common/Atmosphere.glsl"
+#include "../../Includes/PushConstants/AtmospherePC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    AtmospherePC pc;
+};
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+layout(set = 0, binding = 0) uniform sampler2D transLut;
+layout(set = 0, binding = 1) uniform sampler2D multiLut;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image3D aerialOut;
+
+void main() {
+    ivec3 voxel = ivec3(gl_GlobalInvocationID);
+    if (voxel.x >= int(pc.width) || voxel.y >= int(pc.height) || voxel.z >= int(pc.depth)) {
+        return;
+    }
+
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    vec3 rgb = vec3(0.0);
+    float transmittance = 1.0;
+
+    uint camDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    if (camDense != INVALID_INDEX) {
+        CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, camDense);
+        Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
+        bool low = (pc.flags & 1u) != 0u;
+
+        vec2 uv = (vec2(voxel.xy) + 0.5) / vec2(float(pc.width), float(pc.height));
+        vec2 ndc = uv * 2.0 - 1.0;
+        float px = cam.projVulkan[0][0];
+        float py = cam.projVulkan[1][1];
+        float ox = cam.projVulkan[2][0];
+        float oy = cam.projVulkan[2][1];
+        vec3 worldDir = normalize(vec3(0.0, 0.0, -1.0));
+        if (abs(px) > 1e-6 && abs(py) > 1e-6) {
+            vec3 viewDir = normalize(vec3((ndc.x + ox) / px, (ndc.y + oy) / py, -1.0));
+            worldDir = normalize((cam.viewInv * vec4(viewDir, 0.0)).xyz);
+        }
+
+        float altitude = max(cam.eye.y, 0.0);
+        vec3 origin = bf_atmo_planet_origin(altitude);
+
+        float sliceCount = float(pc.depth);
+        float slice = (float(voxel.z) + 0.5) / sliceCount;
+        float distance = slice * slice * sliceCount * BF_AERIAL_SLICE_METERS;
+
+        int sampleCount = low ? 4 : 8;
+        Bf_Integrate r = bf_atmo_integrate(
+            origin, worldDir, a.sunDir, a,
+            transLut, multiLut,
+            true, true, false, sampleCount, distance);
+        rgb = clamp(r.L, vec3(0.0), vec3(60000.0)) * bf_atmo_scaled_sun_radiance(a);
+        transmittance = clamp(dot(r.transmittance, vec3(1.0 / 3.0)), 0.0, 1.0);
+    }
+
+    imageStore(aerialOut, voxel, vec4(rgb, transmittance));
+}

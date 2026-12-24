@@ -222,6 +222,9 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 		vulkan_shutdown(frame)
 		return false
 	}
+	// Resolve the automatic integrated/low-tier preset before device-owned
+	// pipelines, post targets and environment cubes are created.
+	apply_auto_quality_preset()
 	if !vulkan_create_device() {
 		log.error("[BF_GPU/Vulkan] logical device creation failed")
 		vulkan_shutdown(frame)
@@ -400,10 +403,9 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	// Release the query pool + debug messenger before the device goes away.
 	vulkan_diag_shutdown()
 
-	// Device wait guarantees no in-flight work references these.
-	vulkan_pipeline_map_clear()
-	vulkan_shader_cache_shutdown()
-	vulkan_pipeline_cache_shutdown()
+	// Device wait guarantees no in-flight work references these. Subsystems own
+	// raw pipeline/shader pointers into the global maps below: tear them down
+	// first so they never touch entries freed by map_clear/shader_cache_shutdown.
 	vulkan_culling_shutdown()
 	vulkan_light_culling_shutdown()
 	vulkan_compaction_shutdown()
@@ -412,6 +414,11 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	vulkan_anim_sm_shutdown()
 	vulkan_rig_shutdown()
 	vulkan_hiz_shutdown()
+	// Local fog volume staging buffer (owned by Module_State, released after idle).
+	if BF_GPU_STATE.module.fog_volume_handle != 0 {
+		vulkan_backend_destroy_buffer(BF_GPU_STATE.module.fog_volume_handle)
+		BF_GPU_STATE.module.fog_volume_handle = 0
+	}
 	vulkan_culling_stats_shutdown()
 	vulkan_vt_feedback_shutdown()
 	vulkan_vt_stream_shutdown()
@@ -423,6 +430,12 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	vulkan_meshlet_shutdown()
 	preview_render_shutdown()
 	vulkan_ui_shutdown()
+
+	vulkan_pipeline_map_clear()
+	vulkan_shader_cache_shutdown()
+	// Persist after every pipeline has been destroyed so the cache bytes include
+	// this run's pipeline state.
+	vulkan_pipeline_cache_shutdown()
 	// Descriptor model first so nulled descriptors still point at live data.
 	vulkan_descriptor_shutdown()
 	vulkan_defer_shutdown()

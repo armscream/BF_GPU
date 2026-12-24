@@ -27,6 +27,12 @@ ENV_CUBE_MIP_COUNT :: 9
 // Dedicated sharp sky cube for the background pass (the prefiltered chain is
 // too coarse to fill the screen). 1024 matches the 4K equirect's texel density.
 SKY_CUBE_FACE_SIZE :: 1024
+// Integrated/low-tier sky cube; a 1024^2 x6 RGBA16F cube (~50 MiB) thrashes a
+// small shared-memory iGPU cache.
+SKY_CUBE_LOW_TIER_FACE_SIZE :: 512
+
+// Split-sum DFG lookup table (RG16F values stored in an RGBA16F 2D texture).
+BRDF_LUT_SIZE :: 128
 
 // Dedicated 32² diffuse irradiance cube, cosine-convolved from the sky, so
 // directional sky light survives (darker toward the ground, brighter zenith).
@@ -145,6 +151,10 @@ Environment_GPU :: struct {
 	// Cosine-convolved diffuse irradiance cube.
 	irradiance_image: Gpu_Image_Handle,
 	irradiance_view:  Gpu_Image_View_Handle,
+	// Split-sum environment BRDF LUT (static per-process, 2D).
+	brdf_lut_image: Gpu_Image_Handle,
+	brdf_lut_view:  Gpu_Image_View_Handle,
+	sky_face_size: u32,
 	bindless: u32,
 	// Scene exposure computed once from the average radiance. 1.0 when unavailable.
 	exposure: f32,
@@ -165,6 +175,41 @@ Env_Equirect :: struct {
 
 // env_create_cube creates a sampled cube image + view and uploads the layer-major
 // RGBA16F payload. Shared by the prefiltered, sky and irradiance cubemaps.
+@(private)
+env_create_2d :: proc(
+	backend: ^GPU_Backend,
+	size: int,
+	pixels: []f16,
+) -> (image: Gpu_Image_Handle, view: Gpu_Image_View_Handle, ok: bool) {
+	if backend == nil || len(pixels) == 0 do return GPU_IMAGE_INVALID, GPU_IMAGE_VIEW_INVALID, false
+
+	desc := Image_Description {
+		format       = .R16G16B16A16_Sfloat,
+		extent       = Image_Extent_2D{u32(size), u32(size)},
+		mip_count    = 1,
+		usage        = {.Sampled, .Transfer_Dst},
+		array_layers = 1,
+		samples      = 1,
+	}
+	image = backend.create_image(desc)
+	if image == GPU_IMAGE_INVALID {
+		log.errorf("[BF_GPU] environment: %d² 2D image creation failed: %v", size, backend.last_error())
+		return GPU_IMAGE_INVALID, GPU_IMAGE_VIEW_INVALID, false
+	}
+	view_desc := image_view_description_default(image, .View_2D, .R16G16B16A16_Sfloat)
+	view = backend.create_image_view(view_desc)
+	if view == GPU_IMAGE_VIEW_INVALID {
+		backend.destroy_image(image)
+		return GPU_IMAGE_INVALID, GPU_IMAGE_VIEW_INVALID, false
+	}
+	if !backend.upload_image(image, raw_data(pixels), u64(len(pixels) * size_of(f16)), 1) {
+		backend.destroy_image_view(view)
+		backend.destroy_image(image)
+		return GPU_IMAGE_INVALID, GPU_IMAGE_VIEW_INVALID, false
+	}
+	return image, view, true
+}
+
 @(private)
 env_create_cube :: proc(
 	backend: ^GPU_Backend,
@@ -224,12 +269,17 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 	source_path, have_source := env_resolve_source_path()
 	ENV_RESOLVED_LEN = copy(ENV_RESOLVED_BUFFER[:], source_path)
 
+	sky_size := SKY_CUBE_FACE_SIZE
+	if gpu_low_tier() {
+		sky_size = SKY_CUBE_LOW_TIER_FACE_SIZE
+	}
+
 	// Reuse the previous bake when neither the source nor the bake parameters
 	// changed; this skips both the HDR decode and the GGX loop.
 	bake: Env_Bake
 	cache_path, cache_ok := env_bake_cache_path(source_path)
 	if cache_ok {
-		if cached, loaded := env_bake_cache_load(cache_path, source_path); loaded {
+		if cached, loaded := env_bake_cache_load(cache_path, source_path, sky_size); loaded {
 			bake = cached
 			log.infof("[BF_GPU] environment: loaded bake cache %q", cache_path)
 		}
@@ -253,13 +303,13 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 		base := env_build_base_cube(src)
 		base_mips := env_build_base_mips(base)
 		bake.pixels            = env_build_mip_chain(base_mips[:])
-		bake.sky_pixels        = env_build_sky_cube(src)
+		bake.sky_pixels        = env_build_sky_cube(src, sky_size)
 		bake.irradiance_pixels = env_build_irradiance_cube(base_mips[:])
 		for m in 1 ..< ENV_CUBE_MIP_COUNT do delete(base_mips[m].data)
 		delete(base)
 		if src != nil do delete(equirect.pixels)
 		if cache_ok && src != nil {
-			env_bake_cache_store(cache_path, source_path, bake)
+			env_bake_cache_store(cache_path, source_path, bake, sky_size)
 		}
 	}
 
@@ -274,7 +324,7 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 
 	image, view, image_ok := env_create_cube(backend, ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT, pixels)
 	if !image_ok do return false
-	sky_image, sky_view, sky_ok := env_create_cube(backend, SKY_CUBE_FACE_SIZE, 1, sky_pixels)
+	sky_image, sky_view, sky_ok := env_create_cube(backend, sky_size, 1, sky_pixels)
 	if !sky_ok {
 		backend.destroy_image_view(view)
 		backend.destroy_image(image)
@@ -288,6 +338,14 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 		backend.destroy_image(image)
 		return false
 	}
+	brdf_pixels := env_build_brdf_lut()
+	defer delete(brdf_pixels)
+	brdf_image, brdf_view, brdf_ok := env_create_2d(backend, BRDF_LUT_SIZE, brdf_pixels)
+	if !brdf_ok {
+		log.warn("[BF_GPU] environment: BRDF LUT creation failed; using analytic fallback")
+		brdf_image = GPU_IMAGE_INVALID
+		brdf_view = GPU_IMAGE_VIEW_INVALID
+	}
 
 	sampler_desc := sampler_description_default()
 	sampler_desc.address_u = .Clamp_To_Edge
@@ -297,6 +355,8 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 	sampler := backend.create_sampler(sampler_desc)
 	if sampler == GPU_SAMPLER_INVALID {
 		log.errorf("[BF_GPU] environment: sampler creation failed: %v", backend.last_error())
+		if brdf_view != GPU_IMAGE_VIEW_INVALID do backend.destroy_image_view(brdf_view)
+		if brdf_image != GPU_IMAGE_INVALID do backend.destroy_image(brdf_image)
 		backend.destroy_image_view(irr_view)
 		backend.destroy_image(irr_image)
 		backend.destroy_image_view(sky_view)
@@ -316,6 +376,8 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 	}
 	if tex_index == INVALID_INDEX || sam_index == INVALID_INDEX {
 		log.error("[BF_GPU] environment: bindless registration failed")
+		if brdf_view != GPU_IMAGE_VIEW_INVALID do backend.destroy_image_view(brdf_view)
+		if brdf_image != GPU_IMAGE_INVALID do backend.destroy_image(brdf_image)
 		backend.destroy_image_view(irr_view)
 		backend.destroy_image(irr_image)
 		backend.destroy_image_view(sky_view)
@@ -332,6 +394,9 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 	env.sky_view = sky_view
 	env.irradiance_image = irr_image
 	env.irradiance_view = irr_view
+	env.brdf_lut_image = brdf_image
+	env.brdf_lut_view = brdf_view
+	env.sky_face_size = u32(sky_size)
 	env.sampler = sampler
 	env.bindless = (sam_index << 24) | (tex_index & 0x00FFFFFF)
 	avg := env_average_radiance(pixels)
@@ -349,7 +414,7 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 	bake_ms := time.duration_milliseconds(time.tick_since(bake_start))
 	log.infof(
 		"[BF_GPU] environment cubemaps ready: prefilter=%d²x6/%dmips sky=%d²x6 irradiance=%d²x6 bindless=0x%08X avgRadiance=%.3f,%.3f,%.3f exposure=%.3f bake=%.1fms cached=%v",
-		ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT, SKY_CUBE_FACE_SIZE, IRRADIANCE_CUBE_FACE_SIZE,
+		ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT, sky_size, IRRADIANCE_CUBE_FACE_SIZE,
 		env.bindless, avg[0], avg[1], avg[2], env.exposure, bake_ms, bake.from_cache,
 	)
 	if d := env.sun_direction; d[0] != 0 || d[1] != 0 || d[2] != 0 {
@@ -382,6 +447,12 @@ gpu_environment_destroy :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) {
 	}
 	if env.irradiance_image != GPU_IMAGE_INVALID {
 		backend.destroy_image(env.irradiance_image)
+	}
+	if env.brdf_lut_view != GPU_IMAGE_VIEW_INVALID {
+		backend.destroy_image_view(env.brdf_lut_view)
+	}
+	if env.brdf_lut_image != GPU_IMAGE_INVALID {
+		backend.destroy_image(env.brdf_lut_image)
 	}
 	env^ = Environment_GPU{bindless = INVALID_INDEX}
 }
@@ -543,8 +614,8 @@ env_chain_byte_size :: proc() -> int {
 }
 
 @(private)
-env_sky_byte_size :: proc() -> int {
-	return SKY_CUBE_FACE_SIZE * SKY_CUBE_FACE_SIZE * 6 * 4 * size_of(f16)
+env_sky_byte_size :: proc(sky_size: int) -> int {
+	return sky_size * sky_size * 6 * 4 * size_of(f16)
 }
 
 @(private)
@@ -555,11 +626,12 @@ env_irradiance_byte_size :: proc() -> int {
 // Returns the baked chain when the file matches this build's parameters and the
 // source fingerprint; a missing / stale / corrupt file is a cache miss.
 @(private)
-env_bake_cache_load :: proc(path, source_path: string) -> (bake: Env_Bake, ok: bool) {
+env_bake_cache_load :: proc(path, source_path: string, sky_size: int) -> (bake: Env_Bake, ok: bool) {
 	data, read_err := os.read_entire_file(path, context.allocator)
 	if read_err != nil do return {}, false
 	defer delete(data)
-	if len(data) != size_of(Env_Bake_Header) + env_sky_byte_size() + env_irradiance_byte_size() + env_chain_byte_size() do return {}, false
+	sky_bytes := env_sky_byte_size(sky_size)
+	if len(data) != size_of(Env_Bake_Header) + sky_bytes + env_irradiance_byte_size() + env_chain_byte_size() do return {}, false
 
 	header: Env_Bake_Header
 	mem.copy(&header, raw_data(data), size_of(Env_Bake_Header))
@@ -567,7 +639,8 @@ env_bake_cache_load :: proc(path, source_path: string) -> (bake: Env_Bake, ok: b
 	   header.version != ENV_BAKE_CACHE_VERSION ||
 	   header.face_size != u32(ENV_CUBE_FACE_SIZE) ||
 	   header.mip_count != u32(ENV_CUBE_MIP_COUNT) ||
-	   header.samples != u32(ENV_PREFILTER_SAMPLES) {
+	   header.samples != u32(ENV_PREFILTER_SAMPLES) ||
+	   header.sky_face_size != u32(sky_size) {
 		return {}, false
 	}
 	size, mtime_ns, identity_ok := env_source_identity(source_path)
@@ -576,7 +649,6 @@ env_bake_cache_load :: proc(path, source_path: string) -> (bake: Env_Bake, ok: b
 	}
 
 	payload := data[size_of(Env_Bake_Header):]
-	sky_bytes := env_sky_byte_size()
 	irradiance_bytes := env_irradiance_byte_size()
 	sky_pixels := make([]f16, sky_bytes / size_of(f16))
 	mem.copy(raw_data(sky_pixels), raw_data(payload), sky_bytes)
@@ -597,7 +669,7 @@ env_bake_cache_load :: proc(path, source_path: string) -> (bake: Env_Bake, ok: b
 
 // Writes the chain for the next start. Failure is non-fatal.
 @(private)
-env_bake_cache_store :: proc(path, source_path: string, bake: Env_Bake) {
+env_bake_cache_store :: proc(path, source_path: string, bake: Env_Bake, sky_size: int) {
 	size, mtime_ns, identity_ok := env_source_identity(source_path)
 	if !identity_ok do return
 
@@ -607,6 +679,7 @@ env_bake_cache_store :: proc(path, source_path: string, bake: Env_Bake) {
 		face_size       = u32(ENV_CUBE_FACE_SIZE),
 		mip_count       = u32(ENV_CUBE_MIP_COUNT),
 		samples         = u32(ENV_PREFILTER_SAMPLES),
+		sky_face_size   = u32(sky_size),
 		source_size     = size,
 		source_mtime_ns = mtime_ns,
 		sun_direction   = bake.sun_direction,
@@ -965,7 +1038,7 @@ ENV_PREFILTER_SAMPLES :: 32
 
 // Bump whenever the prefiltered output changes (kernel, sample pattern, face
 // convention). The cache header also carries the bake parameters.
-ENV_BAKE_CACHE_VERSION :: 6
+ENV_BAKE_CACHE_VERSION :: 7
 
 // Arbitrary marker that rejects a truncated or foreign file sharing the name.
 ENV_BAKE_CACHE_MAGIC :: u64(0x4246454E56453131)
@@ -989,6 +1062,7 @@ Env_Bake_Header :: struct #packed {
 	face_size:       u32,
 	mip_count:       u32,
 	samples:         u32,
+	sky_face_size:   u32,
 	source_size:     i64,
 	source_mtime_ns: i64,
 	sun_direction:   [3]f32,
@@ -1111,10 +1185,56 @@ env_build_mip_chain :: proc(base_mips: []Env_Base_Mip) -> []f16 {
 	return out
 }
 
+// Split-sum environment BRDF LUT: A = integral of (1-F)*G_vis, B = integral
+// of F*G_vis over a GGX distribution, sampled at (NoV, roughness).
+@(private)
+env_build_brdf_lut :: proc() -> []f16 {
+	size := BRDF_LUT_SIZE
+	out := make([]f16, size * size * 4)
+	samples := 64
+	for y in 0 ..< size {
+		roughness := (f32(y) + 0.5) / f32(size)
+		a := roughness * roughness
+		a2 := a * a
+		for x in 0 ..< size {
+			NoV := max((f32(x) + 0.5) / f32(size), 1e-3)
+			vx := math.sqrt(max(1.0 - NoV * NoV, 0.0))
+			V := [3]f32{vx, 0.0, NoV}
+			sum_a: f32
+			sum_b: f32
+			for i in 0 ..< samples {
+				xi := [2]f32{(f32(i) + 0.5) / f32(samples), env_radical_inverse_vdc(u32(i))}
+				H := env_importance_sample_ggx(xi, {0, 0, 1}, roughness)
+				VoH := max(V[0] * H[0] + V[1] * H[1] + V[2] * H[2], 0.0)
+				L := [3]f32{
+					2.0 * VoH * H[0] - V[0],
+					2.0 * VoH * H[1] - V[1],
+					2.0 * VoH * H[2] - V[2],
+				}
+				if L[2] <= 0.0 do continue
+				NoL := L[2]
+				NoH := max(H[2], 1e-4)
+				g1v := 2.0 * NoV / (NoV + math.sqrt(a2 + (1.0 - a2) * NoV * NoV))
+				g1l := 2.0 * NoL / (NoL + math.sqrt(a2 + (1.0 - a2) * NoL * NoL))
+				g_vis := (g1v * g1l) * VoH / max(NoH * NoV, 1e-4)
+				fc := math.pow(1.0 - VoH, 5.0)
+				sum_a += (1.0 - fc) * g_vis
+				sum_b += fc * g_vis
+			}
+			inv := 1.0 / f32(samples)
+			o := (y * size + x) * 4
+			out[o + 0] = f16(clamp(sum_a * inv, 0.0, 1.0))
+			out[o + 1] = f16(clamp(sum_b * inv, 0.0, 1.0))
+			out[o + 2] = f16(0.0)
+			out[o + 3] = f16(1.0)
+		}
+	}
+	return out
+}
+
 // Returns the sharp base cubemap (mip 0 only) the sky background samples.
 @(private)
-env_build_sky_cube :: proc(equirect: ^Env_Equirect) -> []f16 {
-	size := SKY_CUBE_FACE_SIZE
+env_build_sky_cube :: proc(equirect: ^Env_Equirect, size: int) -> []f16 {
 	out := make([]f16, size * size * 6 * 4)
 	for face in 0 ..< 6 {
 		for y in 0 ..< size {
@@ -1440,15 +1560,9 @@ env_find_sun :: proc(eq: Env_Equirect) -> (dir: [3]f32, radiance: [3]f32) {
 	scale := SUN_KEY_LUMINANCE / max(luma, 1e-3)
 	tinted := [3]f32{avg[0] * scale, avg[1] * scale, avg[2] * scale}
 
-	// The sun disc in the pure-sky HDR is heavily reddened (band G/R ~ 0.05),
-	// so using it verbatim tints the whole scene red. Keep the HDRI's hue
-	// direction but damp it toward neutral. Both endpoints have luminance
-	// SUN_KEY_LUMINANCE, so the mix keeps the exposure calibration.
-	radiance = {
-		SUN_KEY_LUMINANCE + (tinted[0] - SUN_KEY_LUMINANCE) * SUN_HUE_STRENGTH,
-		SUN_KEY_LUMINANCE + (tinted[1] - SUN_KEY_LUMINANCE) * SUN_HUE_STRENGTH,
-		SUN_KEY_LUMINANCE + (tinted[2] - SUN_KEY_LUMINANCE) * SUN_HUE_STRENGTH,
-	}
+	// Keep the HDRI's actual sun colour and elevation. Clamping the elevation
+	// or damping the hue made shadows and shading disagree with the visible sky.
+	radiance = tinted
 
 	// Inverse of env_equirect_sample's mapping.
 	u := (f32(best_x) + 0.5) / f32(eq.width)
@@ -1462,15 +1576,6 @@ env_find_sun :: proc(eq: Env_Equirect) -> (dir: [3]f32, radiance: [3]f32) {
 		"[BF_GPU] environment sun candidate: dir=%.3f,%.3f,%.3f elevation=%.1f° luminance=%.2f",
 		d[0], d[1], d[2], math.asin(clamp(d[1], -1.0, 1.0)) * 180.0 / f32(math.PI), best,
 	)
-
-	// Keep the azimuth but lift the elevation: a horizon-hugging sun makes the
-	// orthographic shadow map acne and reads as a black tower in the AO probe.
-	horizontal := math.sqrt(d[0] * d[0] + d[2] * d[2])
-	if horizontal > 1e-4 {
-		elevation := clamp(d[1], 0.45, 0.95)
-		scale := math.sqrt(max(1.0 - elevation * elevation, 0.0)) / horizontal
-		d = {d[0] * scale, elevation, d[2] * scale}
-	}
 	return d, radiance
 }
 

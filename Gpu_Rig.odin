@@ -1266,6 +1266,10 @@ rig_sample_entity_wind :: proc(scene: ^Render_Scene, instance: Render_Instance) 
 		if Core.engine_ecs_sample_wind_at_position(position, &sample) {
 			return {sample[0], sample[1], sample[2], 1}
 		}
+		// No authored cell wind: derive the map's macro wind with deterministic
+		// per-cell variation so every chunk shares direction/speed predictably.
+		wind := Core.atmosphere_wind_at(BF_GPU_STATE.module.atmosphere, position)
+		return {wind[0], wind[1], wind[2], 1}
 	}
 	return {}
 }

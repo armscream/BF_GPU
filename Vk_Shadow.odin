@@ -578,10 +578,16 @@ vec3_normalize :: proc(a: mth.Vec3) -> mth.Vec3 {
 @(private)
 shadow_light_direction :: proc() -> (d: mth.Vec3, ok: bool) {
 	d = SHADOW_LIGHT_DIR
-	// Match the shading pass order: baked environment sun, then authored
-	// directional light, so cascades and shaded key light agree.
-	if sun := BF_GPU_STATE.module.environment.sun_direction; sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2] > 1e-6 {
+	// Match the shading pass order: resolved frame sun (procedural time-of-day
+	// or baked environment), then authored directional light, so cascades and
+	// shaded key light agree.
+	if sun := BF_GPU_STATE.module.resolved_sun_dir; sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2] > 1e-6 {
 		d = sun
+	}
+	if d.x * d.x + d.y * d.y + d.z * d.z <= 1e-6 {
+		if sun := BF_GPU_STATE.module.environment.sun_direction; sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2] > 1e-6 {
+			d = sun
+		}
 	}
 	for light in BF_GPU_STATE.module.scene.lights {
 		if light.type != .Directional || light.intensity <= 0 do continue

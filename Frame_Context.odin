@@ -45,6 +45,9 @@ Image_Format :: enum {
 	R8_Unorm,
 	R8G8_Unorm,
 	R16_Unorm,
+	R16_Uint,
+	R16G16_Unorm,
+	R32_Uint,
 	B8G8R8A8_Unorm,
 	B8G8R8A8_Srgb,
 	R16G16B16A16_Sfloat,
@@ -140,6 +143,8 @@ sampler_description_default :: proc() -> Sampler_Description {
 Image_Description :: struct {
 	format:      Image_Format,
 	extent:      Image_Extent_2D,
+	// depth > 1 creates a 3D image (View_3D); 0/1 is a 2D image.
+	depth:       u32,
 	mip_count:   u32,
 	usage:       Image_Usage,
 	array_layers:u32,
@@ -156,6 +161,7 @@ image_description_default :: proc(
 	return Image_Description{
 		format       = format,
 		extent       = extent,
+		depth        = 1,
 		mip_count    = 1,
 		usage        = usage,
 		array_layers = 1,

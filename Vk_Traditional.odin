@@ -1120,6 +1120,16 @@ traditional_environment_sky :: proc() -> (view: vk.ImageView, sampler: vk.Sample
 	return v, s, true
 }
 
+@(private)
+traditional_environment_brdf_lut :: proc() -> (view: vk.ImageView, sampler: vk.Sampler, ok: bool) {
+	env := &BF_GPU_STATE.module.environment
+	if env.brdf_lut_view == Gpu_Image_View_Handle(0) do return {}, {}, false
+	v, v_ok := VULKAN_IMAGE_VIEW_MAP[env.brdf_lut_view]
+	s, s_ok := VULKAN_SAMPLER_MAP[env.sampler]
+	if !v_ok || !s_ok do return {}, {}, false
+	return v, s, true
+}
+
 // Refreshes this frame slot's per-pass shadow/env descriptors during recording,
 // after the slot's previous submission was waited on.
 @(private)
@@ -1137,6 +1147,16 @@ vulkan_traditional_write_scene_sets :: proc(slot: int) {
 		irr_sampler = env_sampler
 	}
 
+	brdf_view, brdf_sampler, brdf_ok := traditional_environment_brdf_lut()
+	if !brdf_ok {
+		// A 2D post target keeps the descriptor well-formed until the LUT exists;
+		// the shader falls back to the analytic split-sum when the sample is unavailable.
+		brdf_view = BF_GPU_STATE.vulkan.post_chain.hdr.view
+		if s, ok := VULKAN_SAMPLER_MAP[BF_GPU_STATE.vulkan.post_chain.post_sampler]; ok {
+			brdf_sampler = s
+		}
+	}
+
 	shadow_view, shadow_sampler, shadow_ok := vulkan_shadow_static()
 	if !shadow_ok {
 		// Nothing rendered yet: point at the environment cube; shader checks
@@ -1145,7 +1165,10 @@ vulkan_traditional_write_scene_sets :: proc(slot: int) {
 		shadow_sampler = env_sampler
 	}
 
-	vulkan_descriptor_update_per_pass_scene(slot, shadow_view, shadow_sampler, env_view, env_sampler, irr_view, irr_sampler)
+	vulkan_descriptor_update_per_pass_scene(
+		slot, shadow_view, shadow_sampler, env_view, env_sampler,
+		irr_view, irr_sampler, brdf_view, brdf_sampler,
+	)
 }
 
 // Must run before the slot's command buffer records: updating a bound
@@ -1870,6 +1893,10 @@ vulkan_record_traditional_passes :: proc(
 
 	st := &BF_GPU_STATE.vulkan.post_chain
 	if st.hdr.image == {} do return true
+
+	// Atmosphere LUT bakes must complete before the sky is drawn into the
+	// geometry target and before the composite samples the aerial volume.
+	_ = vulkan_atmosphere_record(cmd_buffer, frame_ctx)
 
 	// With MSAA geometry targets the multisampled pair; resolve folds into
 	// single-sample hdr + depth_image. Otherwise targets them directly.

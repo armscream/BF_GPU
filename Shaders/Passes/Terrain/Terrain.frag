@@ -6,6 +6,11 @@ layout(set = 1, binding = 3) uniform texture2D bfTextures[];
 layout(set = 1, binding = 5) uniform texture2DArray bfTextureArrays[];
 layout(set = 1, binding = 6) uniform sampler bfSamplers[];
 
+// Static per-pass scene resources: same bindings the traditional forward pass uses.
+layout(set = 2, binding = 2) uniform samplerCube bfEnvironment;
+layout(set = 2, binding = 3) uniform samplerCube bfIrradiance;
+layout(set = 2, binding = 4) uniform sampler2D bfBrdfLut;
+
 // Terrain surface pass (Render_Domain.Terrain): a real material shader instead
 // of baked vertex colour. It implements the prototype look (base colour +
 // world-aligned grid) with a directional term, and reads the same interface the
@@ -78,10 +83,13 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     TerrainSplatBuffer splat;
     vec4 splat_info;   // origin.x, origin.z, width, height
     vec4 splat_params; // span, active_layer, layer_count, unused
-    TerrainDecalListBuffer decal_list;
-    uvec2 pad3;
-    vec4 decal_list_info; // x = entry count
-};
+    	TerrainDecalListBuffer decal_list;
+    	uvec2 pad3;
+    	vec4 decal_list_info; // x = entry count
+    	vec4 lighting;    // xyz resolved key radiance, w procedural flag
+    	vec4 sky_ambient; // xyz procedural sky ambient, w procedural flag
+    	vec4 wind_time;   // xy macro wind, z seconds, w wind speed
+    };
 
 layout(push_constant) uniform PushConstants {
     TerrainRootBuffer terrain;
@@ -246,12 +254,56 @@ void main() {
         colour *= 1.0 - clamp(e.normal_depth.z, 0.0, 1.0) * w * 0.25;
     }
 
-    float ndl = max(dot(normal, normalize(pc.material1.yzw)), 0.0);
-    // Terrain lighting is display-normalised; scale it with the active sky's
-    // mean radiance so a dark-sky exposure does not blow the surface out.
+    // Shared PBR environment/direct lighting. The old display-normalised term
+    // ignored sky colour, shadows and the material BRDF, so terrain drifted away
+    // from the rest of the map whenever the atmosphere or exposure changed.
+    const float PI = 3.14159265;
     float light_scale = uintBitsToFloat(pc.pad2.y);
     if (!(light_scale > 0.0)) light_scale = 1.0;
-    colour *= (0.35 + 0.65 * ndl) * light_scale;
+    float ambient_scale = max(max(light_scale, 0.0), 0.0);
+    vec3 viewDir = normalize(vec3(pc.eye_xy.x, pc.eye_xy.y, pc.eye_z) - v_world);
+    float NoV = max(dot(normal, viewDir), 1e-4);
+    vec3 sunDir = normalize(pc.material1.yzw);
+    float NoL = max(dot(normal, sunDir), 0.0);
+    float roughness = 0.86;
+    float alphaR = roughness * roughness;
+    vec3 F0 = vec3(0.04);
+    vec3 albedo = colour;
+
+    float a2 = alphaR * alphaR;
+    vec3 H = normalize(viewDir + sunDir);
+    float NoH = max(dot(normal, H), 0.0);
+    float VoH = max(dot(viewDir, H), 0.0);
+    float dGGX = a2 / max(PI * pow(NoH * NoH * (a2 - 1.0) + 1.0, 2.0), 1e-7);
+    float lambdaV = NoL * sqrt(NoV * NoV * (1.0 - a2) + a2);
+    float lambdaL = NoV * sqrt(NoL * NoL * (1.0 - a2) + a2);
+    float vis = 0.5 / max(lambdaV + lambdaL, 1e-5);
+    vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - VoH, 5.0);
+    vec3 specDirect = dGGX * vis * F;
+    vec3 diffuseDirect = albedo * (vec3(1.0) - F) / PI;
+    vec3 sunColour = pc.terrain.lighting.rgb;
+    if (dot(sunColour, sunColour) < 1e-6) {
+        sunColour = textureLod(bfEnvironment, sunDir, 0.0).rgb;
+        if (dot(sunColour, sunColour) < 1e-4) sunColour = vec3(1.0);
+        sunColour = min(sunColour, vec3(50.0)) * max(light_scale, 0.0);
+    } else {
+        sunColour = min(sunColour, vec3(50.0));
+    }
+    vec3 irradiance = texture(bfIrradiance, normal).rgb * ambient_scale;
+    vec3 direct = (diffuseDirect + specDirect) * sunColour * NoL;
+    float procedural = step(0.5, pc.terrain.sky_ambient.w);
+    vec3 ambient = albedo * irradiance;
+    if (procedural > 0.5) {
+        ambient = albedo * pc.terrain.sky_ambient.rgb;
+    }
+    vec3 R = reflect(-viewDir, normal);
+    vec3 prefiltered = textureLod(bfEnvironment, R, roughness * 8.0).rgb;
+    vec2 ab = texture(bfBrdfLut, vec2(clamp(NoV, 0.001, 1.0), roughness)).rg;
+    vec3 specAmbient = prefiltered * (F0 * ab.x + ab.y);
+    if (procedural > 0.5) {
+        specAmbient = pc.terrain.sky_ambient.rgb * (F0 * ab.x + ab.y);
+    }
+    colour = direct + ambient + specAmbient;
 
     // Splatmap view: keep the normal lit surface and add the layer overlay. Base
     // (0 = no splat) stays untouched. The active material layer is highlighted;

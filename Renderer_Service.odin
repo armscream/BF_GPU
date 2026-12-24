@@ -230,28 +230,66 @@ renderer_ensure_fallback_camera :: proc(state: ^Module_State) {
 // renderer_frame_fallback_camera keeps the renderer-owned default camera at
 // the active map's player spawn while no authored camera exists. A fixed
 // origin-relative default sits underground on maps whose terrain is authored
-// above the origin, which reads as an upside-down world during load transitions.
+// above the origin, and copying the spawn's full rotation can roll the view
+// upside down; the fallback keeps a level horizon and only takes the spawn's
+// yaw. Without a spawn it frames the scene bounds from above.
 renderer_frame_fallback_camera :: proc(state: ^Module_State) {
 	if state == nil || state.world == nil || !state.has_fallback_camera do return
 	if len(state.cameras) != 1 || state.cameras[0] != state.fallback_camera do return
 
-	node := Core.engine_spawn_node_find_player_spawn()
-	if node == Core.ENTITY_HANDLE_INVALID do return
-	tr: Core.Map_DB_Transform
-	if !Core.engine_ecs_get_transform(node, &tr) do return
+	eye: mth.Vec3
+	forward: mth.Vec3
+	fov := f32(60.0 * 3.141592653589793 / 180.0)
+	have_pose := false
 
-	eye := tr.position + [3]f32{0, 1.6, 0}
-	forward := [3]f32{0, 0, -1}
-	m := mth.mat4_from_trs({}, tr.rotation, {1, 1, 1})
-	candidate := mth.Vec3{-m[8], -m[9], -m[10]}
-	if mth.vec3_len(candidate) > 1e-5 {
-		forward = mth.vec3_norm(candidate)
+	node := Core.engine_spawn_node_find_player_spawn()
+	if node != Core.ENTITY_HANDLE_INVALID {
+		tr: Core.Map_DB_Transform
+		if Core.engine_ecs_get_transform(node, &tr) {
+			eye = mth.Vec3{tr.position[0], tr.position[1] + 1.6, tr.position[2]}
+			m := mth.mat4_from_trs({}, tr.rotation, {1, 1, 1})
+			candidate := mth.Vec3{-m[8], -m[9], -m[10]}
+			// Keep only the horizontal yaw so a rolled/pitched spawn cannot flip
+			// the initial view; the horizon stays level.
+			horizontal := mth.Vec3{candidate.x, 0, candidate.z}
+			if mth.vec3_len(horizontal) > 1e-4 {
+				forward = mth.vec3_norm(horizontal)
+			} else {
+				forward = {0, 0, -1}
+			}
+			have_pose = true
+		}
 	}
+
+	if !have_pose {
+		if !state.scene_bounds_valid do return
+		center := mth.Vec3{
+			(state.scene_bounds_min.x + state.scene_bounds_max.x) * 0.5,
+			(state.scene_bounds_min.y + state.scene_bounds_max.y) * 0.5,
+			(state.scene_bounds_min.z + state.scene_bounds_max.z) * 0.5,
+		}
+		radius := mth.vec3_len(mth.vec3_sub(state.scene_bounds_max, state.scene_bounds_min)) * 0.5
+		if !(radius > 1e-3) do return
+		// Side-on establishing view: keep the camera near horizon height so the
+		// sky and atmospheric horizon are visible instead of looking down at the
+		// terrain (which sampled the sky-view LUT's below-horizon half).
+		dist := radius / max(f32(math.tan(f64(fov) * 0.5)), 0.1) * 1.05
+		direction := mth.vec3_norm(mth.Vec3{-0.35, 0.0, 1.0})
+		eye = mth.Vec3{
+			center.x + direction.x * dist,
+			center.y + radius * 0.35,
+			center.z + direction.z * dist,
+		}
+		forward = mth.vec3_norm(center - eye)
+		have_pose = true
+	}
+	if !have_pose do return
+
 	desc := Core.Camera_Desc {
 		position    = eye,
 		target      = eye + forward,
 		up          = {0, 1, 0},
-		fov_y       = 60.0 * 3.141592653589793 / 180.0,
+		fov_y       = fov,
 		near_plane  = 0.1,
 		far_plane   = 2000,
 		make_active = true,
@@ -399,10 +437,62 @@ renderer_service_post_settings :: proc(out: ^Core.Renderer_Post_Settings) {
 	out^ = post_settings_to_core(BF_GPU_STATE.module.settings.post)
 }
 
+renderer_service_atmosphere_settings :: proc(out: ^Core.Atmosphere_Settings) {
+	if out == nil do return
+	out^ = BF_GPU_STATE.module.atmosphere
+}
+
+renderer_service_set_atmosphere_settings :: proc(settings: ^Core.Atmosphere_Settings) {
+	if settings == nil do return
+	next := settings^
+	// Clamp values to ranges the LUT shaders are built for.
+	next.rayleigh = clamp(next.rayleigh, 0.0, 4.0)
+	next.mie = clamp(next.mie, 0.0, 4.0)
+	next.ozone = clamp(next.ozone, 0.0, 4.0)
+	next.haze = clamp(next.haze, 0.0, 4.0)
+	next.sun_intensity = clamp(next.sun_intensity, 0.0, 32.0)
+	for next.time_of_day < 0 do next.time_of_day += 24.0
+	for next.time_of_day >= 24 do next.time_of_day -= 24.0
+	next.ground_albedo = clamp(next.ground_albedo, 0.0, 1.0)
+	next.cloud_time_offset = clamp(next.cloud_time_offset, -3600.0, 3600.0)
+	next.wind_speed = clamp(next.wind_speed, 0.0, 120.0)
+	for i in 0 ..< 3 {
+		layer := &next.cloud_layers[i]
+		layer.coverage = clamp(layer.coverage, 0.0, 1.0)
+		layer.density = clamp(layer.density, 0.0, 4.0)
+		layer.altitude = clamp(layer.altitude, 10.0, 60000.0)
+		layer.speed = clamp(layer.speed, 0.0, 16.0)
+		layer.scale = clamp(layer.scale, 0.05, 8.0)
+	}
+	if next.mode != .HDRI && next.mode != .Hybrid && next.mode != .Procedural {
+		next.mode = .HDRI
+	}
+	prev := BF_GPU_STATE.module.atmosphere
+	BF_GPU_STATE.module.atmosphere = next
+	if prev != next {
+		vulkan_atmosphere_mark_dirty()
+	}
+}
+
+renderer_service_volumetric_fog_settings :: proc(out: ^Core.Volumetric_Fog_Settings) {
+	if out == nil do return
+	out^ = BF_GPU_STATE.module.volumetric_fog
+}
+
+renderer_service_set_volumetric_fog_settings :: proc(settings: ^Core.Volumetric_Fog_Settings) {
+	if settings == nil do return
+	next := settings^
+	next.density_scale = clamp(next.density_scale, 0.0, 16.0)
+	next.sun_scatter_scale = clamp(next.sun_scatter_scale, 0.0, 16.0)
+	next.filter_strength = clamp(next.filter_strength, 0.0, 4.0)
+	next.height_fog_blend = clamp(next.height_fog_blend, 0.0, 1.0)
+	BF_GPU_STATE.module.volumetric_fog = next
+}
+
 renderer_service_set_post_settings :: proc(settings: ^Core.Renderer_Post_Settings) {
 	if settings == nil do return
 	prev := BF_GPU_STATE.module.settings.post
-	next := post_settings_sanitize(post_settings_from_core(settings^))
+	next := post_settings_for_profile(post_settings_sanitize(post_settings_from_core(settings^)))
 	BF_GPU_STATE.module.settings.post = next
 
 	// A sample-count change cannot be applied mid-recording: targets and geometry
@@ -437,6 +527,8 @@ graphics_settings_from_runtime :: proc(
 	light_tiles: bool,
 ) -> Core.Graphics_Settings {
 	return {
+		quality_preset          = rt.quality_preset,
+		quality_preset_resolved = rt.quality_preset_resolved,
 		resolution_scale   = rt.render_scale,
 		vsync_mode         = vsync_mode_to_core(rt.vsync),
 		frame_limit        = rt.frame_rate_limit,
@@ -460,6 +552,7 @@ graphics_settings_from_runtime :: proc(
 		particle_budget    = rt.particle_budget,
 		particle_quality   = rt.particle_quality,
 		terrain_quality    = Core.Terrain_Quality(rt.terrain_quality),
+		terrain_view_distance_chunks = rt.terrain_view_distance_chunks,
 		terrain_view_distance = rt.terrain_view_distance,
 		terrain_lod_subdivide = rt.terrain_lod_subdivide,
 		terrain_lod_bias      = rt.terrain_lod_bias,
@@ -483,6 +576,7 @@ graphics_settings_to_runtime :: proc(
 	base: GPU_Runtime_Settings,
 ) -> GPU_Runtime_Settings {
 	rt := base
+	rt.quality_preset      = gs.quality_preset
 	rt.render_scale        = gs.resolution_scale
 	rt.vsync               = vsync_mode_from_core(gs.vsync_mode)
 	rt.frame_rate_limit    = gs.frame_limit
@@ -505,6 +599,7 @@ graphics_settings_to_runtime :: proc(
 	rt.particle_budget     = gs.particle_budget
 	rt.particle_quality    = gs.particle_quality
 	rt.terrain_quality       = u8(gs.terrain_quality)
+	rt.terrain_view_distance_chunks = gs.terrain_view_distance_chunks
 	rt.terrain_view_distance = gs.terrain_view_distance
 	rt.terrain_lod_subdivide = gs.terrain_lod_subdivide
 	rt.terrain_chunk_cells   = u32(max(gs.terrain_chunk_cells, 0))
@@ -543,6 +638,15 @@ renderer_service_set_graphics_settings :: proc(settings: ^Core.Graphics_Settings
 
 	was_vsync := s.settings.vsync
 	updated := graphics_settings_to_runtime(settings^, s.settings)
+	// A tier change re-applies the full preset (render scale, AA, shadows, terrain
+	// distance, AO budget). Auto on a discrete device preserves authored values.
+	if settings.quality_preset != s.settings.quality_preset {
+		apply_quality_preset_values(
+			&updated,
+			settings.quality_preset,
+			gpu_low_tier(),
+		)
+	}
 	s.light_tiles = settings.light_tiles
 	renderer_apply_settings(updated)
 
@@ -1070,6 +1174,10 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.get_debug_view    = renderer_get_debug_view
 	svc.post_settings      = renderer_service_post_settings
 	svc.set_post_settings  = renderer_service_set_post_settings
+	svc.atmosphere_settings = renderer_service_atmosphere_settings
+	svc.set_atmosphere_settings = renderer_service_set_atmosphere_settings
+	svc.volumetric_fog_settings = renderer_service_volumetric_fog_settings
+	svc.set_volumetric_fog_settings = renderer_service_set_volumetric_fog_settings
 	svc.set_debug_settings = renderer_set_debug_settings
 	svc.graphics_settings     = renderer_service_graphics_settings
 	svc.set_graphics_settings = renderer_service_set_graphics_settings

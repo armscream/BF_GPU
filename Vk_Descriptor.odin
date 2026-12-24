@@ -28,6 +28,7 @@ BIND_PER_PASS_DEPTH_PYRAMID :: 0 // set 2, combined image sampler
 BIND_PER_PASS_SHADOW_MAP    :: 1 // set 2, combined image sampler (directional shadow map)
 BIND_PER_PASS_ENV_CUBE      :: 2 // set 2, combined image sampler (prefiltered specular cube)
 BIND_PER_PASS_IRRADIANCE_CUBE :: 3 // set 2, combined image sampler (diffuse irradiance cube)
+BIND_PER_PASS_BRDF_LUT      :: 4 // set 2, combined image sampler (split-sum DFG LUT)
 
 // Capacity for the bindless arrays, under per-stage descriptor-indexing limits.
 DESCRIPTOR_BINDLESS_TEXTURES_MAX :: 8192
@@ -274,7 +275,7 @@ descriptor_persistent_bindings :: proc() -> [7]vk.DescriptorSetLayoutBinding {
 }
 
 @(private)
-descriptor_per_pass_bindings :: proc() -> [4]vk.DescriptorSetLayoutBinding {
+descriptor_per_pass_bindings :: proc() -> [5]vk.DescriptorSetLayoutBinding {
 	return {
 		{
 			binding         = BIND_PER_PASS_DEPTH_PYRAMID,
@@ -296,6 +297,12 @@ descriptor_per_pass_bindings :: proc() -> [4]vk.DescriptorSetLayoutBinding {
 		},
 		{
 			binding         = BIND_PER_PASS_IRRADIANCE_CUBE,
+			descriptorType  = .COMBINED_IMAGE_SAMPLER,
+			descriptorCount = 1,
+			stageFlags      = {.FRAGMENT},
+		},
+		{
+			binding         = BIND_PER_PASS_BRDF_LUT,
 			descriptorType  = .COMBINED_IMAGE_SAMPLER,
 			descriptorCount = 1,
 			stageFlags      = {.FRAGMENT},
@@ -384,7 +391,7 @@ vulkan_descriptor_create_layouts :: proc() -> bool {
 	}
 
 	per_pass_bindings := descriptor_per_pass_bindings()
-	per_pass_flags := [4]vk.DescriptorBindingFlags {}
+	per_pass_flags := [5]vk.DescriptorBindingFlags {}
 	per_pass_flags_info := vk.DescriptorSetLayoutBindingFlagsCreateInfo {
 		sType         = .DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
 		bindingCount  = u32(len(per_pass_flags)),
@@ -457,8 +464,8 @@ vulkan_descriptor_create_pool :: proc() -> bool {
 	sizes := [6]vk.DescriptorPoolSize {
 		{type = .UNIFORM_BUFFER,        descriptorCount = MAX_FRAMES_IN_FLIGHT},
 		{type = .STORAGE_BUFFER,        descriptorCount = MAX_FRAMES_IN_FLIGHT * 3},
-		// Per-pass: depth pyramid + shadow + specular cube + irradiance cube
-		// (4 per frame), with headroom.
+		// Per-pass: depth pyramid + shadow + specular cube + irradiance cube +
+		// BRDF LUT (5 per frame), with headroom.
 		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = MAX_FRAMES_IN_FLIGHT * 6},
 		{type = .SAMPLED_IMAGE,         descriptorCount = (DESCRIPTOR_BINDLESS_TEXTURES_MAX + DESCRIPTOR_BINDLESS_CUBES_MAX + DESCRIPTOR_BINDLESS_ATLASES_MAX) * MAX_FRAMES_IN_FLIGHT},
 		{type = .SAMPLER,               descriptorCount = DESCRIPTOR_BINDLESS_SAMPLERS_MAX * MAX_FRAMES_IN_FLIGHT},
@@ -1099,26 +1106,30 @@ vulkan_descriptor_update_per_pass_scene :: proc(
 	env_sampler: vk.Sampler,
 	irradiance_view: vk.ImageView,
 	irradiance_sampler: vk.Sampler,
+	brdf_view: vk.ImageView,
+	brdf_sampler: vk.Sampler,
 ) {
 	if !VULKAN_DESCRIPTOR_STATE.initialized do return
 	if frame_index < 0 || frame_index >= MAX_FRAMES_IN_FLIGHT {
 		log.errorf("[BF_GPU/Vulkan] update_per_pass_scene: invalid frame_index %d", frame_index)
 		return
 	}
-	if shadow_view == {} || env_view == {} || irradiance_view == {} do return
+	if shadow_view == {} || env_view == {} || irradiance_view == {} || brdf_view == {} do return
 	if _DESCRIPTOR_BACKEND == .Buffer {
 		vulkan_descriptor_buffer_write_combined_image(DB_SET_PER_PASS, frame_index, BIND_PER_PASS_SHADOW_MAP, shadow_view, .SHADER_READ_ONLY_OPTIMAL, shadow_sampler)
 		vulkan_descriptor_buffer_write_combined_image(DB_SET_PER_PASS, frame_index, BIND_PER_PASS_ENV_CUBE, env_view, .SHADER_READ_ONLY_OPTIMAL, env_sampler)
 		vulkan_descriptor_buffer_write_combined_image(DB_SET_PER_PASS, frame_index, BIND_PER_PASS_IRRADIANCE_CUBE, irradiance_view, .SHADER_READ_ONLY_OPTIMAL, irradiance_sampler)
+		vulkan_descriptor_buffer_write_combined_image(DB_SET_PER_PASS, frame_index, BIND_PER_PASS_BRDF_LUT, brdf_view, .SHADER_READ_ONLY_OPTIMAL, brdf_sampler)
 		return
 	}
 
-	infos := [3]vk.DescriptorImageInfo {
+	infos := [4]vk.DescriptorImageInfo {
 		{sampler = shadow_sampler, imageView = shadow_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = env_sampler, imageView = env_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = irradiance_sampler, imageView = irradiance_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = brdf_sampler, imageView = brdf_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 	}
-	writes := [3]vk.WriteDescriptorSet {
+	writes := [4]vk.WriteDescriptorSet {
 		{
 			sType           = .WRITE_DESCRIPTOR_SET,
 			dstSet          = VULKAN_DESCRIPTOR_STATE.sets.per_pass[frame_index],
@@ -1142,6 +1153,14 @@ vulkan_descriptor_update_per_pass_scene :: proc(
 			descriptorCount = 1,
 			descriptorType  = .COMBINED_IMAGE_SAMPLER,
 			pImageInfo      = &infos[2],
+		},
+		{
+			sType           = .WRITE_DESCRIPTOR_SET,
+			dstSet          = VULKAN_DESCRIPTOR_STATE.sets.per_pass[frame_index],
+			dstBinding      = BIND_PER_PASS_BRDF_LUT,
+			descriptorCount = 1,
+			descriptorType  = .COMBINED_IMAGE_SAMPLER,
+			pImageInfo      = &infos[3],
 		},
 	}
 	vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(len(writes)), &writes[0], 0, nil)

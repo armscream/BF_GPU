@@ -3,6 +3,7 @@
 
 #include "../Core.glsl"
 #include "../SharedGpuTypes.glsl"
+#include "PostChain.glsl"
 // Address fields below are typed buffer references, so every block type they
 // name must be declared first. None of these headers reference the context
 // type or GET_FRAME_CONTEXT, so there is no cycle.
@@ -46,6 +47,16 @@ layout(buffer_reference, std430) buffer VtPageTableBuffer { VtPageState data[]; 
 // host-written buffer at registration. `residencyBase` is the first word for a
 // texture and `tilesX` its page columns, giving a tile's word and bit.
 layout(buffer_reference, std430) readonly buffer VtResidencyBuffer { uint data[]; };
+
+// Local fog volumes (Fog_Volume_GPU in Fog.odin). World-space AABB with soft
+// edges; colorFalloff = (rgb, height falloff), params.x = enabled.
+struct FogVolume {
+    vec4 boxMinRadius;    // xyz = world AABB min, w = bounding radius
+    vec4 boxMaxDensity;   // xyz = world AABB max, w = density multiplier
+    vec4 colorFalloff;    // rgb = colour, a = height falloff
+    vec4 params;          // x = enabled, y/z/w reserved
+};
+layout(buffer_reference, std430) readonly buffer FogVolumeBuffer { FogVolume data[]; };
 
 // NVG_AutogateBuffer and per-extension parameters are declared by extensions.
 
@@ -373,10 +384,57 @@ struct FrameGlobalContext {
 	// same slot as globalInstanceIndexBufferAddr. Written by the geometry
 	// culling; read by the traditional vertex shader. instanceMetaValid is 0 on
 	// the CPU-visibility path, which does not author it.
-	InstanceMetaBuffer globalInstanceMetaBufferAddr;
-	uint instanceMetaValid;
-	uint instanceMetaPad;
-};
+	    InstanceMetaBuffer globalInstanceMetaBufferAddr;
+	    uint instanceMetaValid;
+	    uint instanceMetaPad;
+
+	    // Per-map atmosphere / sky controls.
+	    uint skyMode;
+	    float skyRayleigh;
+	    float skyMie;
+	    float skyOzone;
+	    float skyHaze;
+	    float skySunIntensity;
+	    float skyCloudCoverage;
+	    float skyCloudDensity;
+	    float skyCloudAltitude;
+	    float skyGroundAlbedo;
+	    float skyTime;
+	    uint skyPad;
+
+	    // Froxel volumetric fog grid (GPU storage buffer written by Froxel.comp).
+	    FroxelGridBuffer froxelGridBufferAddr;
+	    uint froxelWidth;
+	    uint froxelHeight;
+	    uint froxelSlices;
+	    uint froxelPad;
+
+	    // Per-map volumetric fog tuning.
+	    float fogDensityScale;
+	    float fogSunScatterScale;
+	    float fogHeightFogBlend;
+	    float fogFilterStrength;
+	    // Local fog volume entities (FogVolume.glsl layout).
+	    FogVolumeBuffer fogVolumeBufferAddr;
+	    uint fogVolumeCount;
+	    uint fogVolumePad;
+
+	    // Resolved procedural-sky ambient radiance and flags (bit0 low tier,
+	    // bit1 procedural ambient active).
+	    float skyAmbientR;
+	    float skyAmbientG;
+	    float skyAmbientB;
+	    uint skyFlags;
+	    // Per-map time of day and macro wind vector (metres/second, world XZ).
+	    float skyTimeOfDay;
+	    float skyWindX;
+	    float skyWindZ;
+	    float skyWindSpeed;
+	    // Three configurable cloud layers. A = coverage, density, altitude,
+	    // speed; B = scale, kind, seed, unused.
+	    vec4 skyCloudLayerA[3];
+	    vec4 skyCloudLayerB[3];
+	};
 
 #ifndef __cplusplus
 

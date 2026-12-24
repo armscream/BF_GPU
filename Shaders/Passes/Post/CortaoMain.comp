@@ -1,0 +1,197 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// CORTAO main pass: circular-occluder ray-traced ambient occlusion. Each pixel
+// samples the packed depth/normal mip chain in a golden-angle spiral and unions
+// 16-bit hemisphere ray masks through the precomputed occluder lookup table.
+// Full resolution; no temporal accumulation.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Camera.glsl"
+#include "../../Includes/Utils/DepthMath.glsl"
+#include "../../Includes/Common/Cortao.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    FrameContextBuffer frameGlobalContextBufferAddr;
+    uint width;
+    uint height;
+    uint randomSeed;
+    float radius;
+    float maxScreenspaceRadiusRatio;
+    float mipBias;
+    float maxSlopeCompensation;
+    float backfaceThreshold;
+    float backfaceBoost;
+    float nearZ;
+    float farZ;
+    float intensity;
+    float power;
+    uint pad;
+} pc;
+
+layout(set = 0, binding = 8) uniform usampler2D packedFull;
+layout(set = 0, binding = 9) uniform sampler2DArray occluderLut;
+layout(set = 0, binding = 11, r8) uniform image2D outputAO;
+
+const ivec2 CORTAO_LUT_SIZE = ivec2(24, 24);
+
+uint load_occluder_bits(vec2 sphereMap, float radius) {
+    vec2 uv = clamp(sphereMap, vec2(0.0), vec2(1.0));
+    ivec2 xy = clamp(ivec2(floor(uv * vec2(CORTAO_LUT_SIZE))), ivec2(0), CORTAO_LUT_SIZE - 1);
+    float z = clamp(radius * 0.70710678, 0.0, 0.9999);
+    int layer = clamp(int(floor(z * 16.0)), 0, 15);
+    float v = texelFetch(occluderLut, ivec3(xy, layer), 0).r;
+    return uint(v * 65535.0 + 0.5);
+}
+
+float linear_to_hardware_depth(float linear, float nearZ, float farZ) {
+    float clamped = clamp(linear, nearZ, farZ);
+    return (farZ - (nearZ * farZ) / max(clamped, 1e-5)) / max(farZ - nearZ, 1e-5);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(pc.width) || pixel.y >= int(pc.height)) return;
+
+    vec2 resolution = vec2(float(pc.width), float(pc.height));
+    vec2 texCoords = (vec2(pixel) + 0.5) / resolution;
+
+    uint packedCenter = texelFetch(packedFull, pixel, 0).r;
+    float linearDepth = uintBitsToFloat(packedCenter);
+    if (linearDepth <= 0.0) {
+        imageStore(outputAO, pixel, vec4(1.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    if (dense == INVALID_INDEX) {
+        imageStore(outputAO, pixel, vec4(1.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
+
+    vec3 normal = cortao_decode_normal(packedCenter);
+    float hwDepth = linear_to_hardware_depth(linearDepth, pc.nearZ, pc.farZ);
+    vec3 viewPosition = ReconstructViewPosition(texCoords, hwDepth, cam.projVulkanInv);
+
+    float projX = cam.projVulkan[0][0];
+    float projY = cam.projVulkan[1][1];
+    float invY = abs(cam.projVulkanInv[1][1]);
+
+    float maxApparentCircleRadius = invY * pc.maxScreenspaceRadiusRatio * 2.0;
+    float maxApparentCoefficient =
+        maxApparentCircleRadius / sqrt(maxApparentCircleRadius * maxApparentCircleRadius + 1.0);
+    float mipBias = log2(abs(projY) * pc.height * 0.5) + pc.mipBias;
+    float inverseMaxSlope = 1.0 / max(pc.maxSlopeCompensation, 0.001);
+
+    uvec2 random = cortao_unpack16(cortao_hash(cortao_seed(uvec2(pixel)) + pc.randomSeed));
+    float randomSampleRotation = float(random.x) * (CORTAO_PI2 / 4294967295.0);
+    float offsetDither = float(random.y) * (1.0 / 4294967295.0);
+    float randomTangentRotation = float(random.x ^ random.y ^ pc.randomSeed) * (CORTAO_PI2 / 4294967295.0);
+    vec2 sampleRotation = vec2(sin(randomSampleRotation), cos(randomSampleRotation));
+
+    float clampedRadius = min(pc.radius, linearDepth * maxApparentCoefficient);
+    float clampedRadiusSq = max(linearDepth * linearDepth - clampedRadius * clampedRadius, 1e-6);
+    float apparentCircleRadius = clampedRadius * inversesqrt(clampedRadiusSq);
+    float circleRadius = apparentCircleRadius * linearDepth;
+
+    vec3 viewDirection = -normalize(viewPosition);
+    float stretchMultiplier = inversesqrt(max(abs(viewDirection.z), 1e-4));
+    float baseMipBias = log2(max(apparentCircleRadius * stretchMultiplier, 1e-5)) + mipBias;
+
+    float pixelSize = 0.0015 * linearDepth; // invX / width * sqrt(2), folded below.
+    pixelSize = (abs(cam.projVulkanInv[0][0]) / max(float(pc.width), 1.0)) * 1.41421356 * linearDepth;
+    viewPosition += normal * pixelSize;
+
+    vec2 scaledRotation = sampleRotation * circleRadius;
+    mat3 rotationScaleMatrix = mat3(
+        scaledRotation.x, -scaledRotation.y, 0.0,
+        scaledRotation.y,  scaledRotation.x, 0.0,
+        0.0, 0.0, 1.0
+    );
+
+    vec3 right;
+    vec3 up;
+    cortao_construct_tangent_basis(viewDirection, right, up);
+    if ((random.x & 1u) == 0u) right = -right;
+
+    mat3 circleMatrix = mat3(right, up, viewPosition);
+    mat3 projectionMatrix = mat3(
+        0.5 * projX, 0.0, 0.0,
+        0.0, 0.5 * projY, 0.0,
+        -0.5 + 0.5 * cam.projVulkan[2][0], -0.5 + 0.5 * cam.projVulkan[2][1], -1.0
+    );
+    mat3 offsetTransform = projectionMatrix * circleMatrix * rotationScaleMatrix;
+
+    vec3 t;
+    vec3 bt;
+    cortao_construct_tangent_basis(normal, t, bt);
+    float s = sin(randomTangentRotation);
+    float c = cos(randomTangentRotation);
+    vec3 tangent = c * t + s * bt;
+    vec3 bitangent = c * bt - s * t;
+    mat3 tangentSpaceTransform = mat3(tangent, bitangent, normal);
+
+    uint rayBits = 0u;
+    for (uint i = 0u; i < uint(CORTAO_SAMPLE_COUNT); ++i) {
+        float a = float(i) * CORTAO_GOLDEN_ANGLE;
+        vec2 spiral = vec2(cos(a), sin(a));
+        const float skew = 3.5;
+        float invCount = 1.0 / float(CORTAO_SAMPLE_COUNT);
+        float innerRadius = pow(float(i) * invCount, skew * 0.5);
+        float outerRadius = pow((float(i) + 1.0) * invCount, skew * 0.5);
+        vec2 innerSpiral = spiral * innerRadius;
+        vec2 outerSpiral = spiral * outerRadius;
+        float sampleArea = outerRadius * outerRadius - innerRadius * innerRadius;
+        float sampleWeight = sqrt(max(sampleArea, 1e-6));
+        float sampleMipmap = log2(max(outerRadius, 1e-5));
+        vec2 sampleOffset = mix(innerSpiral, outerSpiral, offsetDither);
+
+        vec3 projectedCoords = offsetTransform * vec3(sampleOffset, 1.0);
+        vec2 sampleCoords = projectedCoords.xy / max(projectedCoords.z, 1e-5);
+        float mipmap = baseMipBias + sampleMipmap;
+        uint packedData = textureLod(packedFull, sampleCoords, mipmap).r;
+        float sampleDepth = uintBitsToFloat(packedData);
+        if (sampleDepth <= 0.0) continue;
+
+        float sampleHwDepth = linear_to_hardware_depth(sampleDepth, pc.nearZ, pc.farZ);
+        vec3 sampleViewPos = ReconstructViewPosition(sampleCoords, sampleHwDepth, cam.projVulkanInv);
+        vec3 dPos = sampleViewPos - viewPosition;
+
+        float lengthSqrd = dot(dPos, dPos);
+        if (lengthSqrd >= clampedRadius * clampedRadius || dot(dPos, normal) <= 0.0) continue;
+
+        float inverseLength = inversesqrt(max(lengthSqrd, 1e-8));
+        vec3 direction = dPos * inverseLength;
+
+        vec3 sampleNormal = cortao_decode_normal(packedData);
+        float slopeCompensation = inversesqrt(max(dot(sampleNormal, viewDirection), inverseMaxSlope));
+        float occluderRadius = (clampedRadius * sampleWeight) * (slopeCompensation * inverseLength);
+
+        float sampleDot = dot(sampleNormal, direction);
+        if (sampleDot < pc.backfaceThreshold) {
+            float adjustedOffset = -occluderRadius / max(1.0 - occluderRadius * occluderRadius * 0.5, 1e-6);
+            direction = normalize(direction + sampleNormal * adjustedOffset);
+        } else {
+            occluderRadius *= mix(1.0, slopeCompensation, pc.backfaceBoost);
+        }
+
+        vec3 hemisphereDirection = tangentSpaceTransform * direction;
+        float mul = inversesqrt(hemisphereDirection.z * 8.0 + 8.0);
+        vec2 sphereMap = hemisphereDirection.xy * mul + 0.5;
+        uint bits = load_occluder_bits(sphereMap, occluderRadius);
+        if (hemisphereDirection.z <= -0.99) bits = 0u;
+        rayBits |= bits;
+    }
+
+    uint blocked = bitCount(rayBits);
+    float occlusion = clamp(1.0 - float(blocked) / float(CORTAO_RAY_COUNT), 0.0, 1.0);
+    // Artistic controls mirror GTAO's intensity/power knobs.
+    occlusion = pow(occlusion, max(pc.power, 0.0001));
+    occlusion = clamp(1.0 - (1.0 - occlusion) * max(pc.intensity, 0.0), 0.0, 1.0);
+    imageStore(outputAO, pixel, vec4(occlusion, 0.0, 0.0, 1.0));
+}

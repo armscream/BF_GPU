@@ -31,13 +31,23 @@ void main() {
     // pc.param / pc.param2 carry the source texel size.
     vec2 texel = vec2(pc.param, pc.param2);
 
+    // Threshold in display-referred units so the bright procedural sky only
+    // blooms where it actually clips after exposure instead of washing the
+    // whole horizon in glow.
+    float exposure = pc.exposure;
+    if (BF_BUFFER_PRESENT(pc.exposureStateBufferAddr)) {
+        float adapted = (pc.exposureStateBufferAddr).exposure;
+        if (adapted > 0.0) exposure = adapted;
+    }
+    exposure = max(exposure, 1e-4);
+
     vec3 acc = vec3(0.0);
     float wsum = 0.0;
     for (int y = -2; y <= 2; ++y) {
         for (int x = -2; x <= 2; ++x) {
             vec3 c = texture(bloomSource, outUV + vec2(x, y) * texel * 1.5).rgb;
             c = clamp(c, vec3(0.0), vec3(60000.0));
-            float l = max(max(c.r, c.g), c.b);
+            float l = max(max(c.r, c.g), c.b) * exposure;
             c *= max(l - BLOOM_THRESHOLD, 0.0) / max(l, 1e-4);
             float w = exp(-float(x * x + y * y) * 0.25);
             acc += c * w;

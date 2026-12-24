@@ -23,6 +23,7 @@ layout(push_constant) uniform PushConstants {
 layout(set = 2, binding = 1) uniform sampler2DArray bfShadowMap;
 layout(set = 2, binding = 2) uniform samplerCube bfEnvironment;
 layout(set = 2, binding = 3) uniform samplerCube bfIrradiance;
+layout(set = 2, binding = 4) uniform sampler2D bfBrdfLut;
 
 layout(location = 0) in vec3 inNormal;
 layout(location = 1) in vec4 inTangent;
@@ -53,11 +54,11 @@ float D_GGX(float NoH, float alpha) {
     return a2 / max(PI * d * d, 1e-7);
 }
 
-float G_Smith(float NoV, float NoL, float alpha) {
-    float k = (alpha + 1.0) * (alpha + 1.0) * 0.125;
-    float gv = NoV / (NoV * (1.0 - k) + k);
-    float gl = NoL / (NoL * (1.0 - k) + k);
-    return gv * gl;
+float V_SmithGGXCorrelated(float NoV, float NoL, float alpha) {
+    float a2 = alpha * alpha;
+    float lambdaV = NoL * sqrt(NoV * NoV * (1.0 - a2) + a2);
+    float lambdaL = NoV * sqrt(NoL * NoL * (1.0 - a2) + a2);
+    return 0.5 / max(lambdaV + lambdaL, 1e-5);
 }
 
 vec3 F_Schlick(vec3 f0, float VoH) {
@@ -90,20 +91,14 @@ vec3 eval_direct_light(
     float VoH = max(dot(V, H), 0.0);
 
     vec3 F = F_Schlick(F0, VoH);
-    vec3 spec = (D_GGX(NoH, alphaR) * G_Smith(NoV, NoL, alphaR) * F) /
-                max(4.0 * NoV * NoL, 1e-4);
+    vec3 spec = D_GGX(NoH, alphaR) * V_SmithGGXCorrelated(NoV, NoL, alphaR) * F;
     vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);
     return (kd * diffuse_color / PI + spec) * radiance * NoL * shadow;
 }
 
-// Analytic environment BRDF (Karis' split-sum approximation). Avoids a
-// precomputed BRDF LUT while keeping the specular energy plausible.
-vec2 env_brdf_approx(float NoV, float roughness) {
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4( 1.0,  0.0425,  1.040, -0.040);
-    vec4 r = roughness * c0 + c1;
-    float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
-    return vec2(-1.04, 1.04) * a004 + r.zw;
+// Split-sum environment BRDF lookup, generated once into the DFG LUT.
+vec2 env_brdf_lut(float NoV, float roughness) {
+    return texture(bfBrdfLut, vec2(clamp(NoV, 0.001, 1.0), clamp(roughness, 0.0, 1.0))).rg;
 }
 
 // PCSS: blocker search -> penumbra estimate -> variable-radius PCF.
@@ -664,9 +659,13 @@ void main() {
     // that offset lands behind other parts, drove sky_visibility to ~0.1 and
     // crushed all IBL (the helmet looked black). It is removed; the directional
     // PCF shadow still occludes the direct sun at full quality.
-    	uint envIdx = ctxRef.data.activeEnvironmentIndex;
-    	float envMaxLod = 8.0; // ENV_CUBE_MIP_COUNT - 1 (256² cube, 9 levels)
-    	float ambient_scale = max(ctxRef.data.ambientStrength, 0.0);
+	    uint envIdx = ctxRef.data.activeEnvironmentIndex;
+	    float envMaxLod = 8.0; // ENV_CUBE_MIP_COUNT - 1 (256² cube, 9 levels)
+	    float ambient_scale = max(ctxRef.data.ambientStrength, 0.0);
+	    // Procedural sky mode supplies its own resolved sky ambient so a night HDRI
+	    // cube does not leave daytime geometry black.
+	    bool proceduralSky = (ctxRef.data.skyFlags & 2u) != 0u;
+	    vec3 skyAmbient = vec3(ctxRef.data.skyAmbientR, ctxRef.data.skyAmbientG, ctxRef.data.skyAmbientB);
     // A pure metal has no diffuse lobe, so skip the irradiance cube sample
     // entirely. `diffuse_color` is albedo * (1 - metallic).
     vec3 ambient = vec3(0.0);
@@ -674,7 +673,11 @@ void main() {
         vec3 irradiance = (envIdx == INVALID_INDEX)
             ? bf_env_cube(bfEnvironment, envIdx, n, envMaxLod)
             : texture(bfIrradiance, n).rgb;
-        		ambient = diffuse_color * irradiance * ao * ambient_scale;
+		if (proceduralSky) {
+			ambient = diffuse_color * skyAmbient * ao;
+		} else {
+			ambient = diffuse_color * irradiance * ao * ambient_scale;
+		}
     }
 
     // Specular IBL: prefiltered environment along the reflection vector,
@@ -683,8 +686,15 @@ void main() {
     // the sky.
     vec3 R = reflect(-V, n);
     vec3 prefiltered = bf_env_cube(bfEnvironment, envIdx, R, roughness * envMaxLod);
-    vec2 ab = env_brdf_approx(NoV, roughness);
-    	vec3 specular_env = prefiltered * (F0 * ab.x + ab.y) * ao * ambient_scale;
+    vec2 ab = env_brdf_lut(NoV, roughness);
+    // Horizon-aware specular occlusion: a high-roughness reflection is covered
+    // by the same surface occlusion that attenuates diffuse IBL.
+    float spec_ao = clamp(pow(NoV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+	if (proceduralSky) {
+		prefiltered = skyAmbient;
+		ambient_scale = 1.0;
+	}
+    vec3 specular_env = prefiltered * (F0 * ab.x + ab.y) * spec_ao * ambient_scale;
 
     vec3 emissive = mat.emissiveColor * mat.emissiveIntensity;
     if (mat.emissiveIntensity > 0.0 && HAS_EMISSIVE_TEX(mat)) {
