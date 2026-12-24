@@ -1,0 +1,71 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Bakes the 3-band SH diffuse sky irradiance probe from the sky-view LUT. The
+// result is the sky radiance transfer (per unit sun illuminance) cosine-
+// convolved and divided by PI so shading can multiply by sunRadiance directly,
+// matching the old analytic ambient convention while tracking the actual LUT.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Atmosphere.glsl"
+#include "../../Includes/PushConstants/AtmospherePC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    AtmospherePC pc;
+};
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 6) uniform sampler2D skyViewLut;
+
+const int BF_SH_DIRECTIONS = 64;
+
+float sh_basis(int i, vec3 d) {
+    if (i == 0) return 0.28209479;
+    if (i == 1) return 0.48860251 * d.y;
+    if (i == 2) return 0.48860251 * d.z;
+    if (i == 3) return 0.48860251 * d.x;
+    if (i == 4) return 1.09254843 * d.x * d.y;
+    if (i == 5) return 1.09254843 * d.y * d.z;
+    if (i == 6) return 0.31539157 * (3.0 * d.z * d.z - 1.0);
+    if (i == 7) return 1.09254843 * d.x * d.z;
+    return 0.54627421 * (d.x * d.x - d.y * d.y);
+}
+
+void main() {
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    SkyIrradianceBuffer outBuf = ctx.data.skyIrradianceBufferAddr;
+    if (!BF_BUFFER_PRESENT(outBuf)) return;
+
+    Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
+    vec2 res = vec2(textureSize(skyViewLut, 0));
+    float altitude = max(pc.cameraAltitude, 0.0);
+
+    vec3 sh[9];
+    for (int i = 0; i < 9; ++i) sh[i] = vec3(0.0);
+
+    float weight = 4.0 * PI / float(BF_SH_DIRECTIONS);
+    for (int i = 0; i < BF_SH_DIRECTIONS; ++i) {
+        // Fibonacci sphere: uniform direction distribution without poles bias.
+        float z = 1.0 - (2.0 * (float(i) + 0.5)) / float(BF_SH_DIRECTIONS);
+        float r = sqrt(max(1.0 - z * z, 0.0));
+        float phi = float(i) * 2.399963229728653;
+        vec3 dir = vec3(r * cos(phi), z, r * sin(phi));
+
+        vec2 uv = bf_skyview_uv(dir, a.sunDir, altitude, res);
+        vec3 L = textureLod(skyViewLut, uv, 0.0).rgb;
+        for (int k = 0; k < 9; ++k) {
+            sh[k] += L * sh_basis(k, dir) * weight;
+        }
+    }
+
+    // Cosine-convolved irradiance, divided by PI: A_l / PI for l = 0,1,2.
+    const float bandScale[9] = float[9](
+        1.0, 0.66666667, 0.66666667, 0.66666667,
+        0.25, 0.25, 0.25, 0.25, 0.25
+    );
+    for (int k = 0; k < 9; ++k) {
+        outBuf.data[k] = vec4(sh[k] * bandScale[k], 0.0);
+    }
+}

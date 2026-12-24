@@ -35,6 +35,8 @@ layout(buffer_reference, std430) buffer FroxelGridBuffer {
 #define BF_POST_FLAG_BLOOM_ACTIVE (1u << 3)
 // FXAA uses a shorter edge search on integrated GPUs (see Fxaa.frag).
 #define BF_POST_FLAG_FXAA_LOW    (1u << 4)
+// Skips the FXAA edge pass and only applies the upscale unsharp mask.
+#define BF_POST_FLAG_FXAA_SHARPEN_ONLY (1u << 5)
 
 
 #endif

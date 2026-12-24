@@ -135,18 +135,36 @@ void main() {
     vec2 texel = vec2(pc.param, pc.param2);
     vec2 uv = outUV;
 
-    // The console-style path only shortens the edge search; subpixel blending
-    // is cheap (no extra fetches) and is kept so textured surfaces do not smear.
-    int step_count = (pc.flags & BF_POST_FLAG_FXAA_LOW) != 0u ? 6 : FXAA_EDGE_STEP_COUNT;
+    	// The console-style path only shortens the edge search; subpixel blending
+    	// is cheap (no extra fetches) and is kept so textured surfaces do not smear.
+    	int step_count = (pc.flags & BF_POST_FLAG_FXAA_LOW) != 0u ? 6 : FXAA_EDGE_STEP_COUNT;
+    	bool sharpen_only = (pc.flags & BF_POST_FLAG_FXAA_SHARPEN_ONLY) != 0u;
 
-    LumaData luma = fxaa_neighborhood(uv, texel);
-    if (!fxaa_should_skip(luma)) {
-        float pixel_blend = fxaa_pixel_blend(luma);
-        EdgeData edge = fxaa_determine_edge(luma, texel);
-        float edge_blend = fxaa_edge_blend(uv, texel, luma, edge, step_count);
-        float final_blend = max(pixel_blend, edge_blend);
-        if (edge.horizontal) uv.y += edge.pixel_step * final_blend;
-        else                 uv.x += edge.pixel_step * final_blend;
+    	if (!sharpen_only) {
+    		LumaData luma = fxaa_neighborhood(uv, texel);
+    		if (!fxaa_should_skip(luma)) {
+    			float pixel_blend = fxaa_pixel_blend(luma);
+    			EdgeData edge = fxaa_determine_edge(luma, texel);
+    			float edge_blend = fxaa_edge_blend(uv, texel, luma, edge, step_count);
+    			float final_blend = max(pixel_blend, edge_blend);
+    			if (edge.horizontal) uv.y += edge.pixel_step * final_blend;
+    			else                 uv.x += edge.pixel_step * final_blend;
+    		}
+    	}
+    vec3 colour = fxaa_sample(uv);
+    if (pc.sharpen > 0.0) {
+        // RCAS-style unsharp mask on the upscaled resolve, luminance-clamped so
+        // it restores edge contrast without ringing.
+        vec3 n = fxaa_sample(uv + vec2(0.0, texel.y));
+        vec3 s = fxaa_sample(uv - vec2(0.0, texel.y));
+        vec3 e = fxaa_sample(uv + vec2(texel.x, 0.0));
+        vec3 w = fxaa_sample(uv - vec2(texel.x, 0.0));
+        vec3 blur = (n + s + e + w) * 0.25;
+        vec3 delta = colour - blur;
+        float luma = max(dot(colour, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+        float limit = 0.25 * luma;
+        delta = clamp(delta, vec3(-limit), vec3(limit));
+        colour = max(colour + delta * pc.sharpen, vec3(0.0));
     }
-    outColor = vec4(fxaa_sample(uv), 1.0);
+    outColor = vec4(colour, 1.0);
 }

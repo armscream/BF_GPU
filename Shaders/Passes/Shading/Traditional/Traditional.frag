@@ -8,6 +8,7 @@
 #include "../../../Includes/Common/Material.glsl"
 #include "../../../Includes/Common/Light.glsl"
 #include "../../../Includes/Common/ShadowCascade.glsl"
+#include "../../../Includes/Common/SkyIrradiance.glsl"
 #include "../../../Includes/Utils/Color.glsl"
 #include "../../../Includes/Utils/LodFade.glsl"
 #include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
@@ -37,7 +38,7 @@ layout(location = 0) out vec4 outColor;
 
 // NOTE: PI is provided by Core.glsl; do not redeclare it.
 // Shadow map resolution; must match SHADOW_MAP_SIZE in Vk_Shadow.odin.
-const int SHADOW_MAP_SIZE = 2048;
+// (BF_SHADOW_MAP_SIZE lives in ShadowCascade.glsl.)
 
 // Traditional shading flags; must match TR_SHADING_* in Gpu_Types.odin.
 const uint BF_SHADING_SPECULAR_AA = 1u;
@@ -101,153 +102,8 @@ vec2 env_brdf_lut(float NoV, float roughness) {
     return texture(bfBrdfLut, vec2(clamp(NoV, 0.001, 1.0), clamp(roughness, 0.0, 1.0))).rg;
 }
 
-// PCSS: blocker search -> penumbra estimate -> variable-radius PCF.
-// The sun is treated as an angular source, so the penumbra is
-//   (receiver - blocker) * depthScale * tan(angular_radius) * softness
-// expressed in world units and converted to shadow-map UV by the cascade
-// extent. The paper's finite-light L/z form is the alternative used later for
-// point/spot shadows.
-// Precomputed Vogel disk (unit radius), 16-point spiral. The old code recomputed
-// sqrt + cos + sin for the disk point AND cos + sin for the rotation on every
-// tap of every fragment (~18 taps -> ~54 transcendentals/pixel), which dwarfed
-// the 18 shadow fetches. Now: bake the disk, compute the rotation once, and each
-// tap is a single rotate-multiply. Sample i of n is spread over the 16 points so
-// every tap count still covers the disk.
-const vec2 PCSS_VOGEL16[16] = vec2[16](
-    vec2( 0.176777,  0.000000),
-    vec2(-0.225772,  0.206826),
-    vec2( 0.034558, -0.393771),
-    vec2( 0.284571,  0.371173),
-    vec2(-0.522223, -0.092374),
-    vec2( 0.494695, -0.314685),
-    vec2(-0.165466,  0.615525),
-    vec2(-0.315561, -0.607594),
-    vec2( 0.684642,  0.250030),
-    vec2(-0.712256,  0.294009),
-    vec2( 0.343354, -0.733729),
-    vec2( 0.253730,  0.808932),
-    vec2(-0.764746, -0.443186),
-    vec2( 0.897134, -0.197232),
-    vec2(-0.547507,  0.778772),
-    vec2(-0.126487, -0.976090)
-);
-
-// Disk sample i of n, rotated by (c, s) = (cos, sin)(angle). No trig here.
-vec2 pcss_disk(int i, int n, float c, float s) {
-    int idx = min((i * 16) / max(n, 1), 15);
-    vec2 p = PCSS_VOGEL16[idx];
-    return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
-}
-
-float pcss_noise(vec2 p) {
-    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-}
-
-int pcss_taps(uint quality) {
-    if (quality >= 9u) return 16;
-    if (quality >= 4u) return 12;
-    return 8;
-}
-
-int pcss_select_cascade(ShadowCascadeBuffer scb, float viewDepth, float noise) {
-    int count = int(scb.data.params.x + 0.5);
-    for (int i = 0; i < 4; ++i) {
-        if (i >= count) break;
-        float split = scb.data.splitDistance[i];
-        if (viewDepth <= split) {
-            int cascade = i;
-            float band = scb.data.params.z;
-            if (band > 0.0 && i + 1 < count) {
-                float edge = split * (1.0 - band);
-                if (viewDepth > edge) {
-                    float t = smoothstep(edge, split, viewDepth);
-                    if (t > noise) cascade = i + 1;
-                }
-            }
-            return cascade;
-        }
-    }
-    return -1;
-}
-
-float sample_directional_shadow(vec3 worldPos, vec3 n, float NoL, float viewDepth) {
-    if (pc.shadowPcfTaps == 0u) return 1.0;
-    if (pc.shadowEnabled == 0u) return 1.0;
-    // Surface faces away from the light: eval_direct_light zeroes the term, so
-    // the PCSS taps would be pure waste.
-    if (NoL <= 0.0) return 1.0;
-
-    // Read fields through the buffer reference rather than copying the whole
-    // ShadowCascadeData (mat4[4] + 7 vec4) into registers per fragment.
-    ShadowCascadeBuffer scb = pc.shadowCascadeBufferAddr;
-    float noise = pcss_noise(gl_FragCoord.xy);
-    int cascade = pcss_select_cascade(scb, viewDepth, noise);
-    if (cascade < 0) return 1.0;
-
-    float texelWorld = scb.data.texelWorld[cascade];
-    float extent = max(scb.data.extent[cascade], 1e-4);
-    float depthNear = scb.data.depthNear[cascade];
-    float depthFar = scb.data.depthFar[cascade];
-    float depthScale = max(depthFar - depthNear, 1e-4);
-    float sunTan = max(scb.data.params.y, 1e-6);
-
-    vec4 lp = scb.data.viewProj[cascade] * vec4(worldPos + n * (2.0 * texelWorld), 1.0);
-    if (abs(lp.w) < 1e-6) return 1.0;
-    vec3 p = lp.xyz / lp.w;
-    if (p.z < 0.0 || p.z > 1.0) return 1.0;
-    vec2 uv = p.xy * 0.5 + 0.5;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 1.0;
-
-    float bias = 0.0008 + 0.0030 * (1.0 - NoL);
-    float receiver = p.z - bias;
-    // The blocker search spans the maximum penumbra radius by design (the
-    // per-fragment estimate below narrows the PCF radius). The old
-    // depthScale*sunTan/extent expression always clamped here anyway.
-    float maxRadiusUV = max(scb.data.params.w, 1.0 / float(SHADOW_MAP_SIZE));
-    float searchUV = maxRadiusUV;
-    float angle = noise * 6.28318530718;
-    // Rotation trig computed once per fragment instead of once per tap.
-    float rc = cos(angle);
-    float rs = sin(angle);
-    int taps = pcss_taps(pc.shadowPcfTaps);
-    // The blocker pass is only an average, so half the taps suffice and roughly
-    // halve the per-fragment shadow fetches.
-    int blockerTaps = max(taps / 2, 4);
-
-    // 1. Blocker search. Average the shadow-map depths of the samples closer
-    // than the receiver. No blockers means fully lit.
-    float blockerSum = 0.0;
-    float blockerCount = 0.0;
-    for (int i = 0; i < 32; ++i) {
-        if (i >= blockerTaps) break;
-        vec2 offset = pcss_disk(i, blockerTaps, rc, rs) * searchUV;
-        vec2 suv = clamp(uv + offset, 0.0, 1.0);
-        float depth = textureLod(bfShadowMap, vec3(suv, float(cascade)), 0.0).r;
-        if (depth < receiver) {
-            blockerSum += depth;
-            blockerCount += 1.0;
-        }
-    }
-    if (blockerCount < 1.0) return 1.0;
-
-    // 2. Penumbra size from the receiver-blocker separation. depthScale turns
-    // the NDC depth difference back into light-space world units.
-    float avgBlocker = blockerSum / blockerCount;
-    float penumbraWorld = max(receiver - avgBlocker, 0.0) * depthScale * sunTan;
-    float radiusUV = clamp(penumbraWorld / extent,
-                           1.0 / float(SHADOW_MAP_SIZE), maxRadiusUV);
-
-    // 3. Variable-radius PCF.
-    float visible = 0.0;
-    for (int i = 0; i < 32; ++i) {
-        if (i >= taps) break;
-        vec2 offset = pcss_disk(i, taps, rc, rs) * radiusUV;
-        vec2 suv = clamp(uv + offset, 0.0, 1.0);
-        float depth = textureLod(bfShadowMap, vec3(suv, float(cascade)), 0.0).r;
-        visible += (receiver <= depth) ? 1.0 : 0.0;
-    }
-    return visible / float(taps);
-}
+// PCSS helpers (bf_sample_directional_shadow) are shared with the terrain
+// shading paths in Common/ShadowCascade.glsl.
 
 vec3 aces_tonemap(vec3 x) {
     const float a = 2.51;
@@ -571,15 +427,23 @@ void main() {
             vec3 L = normalize(light.directionIntensity.xyz);
             float NoL = max(dot(n, L), 0.0);
             float shadow = (light.flags.y != 0u)
-                ? sample_directional_shadow(inWorldPos, n, NoL, viewDepth)
+                ? bf_sample_directional_shadow(bfShadowMap, pc.shadowCascadeBufferAddr, inWorldPos, n, NoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u)
                 : 1.0;
+            if ((ctxRef.data.skyFlags & 4u) != 0u) {
+                shadow *= bf_atmo_cloud_shadow_visibility(
+                    inWorldPos, L, bf_atmosphere_from_ctx(ctxRef));
+            }
             direct += eval_direct_light(
                 n, V, NoV, L, light.colour.rgb * light.directionIntensity.w,
                 diffuse_color, F0, metallic, alphaR, shadow);
             if (direct_luminance(direct) > DIRECT_SATURATION_LUMINANCE) break;
         }
     } else {
-        float shadow_sun = sample_directional_shadow(inWorldPos, n, keyNoL, viewDepth);
+        float shadow_sun = bf_sample_directional_shadow(bfShadowMap, pc.shadowCascadeBufferAddr, inWorldPos, n, keyNoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u);
+        if ((ctxRef.data.skyFlags & 4u) != 0u) {
+            shadow_sun *= bf_atmo_cloud_shadow_visibility(
+                inWorldPos, keyL, bf_atmosphere_from_ctx(ctxRef));
+        }
         direct += eval_direct_light(
             n, V, NoV, keyL, keyRadiance,
             diffuse_color, F0, metallic, alphaR, shadow_sun);
@@ -666,6 +530,7 @@ void main() {
 	    // cube does not leave daytime geometry black.
 	    bool proceduralSky = (ctxRef.data.skyFlags & 2u) != 0u;
 	    vec3 skyAmbient = vec3(ctxRef.data.skyAmbientR, ctxRef.data.skyAmbientG, ctxRef.data.skyAmbientB);
+	    vec3 skyIrr = proceduralSky ? bf_sky_irradiance(ctxRef, n) : vec3(0.0);
     // A pure metal has no diffuse lobe, so skip the irradiance cube sample
     // entirely. `diffuse_color` is albedo * (1 - metallic).
     vec3 ambient = vec3(0.0);
@@ -674,7 +539,7 @@ void main() {
             ? bf_env_cube(bfEnvironment, envIdx, n, envMaxLod)
             : texture(bfIrradiance, n).rgb;
 		if (proceduralSky) {
-			ambient = diffuse_color * skyAmbient * ao;
+			ambient = diffuse_color * (dot(skyIrr, skyIrr) > 1e-8 ? skyIrr : skyAmbient) * ao;
 		} else {
 			ambient = diffuse_color * irradiance * ao * ambient_scale;
 		}
@@ -691,7 +556,8 @@ void main() {
     // by the same surface occlusion that attenuates diffuse IBL.
     float spec_ao = clamp(pow(NoV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
 	if (proceduralSky) {
-		prefiltered = skyAmbient;
+		vec3 probe = bf_sky_irradiance(ctxRef, R);
+		prefiltered = dot(probe, probe) > 1e-8 ? probe : skyAmbient;
 		ambient_scale = 1.0;
 	}
     vec3 specular_env = prefiltered * (F0 * ab.x + ab.y) * spec_ao * ambient_scale;

@@ -1199,9 +1199,16 @@ Gpu_Frame_Global_Context :: struct {
 	// B = scale, kind, seed, unused.
 	sky_cloud_layer_a: [3][4]f32,
 	sky_cloud_layer_b: [3][4]f32,
+
+	// Device address of the per-frame sky irradiance SH probe (9 vec4). Zero when
+	// the atmosphere LUTs are unavailable. terrain_time is the deterministic 60 Hz
+	// clock the terrain material graphs consume.
+	sky_irradiance_buffer_addr: u64,
+	terrain_time:               f32,
+	_sky_frame_pad0:            f32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1776)
+#assert(size_of(Gpu_Frame_Global_Context) == 1792)
 #assert(offset_of(Gpu_Frame_Global_Context, fog_density_scale) == 1616)
 #assert(offset_of(Gpu_Frame_Global_Context, fog_volume_buffer_addr) == 1632)
 #assert(offset_of(Gpu_Frame_Global_Context, fog_volume_count) == 1640)
@@ -1209,6 +1216,8 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, sky_time_of_day) == 1664)
 #assert(offset_of(Gpu_Frame_Global_Context, sky_cloud_layer_a) == 1680)
 #assert(offset_of(Gpu_Frame_Global_Context, sky_cloud_layer_b) == 1728)
+#assert(offset_of(Gpu_Frame_Global_Context, sky_irradiance_buffer_addr) == 1776)
+#assert(offset_of(Gpu_Frame_Global_Context, terrain_time) == 1784)
 // Offsets of the virtual-texture addresses the material shader reads through
 // FrameGlobalContext; must match FrameGlobalContext.glsl (std430).
 #assert(offset_of(Gpu_Frame_Global_Context, culling_stats_buffer_addr) == 1352)

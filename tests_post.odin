@@ -559,7 +559,8 @@ quality_preset_applies_low_tier_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.terrain_quality, u8(Core.Terrain_Quality.Low))
 	testing.expect_value(t, s.terrain_lod_bias, f32(-2))
 	testing.expect_value(t, s.post.aa, Anti_Aliasing_Mode.Fxaa)
-	testing.expect_value(t, s.post.ao_mode, Ambient_Occlusion_Mode.GTAO)
+	// The low tier defaults AO off; the budget clamps still apply if enabled.
+	testing.expect_value(t, s.post.ao_mode, Ambient_Occlusion_Mode.Off)
 	testing.expect_value(t, s.post.gtao_slices, GTAO_LOW_TIER_SLICES)
 	testing.expect_value(t, s.post.gtao_steps, GTAO_LOW_TIER_STEPS)
 	// 80 chunks * 0.35 * 64 m.

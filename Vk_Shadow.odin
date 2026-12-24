@@ -99,6 +99,8 @@ Shadow_Cache_Key :: struct {
 	added:        u32,
 	updated:      u32,
 	removed:      u32,
+	// Terrain geometry/decal revision so sculpt edits invalidate the cached map.
+	terrain:      u64,
 	valid:        bool,
 }
 
@@ -868,6 +870,7 @@ shadow_cache_key :: proc() -> Shadow_Cache_Key {
 	key.added      = u32(len(scene.added))
 	key.updated    = u32(len(scene.updated))
 	key.removed    = u32(len(scene.removed))
+	key.terrain    = terrain_mesh_shadow_revision()
 
 	gpu := &BF_GPU_STATE.module.gpu
 	index := int(gpu.frame_active_camera)
@@ -1093,6 +1096,17 @@ vulkan_shadow_record :: proc(
 			recorded = true
 		} else if indirect_count_record_traditional(cmd_buffer, frame_ctx, TR_DRAW_CLASS_ALL, layout, &pc) {
 			recorded = true
+		}
+
+		// Terrain casts into the cascades with the same light view-projection.
+		if terrain_mesh_record_shadow(cmd_buffer, st.light_view_projs[cascade]) {
+			recorded = true
+		}
+		// Restore the model draw state for the next cascade's caster pass.
+		vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, pipeline)
+		vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
+		if ib := traditional_index_buffer(); ib != {} {
+			vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
 		}
 
 		vk.CmdEndRendering(cmd_buffer)

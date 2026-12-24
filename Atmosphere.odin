@@ -79,10 +79,15 @@ Atmosphere_State :: struct {
 	pipeline_multi:   rawptr,
 	pipeline_skyview: rawptr,
 	pipeline_aerial:  rawptr,
+	pipeline_irradiance: rawptr,
 	shader_trans:     rawptr,
 	shader_multi:     rawptr,
 	shader_skyview:   rawptr,
 	shader_aerial:    rawptr,
+	shader_irradiance: rawptr,
+
+	// Per-frame sky irradiance SH probe written by SkyIrradiance.comp.
+	irradiance_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 
 	layouts_ready: bool,
 
@@ -91,6 +96,7 @@ Atmosphere_State :: struct {
 	multi_dirty:   bool,
 	skyview_dirty: bool,
 	aerial_dirty:  bool,
+	sh_dirty:      [MAX_FRAMES_IN_FLIGHT]bool,
 
 	have_coeff: bool,
 	rayleigh:   f32,
@@ -103,6 +109,14 @@ Atmosphere_State :: struct {
 	have_altitude: bool,
 	altitude:   f32,
 	last_mode:  u32,
+
+	// Aerial volume cache key: skip the compute bake while the camera pose,
+	// projection and atmosphere inputs are unchanged.
+	have_aerial_cam: bool,
+	aerial_eye:      [3]f32,
+	aerial_forward:  [3]f32,
+	aerial_proj0:    f32,
+	aerial_proj1:    f32,
 }
 
 @(private)
@@ -114,12 +128,12 @@ vulkan_atmosphere_available :: proc() -> bool {
 	return atmo_state().available
 }
 
-vulkan_atmosphere_mark_dirty :: proc() {
+// Device address of the per-frame sky irradiance SH probe, or 0 when the probe
+// is unavailable (the shaders then fall back to the analytic sky ambient).
+vulkan_atmosphere_sky_irradiance_addr :: proc(slot: int) -> u64 {
 	st := atmo_state()
-	st.trans_dirty = true
-	st.multi_dirty = true
-	st.skyview_dirty = true
-	st.aerial_dirty = true
+	if !st.available || st.pipeline_irradiance == nil || slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return 0
+	return u64(st.irradiance_buffers[slot].device_address)
 }
 
 @(private)
@@ -179,6 +193,11 @@ vulkan_atmosphere_shutdown :: proc() {
 		atmo_destroy_pipeline(&st.shader_multi, &st.pipeline_multi)
 		atmo_destroy_pipeline(&st.shader_skyview, &st.pipeline_skyview)
 		atmo_destroy_pipeline(&st.shader_aerial, &st.pipeline_aerial)
+		atmo_destroy_pipeline(&st.shader_irradiance, &st.pipeline_irradiance)
+
+		for &buf in st.irradiance_buffers {
+			if buf.buffer != {} do vulkan_destroy_buffer_now(&buf)
+		}
 
 		if st.pool != {} {
 			vk.DestroyDescriptorPool(BF_GPU_STATE.vulkan.device, st.pool, nil)
@@ -204,13 +223,15 @@ atmo_create_set_layout_and_set :: proc() -> bool {
 	st := atmo_state()
 	if BF_GPU_STATE.vulkan.device == nil do return false
 
-	bindings := [6]vk.DescriptorSetLayoutBinding {
+	bindings := [7]vk.DescriptorSetLayoutBinding {
 		{binding = 0, descriptorType = .COMBINED_IMAGE_SAMPLER, descriptorCount = 1, stageFlags = {.COMPUTE}},
 		{binding = 1, descriptorType = .COMBINED_IMAGE_SAMPLER, descriptorCount = 1, stageFlags = {.COMPUTE}},
 		{binding = 2, descriptorType = .STORAGE_IMAGE,          descriptorCount = 1, stageFlags = {.COMPUTE}},
 		{binding = 3, descriptorType = .STORAGE_IMAGE,          descriptorCount = 1, stageFlags = {.COMPUTE}},
 		{binding = 4, descriptorType = .STORAGE_IMAGE,          descriptorCount = 1, stageFlags = {.COMPUTE}},
 		{binding = 5, descriptorType = .STORAGE_IMAGE,          descriptorCount = 1, stageFlags = {.COMPUTE}},
+		// Sky-view LUT sampler for the irradiance SH probe bake.
+		{binding = 6, descriptorType = .COMBINED_IMAGE_SAMPLER, descriptorCount = 1, stageFlags = {.COMPUTE}},
 	}
 	layout_info := vk.DescriptorSetLayoutCreateInfo {
 		sType        = .DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -223,7 +244,7 @@ atmo_create_set_layout_and_set :: proc() -> bool {
 	}
 
 	pool_sizes := [2]vk.DescriptorPoolSize {
-		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = 2},
+		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = 3},
 		{type = .STORAGE_IMAGE,          descriptorCount = 4},
 	}
 	pool_info := vk.DescriptorPoolCreateInfo {
@@ -258,17 +279,18 @@ atmo_create_set_layout_and_set :: proc() -> bool {
 		aerial_view = st.dummy_3d.view
 	}
 
-	infos := [6]vk.DescriptorImageInfo {
+	infos := [7]vk.DescriptorImageInfo {
 		{sampler = st.sampler, imageView = trans_view,  imageLayout = .GENERAL},
 		{sampler = st.sampler, imageView = multi_view,  imageLayout = .GENERAL},
 		{sampler = {},         imageView = trans_view,  imageLayout = .GENERAL},
 		{sampler = {},         imageView = multi_view,  imageLayout = .GENERAL},
 		{sampler = {},         imageView = sky_view,    imageLayout = .GENERAL},
 		{sampler = {},         imageView = aerial_view, imageLayout = .GENERAL},
+		{sampler = st.sampler, imageView = sky_view,    imageLayout = .GENERAL},
 	}
-	writes: [6]vk.WriteDescriptorSet
-	for i in 0 ..< 6 {
-		dtype := vk.DescriptorType.COMBINED_IMAGE_SAMPLER if i < 2 else .STORAGE_IMAGE
+	writes: [7]vk.WriteDescriptorSet
+	for i in 0 ..< 7 {
+		dtype := vk.DescriptorType.COMBINED_IMAGE_SAMPLER if (i < 2 || i == 6) else .STORAGE_IMAGE
 		writes[i] = vk.WriteDescriptorSet {
 			sType           = .WRITE_DESCRIPTOR_SET,
 			dstSet          = st.set,
@@ -394,6 +416,8 @@ vulkan_atmosphere_init :: proc() -> bool {
 		cstring_source("Passes/Atmosphere/SkyView.comp"), cstring_source("compute"))
 	shader_aerial := vulkan_backend_compile_shader_impl(
 		cstring_source("Passes/Atmosphere/AerialPerspective.comp"), cstring_source("compute"))
+	shader_irradiance := vulkan_backend_compile_shader_impl(
+		cstring_source("Passes/Atmosphere/SkyIrradiance.comp"), cstring_source("compute"))
 
 	build := proc(shader: rawptr, layout: vk.DescriptorSetLayout, out_pipeline: ^rawptr) -> bool {
 		if shader == nil do return false
@@ -420,12 +444,19 @@ vulkan_atmosphere_init :: proc() -> bool {
 		     build(shader_sky, st.set_layout, &st.pipeline_skyview) &&
 		     build(shader_aerial, st.set_layout, &st.pipeline_aerial)
 	}
+	if ok && shader_irradiance != nil {
+		if !build(shader_irradiance, st.set_layout, &st.pipeline_irradiance) {
+			log.warn("[BF_GPU/Vulkan] atmosphere: sky irradiance probe pipeline unavailable")
+			shader_irradiance = nil
+		}
+	}
 	if !ok {
 		log.warn("[BF_GPU/Vulkan] atmosphere: LUT pipeline build failed; atmosphere disabled")
 		if st.pipeline_trans == nil && shader_trans != nil do vulkan_backend_destroy_shader_impl(shader_trans)
 		if st.pipeline_multi == nil && shader_multi != nil do vulkan_backend_destroy_shader_impl(shader_multi)
 		if st.pipeline_skyview == nil && shader_sky != nil do vulkan_backend_destroy_shader_impl(shader_sky)
 		if st.pipeline_aerial == nil && shader_aerial != nil do vulkan_backend_destroy_shader_impl(shader_aerial)
+		if st.pipeline_irradiance == nil && shader_irradiance != nil do vulkan_backend_destroy_shader_impl(shader_irradiance)
 		st.available = false
 		return false
 	}
@@ -433,15 +464,28 @@ vulkan_atmosphere_init :: proc() -> bool {
 	st.shader_multi = shader_multi
 	st.shader_skyview = shader_sky
 	st.shader_aerial = shader_aerial
+	st.shader_irradiance = shader_irradiance
+
+	// The SH probe buffers stay GPU-only; the compute pass writes them through a
+	// buffer reference and the shading passes read the same address.
+	for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
+		if buf, created := vulkan_create_buffer(
+			vk.DeviceSize(9 * 16), {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY,
+		); created {
+			st.irradiance_buffers[slot] = buf
+		}
+	}
 
 	st.trans_dirty = true
 	st.multi_dirty = true
 	st.skyview_dirty = true
 	st.aerial_dirty = true
+	st.sh_dirty = {true, true}
 	st.layouts_ready = false
 	st.have_coeff = false
 	st.have_sun = false
 	st.have_altitude = false
+	st.have_aerial_cam = false
 	st.last_mode = 0xFFFFFFFF
 
 	log.infof(
@@ -524,6 +568,8 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 		st.trans_dirty = true
 		st.multi_dirty = true
 		st.skyview_dirty = true
+		st.aerial_dirty = true
+		st.sh_dirty = {true, true}
 	}
 
 	// Sun direction (same fallback as bf_atmosphere_from_ctx).
@@ -543,6 +589,8 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 		st.sun_dir = sun
 		st.have_sun = true
 		st.skyview_dirty = true
+		st.aerial_dirty = true
+		st.sh_dirty = {true, true}
 	}
 
 	// Camera altitude drives the sky-view parameterisation.
@@ -551,11 +599,17 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 	if cam_idx >= 0 && cam_idx < len(BF_GPU_STATE.module.gpu.cameras.data) {
 		altitude = max(BF_GPU_STATE.module.gpu.cameras.data[cam_idx].eye.y, 0.0)
 	}
-	altitude_changed := !st.have_altitude || abs(st.altitude - altitude) > 0.5
+	// Quantise the sky-view parameterisation to 16 m: the planet radius is
+	// 6,360 km, so steps below this are visually indistinguishable and avoid a
+	// compute bake on every step/bob.
+	altitude_q := math.floor(altitude / 16.0) * 16.0
+	altitude_changed := !st.have_altitude || abs(st.altitude - altitude_q) > 0.5
 	if altitude_changed {
-		st.altitude = altitude
+		st.altitude = altitude_q
 		st.have_altitude = true
 		st.skyview_dirty = true
+		st.aerial_dirty = true
+		st.sh_dirty = {true, true}
 	}
 
 	mode_changed := st.last_mode != fc.sky_mode
@@ -563,6 +617,7 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 		st.last_mode = fc.sky_mode
 		st.skyview_dirty = true
 		st.aerial_dirty = true
+		st.sh_dirty = {true, true}
 	}
 
 	// LUTs only feed sky/atmosphere effects; HDRI maps skip the work entirely.
@@ -629,7 +684,7 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 			height = st.skyview.height,
 			depth  = 1,
 			flags  = flags,
-			camera_altitude = altitude,
+			camera_altitude = altitude_q,
 		}
 		atmo_dispatch(cmd, st.pipeline_skyview, pc,
 			(st.skyview.width + 7) / 8, (st.skyview.height + 7) / 8, 1)
@@ -638,8 +693,49 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 		dispatched = true
 	}
 
-	// The camera volume is view-dependent; rebuild every frame there is a camera.
-	rebuild_aerial := st.aerial_dirty || cam_idx >= 0
+	// Sky irradiance SH probe: cosine-convolved diffuse irradiance derived from
+	// the sky-view LUT. Each frame slot owns its probe buffer so in-flight frames
+	// never sample a slot that was never written; input changes mark all slots.
+	frame_slot := int(BF_GPU_STATE.vulkan.frame_index)
+	if fc.sky_mode == 2 && st.pipeline_irradiance != nil &&
+	   frame_slot >= 0 && frame_slot < MAX_FRAMES_IN_FLIGHT && st.sh_dirty[frame_slot] {
+		pc := PC_Atmosphere {
+			frame_global_context_buffer_addr = frame_addr,
+			width  = 1,
+			height = 1,
+			depth  = 1,
+			flags  = flags,
+			camera_altitude = altitude_q,
+		}
+		atmo_dispatch(cmd, st.pipeline_irradiance, pc, 1, 1, 1)
+		post_chain_compute_barrier(cmd)
+		st.sh_dirty[frame_slot] = false
+		dispatched = true
+	}
+
+	// The camera volume is view-dependent; skip the bake while the pose,
+	// projection and atmosphere inputs are unchanged (idle editor/paused game).
+	rebuild_aerial := st.aerial_dirty
+	if cam_idx >= 0 && cam_idx < len(BF_GPU_STATE.module.gpu.cameras.data) {
+		camera := &BF_GPU_STATE.module.gpu.cameras.data[cam_idx]
+		eye := [3]f32{camera.eye[0], camera.eye[1], camera.eye[2]}
+		fwd := [3]f32{-camera.view[8], -camera.view[9], -camera.view[10]}
+		same_pose := st.have_aerial_cam &&
+			abs(st.aerial_eye[0] - eye[0]) < 0.01 &&
+			abs(st.aerial_eye[1] - eye[1]) < 0.01 &&
+			abs(st.aerial_eye[2] - eye[2]) < 0.01 &&
+			(st.aerial_forward[0] * fwd[0] + st.aerial_forward[1] * fwd[1] + st.aerial_forward[2] * fwd[2]) > 0.999999 &&
+			abs(st.aerial_proj0 - camera.proj_vulkan[0]) < 1e-4 &&
+			abs(st.aerial_proj1 - camera.proj_vulkan[5]) < 1e-4
+		if !same_pose {
+			rebuild_aerial = true
+			st.aerial_eye = eye
+			st.aerial_forward = fwd
+			st.aerial_proj0 = camera.proj_vulkan[0]
+			st.aerial_proj1 = camera.proj_vulkan[5]
+			st.have_aerial_cam = true
+		}
+	}
 	if rebuild_aerial {
 		pc := PC_Atmosphere {
 			frame_global_context_buffer_addr = frame_addr,
@@ -647,7 +743,7 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 			height = st.aerial.height,
 			depth  = st.aerial.depth,
 			flags  = flags,
-			camera_altitude = altitude,
+			camera_altitude = altitude_q,
 		}
 		atmo_dispatch(cmd, st.pipeline_aerial, pc,
 			(st.aerial.width + 7) / 8, (st.aerial.height + 7) / 8, (st.aerial.depth + 3) / 4)

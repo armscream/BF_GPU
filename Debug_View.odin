@@ -7,6 +7,7 @@
 
 package BF_GPU
 
+import "base:runtime"
 import "core:fmt"
 import "core:log"
 import "core:math"
@@ -15,6 +16,8 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:thread"
+import "core:time"
 import vma "../../dependencies/odin-vma"
 import vk "vendor:vulkan"
 import mth "../../Core/BF_Math"
@@ -666,6 +669,22 @@ Terrain_Generated :: struct {
 	// prepass, so alpha-tested terrain discards the same texels there.
 	depth_length:  int,
 	depth_buffer:  [TERRAIN_GENERATED_MAX]u8,
+
+	// Async compilation: the editor can publish a graph shader while the render
+	// thread is mid-frame. A worker runs glslang off-thread and hands back
+	// SPIR-V; the render thread only creates the shader modules and pipelines.
+	generation:       u64,
+	thread:           ^thread.Thread,
+	stop:             bool,
+	work_requested:   bool,
+	result_ready:     bool,
+	result_generation: u64,
+	result_frag_spirv: []u32,
+	result_frag_path:  string,
+	result_frag_ok:    bool,
+	result_depth_spirv: []u32,
+	result_depth_path:  string,
+	result_depth_ok:    bool,
 }
 
 @(private)
@@ -679,6 +698,8 @@ terrain_set_generated_source :: proc(source: string) -> bool {
 	TERRAIN_GENERATED.length = n
 	TERRAIN_GENERATED.pending = true
 	TERRAIN_GENERATED.reset_pending = false
+	TERRAIN_GENERATED.generation += 1
+	sync.atomic_store(&TERRAIN_GENERATED.work_requested, true)
 	sync.mutex_unlock(&TERRAIN_GENERATED.lock)
 	return true
 }
@@ -702,7 +723,133 @@ terrain_use_prototype :: proc() {
 	sync.mutex_lock(&TERRAIN_GENERATED.lock)
 	TERRAIN_GENERATED.reset_pending = true
 	TERRAIN_GENERATED.pending = false
+	TERRAIN_GENERATED.generation += 1
 	sync.mutex_unlock(&TERRAIN_GENERATED.lock)
+	sync.atomic_store(&TERRAIN_GENERATED.work_requested, false)
+}
+
+@(private)
+terrain_generated_result_free_locked :: proc(g: ^Terrain_Generated) {
+	if g.result_frag_spirv != nil do delete(g.result_frag_spirv, runtime.heap_allocator())
+	if g.result_depth_spirv != nil do delete(g.result_depth_spirv, runtime.heap_allocator())
+	if g.result_frag_path != "" do delete(g.result_frag_path, runtime.heap_allocator())
+	if g.result_depth_path != "" do delete(g.result_depth_path, runtime.heap_allocator())
+	g.result_frag_spirv = nil
+	g.result_depth_spirv = nil
+	g.result_frag_path = ""
+	g.result_depth_path = ""
+	g.result_ready = false
+	g.result_frag_ok = false
+	g.result_depth_ok = false
+	g.result_generation = 0
+}
+
+@(private)
+terrain_generated_async_init :: proc() {
+	sync.atomic_store(&TERRAIN_GENERATED.stop, false)
+	if TERRAIN_GENERATED.thread == nil {
+		TERRAIN_GENERATED.thread = thread.create_and_start_with_poly_data(
+			&TERRAIN_GENERATED,
+			terrain_generated_worker,
+			name = "BF_GPU.TerrainShader",
+		)
+	}
+}
+
+@(private)
+terrain_generated_async_shutdown :: proc() {
+	t := TERRAIN_GENERATED.thread
+	if t != nil {
+		sync.atomic_store(&TERRAIN_GENERATED.stop, true)
+		thread.join(t)
+		thread.destroy(t)
+		TERRAIN_GENERATED.thread = nil
+	}
+	sync.mutex_lock(&TERRAIN_GENERATED.lock)
+	terrain_generated_result_free_locked(&TERRAIN_GENERATED)
+	TERRAIN_GENERATED.pending = false
+	TERRAIN_GENERATED.reset_pending = false
+	sync.atomic_store(&TERRAIN_GENERATED.work_requested, false)
+	sync.mutex_unlock(&TERRAIN_GENERATED.lock)
+}
+
+@(private)
+terrain_compile_generated_spirv :: proc(
+	source: string, stage: Shader_Stage, tag: string,
+) -> (spirv: []u32, path: string, ok: bool) {
+	dir, dir_err := os.temp_directory(context.temp_allocator)
+	if dir_err != nil || dir == "" do dir = "."
+
+	hash := u64(14695981039346656037)
+	for i in 0 ..< len(source) {
+		hash = (hash ~ u64(source[i])) * 1099511628211
+	}
+	sb := strings.builder_make(runtime.heap_allocator())
+	fmt.sbprintf(&sb, "%s/bf_%s_%016x.frag", dir, tag, hash)
+	path = strings.to_string(sb)
+	if err := os.write_entire_file(path, transmute([]byte)source); err != nil {
+		log.errorf("[BF_GPU/Vulkan] terrain: could not write generated shader: %v", err)
+		delete(path, runtime.heap_allocator())
+		return nil, "", false
+	}
+	words, words_ok := vulkan_compile_glsl_to_spirv(path, stage, "", runtime.heap_allocator())
+	if !words_ok {
+		delete(path, runtime.heap_allocator())
+		return nil, "", false
+	}
+	return words, path, true
+}
+
+@(private)
+terrain_generated_worker :: proc(g: ^Terrain_Generated) {
+	context = runtime.default_context()
+	context.allocator = runtime.heap_allocator()
+	for !sync.atomic_load(&g.stop) {
+		if !sync.atomic_load(&g.work_requested) {
+			time.sleep(8 * time.Millisecond)
+			continue
+		}
+		sync.atomic_store(&g.work_requested, false)
+		sync.mutex_lock(&g.lock)
+		if g.reset_pending || !g.pending {
+			sync.mutex_unlock(&g.lock)
+			continue
+		}
+		gen := g.generation
+		source := strings.clone(string(g.buffer[:g.length]), runtime.heap_allocator())
+		depth := ""
+		if g.depth_length > 0 do depth = strings.clone(string(g.depth_buffer[:g.depth_length]), runtime.heap_allocator())
+		sync.mutex_unlock(&g.lock)
+
+		frag_spirv, frag_path, frag_ok := terrain_compile_generated_spirv(source, .Fragment, "terrain")
+		depth_spirv: []u32
+		depth_path := ""
+		depth_ok := false
+		if len(depth) > 0 && !sync.atomic_load(&g.stop) {
+			depth_spirv, depth_path, depth_ok = terrain_compile_generated_spirv(depth, .Fragment, "terrain_depth")
+		}
+		delete(source, runtime.heap_allocator())
+		if len(depth) > 0 do delete(depth, runtime.heap_allocator())
+
+		sync.mutex_lock(&g.lock)
+		if gen == g.generation && !g.reset_pending && g.pending && !sync.atomic_load(&g.stop) {
+			terrain_generated_result_free_locked(g)
+			g.result_frag_spirv = frag_spirv
+			g.result_frag_path = frag_path
+			g.result_frag_ok = frag_ok
+			g.result_depth_spirv = depth_spirv
+			g.result_depth_path = depth_path
+			g.result_depth_ok = depth_ok
+			g.result_generation = gen
+			g.result_ready = true
+		} else {
+			if frag_spirv != nil do delete(frag_spirv, runtime.heap_allocator())
+			if depth_spirv != nil do delete(depth_spirv, runtime.heap_allocator())
+			if frag_path != "" do delete(frag_path, runtime.heap_allocator())
+			if depth_path != "" do delete(depth_path, runtime.heap_allocator())
+		}
+		sync.mutex_unlock(&g.lock)
+	}
 }
 
 // compile_generated_glsl writes source to the OS temp directory under a
@@ -727,21 +874,84 @@ compile_generated_glsl :: proc(source: string, stage: cstring, tag: string) -> r
 	return vulkan_backend_compile_shader_impl(cpath, stage)
 }
 
-// terrain_rebuild_generated replaces the terrain fragment with a compiled
-// generated one. It waits for the device before destroying the old pipeline so
-// in-flight frames cannot reference it.
+// Old generated pipelines may still be referenced by an in-flight submission.
+// Retire them against the graphics timeline instead of draining the queue so
+// editing a material never blocks on vkDeviceWaitIdle.
+TERRAIN_RETIRED_MAX :: 16
+
 @(private)
-terrain_rebuild_generated :: proc(source, depth_source: string) -> bool {
+terrain_flush_retired_pipelines :: proc() {
+	st := &DEBUG_STATE
+	if st.terrain_retired_count <= 0 do return
+	completed := vulkan_graphics_timeline_counter()
+	i := 0
+	for i < st.terrain_retired_count {
+		if st.terrain_retired_tags[i] <= completed {
+			vulkan_backend_destroy_pipeline_impl(st.terrain_retired_pipelines[i])
+			last := st.terrain_retired_count - 1
+			st.terrain_retired_pipelines[i] = st.terrain_retired_pipelines[last]
+			st.terrain_retired_tags[i] = st.terrain_retired_tags[last]
+			st.terrain_retired_count -= 1
+		} else {
+			i += 1
+		}
+	}
+}
+
+@(private)
+terrain_retire_pipeline :: proc(p: rawptr) {
+	if p == nil do return
+	st := &DEBUG_STATE
+	terrain_flush_retired_pipelines()
+	tag := BF_GPU_STATE.vulkan.graphics_timeline_value
+	if st.terrain_retired_count >= TERRAIN_RETIRED_MAX {
+		// More pending swaps than the ring holds: drain once rather than leak.
+		if BF_GPU_STATE.vulkan.device != nil {
+			_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
+		}
+		terrain_destroy_retired_pipelines_now()
+	}
+	st.terrain_retired_pipelines[st.terrain_retired_count] = p
+	st.terrain_retired_tags[st.terrain_retired_count] = tag
+	st.terrain_retired_count += 1
+}
+
+@(private)
+terrain_destroy_retired_pipelines_now :: proc() {
+	st := &DEBUG_STATE
+	for i in 0 ..< st.terrain_retired_count {
+		if st.terrain_retired_pipelines[i] != nil {
+			vulkan_backend_destroy_pipeline_impl(st.terrain_retired_pipelines[i])
+		}
+		st.terrain_retired_pipelines[i] = nil
+		st.terrain_retired_tags[i] = 0
+	}
+	st.terrain_retired_count = 0
+}
+
+// terrain_build_generated_from_spirv creates the shader modules and pipelines
+// from SPIR-V compiled by the worker, then swaps them in. Superseded pipelines
+// are retired against the graphics timeline instead of stalling the queue.
+@(private)
+terrain_build_generated_from_spirv :: proc(
+	frag_spirv: []u32, frag_path: string,
+	depth_spirv: []u32, depth_path: string,
+) -> bool {
 	st := &DEBUG_STATE
 	if st.terrain_vertex_shader == nil do return false
 
-	frag := compile_generated_glsl(source, "fragment", "terrain")
+	frag_canonical, frag_path_ok := vulkan_resolve_shader_path(frag_path)
+	if !frag_path_ok do return false
+	frag := vulkan_register_spirv_shader(frag_canonical, .Fragment, frag_spirv)
 	if frag == nil do return false
 
 	depth_frag: rawptr
-	if len(depth_source) > 0 {
-		depth_frag = compile_generated_glsl(depth_source, "fragment", "terrain_depth")
+	if len(depth_path) > 0 && len(depth_spirv) > 0 {
+		if depth_canonical, depth_path_ok := vulkan_resolve_shader_path(depth_path); depth_path_ok {
+			depth_frag = vulkan_register_spirv_shader(depth_canonical, .Fragment, depth_spirv)
+		}
 	}
+
 	formats := [1]vk.Format{BF_GPU_STATE.vulkan.post_chain.hdr.format}
 	desc := Graphics_Pipeline_Description {
 		name                   = "BF_GPU.Terrain.Generated",
@@ -767,7 +977,6 @@ terrain_rebuild_generated :: proc(source, depth_source: string) -> bool {
 		uses_classic_sets      = false,
 	}
 
-	_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 	pipeline := vulkan_create_graphics_pipeline(&desc)
 	if pipeline == nil {
 		vulkan_backend_destroy_shader_impl(frag)
@@ -780,11 +989,13 @@ terrain_rebuild_generated :: proc(source, depth_source: string) -> bool {
 	// bias/compare so the prepass and the shading pass agree on every texel, and
 	// it shares the bindless layout for the opacity-mask texture fetch.
 	depth_pipeline: rawptr
+	shadow_pipeline: rawptr
 	if depth_frag != nil {
 		ddesc := desc
 		ddesc.name            = "BF_GPU.Terrain.GeneratedDepth"
 		ddesc.fragment_shader = depth_frag
 		ddesc.color_formats   = nil
+		ddesc.depth_compare   = .LESS
 		ddesc.samples         = 1
 		depth_pipeline = vulkan_create_graphics_pipeline(&ddesc)
 		if depth_pipeline == nil {
@@ -792,24 +1003,42 @@ terrain_rebuild_generated :: proc(source, depth_source: string) -> bool {
 			depth_frag = nil
 			log.warn("[BF_GPU/Vulkan] terrain: generated depth pipeline build failed; keeping the prototype prepass")
 		}
+		sdesc := ddesc
+		sdesc.name         = "BF_GPU.Terrain.GeneratedShadow"
+		sdesc.depth_format = .D32_SFLOAT
+		sdesc.depth_compare = .LESS
+		sdesc.depth_bias_constant = 1.0
+		sdesc.depth_bias_slope = 1.0
+		if depth_pipeline != nil {
+			shadow_pipeline = vulkan_create_graphics_pipeline(&sdesc)
+			if shadow_pipeline == nil {
+				log.warn("[BF_GPU/Vulkan] terrain: generated shadow pipeline build failed; shadow pass keeps prototype")
+			}
+		}
 	}
 
+	// The old pipelines may still be referenced by in-flight submissions; retire
+	// them against the graphics timeline instead of draining the device.
 	// Re-applying the same generated source hits the shader and pipeline caches,
-	// Re-applying the same generated source hits the shader and pipeline caches,
-	// returning the existing entries. Destroying them here would leave the stored
-	// handles dangling; only tear down pipelines that were actually replaced.
+	// returning the existing entries. Retiring them here would make the stored
+	// handles dangle; only retire pipelines that were actually replaced.
 	if st.terrain_generated_pipeline != nil && st.terrain_generated_pipeline != pipeline {
-		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_pipeline)
+		terrain_retire_pipeline(st.terrain_generated_pipeline)
 	}
 	if st.terrain_generated_depth_pipeline != nil && st.terrain_generated_depth_pipeline != depth_pipeline {
-		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_depth_pipeline)
+		terrain_retire_pipeline(st.terrain_generated_depth_pipeline)
 	}
+	if st.terrain_generated_shadow_pipeline != nil && st.terrain_generated_shadow_pipeline != shadow_pipeline {
+		terrain_retire_pipeline(st.terrain_generated_shadow_pipeline)
+	}
+	// Shader modules are not referenced by the created pipelines; safe to drop now.
 	if st.terrain_generated_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
 	if st.terrain_generated_depth_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_depth_fragment)
 	st.terrain_generated_pipeline = pipeline
 	st.terrain_generated_fragment = frag
 	st.terrain_generated_depth_pipeline = depth_pipeline
 	st.terrain_generated_depth_fragment = depth_frag
+	st.terrain_generated_shadow_pipeline = shadow_pipeline
 	st.terrain_generated = true
 	log.info("[BF_GPU/Vulkan] terrain: graph material applied")
 	return true
@@ -821,13 +1050,14 @@ terrain_consume_generated :: proc() {
 	defer sync.mutex_unlock(&TERRAIN_GENERATED.lock)
 
 	st := &DEBUG_STATE
+	terrain_flush_retired_pipelines()
 	if TERRAIN_GENERATED.reset_pending {
 		TERRAIN_GENERATED.reset_pending = false
 		TERRAIN_GENERATED.pending = false
+		terrain_generated_result_free_locked(&TERRAIN_GENERATED)
 		if st.terrain_generated {
-			_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 			if st.terrain_generated_pipeline != nil {
-				vulkan_backend_destroy_pipeline_impl(st.terrain_generated_pipeline)
+				terrain_retire_pipeline(st.terrain_generated_pipeline)
 				st.terrain_generated_pipeline = nil
 			}
 			if st.terrain_generated_fragment != nil {
@@ -835,23 +1065,56 @@ terrain_consume_generated :: proc() {
 				st.terrain_generated_fragment = nil
 			}
 			if st.terrain_generated_depth_pipeline != nil {
-				vulkan_backend_destroy_pipeline_impl(st.terrain_generated_depth_pipeline)
+				terrain_retire_pipeline(st.terrain_generated_depth_pipeline)
 				st.terrain_generated_depth_pipeline = nil
 			}
 			if st.terrain_generated_depth_fragment != nil {
 				vulkan_backend_destroy_shader_impl(st.terrain_generated_depth_fragment)
 				st.terrain_generated_depth_fragment = nil
 			}
+			if st.terrain_generated_shadow_pipeline != nil {
+				terrain_retire_pipeline(st.terrain_generated_shadow_pipeline)
+				st.terrain_generated_shadow_pipeline = nil
+			}
 			st.terrain_generated = false
 			log.info("[BF_GPU/Vulkan] terrain: prototype material restored")
 		}
 		return
 	}
-	if !TERRAIN_GENERATED.pending do return
+	if !TERRAIN_GENERATED.result_ready do return
+	if TERRAIN_GENERATED.result_generation != TERRAIN_GENERATED.generation {
+		// A newer source was published while this result was compiling.
+		terrain_generated_result_free_locked(&TERRAIN_GENERATED)
+		return
+	}
+
+	frag_spirv := TERRAIN_GENERATED.result_frag_spirv
+	frag_path := TERRAIN_GENERATED.result_frag_path
+	frag_ok := TERRAIN_GENERATED.result_frag_ok
+	depth_spirv := TERRAIN_GENERATED.result_depth_spirv
+	depth_path := TERRAIN_GENERATED.result_depth_path
+	depth_ok := TERRAIN_GENERATED.result_depth_ok
+	TERRAIN_GENERATED.result_frag_spirv = nil
+	TERRAIN_GENERATED.result_depth_spirv = nil
+	TERRAIN_GENERATED.result_frag_path = ""
+	TERRAIN_GENERATED.result_depth_path = ""
+	TERRAIN_GENERATED.result_ready = false
+	TERRAIN_GENERATED.result_frag_ok = false
+	TERRAIN_GENERATED.result_depth_ok = false
 	TERRAIN_GENERATED.pending = false
-	source := string(TERRAIN_GENERATED.buffer[:TERRAIN_GENERATED.length])
-	depth := string(TERRAIN_GENERATED.depth_buffer[:TERRAIN_GENERATED.depth_length])
-	_ = terrain_rebuild_generated(source, depth)
+
+	if frag_ok {
+		_ = terrain_build_generated_from_spirv(
+			frag_spirv, frag_path,
+			depth_ok ? depth_spirv : nil, depth_ok ? depth_path : "",
+		)
+	} else {
+		log.warn("[BF_GPU/Vulkan] terrain: generated material compile failed; keeping the current surface")
+	}
+	if frag_spirv != nil do delete(frag_spirv, runtime.heap_allocator())
+	if depth_spirv != nil do delete(depth_spirv, runtime.heap_allocator())
+	if frag_path != "" do delete(frag_path, runtime.heap_allocator())
+	if depth_path != "" do delete(depth_path, runtime.heap_allocator())
 }
 
 @(private)
@@ -896,6 +1159,10 @@ Debug_GPU_State :: struct {
 	terrain_decal_list_mapped:       [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_slot_decal_revision:     [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u64,
 	terrain_slot_decal_list_revision: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u64,
+	// Hash of the static terrain root header written for each slot/instance,
+	// and the last frame that wrote the per-frame lighting/shadow fields.
+	terrain_slot_root_hash:          [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]u64,
+	terrain_slot_frame_stamp:        [MAX_FRAMES_IN_FLIGHT]u64,
 	// Terrain splat layer. One greyscale storage buffer per slot, uploaded when
 	// the editor's layer-id map revision moves.
 	terrain_splat_buffers:       [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
@@ -955,6 +1222,8 @@ Debug_GPU_State :: struct {
 	// the heightfield feeds the current-frame occlusion pyramid.
 	terrain_depth_pipeline: rawptr,
 	terrain_depth_shader:   rawptr,
+	// Depth-only sibling for the shadow cascades (D32_SFLOAT target, dynamic bias).
+	terrain_shadow_pipeline: rawptr,
 	// Terrain replay into the additive overdraw target (Terrain.vert + a step
 	// fragment), so the heightfield contributes to the Overdraw view.
 	terrain_overdraw_pipeline: rawptr,
@@ -967,6 +1236,11 @@ Debug_GPU_State :: struct {
 	terrain_generated_fragment: rawptr,
 	terrain_generated_depth_pipeline: rawptr,
 	terrain_generated_depth_fragment: rawptr,
+	terrain_generated_shadow_pipeline: rawptr,
+	// Superseded generated pipelines awaiting graphics-timeline completion.
+	terrain_retired_pipelines: [TERRAIN_RETIRED_MAX]rawptr,
+	terrain_retired_tags:      [TERRAIN_RETIRED_MAX]u64,
+	terrain_retired_count:     int,
 	// True when terrain_pipeline is the generated graph material, whose
 	// pipeline layout includes the bindless set (set 1).
 	terrain_generated:       bool,
@@ -1479,6 +1753,22 @@ vulkan_debug_init :: proc() -> bool {
 						vulkan_backend_destroy_shader_impl(depth_frag)
 						log.warn("[BF_GPU/Vulkan] terrain: depth prepass pipeline failed")
 					}
+					// Shadow-cascade sibling: same vertex/depth shaders, D32 target and
+					// dynamic depth bias for the cascade texel slope scale.
+					sd := tdesc
+					sd.name            = "BF_GPU.Terrain.Shadow"
+					sd.fragment_shader = depth_frag
+					sd.color_formats   = nil
+					sd.depth_format    = .D32_SFLOAT
+					sd.samples         = 1
+					sd.depth_compare   = .LESS
+					sd.depth_bias_constant = 1.0
+					sd.depth_bias_slope    = 1.0
+					if sp := vulkan_create_graphics_pipeline(&sd); sp != nil {
+						st.terrain_shadow_pipeline = sp
+					} else {
+						log.warn("[BF_GPU/Vulkan] terrain: shadow pipeline failed")
+					}
 				}
 
 				// Wireframe terrain for the viewport Wireframe view.				// Wireframe terrain for the viewport Wireframe view. It shares the
@@ -1845,12 +2135,17 @@ vulkan_debug_init :: proc() -> bool {
 		}
 
 		st.initialized = true
+		terrain_generated_async_init()
 		log.info("[BF_GPU/Vulkan] overlay visualization ready (terrain, previews; lines are lazy)")
 		return true
 }
 
 vulkan_debug_shutdown :: proc() {
 	st := &DEBUG_STATE
+	terrain_generated_async_shutdown()
+	// vulkan_shutdown waits for the device before calling us, so every retired
+	// pipeline can be released immediately.
+	terrain_destroy_retired_pipelines_now()
 	for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		if st.buffers[slot].allocation != nil {
 			if st.mapped[slot] != nil {
@@ -1976,6 +2271,9 @@ vulkan_debug_shutdown :: proc() {
 	if st.terrain_depth_pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.terrain_depth_pipeline)
 	}
+	if st.terrain_shadow_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_shadow_pipeline)
+	}
 	if st.terrain_depth_shader != nil {
 		vulkan_backend_destroy_shader_impl(st.terrain_depth_shader)
 	}
@@ -1996,6 +2294,9 @@ vulkan_debug_shutdown :: proc() {
 	}
 	if st.terrain_generated_depth_fragment != nil {
 		vulkan_backend_destroy_shader_impl(st.terrain_generated_depth_fragment)
+	}
+	if st.terrain_generated_shadow_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_shadow_pipeline)
 	}
 	st.terrain_generated = false
 	if st.terrain_fragment_shader != nil {

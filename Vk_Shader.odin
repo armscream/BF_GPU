@@ -365,6 +365,30 @@ shader_key :: proc(path, defines: string) -> Shader_Key {
 }
 
 
+// Adds the first existing `<dir>/<root>` include directory found walking up from
+// `start_dir`. Generated shaders live in the temp directory, and their checked-in
+// #include headers resolve relative to the repo root even when the editor or game
+// runs from Project/ or Project/bin/<config>/.
+@(private)
+vulkan_append_include_root :: proc(
+	args: ^[dynamic]string,
+	root: string,
+	start_dir: string,
+) {
+	dir := start_dir
+	for _ in 0 ..< 8 {
+		if len(dir) == 0 do break
+		candidate, join_err := os.join_path({dir, root}, context.temp_allocator)
+		if join_err == nil && os.exists(candidate) {
+			append(args, strings.concatenate({"-I", candidate}, context.temp_allocator))
+			return
+		}
+		parent := os.dir(dir)
+		if len(parent) == 0 || parent == dir do break
+		dir = parent
+	}
+}
+
 // Runs glslangValidator and returns SPIR-V words allocated with the caller's
 // allocator.
 vulkan_compile_glsl_to_spirv :: proc(
@@ -408,6 +432,16 @@ vulkan_compile_glsl_to_spirv :: proc(
 	append(&args, "--target-env", "spirv1.6")
 	append(&args, "-V")
 	append(&args, "-S", stage_ext)
+	// Generated shaders live outside the shader tree (temp dir), so give glslang
+	// explicit include roots for the checked-in Common headers. Search upward
+	// from the working directory and executable so dev layouts resolve whether
+	// launched from the repo root, Project/, or Project/bin/<config>/.
+	vulkan_shader_roots_ensure()
+	exe_dir, exe_err := os.get_executable_directory(context.temp_allocator)
+	for root in SHADER_ROOT_PATHS {
+		vulkan_append_include_root(&args, root, cwd)
+		if exe_err == nil do vulkan_append_include_root(&args, root, exe_dir)
+	}
 	if defines != "" {
 		define_arg := strings.concatenate({"-D", defines}, context.temp_allocator)
 		append(&args, define_arg)
@@ -618,6 +652,24 @@ vulkan_shader_get_or_create :: proc(
 	if !module_ok do return nil
 
 	return vulkan_register_shader(module, key, canonical, defines, stage)
+}
+
+// Registers SPIR-V compiled off the render thread (for example generated
+// material shaders) into the shared shader cache. Call on the render thread.
+vulkan_register_spirv_shader :: proc(
+	canonical: string,
+	stage: Shader_Stage,
+	spirv: []u32,
+) -> rawptr {
+	if canonical == "" || len(spirv) == 0 do return nil
+	key := shader_key(canonical, "")
+	if entry, found := VULKAN_SHADER_MAP[key]; found && entry != nil {
+		entry.refcount += 1
+		return rawptr(entry)
+	}
+	module, module_ok := vulkan_load_spirv_module(spirv, stage)
+	if !module_ok do return nil
+	return rawptr(vulkan_register_shader(module, key, canonical, "", stage))
 }
 
 // Canonical path is absolute and lower-cased; strip the matching

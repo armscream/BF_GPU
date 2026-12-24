@@ -538,9 +538,16 @@ Terrain_Root :: struct {
 	lighting:    [4]f32,
 	sky_ambient: [4]f32,
 	wind_time:   [4]f32,
+	// Per-frame renderer state written once per slot before drawing. The full
+	// frame context gives the terrain the same directional / Forward+ / sky
+	// probe view the traditional pass uses; the shadow address feeds cascade PCSS.
+	frame_global_context_buffer_addr: u64,
+	shadow_cascade_buffer_addr:       u64,
+	shadow_pcf_taps:                  u32,
+	shadow_enabled:                   u32,
 }
 
-#assert(size_of(Terrain_Root) == 224)
+#assert(size_of(Terrain_Root) == 248)
 
 // TerrainHzbCulling.comp push constant. The candidate count is published by
 // TerrainCull.comp and read from its buffer; the host dispatch is bounded by the
@@ -1245,6 +1252,31 @@ terrain_mesh_edited :: proc() -> bool {
 		}
 	}
 	return changed
+}
+
+// terrain_mesh_shadow_revision fingerprints the terrain geometry and visual
+// revision inputs so the static shadow cache invalidates on sculpt edits or
+// decal/splat updates.
+terrain_mesh_shadow_revision :: proc() -> u64 {
+	h := fnv1a_init()
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		state := &TERRAIN_MESHES[i]
+		sync.mutex_lock(&state.lock)
+		vals := [3]u64{state.clip_generation, state.clip.build_generation, state.clip.gpu_generation}
+		sync.mutex_unlock(&state.lock)
+		for v in vals do h = (h ~ v) * 1099511628211
+	}
+	sync.mutex_lock(&TERRAIN_DECALS.lock)
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		layer := &TERRAIN_DECALS.layers[i]
+		h = (h ~ layer.revision) * 1099511628211
+		h = (h ~ layer.list_revision) * 1099511628211
+	}
+	sync.mutex_unlock(&TERRAIN_DECALS.lock)
+	sync.mutex_lock(&TERRAIN_SPLAT.lock)
+	h = (h ~ TERRAIN_SPLAT.revision) * 1099511628211
+	sync.mutex_unlock(&TERRAIN_SPLAT.lock)
+	return h
 }
 
 terrain_mesh_clear_at :: proc(index: int) {
@@ -3435,25 +3467,25 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 		}
 	}
 
-	root := cast(^Terrain_Root)rawptr(uintptr(st.terrain_root_mapped[slot]) + uintptr(root_offset))
-	root.heights = u64(st.terrain_height_buffers[slot].device_address) + u64(height_offset)
-	root.nodes = u64(st.terrain_node_buffers[slot].device_address) +
+	new_root := Terrain_Root{}
+	new_root.heights = u64(st.terrain_height_buffers[slot].device_address) + u64(height_offset)
+	new_root.nodes = u64(st.terrain_node_buffers[slot].device_address) +
 		u64(terrain_instance_offset(TERRAIN_NODE_BYTES, index))
-	root.mesh = {state.origin.x, state.origin.z, state.cell_size, f32(TERRAIN_CLIP_WIDTH)}
+	new_root.mesh = {state.origin.x, state.origin.z, state.cell_size, f32(TERRAIN_CLIP_WIDTH)}
 	// A static uniform world has no coarser LOD to morph to, so disable the geomorph
 	// there (0 = off); the quadtree path eases toward the parent by the live ratio.
-	root.lod = {
+	new_root.lod = {
 		clip.uniform ? 0 : TERRAIN_LOD_SUBDIVIDE_RUNTIME,
 		f32(min(int(TERRAIN_LOD_BASE_LEVEL_RUNTIME), int(clip.gpu_max_level))),
 		f32(clip.gpu_max_level),
 		f32(state.cells),
 	}
-	root.lod2 = {
+	new_root.lod2 = {
 		clip.gpu_build && !clip.uniform ? TERRAIN_LOD_DITHER : 0,
 		clip.gpu_build && !clip.uniform ? 1 : 0,
 	}
 	span := f32(state.cells) * state.cell_size
-	root.bounds = {
+	new_root.bounds = {
 		state.origin.x,
 		state.origin.z,
 		state.origin.x + span,
@@ -3461,40 +3493,50 @@ terrain_mesh_upload_slot_at :: proc(index, slot: int) -> (chunk_count: u32, ok: 
 	}
 	// Each region owns its micro-decal layers; the splat layer stays on the
 	// active region (instance 0).
-	terrain_decals_upload_slot(slot, root, index)
+	terrain_decals_upload_slot(slot, &new_root, index)
 	if index == 0 {
-		terrain_splat_upload_slot(slot, root)
+		terrain_splat_upload_slot(slot, &new_root)
 	} else {
-		root.splat = 0
-		root.splat_info = {0, 0, 0, 0}
-		root.splat_params = {0, 0, 0, 0}
+		new_root.splat = 0
+		new_root.splat_info = {0, 0, 0, 0}
+		new_root.splat_params = {0, 0, 0, 0}
 	}
-	// The per-frame lighting/wind block is written by terrain_mesh_record_indirect
-	// after the frame slot is acquired. Do not touch it here: the upload step runs
-	// before the previous GPU submission on this slot has drained, so a differing
-	// value would flicker the still-executing frame.
-	_ = vma.FlushAllocation(
-		BF_GPU_STATE.vulkan.allocator,
-		st.terrain_root_buffers[slot].allocation,
-		root_offset,
-		TERRAIN_ROOT_BYTES,
-	)
-	// The depth prepass draws the same surface but reads the prepass cull's own node
-	// array, so it needs a root header whose `nodes` points at that set.
-	if st.terrain_prepass_root_mapped[slot] != nil &&
-	   st.terrain_prepass_node_buffers[slot].buffer != {} {
-		prepass_root := cast(^Terrain_Root)rawptr(
-			uintptr(st.terrain_prepass_root_mapped[slot]) + uintptr(root_offset),
-		)
-		prepass_root^ = root^
-		prepass_root.nodes = u64(st.terrain_prepass_node_buffers[slot].device_address) +
-			u64(terrain_instance_offset(TERRAIN_NODE_BYTES, index))
+	// Only the static prefix is rewritten when the clipmap/decal/splat inputs
+	// change. The trailing per-frame lighting/shadow block is written once per
+	// frame by terrain_mesh_update_frame_roots.
+	static_bytes := int(offset_of(Terrain_Root, lighting))
+	h := fnv1a_init()
+	prefix := mem.byte_slice(&new_root, static_bytes)
+	for b in prefix {
+		h = (h ~ u64(b)) * 1099511628211
+	}
+	if st.terrain_slot_root_hash[slot][index] != h {
+		st.terrain_slot_root_hash[slot][index] = h
+		root := cast(^Terrain_Root)rawptr(uintptr(st.terrain_root_mapped[slot]) + uintptr(root_offset))
+		mem.copy(rawptr(root), &new_root, static_bytes)
 		_ = vma.FlushAllocation(
 			BF_GPU_STATE.vulkan.allocator,
-			st.terrain_prepass_root_buffers[slot].allocation,
+			st.terrain_root_buffers[slot].allocation,
 			root_offset,
-			TERRAIN_ROOT_BYTES,
+			vk.DeviceSize(static_bytes),
 		)
+		// The depth prepass draws the same surface but reads the prepass cull's own node
+		// array, so it needs a root header whose `nodes` points at that set.
+		if st.terrain_prepass_root_mapped[slot] != nil &&
+		   st.terrain_prepass_node_buffers[slot].buffer != {} {
+			prepass_root := cast(^Terrain_Root)rawptr(
+				uintptr(st.terrain_prepass_root_mapped[slot]) + uintptr(root_offset),
+			)
+			mem.copy(rawptr(prepass_root), &new_root, static_bytes)
+			prepass_root.nodes = u64(st.terrain_prepass_node_buffers[slot].device_address) +
+				u64(terrain_instance_offset(TERRAIN_NODE_BYTES, index))
+			_ = vma.FlushAllocation(
+				BF_GPU_STATE.vulkan.allocator,
+				st.terrain_prepass_root_buffers[slot].allocation,
+				root_offset,
+				vk.DeviceSize(static_bytes),
+			)
+		}
 	}
 	if clip.gpu_build do return u32(TERRAIN_CHUNK_CAP), true
 	return clip.chunk_count, true
@@ -4147,6 +4189,65 @@ Terrain_Draw_Source :: struct {
 	count:        u32,
 }
 
+// terrain_mesh_update_frame_roots publishes the per-frame lighting, sky probe
+// and shadow addresses into every instance root once per frame slot. The static
+// root prefix is only rewritten when the clipmap/decal/splat inputs change.
+@(private)
+terrain_mesh_update_frame_roots :: proc() {
+	st := &DEBUG_STATE
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
+	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return
+	if st.terrain_root_mapped[slot] == nil do return
+	frame_id := BF_GPU_STATE.module.frame_ctx.frame_idx
+	stamp := u64(frame_id) + 1
+	if st.terrain_slot_frame_stamp[slot] == stamp do return
+	st.terrain_slot_frame_stamp[slot] = stamp
+
+	mod := &BF_GPU_STATE.module
+	ambient := mod.settings.ambient_light
+	if !(ambient >= 0.0 && ambient <= 8.0) do ambient = 1.0
+	sun := mod.resolved_sun_dir
+	if sun.x * sun.x + sun.y * sun.y + sun.z * sun.z <= 0.25 {
+		sun = mod.environment.sun_direction
+	}
+	if sun.x * sun.x + sun.y * sun.y + sun.z * sun.z <= 0.25 do sun = TERRAIN_SUN
+	sun_color := mod.resolved_sun_color
+	sky_amb := mod.sky_ambient_color
+	procedural: f32 = mod.procedural_sky ? 1.0 : 0.0
+	wind := Core.atmosphere_wind_vector(mod.atmosphere)
+	wind_time := [4]f32{
+		wind[0], wind[2], f32(frame_id) / 60.0,
+		max(mod.atmosphere.wind_speed, 0.0),
+	}
+	frame_addr := mod.frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
+	shadow_addr := vulkan_shadow_cascade_buffer_addr(slot)
+	shadow_taps := mod.settings.shadow_pcf_taps
+	shadow_enabled: u32 = 0
+	if shadow_taps > 0 && shadow_addr != 0 {
+		if _, _, ok := vulkan_shadow_static(); ok do shadow_enabled = 1
+	}
+	frame_off := int(offset_of(Terrain_Root, lighting))
+	frame_bytes := int(TERRAIN_ROOT_BYTES) - frame_off
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if !st.terrain_slot_upload_ok[slot][i] do continue
+		root_off := terrain_instance_offset(TERRAIN_ROOT_BYTES, i)
+		root := cast(^Terrain_Root)rawptr(uintptr(st.terrain_root_mapped[slot]) + uintptr(root_off))
+		root.lighting = {sun_color.x, sun_color.y, sun_color.z, procedural}
+		root.sky_ambient = {sky_amb[0], sky_amb[1], sky_amb[2], procedural}
+		root.wind_time = wind_time
+		root.frame_global_context_buffer_addr = frame_addr
+		root.shadow_cascade_buffer_addr = shadow_addr
+		root.shadow_pcf_taps = shadow_taps
+		root.shadow_enabled = shadow_enabled
+		_ = vma.FlushAllocation(
+			BF_GPU_STATE.vulkan.allocator,
+			st.terrain_root_buffers[slot].allocation,
+			vk.DeviceSize(root_off) + vk.DeviceSize(frame_off),
+			vk.DeviceSize(frame_bytes),
+		)
+	}
+}
+
 @(private)
 terrain_draw_source :: proc(
 	slot, index: int,
@@ -4208,42 +4309,15 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer, pipeline_override: r
 
 	mat: Terrain_Material
 	terrain_material_snapshot(&mat)
-	ambient := BF_GPU_STATE.module.settings.ambient_light
-	if !(ambient >= 0.0 && ambient <= 8.0) do ambient = 1.0
-	light_scale := environment_light_scale(&BF_GPU_STATE.module.environment) * ambient
-	sun := BF_GPU_STATE.module.resolved_sun_dir
-	if sun.x * sun.x + sun.y * sun.y + sun.z * sun.z <= 0.25 {
-		sun = BF_GPU_STATE.module.environment.sun_direction
-	}
-	if sun.x * sun.x + sun.y * sun.y + sun.z * sun.z <= 0.25 do sun = TERRAIN_SUN
-	sun_color := BF_GPU_STATE.module.resolved_sun_color
-	sun_intensity := max(BF_GPU_STATE.module.atmosphere.sun_intensity, 0.0)
-	sun_color = {sun_color[0] * sun_intensity, sun_color[1] * sun_intensity, sun_color[2] * sun_intensity}
-	sky_amb := BF_GPU_STATE.module.sky_ambient_color
-	procedural: f32 = BF_GPU_STATE.module.procedural_sky ? 1.0 : 0.0
-	if BF_GPU_STATE.module.procedural_sky {
-		// Saved generated terrain shaders from older maps shade with the scalar
-		// `light_scale` instead of the resolved key radiance. Map the procedural
-		// sun luminance into that scalar so those shaders respond to time of day
-		// instead of the (often night) HDRI exposure.
-		lum := 0.2126 * sun_color[0] + 0.7152 * sun_color[1] + 0.0722 * sun_color[2]
-		light_scale = clamp(lum * 0.6, 0.0, 8.0)
-	}
-	wind := Core.atmosphere_wind_vector(BF_GPU_STATE.module.atmosphere)
-	wind_time := [4]f32{
-		wind[0], wind[2], f32(BF_GPU_STATE.module.frame_ctx.frame_idx) / 60.0,
-		max(BF_GPU_STATE.module.atmosphere.wind_speed, 0.0),
-	}
+	terrain_mesh_update_frame_roots()
 	base := PC_Terrain {
 		eye_xy       = {camera.eye.x, camera.eye.y},
 		view_proj    = camera.view_proj_vulkan,
 		vertex_count = 0,
 		eye_z        = camera.eye.z,
-		// Low 32 bits hold the debug view ordinal; high 32 bits carry the
-		// environment light scale read by the terrain shaders.
-		debug_view   = u64(debug_code) | (u64(transmute(u32)light_scale) << 32),
+		debug_view   = u64(debug_code),
 		material0    = {mat.base_color.x, mat.base_color.y, mat.base_color.z, mat.grid_spacing},
-		material1    = {mat.grid_strength, sun.x, sun.y, sun.z},
+		material1    = {mat.grid_strength, 0.0, 1.0, 0.0},
 	}
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
 
@@ -4261,19 +4335,6 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer, pipeline_override: r
 		if !ok do continue
 		pc := base
 		pc.terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
-		if st.terrain_root_mapped[slot] != nil {
-			root_off := terrain_instance_offset(TERRAIN_ROOT_BYTES, i)
-			root := cast(^Terrain_Root)rawptr(uintptr(st.terrain_root_mapped[slot]) + uintptr(root_off))
-			root.lighting = {sun_color[0], sun_color[1], sun_color[2], procedural}
-			root.sky_ambient = {sky_amb[0], sky_amb[1], sky_amb[2], procedural}
-			root.wind_time = wind_time
-			_ = vma.FlushAllocation(
-				BF_GPU_STATE.vulkan.allocator,
-				st.terrain_root_buffers[slot].allocation,
-				vk.DeviceSize(root_off),
-				TERRAIN_ROOT_BYTES,
-			)
-		}
 		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
 		vk.CmdDrawIndexedIndirectCount(
 			cmd,
@@ -4341,6 +4402,87 @@ terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 	base := PC_Terrain {
 		eye_xy    = {camera.eye.x, camera.eye.y},
 		view_proj = camera.view_proj_vulkan,
+		eye_z     = camera.eye.z,
+	}
+	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
+
+	root_header := st.terrain_root_buffers[slot]
+	if use_prepass do root_header = st.terrain_prepass_root_buffers[slot]
+	root_base := u64(root_header.device_address)
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if !st.terrain_slot_upload_ok[slot][i] || !st.terrain_slot_cull_built[slot][i] do continue
+		src, ok := terrain_draw_source(
+			slot, i,
+			false, {}, {},
+			use_prepass ? st.terrain_prepass_args_buffers[slot] : st.terrain_args_buffers[slot],
+			use_prepass ? st.terrain_prepass_candidate_count_buffers[slot] : st.terrain_candidate_count_buffers[slot],
+		)
+		if !ok do continue
+		pc := base
+		pc.terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
+		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
+		vk.CmdDrawIndexedIndirectCount(
+			cmd,
+			src.args_buffer,
+			src.args_offset,
+			src.count_buffer,
+			src.count_offset,
+			src.count,
+			u32(size_of(GPU_Indirect_Command)),
+		)
+	}
+	return true
+}
+
+// terrain_mesh_record_shadow draws the terrain depth into one shadow cascade
+// using the cascade light view-projection. It reuses the cull candidate list
+// (already built this frame) and the depth-only terrain pipeline.
+@(private)
+terrain_mesh_record_shadow :: proc(cmd: vk.CommandBuffer, light_view_proj: mth.Mat4) -> bool {
+	st := &DEBUG_STATE
+	if cmd == {} do return false
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
+	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
+	if st.terrain_index_buffers[slot].buffer == {} do return false
+
+	active: rawptr
+	if st.terrain_generated && st.terrain_generated_shadow_pipeline != nil {
+		active = st.terrain_generated_shadow_pipeline
+	} else {
+		active = st.terrain_shadow_pipeline
+	}
+	if active == nil do return false
+	pipeline, layout := vulkan_pipeline_vk(active)
+	if pipeline == {} || layout == {} do return false
+
+	use_prepass := terrain_prepass_cull_outputs_ready(slot)
+	if use_prepass {
+		if st.terrain_prepass_root_mapped[slot] == nil ||
+		   st.terrain_prepass_args_buffers[slot].buffer == {} ||
+		   st.terrain_prepass_candidate_count_buffers[slot].buffer == {} {
+			return false
+		}
+	} else if st.terrain_args_buffers[slot].buffer == {} ||
+	          st.terrain_candidate_count_buffers[slot].buffer == {} {
+		return false
+	}
+
+	any_ready := false
+	for i in 0 ..< TERRAIN_MAX_INSTANCES {
+		if st.terrain_slot_upload_ok[slot][i] && st.terrain_slot_cull_built[slot][i] do any_ready = true
+	}
+	if !any_ready do return false
+
+	gpu := &BF_GPU_STATE.module.gpu
+	camera_index := int(gpu.frame_active_camera)
+	if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return false
+	camera := &gpu.cameras.data[camera_index]
+
+	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, slot)
+	base := PC_Terrain {
+		eye_xy    = {camera.eye.x, camera.eye.y},
+		view_proj = light_view_proj,
 		eye_z     = camera.eye.z,
 	}
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)

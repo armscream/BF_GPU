@@ -27,6 +27,10 @@
 // Vt_Feedback_Entry in Vt_Core.odin.
 layout(buffer_reference, std430) restrict buffer VtFeedbackBuffer { uint data[]; };
 
+// Sky irradiance SH probe (9 RGBA entries, cosine-convolved / PI) baked from the
+// sky-view LUT. Written by SkyIrradiance.comp and read by terrain / props.
+layout(buffer_reference, std430) buffer SkyIrradianceBuffer { vec4 data[]; };
+
 // Per-bindless-texture virtual-texture state, indexed by the material's packed
 // texture slot. `textureId` is 0xFFFFFFFF for non-virtual textures; the shader
 // clamps its sampled LOD to `lodFloor` and requests mip-0 pages from the rest.
@@ -434,6 +438,10 @@ struct FrameGlobalContext {
 	    // speed; B = scale, kind, seed, unused.
 	    vec4 skyCloudLayerA[3];
 	    vec4 skyCloudLayerB[3];
+	    // Per-frame terrain / sky probes appended after the cloud layers.
+	    SkyIrradianceBuffer skyIrradianceBufferAddr;
+	    float terrainTime;
+	    float skyFramePad0;
 	};
 
 #ifndef __cplusplus

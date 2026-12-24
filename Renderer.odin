@@ -264,11 +264,15 @@ apply_quality_preset_values :: proc(s: ^GPU_Runtime_Settings, preset: Core.Quali
 		s.terrain_quality = u8(Core.Terrain_Quality.Low)
 		s.terrain_lod_bias = -2
 		s.post.aa = .Fxaa
+		// AO is the most expensive post pass on shared-memory iGPUs; keep it off
+		// by default on the low tier. The Off option stays selectable in the UI.
+		s.post.ao_mode = .Off
 		s.post.gtao_slices = min(s.post.gtao_slices, GTAO_LOW_TIER_SLICES)
 		s.post.gtao_steps = min(s.post.gtao_steps, GTAO_LOW_TIER_STEPS)
-		if s.post.ao_mode == .Cortao do s.post.ao_mode = .GTAO
 	case .Medium:
-		s.render_scale = 0.75
+		// Medium keeps native resolution and ships with the FXAA sharpening pass
+		// so it stays distinct from Low's 0.75 render scale.
+		s.render_scale = 1.0
 		s.shadow_pcf_taps = 4
 		s.depth_prepass = false
 		s.terrain_quality = u8(Core.Terrain_Quality.Medium)
@@ -1369,6 +1373,16 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		a := Core.atmosphere_sky_ambient(resolved_dir, atmo)
 		sky_ambient = {a[0] * light_ambient, a[1] * light_ambient, a[2] * light_ambient}
 	}
+	// Dense cloud cover attenuates direct sun and diffuse sky energy together so
+	// overcast maps stop reading as sunlit. HDRI mode draws no procedural cloud
+	// deck, so it must not dim the environment's baked sun.
+	cloud_atten: f32 = sky_mode_u >= 1 ? Core.atmosphere_cloud_attenuation(atmo) : 1.0
+	resolved_color = {
+		resolved_color[0] * cloud_atten,
+		resolved_color[1] * cloud_atten,
+		resolved_color[2] * cloud_atten,
+	}
+	sky_ambient = {sky_ambient[0] * cloud_atten, sky_ambient[1] * cloud_atten, sky_ambient[2] * cloud_atten}
 	s.sky_ambient_color = sky_ambient
 	s.procedural_sky = proc_mode
 	s.frame_ctx.frame_ctx.ambient_strength = light_ambient
@@ -1419,7 +1433,13 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	flags: u32 = 0
 	if gpu_low_tier() do flags |= 1
 	if proc_mode do flags |= 2
+	// Bit 2: procedural cloud deck active (sky_mode >= 1). HDRI mode draws
+	// none, so cloud shadows and cloud attenuation must stay off there.
+	if sky_mode_u >= 1 do flags |= 4
 	fc.sky_flags = flags
+	frame_slot := int(BF_GPU_STATE.vulkan.frame_index)
+	fc.sky_irradiance_buffer_addr = vulkan_atmosphere_sky_irradiance_addr(frame_slot)
+	fc.terrain_time = f32(s.frame_ctx.frame_idx) / 60.0
 
 	// Per-map volumetric fog tuning.
 	vfog := s.volumetric_fog
@@ -1512,9 +1532,10 @@ render_submit_step :: proc(raw_ctx: rawptr) {
 
 	asset_ms := s.asset_step_ms
 
-	// gpu_environment_reload_step idles the device first so destroyed cubemaps
-	// are not still sampled by an in-flight frame slot.
+	// Live source switches stage an asynchronous rebake; the current cubemaps
+	// keep lighting the scene until the replacement is ready.
 	gpu_environment_reload_step(s.backend, &s.environment)
+	_ = gpu_environment_poll_bake(s.backend, &s.environment)
 
 	// An occluded/throttled swapchain can block present for seconds. Skip GPU
 	// submission while the first batch drains; capture also skips because

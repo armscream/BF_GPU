@@ -469,7 +469,9 @@ PC_Post_Pass :: struct {
 	color_tint_r:                     f32,
 	color_tint_g:                     f32,
 	color_tint_b:                     f32,
-	_pad:                             u32,
+	// Upscale sharpening strength (0 = off); FXAA uses it as an RCAS-style
+	// unsharp mask on the scaled resolve.
+	sharpen:                          f32,
 }
 
 #assert(size_of(PC_Post_Pass) == 88)
@@ -535,6 +537,7 @@ POST_FLAG_DEBUG_BLOOM   :: u32(1 << 1)
 POST_FLAG_AO_ACTIVE     :: u32(1 << 2)
 POST_FLAG_BLOOM_ACTIVE  :: u32(1 << 3)
 POST_FLAG_FXAA_LOW      :: u32(1 << 4)
+POST_FLAG_FXAA_SHARPEN_ONLY :: u32(1 << 5)
 
 
 vulkan_post_chain_initialized :: proc() -> bool {
@@ -1775,6 +1778,16 @@ post_chain_record :: proc(
 	}
 
 	if use_ldr {
+		// A scaled resolve with no AA pass still sharpens on upscale instead of
+		// falling through to a blurry hardware blit.
+		if scaled && st.pipeline_fxaa != nil {
+			post_chain_transition_ldr(cmd, st.ldr.layout, .SHADER_READ_ONLY_OPTIMAL)
+			st.ldr.layout = .SHADER_READ_ONLY_OPTIMAL
+			if BF_GPU_STATE.vulkan.swapchain.image_layouts[image_index] != .COLOR_ATTACHMENT_OPTIMAL {
+				vulkan_transition_swapchain_to_color_attachment(cmd, image_index)
+			}
+			return post_chain_record_fxaa(cmd, image_index, frame_addr, true)
+		}
 		post_chain_blit_to_swapchain(cmd, image_index)
 		return true
 	}
@@ -1987,7 +2000,9 @@ post_chain_draw_fullscreen_gtao :: proc(
 }
 
 @(private)
-post_chain_record_fxaa :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: u64) -> bool {
+post_chain_record_fxaa :: proc(
+	cmd: vk.CommandBuffer, image_index: u32, frame_addr: u64, sharpen_only := false,
+) -> bool {
 	st := &BF_GPU_STATE.vulkan.post_chain
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline_fxaa)
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
@@ -1996,12 +2011,17 @@ post_chain_record_fxaa :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_ad
 	post_chain_begin_rendering_rect(cmd, BF_GPU_STATE.vulkan.swapchain.image_views[image_index], .COLOR_ATTACHMENT_OPTIMAL, clip, {0, 0, 0, 0})
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
 	post_chain_set_viewport_rect(cmd, clip)
+	scaled_fxaa := st.render_extent.width != swap_extent.width ||
+		st.render_extent.height != swap_extent.height
+	flags: u32 = BF_GPU_STATE.vulkan.profile.discrete ? 0 : POST_FLAG_FXAA_LOW
+	if sharpen_only do flags |= POST_FLAG_FXAA_SHARPEN_ONLY
 	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_addr,
 		param  = 1.0 / f32(max(st.render_extent.width, 1)),
 		param2 = 1.0 / f32(max(st.render_extent.height, 1)),
 		// Integrated GPUs use the shorter FXAA edge search.
-		flags  = BF_GPU_STATE.vulkan.profile.discrete ? 0 : POST_FLAG_FXAA_LOW,
+		flags  = flags,
+		sharpen = scaled_fxaa ? 0.35 : 0.0,
 	})
 	vk.CmdEndRendering(cmd)
 	vulkan_transition_swapchain_to_present(cmd, image_index)
@@ -2179,7 +2199,7 @@ post_chain_compute_barrier :: proc(cmd: vk.CommandBuffer) {
 		sType         = .MEMORY_BARRIER_2,
 		srcStageMask  = {.COMPUTE_SHADER},
 		srcAccessMask = {.SHADER_WRITE},
-		dstStageMask  = {.COMPUTE_SHADER},
+		dstStageMask  = {.VERTEX_SHADER, .FRAGMENT_SHADER, .COMPUTE_SHADER},
 		dstAccessMask = {.SHADER_READ, .SHADER_WRITE},
 	}
 	dep := vk.DependencyInfo {

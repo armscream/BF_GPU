@@ -11,7 +11,7 @@
 // Nothing here accumulates history. LUTs are rebuilt on the CPU-driven cache
 // key changes only (atmosphere coefficients/sun for transmittance and
 // multiscatter, plus altitude/sun elevation for sky-view); the camera volume
-// is rebuilt per frame for the active camera.
+// is rebuilt only when its camera pose or atmosphere inputs change.
 
 struct Bf_Atmosphere {
     vec3 sunDir;
@@ -94,7 +94,9 @@ Bf_Atmosphere bf_atmosphere_from_ctx(FrameContextBuffer ctx) {
 }
 
 vec3 bf_atmo_scaled_sun_radiance(Bf_Atmosphere a) {
-    return a.sunRadiance * a.sunIntensity * BF_ATMO_SUN_SCALE;
+    // sunRadiance already carries the resolved sun intensity (Core.atmosphere_
+    // resolve_sun applies it once); do not multiply by sunIntensity again.
+    return a.sunRadiance * BF_ATMO_SUN_SCALE;
 }
 
 // ---------------------------------------------------------------------------
@@ -448,31 +450,47 @@ Bf_Integrate bf_atmo_integrate(
 // Layered procedural FBM cloud deck (evaluated in the sky pass)
 // ---------------------------------------------------------------------------
 
-float bf_cloud_hash(vec2 p) {
-    p = fract(p * vec2(127.1, 311.7));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
+float bf_cloud_hash(ivec2 p) {
+    // Integer lattice hash: exact and bit-identical for the same corner from
+    // neighbouring cells. Float/sin hashes let compiler reassociation perturb
+    // the argument, which multiplies and shows up as seams along cell borders.
+    uint x = uint(p.x);
+    uint y = uint(p.y);
+    uint h = x * 1597334677u ^ y * 3812015801u;
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return float(h) * (1.0 / 4294967296.0);
 }
 
 float bf_cloud_noise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 fl = floor(p);
+    vec2 f = p - fl;
+    ivec2 i = ivec2(fl);
+    // Quintic interpolation removes the derivative discontinuities that show up
+    // as visible grid facets when the octave count is limited.
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
     float a = bf_cloud_hash(i);
-    float b = bf_cloud_hash(i + vec2(1.0, 0.0));
-    float c = bf_cloud_hash(i + vec2(0.0, 1.0));
-    float d = bf_cloud_hash(i + vec2(1.0, 1.0));
+    float b = bf_cloud_hash(i + ivec2(1, 0));
+    float c = bf_cloud_hash(i + ivec2(0, 1));
+    float d = bf_cloud_hash(i + ivec2(1, 1));
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-float bf_cloud_fbm(vec2 p, int octaves, float amp) {
+// `octaves` is fractional so the last octave can fade out smoothly instead of
+// popping in along a horizon contour.
+float bf_cloud_fbm(vec2 p, float octaves, float amp) {
     float v = 0.0;
     float norm = 0.0;
     mat2 rot = mat2(0.82, 0.57, -0.57, 0.82);
     for (int i = 0; i < 6; ++i) {
-        if (i >= octaves) break;
-        v += amp * bf_cloud_noise(p);
-        norm += amp;
+        float w = clamp(octaves - float(i), 0.0, 1.0);
+        if (w <= 0.0) break;
+        float a = amp * w;
+        v += a * bf_cloud_noise(p);
+        norm += a;
         p = rot * p * 2.03 + vec2(13.7, 7.3);
         amp *= 0.5;
     }
@@ -530,7 +548,7 @@ vec4 bf_cloud_layer(
     float alt_scale = max(altitude, 400.0);
     vec2 macro_p = world_xz / alt_scale;
     vec2 macro_wind = wind * (time / alt_scale);
-    float macro_n = bf_cloud_fbm(macro_p * 0.55 + macro_wind * 0.55 + vec2(4.1, 9.7), 2, 0.5);
+    float macro_n = bf_cloud_fbm(macro_p * 0.55 + macro_wind * 0.55 + vec2(4.1, 9.7), 2.0, 0.5);
     float gate = smoothstep(0.20, 0.70, macro_n);
     float localCoverage = clamp(coverage * 1.9 * gate, 0.0, 1.0);
     if (localCoverage <= 0.001) return vec4(0.0);
@@ -543,11 +561,16 @@ vec4 bf_cloud_layer(
         pw = p + vec2(warp, warp * 0.7) * (warpAmt * 0.5) + windP;
     } else {
         // Domain warp makes the fbm read as billowing cloud rather than a grid.
-        float warp = bf_cloud_fbm(p * 0.37 + windP * 0.5, 3, 0.55);
+        float warp = bf_cloud_fbm(p * 0.37 + windP * 0.5, 3.0, 0.55);
         pw = p + vec2(warp, warp * 0.7) * warpAmt + windP;
     }
     vec2 stretched = vec2(pw.x * stretch, pw.y);
-    float n = bf_cloud_fbm(stretched, octaves, 0.55 * detail);
+    // High octaves alias near the horizon; fade the last ones out smoothly so
+    // no contour pops when the octave count changes.
+    float lod = float(octaves);
+    if (lowTier) lod = min(lod, 4.0);
+    lod = min(lod, mix(2.0, float(octaves), smoothstep(0.02, 0.22, dir.y)));
+    float n = bf_cloud_fbm(stretched, lod, 0.55 * detail);
     // fbm is an amplitude-weighted mean of [0,1] noise, so it hovers around 0.5.
     // Map coverage to a threshold below that mean: 0 = clear, 1 = overcast.
     float threshold = mix(0.76, 0.14, localCoverage);
@@ -556,12 +579,17 @@ vec4 bf_cloud_layer(
 
     // Fine-scale erosion breaks smooth contours into ragged wisps so the detail
     // scale slider stays visible at close range.
-    float fine = bf_cloud_fbm(stretched * 3.1 + vec2(11.3, 5.9), 2, 0.5);
+    float fine = bf_cloud_fbm(stretched * 3.1 + vec2(11.3, 5.9), 2.0, 0.5);
     edge *= mix(0.70, 1.0, fine);
 
     float rim = pow(max(dot(normalize(dir), sunDir) * 0.5 + 0.5, 0.0), 3.0);
     float d = clamp(density, 0.0, 4.0);
     float thickness = clamp(smoothstep(0.0, 1.0, n) * thicknessScale, 0.0, 1.0);
+    // One short sun-direction sample gives a cheap self-shadow term: cloud
+    // ridges whose sun-side neighbour is thinner read lifted, deep bases stay dark.
+    vec2 sunStep = normalize(vec2(sunDir.x, sunDir.z) + vec2(1e-4)) * (0.12 + 0.22 * thickness);
+    float sun_n = bf_cloud_fbm(stretched - sunStep, lowTier ? 1.0 : 2.0, 0.5 * detail);
+    float selfLit = clamp(0.55 + (n - sun_n) * 2.4, 0.0, 1.0);
     float horizon = smoothstep(0.015, 0.09, dir.y);
     // Coverage decides where the deck exists; density only controls optical
     // thickness/opacity, so both sliders have an independent visible effect.
@@ -569,9 +597,83 @@ vec4 bf_cloud_layer(
     float alpha = clamp(1.0 - exp(-optical), 0.0, 1.0) * alphaMul;
     if (alpha <= 0.002) return vec4(0.0);
 
-    vec3 lit = mix(vec3(0.36, 0.43, 0.58), vec3(1.0), rim) * litTint;
-    lit *= mix(1.0 - 0.4 * clamp(thickness * d, 0.0, 1.0), 1.0, rim * 0.6);
+    vec3 shadowTint = vec3(0.36, 0.43, 0.58) * litTint;
+    vec3 lit = mix(shadowTint, vec3(1.0) * litTint, clamp(rim * 0.65 + selfLit * 0.55, 0.0, 1.0));
+    lit *= mix(1.0 - 0.55 * clamp(thickness * d, 0.0, 1.0), 1.0, clamp(rim * 0.6 + selfLit * 0.5, 0.0, 1.0));
+    // Silver lining: thin sun-facing edges forward-scatter a bright rim.
+    float silver = rim * (1.0 - thickness) * (1.0 - thickness);
+    lit += vec3(1.0) * litTint * silver * 0.35;
     return vec4(sunColor * lit, alpha);
+}
+
+// Cheap directional cloud shadow at a world position: projects the ray along
+// `lightDir` onto the dominant cloud layer and evaluates the same weather gate,
+// domain warp and density threshold as bf_cloud_layer. Returns the fraction of
+// light that reaches the surface (1 = unshadowed). Intended for sun/moon
+// directional lights; point and spot lights skip it.
+float bf_atmo_cloud_shadow_visibility(vec3 worldPos, vec3 lightDir, Bf_Atmosphere a) {
+    if ((a.flags & 4u) == 0u) return 1.0;
+    if (lightDir.y <= 0.01) return 1.0;
+    bool lowTier = (a.flags & 1u) != 0u;
+
+    vec4 la = a.cloudA[0];
+    vec4 lb = a.cloudB[0];
+    float best = -1.0;
+    for (int i = 0; i < 3; ++i) {
+        float weight = clamp(a.cloudA[i].x, 0.0, 1.0) * max(a.cloudA[i].y, 0.0);
+        if (weight > best) {
+            best = weight;
+            la = a.cloudA[i];
+            lb = a.cloudB[i];
+        }
+    }
+    if (best <= 0.0001) return 1.0;
+
+    float coverage = clamp(la.x, 0.0, 1.0);
+    float density = max(la.y, 0.0);
+    float altitude = max(la.z, 10.0);
+    float speed = max(la.w, 0.0);
+    float t = (altitude - worldPos.y) / lightDir.y;
+    if (t <= 0.0 || t > 40000.0) return 1.0;
+    vec3 hit = worldPos + lightDir * t;
+
+    float altScale = max(altitude, 400.0);
+    int kind = int(lb.y + 0.5);
+    float cellMul = kind == 3 ? 2.2 : 1.0;
+    float stretch = kind == 1 ? 1.7 : (kind == 2 ? 3.6 : 1.0);
+    float edgeSoft = kind == 1 ? 0.34 : (kind == 2 ? 0.40 : (kind == 3 ? 0.18 : 0.22));
+    float alphaMul = kind == 2 ? 0.55 : 1.0;
+    float thicknessScale = kind == 1 ? 0.55 : (kind == 2 ? 0.35 : (kind == 3 ? 0.8 : 1.0));
+    float warpAmt = kind == 0 ? 0.75 : (kind == 1 ? 0.35 : (kind == 2 ? 1.4 : 0.55));
+    float detail = kind == 1 ? 0.7 : (kind == 2 ? 0.85 : 1.0);
+    float scale = max(lb.x, 0.01) / max(altitude * 0.55, 10.0);
+    vec2 layerWind = a.wind * speed;
+    float layerTime = a.time + lb.z;
+
+    vec2 macro_p = hit.xz / altScale;
+    vec2 macro_wind = layerWind * (layerTime / altScale);
+    float macro_n = bf_cloud_fbm(
+        macro_p * 0.55 + macro_wind * 0.55 + vec2(4.1, 9.7),
+        lowTier ? 1.0 : 2.0, 0.5);
+    float gate = smoothstep(0.20, 0.70, macro_n);
+    float localCoverage = clamp(coverage * 1.9 * gate, 0.0, 1.0);
+    if (localCoverage <= 0.001) return 1.0;
+
+    vec2 p = hit.xz * (scale * cellMul);
+    vec2 windP = layerWind * layerTime * (scale * cellMul);
+    float warp = bf_cloud_noise(p * 0.37 + windP * 0.5);
+    vec2 pw = p + vec2(warp, warp * 0.7) * (lowTier ? warpAmt * 0.5 : warpAmt) + windP;
+    vec2 stretched = vec2(pw.x * stretch, pw.y);
+    float n = bf_cloud_fbm(stretched, lowTier ? 1.0 : 2.0, 0.55 * detail);
+    float threshold = mix(0.76, 0.14, localCoverage);
+    float edge = smoothstep(threshold, threshold + edgeSoft, n);
+    if (edge <= 0.001) return 1.0;
+
+    float thickness = clamp(smoothstep(0.0, 1.0, n) * thicknessScale, 0.0, 1.0);
+    float d = clamp(density, 0.0, 4.0);
+    float optical = edge * (0.35 + 0.9 * thickness) * d * 1.6;
+    float alpha = clamp(1.0 - exp(-optical), 0.0, 1.0) * alphaMul;
+    return 1.0 - clamp(alpha * 0.85, 0.0, 0.92);
 }
 
 vec4 bf_atmo_clouds(vec3 dir, vec3 eye, Bf_Atmosphere a, vec3 sunColor) {
@@ -596,6 +698,10 @@ vec4 bf_atmo_clouds(vec3 dir, vec3 eye, Bf_Atmosphere a, vec3 sunColor) {
         if (kind == 1) octaves = 4;
         else if (kind == 2) octaves = 4;
         else if (kind == 3) octaves = 5;
+        if (lowTier) {
+            octaves = min(octaves, 4);
+            if (i == layers - 1) octaves = min(octaves, 3);
+        }
         // Layer drift shares the map's macro wind direction; per-layer speed
         // and the layer seed offset keep levels moving independently.
         vec2 layerWind = a.wind * speed;

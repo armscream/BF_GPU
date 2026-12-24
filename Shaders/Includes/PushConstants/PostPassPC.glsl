@@ -34,7 +34,7 @@ struct PostPassPC {
     float colorTintR;
     float colorTintG;
     float colorTintB;
-    uint pad;
+    float sharpen;
 };
 
 #endif

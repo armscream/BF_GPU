@@ -1,0 +1,33 @@
+#ifndef BF_GPU_INCLUDES_COMMON_SKY_IRRADIANCE_GLSL
+#define BF_GPU_INCLUDES_COMMON_SKY_IRRADIANCE_GLSL
+
+#include "FrameGlobalContext.glsl"
+#include "Atmosphere.glsl"
+
+float bf_sh_basis(int i, vec3 d) {
+    if (i == 0) return 0.28209479;
+    if (i == 1) return 0.48860251 * d.y;
+    if (i == 2) return 0.48860251 * d.z;
+    if (i == 3) return 0.48860251 * d.x;
+    if (i == 4) return 1.09254843 * d.x * d.y;
+    if (i == 5) return 1.09254843 * d.y * d.z;
+    if (i == 6) return 0.31539157 * (3.0 * d.z * d.z - 1.0);
+    if (i == 7) return 1.09254843 * d.x * d.z;
+    return 0.54627421 * (d.x * d.x - d.y * d.y);
+}
+
+// Cosine-convolved diffuse irradiance from the baked sky probe, scaled by the
+// live sun radiance (which already carries early sun intensity and cloud
+// attenuation). Returns zero when the probe is unavailable.
+vec3 bf_sky_irradiance(FrameContextBuffer ctx, vec3 n) {
+    if (!BF_BUFFER_PRESENT(ctx.data.skyIrradianceBufferAddr)) return vec3(0.0);
+    SkyIrradianceBuffer buf = ctx.data.skyIrradianceBufferAddr;
+    vec3 e = vec3(0.0);
+    for (int k = 0; k < 9; ++k) {
+        e += buf.data[k].rgb * bf_sh_basis(k, n);
+    }
+    Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
+    return max(e, vec3(0.0)) * bf_atmo_scaled_sun_radiance(a);
+}
+
+#endif

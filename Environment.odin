@@ -9,6 +9,7 @@
 
 package BF_GPU
 
+import "base:runtime"
 import "core:c"
 import "core:log"
 import "core:math"
@@ -16,6 +17,8 @@ import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
+import "core:thread"
 import "core:time"
 import oexr "vendor:OpenEXRCore"
 import vk "vendor:vulkan"
@@ -108,6 +111,48 @@ ENV_REBAKE_REQUESTED: bool
 ENV_RESOLVED_BUFFER: [1024]u8
 ENV_RESOLVED_LEN: int
 
+// Low-resolution procedural cube published immediately while a cold HDR bake
+// runs on the worker thread, so the first frames still have IBL and sky.
+ENV_FALLBACK_FACE_SIZE :: 32
+ENV_FALLBACK_MIP_COUNT :: 6
+
+@(private)
+Env_Bake_Job :: struct {
+	source_path: string, // heap-owned copy
+	sky_size:    int,
+	generation:  u64,
+	done:        bool,
+	cancelled:   bool,
+	bake:        Env_Bake,
+}
+
+@(private)
+Env_Async_State :: struct {
+	lock:           sync.Mutex,
+	thread:         ^thread.Thread,
+	job:            ^Env_Bake_Job,
+	generation:     u64,
+	pending:        bool,
+	pending_source: string, // heap-owned copy of the newest queued source
+	shutdown:       bool,
+}
+
+@(private)
+ENV_ASYNC: Env_Async_State
+
+@(private)
+ENV_BAKE_CANCEL: bool
+
+@(private)
+env_sky_cube_size :: proc() -> int {
+	return gpu_low_tier() ? SKY_CUBE_LOW_TIER_FACE_SIZE : SKY_CUBE_FACE_SIZE
+}
+
+@(private)
+env_bake_cancelled :: proc() -> bool {
+	return sync.atomic_load(&ENV_BAKE_CANCEL)
+}
+
 // gpu_environment_request_source stages a new HDR source for the next submit
 // step. Called from a DAG worker; the submit stage consumes it.
 gpu_environment_request_source :: proc(path: string) -> bool {
@@ -117,26 +162,21 @@ gpu_environment_request_source :: proc(path: string) -> bool {
 	return true
 }
 
-// gpu_environment_reload_step performs a queued rebake on the submit worker. The
-// device is made idle first: a previous frame slot may still sample the cubemaps.
+// gpu_environment_reload_step queues a source switch without tearing down the
+// current cubemaps: the previous bake keeps lighting the scene until the worker
+// finishes the replacement.
 gpu_environment_reload_step :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) {
 	if !ENV_REBAKE_REQUESTED do return
 	ENV_REBAKE_REQUESTED = false
 	if backend == nil do return
 
-	if BF_GPU_STATE.vulkan.device != nil {
-		_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
-	}
-	if env.image != GPU_IMAGE_INVALID {
-		vulkan_descriptor_unbind_cube_texture(env.image)
-	}
-	gpu_environment_destroy(backend, env)
-
 	ENV_SOURCE_OVERRIDE = string(ENV_SOURCE_BUFFER[:ENV_SOURCE_BUFFER_LEN])
-	if !gpu_environment_create(backend, env) {
-		log.warn("[BF_GPU] environment reload failed; using the analytic sky")
-		env.bindless = INVALID_INDEX
+	if env.bindless == INVALID_INDEX {
+		_ = gpu_environment_create(backend, env)
+		return
 	}
+	source_path, _ := env_resolve_source_path()
+	env_async_request(source_path)
 }
 
 // Environment_GPU owns the baked environment cubemaps' GPU handles.
@@ -266,16 +306,14 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 	}
 
 	bake_start := time.tick_now()
-	source_path, have_source := env_resolve_source_path()
-	ENV_RESOLVED_LEN = copy(ENV_RESOLVED_BUFFER[:], source_path)
+	sync.mutex_lock(&ENV_ASYNC.lock)
+	ENV_ASYNC.shutdown = false
+	sync.mutex_unlock(&ENV_ASYNC.lock)
+	source_path, _ := env_resolve_source_path()
+	sky_size := env_sky_cube_size()
 
-	sky_size := SKY_CUBE_FACE_SIZE
-	if gpu_low_tier() {
-		sky_size = SKY_CUBE_LOW_TIER_FACE_SIZE
-	}
-
-	// Reuse the previous bake when neither the source nor the bake parameters
-	// changed; this skips both the HDR decode and the GGX loop.
+	// A warm cache stays synchronous: loading an .envcache is fast and keeps the
+	// common start instant. Only a cold bake moves to the worker thread.
 	bake: Env_Bake
 	cache_path, cache_ok := env_bake_cache_path(source_path)
 	if cache_ok {
@@ -284,45 +322,88 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 			log.infof("[BF_GPU] environment: loaded bake cache %q", cache_path)
 		}
 	}
-
-	if bake.pixels == nil {
-		equirect: Env_Equirect
-		src: ^Env_Equirect
-		if have_source {
-			if loaded, load_ok := env_load_image(source_path); load_ok {
-				equirect = loaded
-				src = &equirect
-				log.infof("[BF_GPU] environment source: %s", source_path)
-			} else {
-				log.warnf("[BF_GPU] environment: could not load %q; using procedural sky", source_path)
-			}
-		}
-		if src != nil {
-			bake.sun_direction, bake.sun_radiance = env_find_sun(equirect)
-		}
-		base := env_build_base_cube(src)
-		base_mips := env_build_base_mips(base)
-		bake.pixels            = env_build_mip_chain(base_mips[:])
-		bake.sky_pixels        = env_build_sky_cube(src, sky_size)
-		bake.irradiance_pixels = env_build_irradiance_cube(base_mips[:])
-		for m in 1 ..< ENV_CUBE_MIP_COUNT do delete(base_mips[m].data)
-		delete(base)
-		if src != nil do delete(equirect.pixels)
-		if cache_ok && src != nil {
-			env_bake_cache_store(cache_path, source_path, bake, sky_size)
-		}
+	if bake.pixels != nil {
+		ok := env_install_bake(backend, env, &bake, sky_size, ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT)
+		if ok do ENV_RESOLVED_LEN = copy(ENV_RESOLVED_BUFFER[:], source_path)
+		delete(bake.pixels)
+		delete(bake.sky_pixels)
+		delete(bake.irradiance_pixels)
+		return ok
 	}
 
-	env.sun_direction = bake.sun_direction
-	env.sun_radiance = bake.sun_radiance
+	// Cold start: publish a low-resolution procedural cube immediately so the
+	// first frames have IBL/sky, then bake the real HDR on the worker thread.
+	fallback := env_build_fallback_bake()
+	ok := env_install_bake(
+		backend, env, &fallback, ENV_FALLBACK_FACE_SIZE,
+		ENV_FALLBACK_FACE_SIZE, ENV_FALLBACK_MIP_COUNT,
+	)
+	if fallback.pixels != nil do delete(fallback.pixels)
+	if fallback.sky_pixels != nil do delete(fallback.sky_pixels)
+	if fallback.irradiance_pixels != nil do delete(fallback.irradiance_pixels)
+	if !ok {
+		env.bindless = INVALID_INDEX
+		return false
+	}
+	env_async_request(source_path)
+	// Record the requested source so an identical push from MapDB does not
+	// discard this bake by superseding it with another job.
+	ENV_RESOLVED_LEN = copy(ENV_RESOLVED_BUFFER[:], source_path)
+	bake_ms := time.duration_milliseconds(time.tick_since(bake_start))
+	log.infof(
+		"[BF_GPU] environment: low-res fallback active (%d²), baking %q asynchronously (%.1fms)",
+		ENV_FALLBACK_FACE_SIZE, source_path, bake_ms,
+	)
+	return true
+}
+
+// env_build_fallback_bake builds a tiny procedural sky cube used while a cold
+// HDR bake runs on the worker.
+@(private)
+env_build_fallback_bake :: proc() -> Env_Bake {
+	face := ENV_FALLBACK_FACE_SIZE
+	base := env_build_base_cube_sized(nil, face)
+	mips := env_build_base_mips_sized(base, face, ENV_FALLBACK_MIP_COUNT)
+	bake := Env_Bake {
+		pixels            = env_build_mip_chain_sized(mips[:ENV_FALLBACK_MIP_COUNT], face, ENV_FALLBACK_MIP_COUNT),
+		sky_pixels        = env_build_sky_cube(nil, face),
+		irradiance_pixels = env_build_irradiance_cube(mips[:ENV_FALLBACK_MIP_COUNT]),
+		sun_direction     = env_normalize3({0.35, 0.85, 0.35}),
+		sun_radiance      = {SUN_KEY_LUMINANCE, SUN_KEY_LUMINANCE * 0.94, SUN_KEY_LUMINANCE * 0.82},
+	}
+	env_free_base_mips(&mips, ENV_FALLBACK_MIP_COUNT)
+	delete(base)
+	return bake
+}
+
+// env_install_bake uploads a baked cube set and swaps it into env. Existing
+// cubemaps stay valid until the new ones are ready; the old set is drained and
+// released after a device wait so in-flight frames never sample freed images.
+@(private)
+env_install_bake :: proc(
+	backend: ^GPU_Backend,
+	env: ^Environment_GPU,
+	bake: ^Env_Bake,
+	sky_size, face_size, mip_count: int,
+) -> bool {
+	if bake == nil || bake.pixels == nil || bake.sky_pixels == nil || bake.irradiance_pixels == nil {
+		return false
+	}
+	bake_start := time.tick_now()
 	pixels := bake.pixels
 	sky_pixels := bake.sky_pixels
 	irr_pixels := bake.irradiance_pixels
-	defer delete(pixels)
-	defer delete(sky_pixels)
-	defer delete(irr_pixels)
 
-	image, view, image_ok := env_create_cube(backend, ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT, pixels)
+	// Replacing a live environment rewrites bindless descriptors and destroys the
+	// old images, so drain in-flight submissions first. Creating a fresh set on a
+	// cold start (no old images) skips the wait.
+	had_old := env.image != GPU_IMAGE_INVALID || env.sky_image != GPU_IMAGE_INVALID ||
+		env.irradiance_image != GPU_IMAGE_INVALID
+	if had_old && BF_GPU_STATE.vulkan.device != nil {
+		_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
+	}
+
+	image, view, image_ok := env_create_cube(backend, face_size, mip_count, pixels)
 	if !image_ok do return false
 	sky_image, sky_view, sky_ok := env_create_cube(backend, sky_size, 1, sky_pixels)
 	if !sky_ok {
@@ -338,32 +419,45 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 		backend.destroy_image(image)
 		return false
 	}
-	brdf_pixels := env_build_brdf_lut()
-	defer delete(brdf_pixels)
-	brdf_image, brdf_view, brdf_ok := env_create_2d(backend, BRDF_LUT_SIZE, brdf_pixels)
-	if !brdf_ok {
-		log.warn("[BF_GPU] environment: BRDF LUT creation failed; using analytic fallback")
-		brdf_image = GPU_IMAGE_INVALID
-		brdf_view = GPU_IMAGE_VIEW_INVALID
+
+	new_sampler := GPU_SAMPLER_INVALID
+	sampler := env.sampler
+	if sampler == GPU_SAMPLER_INVALID {
+		sampler_desc := sampler_description_default()
+		sampler_desc.address_u = .Clamp_To_Edge
+		sampler_desc.address_v = .Clamp_To_Edge
+		sampler_desc.address_w = .Clamp_To_Edge
+		sampler_desc.max_lod = f32(ENV_CUBE_MIP_COUNT - 1)
+		sampler = backend.create_sampler(sampler_desc)
+		if sampler == GPU_SAMPLER_INVALID {
+			log.errorf("[BF_GPU] environment: sampler creation failed: %v", backend.last_error())
+			backend.destroy_image_view(irr_view)
+			backend.destroy_image(irr_image)
+			backend.destroy_image_view(sky_view)
+			backend.destroy_image(sky_image)
+			backend.destroy_image_view(view)
+			backend.destroy_image(image)
+			return false
+		}
+		new_sampler = sampler
 	}
 
-	sampler_desc := sampler_description_default()
-	sampler_desc.address_u = .Clamp_To_Edge
-	sampler_desc.address_v = .Clamp_To_Edge
-	sampler_desc.address_w = .Clamp_To_Edge
-	sampler_desc.max_lod = f32(ENV_CUBE_MIP_COUNT - 1)
-	sampler := backend.create_sampler(sampler_desc)
-	if sampler == GPU_SAMPLER_INVALID {
-		log.errorf("[BF_GPU] environment: sampler creation failed: %v", backend.last_error())
-		if brdf_view != GPU_IMAGE_VIEW_INVALID do backend.destroy_image_view(brdf_view)
-		if brdf_image != GPU_IMAGE_INVALID do backend.destroy_image(brdf_image)
-		backend.destroy_image_view(irr_view)
-		backend.destroy_image(irr_image)
-		backend.destroy_image_view(sky_view)
-		backend.destroy_image(sky_image)
-		backend.destroy_image_view(view)
-		backend.destroy_image(image)
-		return false
+	brdf_image := env.brdf_lut_image
+	brdf_view := env.brdf_lut_view
+	new_brdf := false
+	if brdf_image == GPU_IMAGE_INVALID {
+		brdf_pixels := env_build_brdf_lut()
+		defer delete(brdf_pixels)
+		bi, bv, bok := env_create_2d(backend, BRDF_LUT_SIZE, brdf_pixels)
+		if bok {
+			brdf_image = bi
+			brdf_view = bv
+			new_brdf = true
+		} else {
+			log.warn("[BF_GPU] environment: BRDF LUT creation failed; using analytic fallback")
+			brdf_image = GPU_IMAGE_INVALID
+			brdf_view = GPU_IMAGE_VIEW_INVALID
+		}
 	}
 
 	tex_index := INVALID_INDEX
@@ -371,21 +465,50 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 		tex_index = vulkan_descriptor_bind_cube_texture(image, vk_view, .SHADER_READ_ONLY_OPTIMAL)
 	}
 	sam_index := INVALID_INDEX
-	if vk_sampler, sampler_ok := VULKAN_SAMPLER_MAP[sampler]; sampler_ok {
+	if env.sampler != GPU_SAMPLER_INVALID {
+		sam_index = env.bindless >> 24
+	} else if vk_sampler, sampler_ok := VULKAN_SAMPLER_MAP[sampler]; sampler_ok {
 		sam_index = vulkan_descriptor_bind_sampler(sampler, vk_sampler)
 	}
 	if tex_index == INVALID_INDEX || sam_index == INVALID_INDEX {
 		log.error("[BF_GPU] environment: bindless registration failed")
-		if brdf_view != GPU_IMAGE_VIEW_INVALID do backend.destroy_image_view(brdf_view)
-		if brdf_image != GPU_IMAGE_INVALID do backend.destroy_image(brdf_image)
+		if tex_index != INVALID_INDEX do vulkan_descriptor_unbind_cube_texture(image)
+		if new_brdf {
+			if brdf_view != GPU_IMAGE_VIEW_INVALID do backend.destroy_image_view(brdf_view)
+			if brdf_image != GPU_IMAGE_INVALID do backend.destroy_image(brdf_image)
+		}
+		if new_sampler != GPU_SAMPLER_INVALID do backend.destroy_sampler(new_sampler)
 		backend.destroy_image_view(irr_view)
 		backend.destroy_image(irr_image)
 		backend.destroy_image_view(sky_view)
 		backend.destroy_image(sky_image)
 		backend.destroy_image_view(view)
 		backend.destroy_image(image)
-		backend.destroy_sampler(sampler)
 		return false
+	}
+
+	// Swap out the previous cube set once nothing in flight can sample it.
+	old_image := env.image
+	old_view := env.view
+	old_sky_image := env.sky_image
+	old_sky_view := env.sky_view
+	old_irr_image := env.irradiance_image
+	old_irr_view := env.irradiance_view
+	if old_image != GPU_IMAGE_INVALID || old_sky_image != GPU_IMAGE_INVALID ||
+	   old_irr_image != GPU_IMAGE_INVALID {
+		if old_image != GPU_IMAGE_INVALID {
+			vulkan_descriptor_unbind_cube_texture(old_image)
+			if old_view != GPU_IMAGE_VIEW_INVALID do backend.destroy_image_view(old_view)
+			backend.destroy_image(old_image)
+		}
+		if old_sky_image != GPU_IMAGE_INVALID {
+			if old_sky_view != GPU_IMAGE_VIEW_INVALID do backend.destroy_image_view(old_sky_view)
+			backend.destroy_image(old_sky_image)
+		}
+		if old_irr_image != GPU_IMAGE_INVALID {
+			if old_irr_view != GPU_IMAGE_VIEW_INVALID do backend.destroy_image_view(old_irr_view)
+			backend.destroy_image(old_irr_image)
+		}
 	}
 
 	env.image = image
@@ -394,12 +517,15 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 	env.sky_view = sky_view
 	env.irradiance_image = irr_image
 	env.irradiance_view = irr_view
-	env.brdf_lut_image = brdf_image
-	env.brdf_lut_view = brdf_view
+	if new_brdf {
+		env.brdf_lut_image = brdf_image
+		env.brdf_lut_view = brdf_view
+	}
 	env.sky_face_size = u32(sky_size)
 	env.sampler = sampler
 	env.bindless = (sam_index << 24) | (tex_index & 0x00FFFFFF)
-	avg := env_average_radiance(pixels)
+	env.sun_direction = bake.sun_direction
+	avg := env_average_radiance_sized(pixels, face_size, mip_count)
 	luma := avg[0] * 0.2126 + avg[1] * 0.7152 + avg[2] * 0.0722
 	env.exposure = ENV_EXPOSURE_KEY / max(luma, 1e-3)
 	// Keep the key light's post-exposure intensity independent of the sky's
@@ -407,14 +533,14 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 	// moon once the auto exposure lifts the dim sky).
 	sun_scale := clamp(luma / SUN_KEY_REFERENCE_LUMA, 0.001, 100.0)
 	env.sun_radiance = {
-		env.sun_radiance[0] * sun_scale,
-		env.sun_radiance[1] * sun_scale,
-		env.sun_radiance[2] * sun_scale,
+		bake.sun_radiance[0] * sun_scale,
+		bake.sun_radiance[1] * sun_scale,
+		bake.sun_radiance[2] * sun_scale,
 	}
 	bake_ms := time.duration_milliseconds(time.tick_since(bake_start))
 	log.infof(
 		"[BF_GPU] environment cubemaps ready: prefilter=%d²x6/%dmips sky=%d²x6 irradiance=%d²x6 bindless=0x%08X avgRadiance=%.3f,%.3f,%.3f exposure=%.3f bake=%.1fms cached=%v",
-		ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT, sky_size, IRRADIANCE_CUBE_FACE_SIZE,
+		face_size, mip_count, sky_size, IRRADIANCE_CUBE_FACE_SIZE,
 		env.bindless, avg[0], avg[1], avg[2], env.exposure, bake_ms, bake.from_cache,
 	)
 	if d := env.sun_direction; d[0] != 0 || d[1] != 0 || d[2] != 0 {
@@ -424,8 +550,230 @@ gpu_environment_create :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> 
 	return true
 }
 
+// --- Asynchronous environment bake -----------------------------------------
+
+@(private)
+env_bake_job_free :: proc(job: ^Env_Bake_Job) {
+	if job == nil do return
+	if job.source_path != "" do delete(job.source_path, runtime.heap_allocator())
+	if job.bake.pixels != nil do delete(job.bake.pixels, runtime.heap_allocator())
+	if job.bake.sky_pixels != nil do delete(job.bake.sky_pixels, runtime.heap_allocator())
+	if job.bake.irradiance_pixels != nil do delete(job.bake.irradiance_pixels, runtime.heap_allocator())
+	free(job, runtime.heap_allocator())
+}
+
+@(private)
+env_bake_compute :: proc(source_path: string, sky_size: int) -> Env_Bake {
+	bake: Env_Bake
+	cache_path, cache_ok := env_bake_cache_path(source_path)
+	if cache_ok {
+		if cached, loaded := env_bake_cache_load(cache_path, source_path, sky_size); loaded {
+			log.infof("[BF_GPU] environment: loaded bake cache %q", cache_path)
+			return cached
+		}
+	}
+	if env_bake_cancelled() do return {}
+
+	equirect: Env_Equirect
+	src: ^Env_Equirect
+	if len(source_path) > 0 {
+		if loaded, load_ok := env_load_image(source_path); load_ok {
+			equirect = loaded
+			src = &equirect
+			log.infof("[BF_GPU] environment source: %s", source_path)
+		} else {
+			log.warnf("[BF_GPU] environment: could not load %q; using procedural sky", source_path)
+		}
+	}
+	if env_bake_cancelled() {
+		if src != nil do delete(equirect.pixels)
+		return {}
+	}
+	if src != nil {
+		bake.sun_direction, bake.sun_radiance = env_find_sun(equirect)
+	}
+	if env_bake_cancelled() {
+		if src != nil do delete(equirect.pixels)
+		return {}
+	}
+
+	base := env_build_base_cube_sized(src, ENV_CUBE_FACE_SIZE)
+	if base == nil {
+		if src != nil do delete(equirect.pixels)
+		return {}
+	}
+	mips := env_build_base_mips_sized(base, ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT)
+	if !env_bake_cancelled() {
+		bake.pixels = env_build_mip_chain_sized(mips[:], ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT)
+	}
+	if !env_bake_cancelled() {
+		bake.sky_pixels = env_build_sky_cube(src, sky_size)
+	}
+	if !env_bake_cancelled() {
+		bake.irradiance_pixels = env_build_irradiance_cube(mips[:])
+	}
+	env_free_base_mips(&mips, ENV_CUBE_MIP_COUNT)
+	delete(base)
+	if src != nil do delete(equirect.pixels)
+
+	if env_bake_cancelled() || bake.pixels == nil || bake.sky_pixels == nil || bake.irradiance_pixels == nil {
+		if bake.pixels != nil do delete(bake.pixels)
+		if bake.sky_pixels != nil do delete(bake.sky_pixels)
+		if bake.irradiance_pixels != nil do delete(bake.irradiance_pixels)
+		return {}
+	}
+	if cache_ok && src != nil {
+		env_bake_cache_store(cache_path, source_path, bake, sky_size)
+	}
+	return bake
+}
+
+@(private)
+env_bake_worker :: proc(job: ^Env_Bake_Job) {
+	context = runtime.default_context()
+	context.allocator = runtime.heap_allocator()
+	job.bake = env_bake_compute(job.source_path, job.sky_size)
+	job.cancelled = env_bake_cancelled()
+	sync.atomic_store(&job.done, true)
+}
+
+@(private)
+env_async_spawn_locked :: proc(source_path: string) {
+	// Caller holds ENV_ASYNC.lock.
+	ENV_ASYNC.generation += 1
+	sync.atomic_store(&ENV_BAKE_CANCEL, false)
+	job := new(Env_Bake_Job, runtime.heap_allocator())
+	job^ = Env_Bake_Job {
+		source_path = strings.clone(source_path, runtime.heap_allocator()),
+		sky_size    = env_sky_cube_size(),
+		generation  = ENV_ASYNC.generation,
+	}
+	ENV_ASYNC.job = job
+	started := thread.create_and_start_with_poly_data(job, env_bake_worker, name = "BF_GPU.EnvBake")
+	if started == nil {
+		// No worker available: compute under the heap allocator so the job still
+		// frees uniformly in env_bake_job_free on the next poll.
+		saved := context.allocator
+		context.allocator = runtime.heap_allocator()
+		job.bake = env_bake_compute(job.source_path, job.sky_size)
+		context.allocator = saved
+		job.cancelled = env_bake_cancelled()
+		sync.atomic_store(&job.done, true)
+		ENV_ASYNC.thread = nil
+	} else {
+		ENV_ASYNC.thread = started
+	}
+}
+
+@(private)
+env_async_request :: proc(source_path: string) {
+	sync.mutex_lock(&ENV_ASYNC.lock)
+	if ENV_ASYNC.shutdown {
+		sync.mutex_unlock(&ENV_ASYNC.lock)
+		return
+	}
+	// Coalesce identical requests: MapDB re-pushes the project default on map
+	// load and superseding the in-flight bake would throw away the cold result.
+	if ENV_ASYNC.pending {
+		if ENV_ASYNC.pending_source == source_path {
+			sync.mutex_unlock(&ENV_ASYNC.lock)
+			return
+		}
+	} else if ENV_ASYNC.job != nil && ENV_ASYNC.job.source_path == source_path {
+		sync.mutex_unlock(&ENV_ASYNC.lock)
+		return
+	} else if ENV_ASYNC.job == nil && source_path == string(ENV_RESOLVED_BUFFER[:ENV_RESOLVED_LEN]) {
+		sync.mutex_unlock(&ENV_ASYNC.lock)
+		return
+	}
+	if ENV_ASYNC.thread != nil || ENV_ASYNC.job != nil {
+		// A newer source supersedes the in-flight bake; its result will be dropped.
+		ENV_ASYNC.generation += 1
+		if ENV_ASYNC.pending_source != "" do delete(ENV_ASYNC.pending_source, runtime.heap_allocator())
+		ENV_ASYNC.pending_source = strings.clone(source_path, runtime.heap_allocator())
+		ENV_ASYNC.pending = true
+		sync.mutex_unlock(&ENV_ASYNC.lock)
+		return
+	}
+	env_async_spawn_locked(source_path)
+	sync.mutex_unlock(&ENV_ASYNC.lock)
+}
+
+// gpu_environment_poll_bake installs a finished background bake and starts any
+// newer queued source. Call once per frame before scene descriptors are updated.
+gpu_environment_poll_bake :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) -> bool {
+	if backend == nil || env == nil do return false
+	install_job: ^Env_Bake_Job
+	sync.mutex_lock(&ENV_ASYNC.lock)
+	if ENV_ASYNC.job != nil && sync.atomic_load(&ENV_ASYNC.job.done) {
+		if ENV_ASYNC.thread != nil {
+			thread.join(ENV_ASYNC.thread)
+			thread.destroy(ENV_ASYNC.thread)
+			ENV_ASYNC.thread = nil
+		}
+		job := ENV_ASYNC.job
+		ENV_ASYNC.job = nil
+		if job.generation == ENV_ASYNC.generation && !job.cancelled && job.bake.pixels != nil {
+			install_job = job
+		} else {
+			env_bake_job_free(job)
+		}
+		if ENV_ASYNC.pending && !ENV_ASYNC.shutdown {
+			src := ENV_ASYNC.pending_source
+			ENV_ASYNC.pending_source = ""
+			ENV_ASYNC.pending = false
+			env_async_spawn_locked(src)
+			delete(src, runtime.heap_allocator())
+		}
+	}
+	sync.mutex_unlock(&ENV_ASYNC.lock)
+
+	if install_job == nil do return false
+	changed := false
+	if env_install_bake(
+		backend, env, &install_job.bake, install_job.sky_size,
+		ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT,
+	) {
+		ENV_RESOLVED_LEN = copy(ENV_RESOLVED_BUFFER[:], install_job.source_path)
+		if BF_GPU_STATE.module.initialized {
+			BF_GPU_STATE.module.frame_ctx.frame_ctx.active_environment_index = env.bindless
+		}
+		changed = true
+	} else {
+		log.warn("[BF_GPU] environment: async bake upload failed; keeping the current cubemaps")
+	}
+	env_bake_job_free(install_job)
+	return changed
+}
+
+@(private)
+env_async_shutdown :: proc() {
+	sync.mutex_lock(&ENV_ASYNC.lock)
+	ENV_ASYNC.shutdown = true
+	sync.atomic_store(&ENV_BAKE_CANCEL, true)
+	if ENV_ASYNC.pending_source != "" do delete(ENV_ASYNC.pending_source, runtime.heap_allocator())
+	ENV_ASYNC.pending_source = ""
+	ENV_ASYNC.pending = false
+	worker := ENV_ASYNC.thread
+	job := ENV_ASYNC.job
+	ENV_ASYNC.thread = nil
+	ENV_ASYNC.job = nil
+	sync.mutex_unlock(&ENV_ASYNC.lock)
+	if worker != nil {
+		thread.join(worker)
+		thread.destroy(worker)
+	}
+	if job != nil do env_bake_job_free(job)
+	sync.mutex_lock(&ENV_ASYNC.lock)
+	ENV_ASYNC.generation += 1
+	ENV_ASYNC.shutdown = false
+	sync.mutex_unlock(&ENV_ASYNC.lock)
+	sync.atomic_store(&ENV_BAKE_CANCEL, false)
+}
+
 // gpu_environment_destroy releases the environment cube handles.
 gpu_environment_destroy :: proc(backend: ^GPU_Backend, env: ^Environment_GPU) {
+	env_async_shutdown()
 	if backend == nil do return
 	if env.sampler != GPU_SAMPLER_INVALID {
 		backend.destroy_sampler(env.sampler)
@@ -640,7 +988,13 @@ env_bake_cache_load :: proc(path, source_path: string, sky_size: int) -> (bake: 
 	   header.face_size != u32(ENV_CUBE_FACE_SIZE) ||
 	   header.mip_count != u32(ENV_CUBE_MIP_COUNT) ||
 	   header.samples != u32(ENV_PREFILTER_SAMPLES) ||
-	   header.sky_face_size != u32(sky_size) {
+	   header.sky_face_size != u32(sky_size) ||
+	   header.irradiance_face_size != u32(IRRADIANCE_CUBE_FACE_SIZE) ||
+	   header.sun_band_stride != u32(SUN_BAND_STRIDE) ||
+	   header.source_path_hash != fnv1a_string(source_path) ||
+	   header.radiance_max != ENV_RADIANCE_MAX ||
+	   header.sun_band_fraction != SUN_BAND_FRACTION ||
+	   header.sun_key_luminance != SUN_KEY_LUMINANCE {
 		return {}, false
 	}
 	size, mtime_ns, identity_ok := env_source_identity(source_path)
@@ -674,16 +1028,22 @@ env_bake_cache_store :: proc(path, source_path: string, bake: Env_Bake, sky_size
 	if !identity_ok do return
 
 	header := Env_Bake_Header {
-		magic           = ENV_BAKE_CACHE_MAGIC,
-		version         = ENV_BAKE_CACHE_VERSION,
-		face_size       = u32(ENV_CUBE_FACE_SIZE),
-		mip_count       = u32(ENV_CUBE_MIP_COUNT),
-		samples         = u32(ENV_PREFILTER_SAMPLES),
-		sky_face_size   = u32(sky_size),
-		source_size     = size,
-		source_mtime_ns = mtime_ns,
-		sun_direction   = bake.sun_direction,
-		sun_radiance    = bake.sun_radiance,
+		magic                = ENV_BAKE_CACHE_MAGIC,
+		version              = ENV_BAKE_CACHE_VERSION,
+		face_size            = u32(ENV_CUBE_FACE_SIZE),
+		mip_count            = u32(ENV_CUBE_MIP_COUNT),
+		samples              = u32(ENV_PREFILTER_SAMPLES),
+		sky_face_size        = u32(sky_size),
+		irradiance_face_size = u32(IRRADIANCE_CUBE_FACE_SIZE),
+		sun_band_stride      = u32(SUN_BAND_STRIDE),
+		source_size          = size,
+		source_mtime_ns      = mtime_ns,
+		source_path_hash     = fnv1a_string(source_path),
+		sun_direction        = bake.sun_direction,
+		sun_radiance         = bake.sun_radiance,
+		radiance_max         = ENV_RADIANCE_MAX,
+		sun_band_fraction    = SUN_BAND_FRACTION,
+		sun_key_luminance    = SUN_KEY_LUMINANCE,
 	}
 	payload_bytes := len(bake.sky_pixels) * size_of(f16) + len(bake.irradiance_pixels) * size_of(f16) + len(bake.pixels) * size_of(f16)
 	blob := make([]byte, size_of(Env_Bake_Header) + payload_bytes)
@@ -1038,7 +1398,7 @@ ENV_PREFILTER_SAMPLES :: 32
 
 // Bump whenever the prefiltered output changes (kernel, sample pattern, face
 // convention). The cache header also carries the bake parameters.
-ENV_BAKE_CACHE_VERSION :: 7
+ENV_BAKE_CACHE_VERSION :: 8
 
 // Arbitrary marker that rejects a truncated or foreign file sharing the name.
 ENV_BAKE_CACHE_MAGIC :: u64(0x4246454E56453131)
@@ -1057,25 +1417,38 @@ Env_Bake :: struct {
 // Env_Bake_Header prefixes the cached payload, recording every input that changes
 // the baked texels. The payload follows uncompressed, layer-major RGBA16F.
 Env_Bake_Header :: struct #packed {
-	magic:           u64,
-	version:         u32,
-	face_size:       u32,
-	mip_count:       u32,
-	samples:         u32,
-	sky_face_size:   u32,
-	source_size:     i64,
-	source_mtime_ns: i64,
-	sun_direction:   [3]f32,
-	sun_radiance:    [3]f32,
+	magic:                u64,
+	version:              u32,
+	face_size:            u32,
+	mip_count:            u32,
+	samples:              u32,
+	sky_face_size:        u32,
+	irradiance_face_size: u32,
+	sun_band_stride:      u32,
+	source_size:          i64,
+	source_mtime_ns:      i64,
+	source_path_hash:     u64,
+	sun_direction:        [3]f32,
+	sun_radiance:         [3]f32,
+	radiance_max:         f32,
+	sun_band_fraction:    f32,
+	sun_key_luminance:    f32,
 }
 
-// Face-major RGB f32 base radiance cube at the prefilter face resolution.
+// Face-major RGB f32 base radiance cube at the requested face resolution.
 @(private)
-env_build_base_cube :: proc(equirect: ^Env_Equirect) -> []f32 {
-	face_size := ENV_CUBE_FACE_SIZE
+env_build_base_cube_sized :: proc(equirect: ^Env_Equirect, face_size: int) -> []f32 {
 	base := make([]f32, 6 * face_size * face_size * 3)
 	for face in 0 ..< 6 {
+		if env_bake_cancelled() {
+			delete(base)
+			return nil
+		}
 		for y in 0 ..< face_size {
+			if env_bake_cancelled() {
+				delete(base)
+				return nil
+			}
 			for x in 0 ..< face_size {
 				u := (f32(x) + 0.5) / f32(face_size) * 2.0 - 1.0
 				v := (f32(y) + 0.5) / f32(face_size) * 2.0 - 1.0
@@ -1092,8 +1465,13 @@ env_build_base_cube :: proc(equirect: ^Env_Equirect) -> []f32 {
 	return base
 }
 
+@(private)
+env_build_base_cube :: proc(equirect: ^Env_Equirect) -> []f32 {
+	return env_build_base_cube_sized(equirect, ENV_CUBE_FACE_SIZE)
+}
+
 // Box-filtered face-major cube mip chain. Level 0 is the caller-owned base
-// slice; levels 1.. are allocated here.
+// slice; levels 1.. mip_count-1 are allocated here.
 @(private)
 Env_Base_Mip :: struct {
 	data: []f32,
@@ -1101,13 +1479,24 @@ Env_Base_Mip :: struct {
 }
 
 @(private)
-env_build_base_mips :: proc(base: []f32) -> (mips: [ENV_CUBE_MIP_COUNT]Env_Base_Mip) {
-	mips[0] = Env_Base_Mip{data = base, size = ENV_CUBE_FACE_SIZE}
-	for level in 1 ..< ENV_CUBE_MIP_COUNT {
+env_free_base_mips :: proc(mips: ^[ENV_CUBE_MIP_COUNT]Env_Base_Mip, mip_count: int) {
+	for m in 1 ..< mip_count {
+		if mips[m].data != nil do delete(mips[m].data)
+	}
+}
+
+@(private)
+env_build_base_mips_sized :: proc(
+	base: []f32, face_size, mip_count: int,
+) -> (mips: [ENV_CUBE_MIP_COUNT]Env_Base_Mip) {
+	mips[0] = Env_Base_Mip{data = base, size = face_size}
+	for level in 1 ..< mip_count {
+		if env_bake_cancelled() do return mips
 		prev := mips[level - 1]
 		size := max(prev.size / 2, 1)
 		data := make([]f32, 6 * size * size * 3)
 		for face in 0 ..< 6 {
+			if env_bake_cancelled() do return mips
 			for y in 0 ..< size {
 				for x in 0 ..< size {
 					sum: [3]f32
@@ -1133,16 +1522,20 @@ env_build_base_mips :: proc(base: []f32) -> (mips: [ENV_CUBE_MIP_COUNT]Env_Base_
 	return mips
 }
 
+@(private)
+env_build_base_mips :: proc(base: []f32) -> (mips: [ENV_CUBE_MIP_COUNT]Env_Base_Mip) {
+	return env_build_base_mips_sized(base, ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT)
+}
+
 // Returns a layer-major, tightly packed RGBA16F payload: every mip of face 0,
 // then face 1, and so on. Mip 0 is sharp; coarser mips are GGX-prefiltered for
 // split-sum roughness selection. tight packed
 @(private)
-env_build_mip_chain :: proc(base_mips: []Env_Base_Mip) -> []f16 {
-	face_size := ENV_CUBE_FACE_SIZE
-	mips := ENV_CUBE_MIP_COUNT
-
+env_build_mip_chain_sized :: proc(
+	base_mips: []Env_Base_Mip, face_size, mip_count: int,
+) -> []f16 {
 	total_texels := 0
-	for m in 0 ..< mips {
+	for m in 0 ..< mip_count {
 		s := max(face_size >> u32(m), 1)
 		total_texels += s * s
 	}
@@ -1152,14 +1545,22 @@ env_build_mip_chain :: proc(base_mips: []Env_Base_Mip) -> []f16 {
 
 	cursor := 0
 	for face in 0 ..< 6 {
-		for m in 0 ..< mips {
+		if env_bake_cancelled() {
+			delete(out)
+			return nil
+		}
+		for m in 0 ..< mip_count {
 			msize := max(face_size >> u32(m), 1)
-			roughness := f32(m) / f32(mips - 1)
+			roughness := f32(m) / f32(max(mip_count - 1, 1))
 			// Feed the GGX prefilter a box-filtered source whose texel angular
 			// size matches the GGX lobe (~2 * roughness^2). Point stars in an
 			// HDR sky then integrate smoothly instead of producing firefly spikes.
-			base_lod := clamp(2.0 + 2.0 * f32(math.log2(f64(max(m, 1)))), 0.0, f32(mips - 1))
+			base_lod := clamp(2.0 + 2.0 * f32(math.log2(f64(max(m, 1)))), 0.0, f32(len(base_mips) - 1))
 			for y in 0 ..< msize {
+				if env_bake_cancelled() {
+					delete(out)
+					return nil
+				}
 				for x in 0 ..< msize {
 					u := (f32(x) + 0.5) / f32(msize) * 2.0 - 1.0
 					v := (f32(y) + 0.5) / f32(msize) * 2.0 - 1.0
@@ -1183,6 +1584,11 @@ env_build_mip_chain :: proc(base_mips: []Env_Base_Mip) -> []f16 {
 		}
 	}
 	return out
+}
+
+@(private)
+env_build_mip_chain :: proc(base_mips: []Env_Base_Mip) -> []f16 {
+	return env_build_mip_chain_sized(base_mips, ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT)
 }
 
 // Split-sum environment BRDF LUT: A = integral of (1-F)*G_vis, B = integral
@@ -1237,7 +1643,15 @@ env_build_brdf_lut :: proc() -> []f16 {
 env_build_sky_cube :: proc(equirect: ^Env_Equirect, size: int) -> []f16 {
 	out := make([]f16, size * size * 6 * 4)
 	for face in 0 ..< 6 {
+		if env_bake_cancelled() {
+			delete(out)
+			return nil
+		}
 		for y in 0 ..< size {
+			if env_bake_cancelled() {
+				delete(out)
+				return nil
+			}
 			for x in 0 ..< size {
 				u := (f32(x) + 0.5) / f32(size) * 2.0 - 1.0
 				v := (f32(y) + 0.5) / f32(size) * 2.0 - 1.0
@@ -1265,10 +1679,12 @@ env_build_irradiance_cube :: proc(base_mips: []Env_Base_Mip) -> []f16 {
 	size := IRRADIANCE_CUBE_FACE_SIZE
 	out := make([]f16, size * size * 6 * 4)
 	// 8² faces (11.25° texels) are far coarser than the source's stars but still
-	// finer than the smooth cosine kernel this pass integrates.
-	coarse_level := ENV_CUBE_MIP_COUNT - 1
-	for base_mips[coarse_level].size > 8 && coarse_level > 1 do coarse_level -= 1
-	if base_mips[coarse_level].size > 8 do coarse_level = 0
+	// finer than the smooth cosine kernel this pass integrates. Pick the coarsest
+	// mip whose face is still at least 8 texels.
+	coarse_level := 0
+	for coarse_level + 1 < len(base_mips) && base_mips[coarse_level].size > 8 {
+		coarse_level += 1
+	}
 	coarse := base_mips[coarse_level]
 	csize := coarse.size
 	texel_count := 6 * csize * csize
@@ -1278,6 +1694,10 @@ env_build_irradiance_cube :: proc(base_mips: []Env_Base_Mip) -> []f16 {
 	defer delete(weights)
 	inv_csize := 1.0 / f32(csize)
 	for cf in 0 ..< 6 {
+		if env_bake_cancelled() {
+			delete(out)
+			return nil
+		}
 		for cy in 0 ..< csize {
 			for cx in 0 ..< csize {
 				u := (f32(cx) + 0.5) * inv_csize * 2.0 - 1.0
@@ -1294,7 +1714,15 @@ env_build_irradiance_cube :: proc(base_mips: []Env_Base_Mip) -> []f16 {
 	}
 
 	for face in 0 ..< 6 {
+		if env_bake_cancelled() {
+			delete(out)
+			return nil
+		}
 		for y in 0 ..< size {
+			if env_bake_cancelled() {
+				delete(out)
+				return nil
+			}
 			for x in 0 ..< size {
 				u := (f32(x) + 0.5) / f32(size) * 2.0 - 1.0
 				v := (f32(y) + 0.5) / f32(size) * 2.0 - 1.0
@@ -1515,6 +1943,7 @@ env_find_sun :: proc(eq: Env_Equirect) -> (dir: [3]f32, radiance: [3]f32) {
 	best: f32
 	best_x, best_y := 0, 0
 	for y in 0 ..< eq.height {
+		if env_bake_cancelled() do return {}, {}
 		row := y * eq.width * 3
 		for x in 0 ..< eq.width {
 			o := row + x * 3
@@ -1536,6 +1965,7 @@ env_find_sun :: proc(eq: Env_Equirect) -> (dir: [3]f32, radiance: [3]f32) {
 	// Strided: the band is wide, so a quarter of the texels is ample and
 	// keeps the debug-build startup scan cheap.
 	for y := 0; y < eq.height; y += SUN_BAND_STRIDE {
+		if env_bake_cancelled() do return {}, {}
 		row := y * eq.width * 3
 		for x := 0; x < eq.width; x += SUN_BAND_STRIDE {
 			o := row + x * 3
@@ -1581,10 +2011,10 @@ env_find_sun :: proc(eq: Env_Equirect) -> (dir: [3]f32, radiance: [3]f32) {
 
 // Mean of the six 1×1 top mips (the value the shading pass uses for auto-exposure).
 @(private)
-env_average_radiance :: proc(pixels: []f16) -> [3]f32 {
+env_average_radiance_sized :: proc(pixels: []f16, face_size, mip_count: int) -> [3]f32 {
 	per_face := 0
-	for m in 0 ..< ENV_CUBE_MIP_COUNT {
-		s := max(ENV_CUBE_FACE_SIZE >> u32(m), 1)
+	for m in 0 ..< mip_count {
+		s := max(face_size >> u32(m), 1)
 		per_face += s * s * 4
 	}
 	sum: [3]f32
@@ -1595,6 +2025,11 @@ env_average_radiance :: proc(pixels: []f16) -> [3]f32 {
 		}
 	}
 	return {sum[0] / 6.0, sum[1] / 6.0, sum[2] / 6.0}
+}
+
+@(private)
+env_average_radiance :: proc(pixels: []f16) -> [3]f32 {
+	return env_average_radiance_sized(pixels, ENV_CUBE_FACE_SIZE, ENV_CUBE_MIP_COUNT)
 }
 
 // env_equirect_sample bilinearly samples an equirectangular HDR for `dir`.

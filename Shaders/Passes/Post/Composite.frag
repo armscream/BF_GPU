@@ -214,34 +214,46 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
     if (dense == INVALID_INDEX) return scene;
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 
-    vec3 worldPos = ReconstructWorldPosition(uv, depth, cam.viewProjVulkanInv);
-    vec3 toPoint = worldPos - cam.eye.xyz;
-    float distance = length(toPoint);
-    vec3 dir = distance > 1e-5 ? toPoint / distance : vec3(0.0, 0.0, -1.0);
-    if (depth >= 1.0) distance = ctx.data.fogMaxDistance;
+    	vec3 worldPos = ReconstructWorldPosition(uv, depth, cam.viewProjVulkanInv);
+    	vec3 toPoint = worldPos - cam.eye.xyz;
+    	float distance = length(toPoint);
+    	vec3 dir = distance > 1e-5 ? toPoint / distance : vec3(0.0, 0.0, -1.0);
+    	// With the aerial-perspective LUT active the analytic height fog is a local
+    	// ground-mist layer only; the LUT owns long-range scattering.
+    	float fogMax = ctx.data.fogMaxDistance;
+    	if (ctx.data.skyMode >= 1u) {
+    		fogMax = fogMax > 0.0 ? min(fogMax, 750.0) : 750.0;
+    	}
+    	if (depth >= 1.0) distance = fogMax;
 
-    float od = bf_fog_optical_depth(
-        cam.eye.y, dir.y, distance,
-        density, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
-        ctx.data.fogStart, ctx.data.fogMaxDistance);
-    float transmittance = exp(-max(od, 0.0));
+    	float od = bf_fog_optical_depth(
+    		cam.eye.y, dir.y, distance,
+    		density, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
+    		ctx.data.fogStart, fogMax);
+    	float transmittance = exp(-max(od, 0.0));
 
-    // Key light mirrors Traditional.frag so the scattering glow matches the
-    // direct term.
-    vec3 envSun = vec3(ctx.data.sunDirX, ctx.data.sunDirY, ctx.data.sunDirZ);
-    vec3 keyL = dot(envSun, envSun) > 0.25 ? normalize(envSun) : normalize(vec3(0.60, 0.55, -0.45));
-    vec3 keyRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
-    if (dot(keyRadiance, keyRadiance) < 1e-4) keyRadiance = vec3(1.15, 1.12, 1.06);
-    if (ctx.data.directionLightCount > 0u && BF_BUFFER_PRESENT(ctx.data.directionLightDataBufferAddr)) {
-        GpuDirectionalLight first = GET_DIRECTIONAL_LIGHT(ctx.data.directionLightDataBufferAddr, 0u);
-        keyL = normalize(first.directionIntensity.xyz);
-        keyRadiance = first.colour.rgb * first.directionIntensity.w;
-    }
+    	// Key light mirrors Traditional.frag so the scattering glow matches the
+    	// direct term.
+    	vec3 envSun = vec3(ctx.data.sunDirX, ctx.data.sunDirY, ctx.data.sunDirZ);
+    	vec3 keyL = dot(envSun, envSun) > 0.25 ? normalize(envSun) : normalize(vec3(0.60, 0.55, -0.45));
+    	vec3 keyRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
+    	if (dot(keyRadiance, keyRadiance) < 1e-4) keyRadiance = vec3(1.15, 1.12, 1.06);
+    	if (ctx.data.directionLightCount > 0u && BF_BUFFER_PRESENT(ctx.data.directionLightDataBufferAddr)) {
+    		GpuDirectionalLight first = GET_DIRECTIONAL_LIGHT(ctx.data.directionLightDataBufferAddr, 0u);
+    		keyL = normalize(first.directionIntensity.xyz);
+    		keyRadiance = first.colour.rgb * first.directionIntensity.w;
+    	}
 
-    float phase = bf_fog_phase(dot(dir, keyL), ctx.data.fogAnisotropy);
-    vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB);
-    vec3 inscatter = fogColour + keyRadiance * ctx.data.fogSunScatter * max(ctx.data.fogSunScatterScale, 0.0) * phase;
-    return scene * transmittance + inscatter * (1.0 - transmittance);
+    	float phase = bf_fog_phase(dot(dir, keyL), ctx.data.fogAnisotropy);
+    	vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB);
+    	if ((ctx.data.skyFlags & 2u) != 0u) {
+    		// Under the procedural atmosphere the in-scatter follows the sky and sun
+    		// instead of reading as a fixed authored RGB.
+    		vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
+    		fogColour = mix(fogColour, skyAmbient * 0.55 + keyRadiance * 0.06, 0.65);
+    	}
+    	vec3 inscatter = fogColour + keyRadiance * ctx.data.fogSunScatter * max(ctx.data.fogSunScatterScale, 0.0) * phase;
+    	return scene * transmittance + inscatter * (1.0 - transmittance);
 }
 
 vec3 bf_light_complexity() {

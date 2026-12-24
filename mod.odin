@@ -150,6 +150,8 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		Core.SERVICE_REGISTRY_API_VERSION,
 	)
 	reg := cast(^Core.Service_Registry)reg_query
+	// A DLL links its own Core: point the SDK service helpers at the host registry.
+	if reg != nil do Core.engine_sdk_bind_registry(reg)
 	renderer_set_lib_context(reg, ctx)
 	window_set_lib_context(reg, ctx)
 	if state_raw := Core.lib_context_query(

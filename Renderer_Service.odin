@@ -467,11 +467,7 @@ renderer_service_set_atmosphere_settings :: proc(settings: ^Core.Atmosphere_Sett
 	if next.mode != .HDRI && next.mode != .Hybrid && next.mode != .Procedural {
 		next.mode = .HDRI
 	}
-	prev := BF_GPU_STATE.module.atmosphere
 	BF_GPU_STATE.module.atmosphere = next
-	if prev != next {
-		vulkan_atmosphere_mark_dirty()
-	}
 }
 
 renderer_service_volumetric_fog_settings :: proc(out: ^Core.Volumetric_Fog_Settings) {
