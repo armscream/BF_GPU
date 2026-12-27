@@ -30,6 +30,9 @@ Vulkan_Traditional_State :: struct {
 	// Depth-only prepass over the opaque bucket; shading tests LESS_OR_EQUAL with
 	// depth write off, so each covered pixel runs the full shader once.
 	pipeline_depth_prepass: rawptr,
+	// Single-sample sibling for extension scene passes (thermal G-buffer) whose
+	// targets are not multisampled.
+	pipeline_depth_prepass_single: rawptr,
 	depth_prepass_shader:   rawptr,
 	// Temperature G-buffer pass; single-sample, depth-tested against resolved depth.
 	pipeline_opaque_no_depth: rawptr,
@@ -46,6 +49,7 @@ Vulkan_Traditional_State :: struct {
 	pipeline_opaque_no_depth_static:      rawptr,
 	pipeline_opaque_no_depth_cull_back_static: rawptr,
 	pipeline_depth_prepass_static:        rawptr,
+	pipeline_depth_prepass_single_static: rawptr,
 
 	// Debug pipelines (DEBUG only): wireframe (fillModeNonSolid) and overdraw.
 	pipeline_wireframe_opaque:      rawptr,
@@ -345,12 +349,14 @@ vulkan_traditional_destroy_pipelines :: proc() {
 		state.pipeline_opaque_no_depth,
 		state.pipeline_opaque_no_depth_cull_back,
 		state.pipeline_depth_prepass,
+		state.pipeline_depth_prepass_single,
 		state.pipeline_opaque_static,
 		state.pipeline_opaque_cull_back_static,
 		state.pipeline_transparent_static,
 		state.pipeline_opaque_no_depth_static,
 		state.pipeline_opaque_no_depth_cull_back_static,
 		state.pipeline_depth_prepass_static,
+		state.pipeline_depth_prepass_single_static,
 		state.pipeline_wireframe_opaque,
 		state.pipeline_wireframe_transparent,
 		state.pipeline_overdraw,
@@ -377,12 +383,14 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	state.pipeline_opaque_no_depth       = nil
 	state.pipeline_opaque_no_depth_cull_back = nil
 	state.pipeline_depth_prepass         = nil
+	state.pipeline_depth_prepass_single  = nil
 	state.pipeline_opaque_static         = nil
 	state.pipeline_opaque_cull_back_static = nil
 	state.pipeline_transparent_static      = nil
 	state.pipeline_opaque_no_depth_static  = nil
 	state.pipeline_opaque_no_depth_cull_back_static = nil
 	state.pipeline_depth_prepass_static    = nil
+	state.pipeline_depth_prepass_single_static = nil
 	state.pipeline_wireframe_opaque      = nil
 	state.pipeline_wireframe_transparent = nil
 	state.pipeline_overdraw              = nil
@@ -1446,7 +1454,9 @@ vulkan_traditional_build_overdraw_pipeline :: proc() -> bool {
 @(private) TR_BUILD_NO_DEPTH_STATIC            :: 9
 @(private) TR_BUILD_NO_DEPTH_CULL_BACK_STATIC  :: 10
 @(private) TR_BUILD_DEPTH_PREPASS_STATIC       :: 11
-@(private) TR_BUILD_JOB_COUNT                  :: 12
+@(private) TR_BUILD_DEPTH_PREPASS_SINGLE        :: 12
+@(private) TR_BUILD_DEPTH_PREPASS_SINGLE_STATIC :: 13
+@(private) TR_BUILD_JOB_COUNT                   :: 14
 
 // Compiles vert + frag and builds base graphics pipelines in parallel.
 // Outline / wireframe / overdraw variants are built lazily on demand.
@@ -1582,6 +1592,13 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	}
 	descs[TR_BUILD_DEPTH_PREPASS] = depth_desc
 
+	// Single-sample sibling used by extension scene passes whose targets are
+	// not multisampled (the MSAA pipeline above mismatches those render passes).
+	depth_single_desc := depth_desc
+	depth_single_desc.name = "BF_GPU.Traditional.DepthPrepass.Single"
+	depth_single_desc.samples = 1
+	descs[TR_BUILD_DEPTH_PREPASS_SINGLE] = depth_single_desc
+
 	// Static-vertex siblings. If TraditionalStatic.vert failed, descriptors stay
 	// valid with nil stored handles so the recorder falls back to full vertex.
 	static_opaque := base
@@ -1590,6 +1607,7 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	static_no_depth := no_depth_desc
 	static_no_depth_back := no_depth_back_desc
 	static_depth := depth_desc
+	static_depth_single := depth_single_desc
 	if vert_static != nil {
 		static_opaque.vertex_shader = vert_static
 		static_cull_back.vertex_shader = vert_static
@@ -1597,12 +1615,14 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		static_no_depth.vertex_shader = vert_static
 		static_no_depth_back.vertex_shader = vert_static
 		static_depth.vertex_shader = vert_static
+		static_depth_single.vertex_shader = vert_static
 		static_opaque.name = "BF_GPU.Traditional.Opaque.Static"
 		static_cull_back.name = "BF_GPU.Traditional.Opaque.CullBack.Static"
 		static_transparent.name = "BF_GPU.Traditional.Transparent.Static"
 		static_no_depth.name = "BF_GPU.Traditional.Opaque.NoDepth.Static"
 		static_no_depth_back.name = "BF_GPU.Traditional.Opaque.NoDepth.CullBack.Static"
 		static_depth.name = "BF_GPU.Traditional.DepthPrepass.Static"
+		static_depth_single.name = "BF_GPU.Traditional.DepthPrepass.Single.Static"
 	}
 	descs[TR_BUILD_OPAQUE_STATIC]             = static_opaque
 	descs[TR_BUILD_CULL_BACK_STATIC]          = static_cull_back
@@ -1610,6 +1630,7 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	descs[TR_BUILD_NO_DEPTH_STATIC]           = static_no_depth
 	descs[TR_BUILD_NO_DEPTH_CULL_BACK_STATIC] = static_no_depth_back
 	descs[TR_BUILD_DEPTH_PREPASS_STATIC]      = static_depth
+	descs[TR_BUILD_DEPTH_PREPASS_SINGLE_STATIC] = static_depth_single
 
 	cache_data, _ := vulkan_load_pipeline_cache_file()
 	defer if cache_data != nil do delete(cache_data)
@@ -1635,6 +1656,8 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	if depth_fresh {
 		state.pipeline_depth_prepass = results[TR_BUILD_DEPTH_PREPASS]
 		state.pipeline_depth_prepass_static = results[TR_BUILD_DEPTH_PREPASS_STATIC]
+		state.pipeline_depth_prepass_single = results[TR_BUILD_DEPTH_PREPASS_SINGLE]
+		state.pipeline_depth_prepass_single_static = results[TR_BUILD_DEPTH_PREPASS_SINGLE_STATIC]
 		if state.pipeline_depth_prepass != nil {
 			state.depth_prepass_shader = depth_frag
 		} else {

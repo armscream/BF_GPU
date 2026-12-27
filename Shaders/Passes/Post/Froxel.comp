@@ -60,7 +60,7 @@ float froxel_shadow(vec3 worldPos, float viewDepth, ShadowCascadeBuffer scb) {
     float angle = noise * 6.28318530718;
     float rc = cos(angle);
     float rs = sin(angle);
-    float radiusUV = 1.5 / float(BF_SHADOW_MAP_SIZE);
+    float radiusUV = 1.5 * scb.data.params2.x;
     float visible = 0.0;
     for (int i = 0; i < 4; ++i) {
         vec2 offset = bf_pcss_disk(i, 4, rc, rs) * radiusUV;

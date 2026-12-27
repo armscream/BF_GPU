@@ -33,9 +33,7 @@ layout(push_constant) uniform PushConstants {
    TraditionalMeshletPassPC pc;
 };
 
-// Mirrors Gpu_Draw_Group (Gpu_Types.odin). The buffer-reference block comes
-// from Common/ShadowCascade.glsl; the per-cascade shadow command list is
-// emitted in draw-group order, so gl_DrawID names the group directly.
+// Mirrors Gpu_Draw_Group (Gpu_Types.odin).
 
 void main() {
     // Read the frame context through the push-constant buffer reference instead
@@ -50,13 +48,9 @@ void main() {
     //    Indirect draws resolve it through the compact descriptor index the
     //    compaction pass wrote for gl_DrawID; when compaction is unavailable
     //    the address is 0 and the sparse candidate order is still used.
-    //    The per-cascade shadow cull path emits commands in draw-group order,
-    //    so it resolves the descriptor straight from the group table.
     uint descriptorIndex = pc.baseDescriptorOffset;
     if (pc.renderMode == 0u || pc.renderMode == 1u) {
-        if (pc.renderMode == 1u && BF_BUFFER_PRESENT(pc.shadowDrawGroupBufferAddr)) {
-            descriptorIndex = (pc.shadowDrawGroupBufferAddr).data[gl_DrawIDARB].descriptorIndex;
-        } else if (BF_BUFFER_PRESENT(pc.compactDescriptorBufferAddr)) {
+        if (BF_BUFFER_PRESENT(pc.compactDescriptorBufferAddr)) {
             // The compact descriptor list is split by material class, the same
             // as the command list, so the class region base is added here.
             descriptorIndex = GET_COMPACT_DESCRIPTOR_INDEX(
@@ -78,22 +72,13 @@ void main() {
         // the culled instance range is not consulted.
         entityId = pc.overrideEntity;
     } else {
-        // Per-cascade shadow culling rewrites each cascade's instance list; the
-        // cascade region base is added so the shared descriptor still names the
-        // command's local range.
         instanceIndex = desc.instanceOffset + gl_InstanceIndex;
-        uint rawEntityData;
-        if (pc.renderMode == 1u && BF_BUFFER_PRESENT(pc.shadowInstanceBufferAddr)) {
-            instanceIndex = desc.instanceOffset + pc.shadowCascadeIndex * pc.shadowInstanceStride + gl_InstanceIndex;
-            rawEntityData = (pc.shadowInstanceBufferAddr).data[instanceIndex];
-        } else {
-            rawEntityData = (ctxRef.data.globalInstanceIndexBufferAddr).data[instanceIndex];
-            // Main opaque pass: the geometry culling resolved the model /
-            // transform / material indices once per visible instance and wrote
-            // them next to the entity id, so skip the per-vertex sparse lookups.
-            useInstanceMeta = ctxRef.data.instanceMetaValid != 0u &&
-                              BF_BUFFER_PRESENT(ctxRef.data.globalInstanceMetaBufferAddr);
-        }
+        uint rawEntityData = (ctxRef.data.globalInstanceIndexBufferAddr).data[instanceIndex];
+        // Main opaque pass: the geometry culling resolved the model /
+        // transform / material indices once per visible instance and wrote
+        // them next to the entity id, so skip the per-vertex sparse lookups.
+        useInstanceMeta = ctxRef.data.instanceMetaValid != 0u &&
+                          BF_BUFFER_PRESENT(ctxRef.data.globalInstanceMetaBufferAddr);
         entityId = rawEntityData & ~(1u << 31); // Clear the culling bit mask
     }
 

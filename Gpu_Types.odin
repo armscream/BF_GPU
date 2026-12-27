@@ -1259,9 +1259,16 @@ Gpu_Frame_Global_Context :: struct {
 	wind_field_size:            u32,
 	wind_field_valid:           u32,
 	_wind_field_pad:            u32,
+
+	// Extension scene passes with an alternate camera cannot use the main
+	// camera's Forward+ clusters; 1 makes the shading loops scan the full
+	// point/spot pools instead.
+	forward_plus_full_pool:    u32,
+	_forward_plus_full_pool_pad: u32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1872)
+#assert(size_of(Gpu_Frame_Global_Context) == 1880)
+#assert(offset_of(Gpu_Frame_Global_Context, forward_plus_full_pool) == 1872)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_buffer_addr) == 1840)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_origin_x) == 1848)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_size) == 1860)
@@ -1401,31 +1408,6 @@ PC_Traditional_Meshlet_Pass :: struct {
 	// Traditional shading toggles (TR_SHADING_*). Was padding; the layout is
 	// unchanged, so shader and host stay in sync.
 	shading_flags:                    u32,
-	// Per-cascade shadow culling outputs (BF_GPU_SHADOW_CASCADE_CULL). When
-	// shadow_instance_buffer_addr != 0 the shadow vertex pass reads instances
-	// from the cascade's compacted list at
-	// desc.instance_offset + shadow_cascade_index * shadow_instance_stride + i,
-	// and resolves its descriptor from shadow_draw_group_buffer_addr[gl_DrawID].
-	shadow_instance_buffer_addr:     u64,
-	shadow_draw_group_buffer_addr:   u64,
-	shadow_instance_stride:          u32,
-}
-
-// PC_Shadow_Cascade_Cull drives Passes/Shadow/ShadowCascadeCull.comp. One
-// workgroup owns one (cascade, draw group) pair and rewrites that group's
-// command into the cascade's region with only the casters inside the cascade.
-PC_Shadow_Cascade_Cull :: struct {
-	frame_global_context_buffer_addr: u64,
-	draw_group_buffer_addr:           u64,
-	cascade_buffer_addr:              u64,
-	shadow_command_buffer_addr:       u64,
-	shadow_instance_buffer_addr:      u64,
-	// Optional per-cascade (tested, kept) counters, 0 when stats are off.
-	shadow_stats_buffer_addr:         u64,
-	instance_stride:                  u32,
-	cascade_count:                    u32,
-	group_stride:                     u32,
-	group_count:                      u32,
 }
 
 // SHADOW_CASCADE_MAX is the array-layer count of the directional shadow map and
@@ -1448,6 +1430,8 @@ Gpu_Shadow_Cascade_Data :: struct {
 	// x = active cascade count, y = tan(angular_radius) * softness,
 	// z = cascade blend band (fraction), w = maximum PCSS radius in UV.
 	params:         mth.Vec4,
+	// x = 1 / shadow map size (texels in UV), y = shadow map size.
+	params2:        mth.Vec4,
 }
 
 // Traditional shading flag bits (must match Traditional.frag).
@@ -1460,7 +1444,7 @@ TR_SHADING_BINDLESS_BYPASS :: u32(1 << 1)
 // hard-discarding, so the sample mask comes from the coverage.
 TR_SHADING_ALPHA_TO_COVERAGE :: u32(1 << 2)
 
-#assert(size_of(PC_Traditional_Meshlet_Pass) == 88)
+#assert(size_of(PC_Traditional_Meshlet_Pass) == 64)
 
 // Push-constant block for DrawCompaction.comp; the pass reads the sparse
 // candidate command buffer via the host-built draw group table and writes the

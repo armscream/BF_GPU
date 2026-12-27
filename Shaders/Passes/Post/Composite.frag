@@ -224,7 +224,7 @@ float bf_fog_shadow_tap(vec3 worldPos, float viewDepth, vec3 lightDir) {
     float angle = noise * 6.28318530718;
     float rc = cos(angle);
     float rs = sin(angle);
-    float radiusUV = 1.0 / float(BF_SHADOW_MAP_SIZE);
+    float radiusUV = scb.data.params2.x;
     float visible = 0.0;
     for (int i = 0; i < 4; ++i) {
         vec2 offset = bf_pcss_disk(i, 4, rc, rs) * radiusUV;
@@ -236,12 +236,62 @@ float bf_fog_shadow_tap(vec3 worldPos, float viewDepth, vec3 lightDir) {
     return visible * 0.25;
 }
 
+// Analytic fallback for local fog volume entities when the froxel grid is off
+// (low tier): ray/AABB clipped optical depth with a midpoint density sample.
+void bf_local_fog_volumes(
+    FrameContextBuffer ctx, vec3 eye, vec3 dir, float maxDist,
+    out float od, out vec3 colourWeighted
+) {
+    od = 0.0;
+    colourWeighted = vec3(0.0);
+    if (ctx.data.fogVolumeCount == 0u || !BF_BUFFER_PRESENT(ctx.data.fogVolumeBufferAddr)) return;
+    FogVolumeBuffer volumes = ctx.data.fogVolumeBufferAddr;
+    uint count = min(ctx.data.fogVolumeCount, 64u);
+    for (uint vi = 0u; vi < count; ++vi) {
+        FogVolume v = volumes.data[vi];
+        if (v.params.x <= 0.5) continue;
+        vec3 bmin = v.boxMinRadius.xyz;
+        vec3 bmax = v.boxMaxDensity.xyz;
+        float t0 = 0.0;
+        float t1 = maxDist;
+        for (int axis = 0; axis < 3; ++axis) {
+            float o = eye[axis];
+            float d = dir[axis];
+            if (abs(d) < 1e-6) {
+                if (o < bmin[axis] || o > bmax[axis]) { t0 = 1.0; t1 = 0.0; break; }
+            } else {
+                float a = (bmin[axis] - o) / d;
+                float b = (bmax[axis] - o) / d;
+                if (a > b) { float tmp = a; a = b; b = tmp; }
+                t0 = max(t0, a);
+                t1 = min(t1, b);
+                if (t0 >= t1) break;
+            }
+        }
+        if (t1 <= t0) continue;
+        vec3 p = eye + dir * (0.5 * (t0 + t1));
+        vec3 ext = max(bmax - bmin, vec3(1e-4));
+        vec3 d = min(p - bmin, bmax - p);
+        float edge = clamp(min(min(d.x, d.y), d.z) / (0.15 * min(min(ext.x, ext.y), ext.z)), 0.0, 1.0);
+        edge = edge * edge * (3.0 - 2.0 * edge);
+        float centerY = 0.5 * (bmin.y + bmax.y);
+        float fall = exp(-max(v.colorFalloff.a, 0.0) * max(p.y - centerY, 0.0));
+        float localDensity = max(v.boxMaxDensity.w, 0.0) * fall * edge;
+        if (localDensity <= 0.0) continue;
+        float span = t1 - t0;
+        od += localDensity * span;
+        colourWeighted += v.colorFalloff.rgb * localDensity * span;
+    }
+}
+
 // Scene-referred fog: attenuate the shaded colour and add the ambient + sun
 // in-scattering. Depth >= 1 is sky; the path is clamped to the configured
 // max distance so the sky gains aerial perspective without a finite hit.
 vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, float blend) {
     float density = ctx.data.fogDensity * max(ctx.data.fogDensityScale, 0.0) * clamp(blend, 0.0, 1.0);
-    if (density <= 0.0) return scene;
+    bool froxelActive = ctx.data.froxelWidth > 0u && ctx.data.froxelHeight > 0u && ctx.data.froxelSlices > 0u;
+    bool localFallback = !froxelActive && ctx.data.fogVolumeCount > 0u;
+    if (density <= 0.0 && !localFallback) return scene;
     uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (dense == INVALID_INDEX) return scene;
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
@@ -258,32 +308,40 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
     	}
     	if (depth >= 1.0) distance = fogMax;
 
-    	float od = bf_fog_optical_depth(
-    		cam.eye.y, dir.y, distance,
-    		density, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
-    		ctx.data.fogStart, fogMax);
-    	float transmittance = exp(-max(od, 0.0));
+	float od = bf_fog_optical_depth(
+		cam.eye.y, dir.y, distance,
+		density, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
+		ctx.data.fogStart, fogMax);
+	float localOd = 0.0;
+	vec3 localColourWeighted = vec3(0.0);
+	if (localFallback) {
+		float localMax = fogMax > 0.0 ? min(distance, fogMax) : distance;
+		bf_local_fog_volumes(ctx, cam.eye.xyz, dir, localMax, localOd, localColourWeighted);
+		od += localOd;
+	}
+	float transmittance = exp(-max(od, 0.0));
     	float vanish = 1.0 - transmittance;
     	if (vanish <= 1e-5) return scene;
 
-    	// Key light mirrors Traditional.frag so the scattering glow matches the
-    	// direct term.
-    	vec3 envSun = vec3(ctx.data.sunDirX, ctx.data.sunDirY, ctx.data.sunDirZ);
-    	vec3 keyL = dot(envSun, envSun) > 0.25 ? normalize(envSun) : normalize(vec3(0.60, 0.55, -0.45));
-    	vec3 keyRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
-    	Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
-    	bool moonKey = (ctx.data.skyFlags & 2u) != 0u && atmo.sunDir.y <= 0.02;
-    	if (moonKey) {
-    		keyL = bf_atmo_moon_dir(atmo);
-    		keyRadiance = bf_atmo_moon_radiance(atmo) * bf_atmo_night_factor(atmo);
-    	}
-    	if (dot(keyRadiance, keyRadiance) < 1e-4) keyRadiance = vec3(1.15, 1.12, 1.06);
-    	if (ctx.data.directionLightCount > 0u && BF_BUFFER_PRESENT(ctx.data.directionLightDataBufferAddr)) {
-    		GpuDirectionalLight first = GET_DIRECTIONAL_LIGHT(ctx.data.directionLightDataBufferAddr, 0u);
-    		keyL = normalize(first.directionIntensity.xyz);
-    		keyRadiance = first.colour.rgb * first.directionIntensity.w;
-    		moonKey = false;
-    	}
+     	// Key light mirrors Traditional.frag so the scattering glow matches the
+     	// direct term.
+     	vec3 envSun = vec3(ctx.data.sunDirX, ctx.data.sunDirY, ctx.data.sunDirZ);
+     	vec3 keyL = dot(envSun, envSun) > 0.25 ? normalize(envSun) : normalize(vec3(0.60, 0.55, -0.45));
+     	vec3 keyRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
+     	bool proceduralSky = (ctx.data.skyFlags & 2u) != 0u;
+     	Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
+     	bool moonKey = proceduralSky && atmo.sunDir.y <= 0.02;
+     	if (moonKey) {
+     		keyL = bf_atmo_moon_dir(atmo);
+     		keyRadiance = bf_atmo_moon_radiance(atmo) * bf_atmo_night_factor(atmo);
+     	}
+     	if (!proceduralSky && dot(keyRadiance, keyRadiance) < 1e-4) keyRadiance = vec3(1.15, 1.12, 1.06);
+     	if (!proceduralSky && ctx.data.directionLightCount > 0u && BF_BUFFER_PRESENT(ctx.data.directionLightDataBufferAddr)) {
+     		GpuDirectionalLight first = GET_DIRECTIONAL_LIGHT(ctx.data.directionLightDataBufferAddr, 0u);
+     		keyL = normalize(first.directionIntensity.xyz);
+     		keyRadiance = first.colour.rgb * first.directionIntensity.w;
+     		moonKey = false;
+     	}
 
 	float phase = bf_fog_phase(dot(dir, keyL), ctx.data.fogAnisotropy);
 	// Midnight fog follows the dark night sky instead of the gameplay moon
@@ -295,10 +353,14 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
 		// Under the procedural atmosphere the in-scatter follows the sky and sun
 		// instead of reading as a fixed authored RGB.
 		vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
-		fogColour = mix(
-			fogColour,
-			(skyAmbient * 0.55 + keyRadiance * 0.06) * fogNightScale,
-			mix(0.65, 1.0, fogNightF));
+	     	fogColour = mix(
+	     		fogColour,
+	     		(skyAmbient * 0.55 + keyRadiance * 0.06) * fogNightScale,
+	     		mix(0.65, 1.0, fogNightF));
+	     	}
+	if (localOd > 1e-5) {
+		vec3 localColour = localColourWeighted / localOd;
+		fogColour = mix(fogColour, localColour * fogNightScale, clamp(localOd / max(od, 1e-5), 0.0, 1.0));
 	}
     	vec3 samplePos = cam.eye.xyz + dir * min(distance, fogMax);
     	float viewDepth = -(cam.view * vec4(samplePos, 1.0)).z;

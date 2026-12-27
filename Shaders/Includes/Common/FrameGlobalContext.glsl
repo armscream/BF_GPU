@@ -464,6 +464,9 @@ struct FrameGlobalContext {
 	    uint windFieldSize;
 	    uint windFieldValid;
 	    uint windFieldPad;
+	    // 1 = scan the full point/spot pools instead of the main-camera clusters.
+	    uint forwardPlusFullPool;
+	    uint forwardPlusFullPoolPad;
 	};
 
 #ifndef __cplusplus

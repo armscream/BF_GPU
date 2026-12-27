@@ -352,7 +352,9 @@ extension_hooks_on_frame_end :: proc(cmd: vk.CommandBuffer) -> bool {
 
 extension_has_post_hooks :: proc() -> bool {
 	for ext in EXTENSION_HOST_STATE.extensions {
-		if ext.initialized && !ext.failed && ext.hooks.on_after_composite != nil do return true
+		if !ext.initialized || ext.failed || ext.hooks.on_after_composite == nil do continue
+		if ext.hooks.post_active != nil && !ext.hooks.post_active(ext.user) do continue
+		return true
 	}
 	return false
 }
@@ -1288,8 +1290,11 @@ extension_scene_patch_context :: proc(
 		}
 	}
 	if desc.disable_forward_plus {
+		// The main-camera cluster lists do not match an alternate view; scan
+		// the full point/spot pools instead.
 		patched.enable_forward_plus_point_lights = 0
 		patched.enable_forward_plus_spot_lights = 0
+		patched.forward_plus_full_pool = 1
 	}
 	return
 }
@@ -1372,7 +1377,14 @@ extension_host_scene_pass :: proc(desc: ^Extension_Scene_Pass_Desc) -> bool {
 	if desc.depth_prepass {
 		prepass_raw := desc.depth_pipeline
 		if prepass_raw == nil {
-			prepass_raw = traditional_pick(st.pipeline_depth_prepass, st.pipeline_depth_prepass_static)
+			// Extension targets are single-sample; use the matching prepass variant.
+			prepass_raw = traditional_pick(
+				st.pipeline_depth_prepass_single,
+				st.pipeline_depth_prepass_single_static,
+			)
+			if prepass_raw == nil {
+				prepass_raw = traditional_pick(st.pipeline_depth_prepass, st.pipeline_depth_prepass_static)
+			}
 		}
 		prepass_pipeline, prepass_layout := vulkan_pipeline_vk(prepass_raw)
 		if prepass_pipeline != {} && prepass_layout != {} {
@@ -1559,6 +1571,7 @@ extension_host_composite_view :: proc(desc: ^Extension_Composite_Desc) -> bool {
 			if desc.disable_forward_plus {
 				patched.enable_forward_plus_point_lights = 0
 				patched.enable_forward_plus_spot_lights = 0
+				patched.forward_plus_full_pool = 1
 			}
 			if !extension_scene_upload_view_context(cmd, &patched) do return false
 			frame_addr = fc.buffers[Gpu_Buffer_Kind.Extension_View_Frame_Context].device_addr
@@ -1744,7 +1757,10 @@ extension_host_get_frame_context_addr :: proc() -> u64 {
 	return BF_GPU_STATE.module.frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
 }
 
-extension_host_aux_view_supported :: proc() -> bool {
+	extension_host_aux_view_supported :: proc() -> bool {
+	// Low-tier devices fall back to screen-space scope magnification instead of
+	// paying for a second full geometry pass.
+	if gpu_low_tier() do return false
 	return vulkan_traditional_initialized() &&
 		vulkan_traditional_geometry_ready() &&
 		vulkan_traditional_msaa_samples() == 1

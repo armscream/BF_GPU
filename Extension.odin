@@ -9,7 +9,7 @@ package BF_GPU
 
 import vk "vendor:vulkan"
 
-EXTENSION_ABI_VERSION :: u32(1)
+EXTENSION_ABI_VERSION :: u32(2)
 
 // extension_vk_format maps an extension-facing Image_Format to its Vulkan format.
 extension_vk_format :: proc(format: Image_Format) -> vk.Format {
@@ -128,7 +128,9 @@ Extension_Shader_Pipeline_Desc :: struct {
 // nil color_pipeline selects the renderer's standard traditional scene
 // pipelines; non-nil renders the opaque bucket with the supplied pipeline
 // (used by optics-style material G-buffers). depth_pipeline overrides the core
-// depth-only prepass used when depth_prepass is set.
+// depth-only prepass used when depth_prepass is set. disable_forward_plus skips
+// the main-camera Forward+ clusters (invalid for an alternate camera) and makes
+// the shading loops scan the full point/spot pools instead.
 Extension_Scene_Pass_Desc :: struct {
 	api_version:          u32,
 	size:                 u32,
@@ -240,6 +242,9 @@ Renderer_Extension_Hooks :: struct {
 	// The extension may read ldr_bindless and write back through host.blit_target
 	// into ldr_target (or simply record its own targets).
 	on_after_composite:     proc(user: rawptr, info: ^Extension_Frame_Info) -> bool,
+	// Optional: true when on_after_composite will actually write the LDR target
+	// this frame. nil keeps the old behaviour (always active).
+	post_active:            proc(user: rawptr) -> bool,
 	on_frame_end:           proc(user: rawptr, cmd: vk.CommandBuffer) -> bool,
 	on_shutdown:            proc(user: rawptr),
 }

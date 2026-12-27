@@ -435,21 +435,6 @@ culling_dynamic_fallback_requires_uncovered_dynamic_subset :: proc(t: ^testing.T
 	testing.expect(t, !culling_dynamic_fallback(false, 0, 0))
 }
 
-// The per-cascade shadow cull toggle is off unless the env opts in, and its
-// push-constant block must stay inside the 128-byte minimum.
-@(test)
-shadow_cascade_cull_parse_and_pc_layout :: proc(t: ^testing.T) {
-	testing.expect(t, !shadow_cascade_cull_parse(""))
-	testing.expect(t, !shadow_cascade_cull_parse("0"))
-	testing.expect(t, !shadow_cascade_cull_parse("off"))
-	testing.expect(t, !shadow_cascade_cull_parse("false"))
-	testing.expect(t, shadow_cascade_cull_parse("1"))
-	testing.expect(t, shadow_cascade_cull_parse("on"))
-
-	testing.expect(t, size_of(PC_Traditional_Meshlet_Pass) <= 128)
-	// 6 u64 addresses + 4 u32 = 64 bytes, std430-aligned.
-	testing.expect_value(t, size_of(PC_Shadow_Cascade_Cull), 64)
-}
 
 @(test)
 morton_split_clusters_dynamic_or_everything :: proc(t: ^testing.T) {
@@ -684,6 +669,7 @@ shadow_view_depth_to_ndc_maps_near_to_zero_and_far_to_one :: proc(t: ^testing.T)
 @(test)
 shadow_fit_cascade_produces_finite_projection :: proc(t: ^testing.T) {
 	defer VULKAN_SHADOW_STATE = {}
+	VULKAN_SHADOW_STATE.map_size = SHADOW_MAP_SIZE_HIGH
 	camera := Gpu_Camera {
 		view             = mth.MAT4_IDENTITY,
 		view_inv         = mth.MAT4_IDENTITY,
@@ -704,60 +690,6 @@ shadow_fit_cascade_produces_finite_projection :: proc(t: ^testing.T) {
 	testing.expect(t, VULKAN_SHADOW_STATE.depth_far[0] > VULKAN_SHADOW_STATE.depth_near[0])
 }
 
-@(test)
-shadow_cache_reuses_only_a_settled_map :: proc(t: ^testing.T) {
-	// The directional shadow map is only reused once its key (light fit,
-	// culling camera, scene change sets) has held through the Hi-Z catch-up
-	// window, and any change to one of those restarts that window.
-	st: Vulkan_Shadow_State
-	key := Shadow_Cache_Key {
-		light      = {mth.MAT4_IDENTITY, mth.MAT4_IDENTITY, mth.MAT4_IDENTITY, mth.MAT4_IDENTITY},
-		cascade_count = 1,
-		view       = mth.MAT4_IDENTITY,
-		proj       = mth.MAT4_IDENTITY,
-		live_count = 3,
-		valid      = true,
-	}
-
-	// The first frames of a run only start the counter.
-	settle := MAX_FRAMES_IN_FLIGHT + 1
-	for _ in 0 ..< settle {
-		testing.expect(t, !shadow_cache_observe(&st, key, true))
-		shadow_cache_store(&st, key)
-	}
-	testing.expect(t, !st.cache_valid)
-
-	_ = shadow_cache_observe(&st, key, true)
-	shadow_cache_store(&st, key)
-	testing.expect(t, st.cache_valid)
-	testing.expect(t, shadow_cache_observe(&st, key, true))
-
-	// The toggle pins it off without forgetting the cached key.
-	testing.expect(t, !shadow_cache_observe(&st, key, false))
-	testing.expect(t, shadow_cache_observe(&st, key, true))
-
-	// A camera move invalidates immediately and restarts the window.
-	moved := key
-	moved.view[12] = 1.0
-	testing.expect(t, !shadow_cache_observe(&st, moved, true))
-	testing.expect(t, st.stable_frames == 0)
-
-	// So does a scene change (one updated instance).
-	edited := moved
-	edited.updated = 1
-	testing.expect(t, !shadow_cache_observe(&st, edited, true))
-
-	// A frame with no resolvable camera never caches and never overwrites the
-	// cached key.
-	invalid := edited
-	invalid.valid = false
-	for _ in 0 ..< settle {
-		testing.expect(t, !shadow_cache_observe(&st, invalid, true))
-		shadow_cache_store(&st, invalid)
-	}
-	testing.expect(t, !shadow_cache_observe(&st, invalid, true))
-	testing.expect(t, st.cache_key == key)
-}
 
 @(test)
 cpu_screen_size_projection_tracks_distance_and_fov :: proc(t: ^testing.T) {

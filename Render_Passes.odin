@@ -1000,7 +1000,8 @@ readback_prepare :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) {
 	offset: vk.DeviceSize = 0
 
 	if .Shadow in st.categories && VULKAN_SHADOW_STATE.image != {} {
-		size := vk.DeviceSize(SHADOW_MAP_SIZE) * vk.DeviceSize(SHADOW_MAP_SIZE) * 4
+		map_size := VULKAN_SHADOW_STATE.map_size
+		size := vk.DeviceSize(map_size) * vk.DeviceSize(map_size) * 4
 		for layer in 0 ..< SHADOW_CASCADE_MAX {
 			st.copies[st.copy_count] = Readback_Copy {
 				category = .Shadow,
@@ -1155,7 +1156,7 @@ readback_record :: proc(cmd: vk.CommandBuffer) -> bool {
 					layerCount     = 1,
 				},
 				bufferOffset = copy.offset,
-				imageExtent  = {u32(SHADOW_MAP_SIZE), u32(SHADOW_MAP_SIZE), 1},
+				imageExtent  = {VULKAN_SHADOW_STATE.map_size, VULKAN_SHADOW_STATE.map_size, 1},
 			}
 			vk.CmdCopyImageToBuffer(cmd, copy.image, .TRANSFER_SRC_OPTIMAL, st.slot.buffer, 1, &region)
 

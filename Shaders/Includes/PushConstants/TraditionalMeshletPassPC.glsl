@@ -35,14 +35,6 @@ struct TraditionalMeshletPassPC {
     uint debugView;
     // Traditional shading toggles (BF_SHADING_*).
     uint shadingFlags;
-    // Per-cascade shadow culling outputs (BF_GPU_SHADOW_CASCADE_CULL). When
-    // shadowInstanceBufferAddr != 0 the shadow pass reads instances from the
-    // cascade's compacted list, indexed as
-    // desc.instanceOffset + shadowCascadeIndex * shadowInstanceStride + instance.
-    // The descriptor is resolved from the draw group table (gl_DrawID).
-    ShadowInstanceBuffer shadowInstanceBufferAddr;
-    ShadowDrawGroupBuffer shadowDrawGroupBufferAddr;
-    uint shadowInstanceStride;
 };
 
 #endif

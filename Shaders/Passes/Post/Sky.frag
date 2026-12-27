@@ -14,6 +14,10 @@
 #include "../../Includes/Utils/Color.glsl"
 #include "../../Includes/PushConstants/PostPassPC.glsl"
 
+// The sky writes no depth and discards nothing, so covered pixels can reject
+// before the cloud FBM runs.
+layout(early_fragment_tests) in;
+
 layout(push_constant) uniform PushConstants {
     PostPassPC pc;
 };

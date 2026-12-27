@@ -39,8 +39,6 @@ layout(location = 6) in float inHidden;
 layout(location = 0) out vec4 outColor;
 
 // NOTE: PI is provided by Core.glsl; do not redeclare it.
-// Shadow map resolution; must match SHADOW_MAP_SIZE in Vk_Shadow.odin.
-// (BF_SHADOW_MAP_SIZE lives in ShadowCascade.glsl.)
 
 // Traditional shading flags; must match TR_SHADING_* in Gpu_Types.odin.
 const uint BF_SHADING_SPECULAR_AA = 1u;
@@ -97,6 +95,52 @@ vec3 eval_direct_light(
     vec3 spec = D_GGX(NoH, alphaR) * V_SmithGGXCorrelated(NoV, NoL, alphaR) * F;
     vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);
     return (kd * diffuse_color / PI + spec) * radiance * NoL * shadow;
+}
+
+vec3 eval_point_light(
+    GpuPointLight light, vec3 worldPos, vec3 n, vec3 V, float NoV,
+    vec3 diffuse_color, vec3 F0, float metallic, float alphaR
+) {
+    vec3 toLight = light.positionRadius.xyz - worldPos;
+    float dist = length(toLight);
+    float range = light.positionRadius.w;
+    if (dist >= range || dist <= 1e-4) return vec3(0.0);
+
+    float d = dist / range;
+    float d2 = d * d;
+    float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
+    float atten = (window * window) / max(dist * dist, 1e-4);
+    vec3 radiance = light.colourIntensity.rgb * light.colourIntensity.w * atten;
+    return eval_direct_light(
+        n, V, NoV, toLight / dist, radiance,
+        diffuse_color, F0, metallic, alphaR, 1.0);
+}
+
+vec3 eval_spot_light(
+    GpuSpotLight light, vec3 worldPos, vec3 n, vec3 V, float NoV,
+    vec3 diffuse_color, vec3 F0, float metallic, float alphaR
+) {
+    vec3 toLight = light.positionRadius.xyz - worldPos;
+    float dist = length(toLight);
+    float range = light.positionRadius.w;
+    if (dist >= range || dist <= 1e-4) return vec3(0.0);
+
+    vec3 L = toLight / dist;
+    vec3 spotDir = normalize(light.directionCosOuter.xyz);
+    float cosTheta = dot(-L, spotDir);
+    float cosOuter = light.directionCosOuter.w;
+    float cosInner = light.coneParams.x;
+    float cone = clamp((cosTheta - cosOuter) / max(cosInner - cosOuter, 1e-4), 0.0, 1.0);
+    if (cone <= 0.0) return vec3(0.0);
+
+    float d = dist / range;
+    float d2 = d * d;
+    float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
+    float atten = (window * window) / max(dist * dist, 1e-4);
+    vec3 radiance = light.colourIntensity.rgb * light.colourIntensity.w * atten * cone;
+    return eval_direct_light(
+        n, V, NoV, L, radiance,
+        diffuse_color, F0, metallic, alphaR, 1.0);
 }
 
 // Split-sum environment BRDF lookup, generated once into the DFG LUT.
@@ -405,16 +449,21 @@ void main() {
     vec3 F0 = mix(vec3(0.04), albedo.rgb, metallic);
     vec3 diffuse_color = albedo.rgb * (1.0 - metallic);
 
-    // Key light. Authored directional lights drive the direct term; the
-    // environment sun is the fallback when the scene has none. Both use the
-    // same surface-to-light convention.
+    bool proceduralSky = (ctxRef.data.skyFlags & 2u) != 0u;
+
+    // Key light. Procedural time-of-day drives sun/moon from the atmosphere and
+    // ignores authored directional lights; otherwise authored directional lights
+    // drive the direct term and the environment sun is the fallback.
     vec3 envSun = vec3(ctxRef.data.sunDirX, ctxRef.data.sunDirY, ctxRef.data.sunDirZ);
     bool hasDirectionalLights =
-        ctxRef.data.directionLightCount > 0u && BF_BUFFER_PRESENT(ctxRef.data.directionLightDataBufferAddr);
+        !proceduralSky && ctxRef.data.directionLightCount > 0u &&
+        BF_BUFFER_PRESENT(ctxRef.data.directionLightDataBufferAddr);
 
     vec3 keyL = dot(envSun, envSun) > 0.25 ? normalize(envSun) : normalize(vec3(0.60, 0.55, -0.45));
     vec3 keyRadiance = vec3(ctxRef.data.sunRadianceX, ctxRef.data.sunRadianceY, ctxRef.data.sunRadianceZ);
-    if (dot(keyRadiance, keyRadiance) < 1e-4) keyRadiance = vec3(1.15, 1.12, 1.06);
+    // The white fallback is only for an HDRI environment without a baked sun;
+    // the procedural sky resolves its own sun and must stay dark at night.
+    if (!proceduralSky && dot(keyRadiance, keyRadiance) < 1e-4) keyRadiance = vec3(1.15, 1.12, 1.06);
     if (hasDirectionalLights) {
         GpuDirectionalLight first = GET_DIRECTIONAL_LIGHT(ctxRef.data.directionLightDataBufferAddr, 0u);
         keyL = normalize(first.directionIntensity.xyz);
@@ -442,25 +491,36 @@ void main() {
         }
     } else {
         Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctxRef);
-        float shadow_sun = bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, pc.shadowCascadeBufferAddr, inWorldPos, n, keyNoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u);
-        if ((ctxRef.data.skyFlags & 4u) != 0u) {
-            shadow_sun *= bf_cloud_shadow_visibility(ctxRef, inWorldPos, keyL, atmo);
-        }
-        direct += eval_direct_light(
-            n, V, NoV, keyL, keyRadiance,
-            diffuse_color, F0, metallic, alphaR, shadow_sun);
-        // Procedural night key: the moon lights the ground and props like a
-        // cool directional sun, attenuated by the cloud deck.
         float moonNight = bf_atmo_night_factor(atmo);
-        if ((ctxRef.data.skyFlags & 2u) != 0u && moonNight > 0.001) {
+        // Swap the key to the moon once the sun is at/below the horizon, matching
+        // Composite.frag; the resolved sun radiance is zero there.
+        bool moonKey = proceduralSky && atmo.sunDir.y <= 0.02;
+        if (!moonKey) {
+            float shadow_sun = bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, pc.shadowCascadeBufferAddr, inWorldPos, n, keyNoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u);
+            if ((ctxRef.data.skyFlags & 4u) != 0u) {
+                shadow_sun *= bf_cloud_shadow_visibility(ctxRef, inWorldPos, keyL, atmo);
+            }
+            direct += eval_direct_light(
+                n, V, NoV, keyL, keyRadiance,
+                diffuse_color, F0, metallic, alphaR, shadow_sun);
+        }
+        // Procedural night key: the moon lights the ground and props like a
+        // cool directional sun, attenuated by the cloud deck. The shadow map is
+        // fitted to the moon once moonKey is set, so it can shadow this term too.
+        if (proceduralSky && moonNight > 0.001) {
             vec3 moonL = bf_atmo_moon_dir(atmo);
             vec3 moonRad = bf_atmo_moon_radiance(atmo) * moonNight;
+            float moonShadow = 1.0;
+            if (moonKey) {
+                float moonNoL = max(dot(n, moonL), 0.0);
+                moonShadow = bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, pc.shadowCascadeBufferAddr, inWorldPos, n, moonNoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u);
+            }
             if ((ctxRef.data.skyFlags & 4u) != 0u) {
                 moonRad *= bf_cloud_shadow_visibility(ctxRef, inWorldPos, moonL, atmo);
             }
             direct += eval_direct_light(
                 n, V, NoV, moonL, moonRad,
-                diffuse_color, F0, metallic, alphaR, 1.0);
+                diffuse_color, F0, metallic, alphaR, moonShadow);
         }
     }
 
@@ -480,20 +540,8 @@ void main() {
                 uint lightIndex = GET_CLUSTER_POINT_INDEX(
                     ctxRef.data.forwardPlusClusterPointIndexListBufferAddr, cluster.pointOffset + i);
                 GpuPointLight light = GET_POINT_LIGHT(ctxRef.data.pointLightDataBufferAddr, lightIndex);
-
-                vec3 toLight = light.positionRadius.xyz - inWorldPos;
-                float dist = length(toLight);
-                float range = light.positionRadius.w;
-                if (dist >= range || dist <= 1e-4) continue;
-
-                float d = dist / range;
-                float d2 = d * d;
-                float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
-                float atten = (window * window) / max(dist * dist, 1e-4);
-                vec3 radiance = light.colourIntensity.rgb * light.colourIntensity.w * atten;
-                direct += eval_direct_light(
-                    n, V, NoV, toLight / dist, radiance,
-                    diffuse_color, F0, metallic, alphaR, 1.0);
+                direct += eval_point_light(
+                    light, inWorldPos, n, V, NoV, diffuse_color, F0, metallic, alphaR);
                 if (direct_luminance(direct) > DIRECT_SATURATION_LUMINANCE) break;
             }
         }
@@ -503,28 +551,27 @@ void main() {
                 uint lightIndex = GET_CLUSTER_SPOT_INDEX(
                     ctxRef.data.forwardPlusClusterSpotIndexListBufferAddr, cluster.spotOffset + i);
                 GpuSpotLight light = GET_SPOT_LIGHT(ctxRef.data.spotLightDataBufferAddr, lightIndex);
-
-                vec3 toLight = light.positionRadius.xyz - inWorldPos;
-                float dist = length(toLight);
-                float range = light.positionRadius.w;
-                if (dist >= range || dist <= 1e-4) continue;
-
-                vec3 L = toLight / dist;
-                vec3 spotDir = normalize(light.directionCosOuter.xyz);
-                float cosTheta = dot(-L, spotDir);
-                float cosOuter = light.directionCosOuter.w;
-                float cosInner = light.coneParams.x;
-                float cone = clamp((cosTheta - cosOuter) / max(cosInner - cosOuter, 1e-4), 0.0, 1.0);
-                if (cone <= 0.0) continue;
-
-                float d = dist / range;
-                float d2 = d * d;
-                float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
-                float atten = (window * window) / max(dist * dist, 1e-4);
-                vec3 radiance = light.colourIntensity.rgb * light.colourIntensity.w * atten * cone;
-                direct += eval_direct_light(
-                    n, V, NoV, L, radiance,
-                    diffuse_color, F0, metallic, alphaR, 1.0);
+                direct += eval_spot_light(
+                    light, inWorldPos, n, V, NoV, diffuse_color, F0, metallic, alphaR);
+                if (direct_luminance(direct) > DIRECT_SATURATION_LUMINANCE) break;
+            }
+        }
+    } else if (ctxRef.data.forwardPlusFullPool != 0u) {
+        // Alternate-camera extension passes cannot reuse the main camera's
+        // clusters; scan the full pools instead.
+        if (BF_BUFFER_PRESENT(ctxRef.data.pointLightDataBufferAddr)) {
+            for (uint i = 0u; i < ctxRef.data.pointLightCount; ++i) {
+                GpuPointLight light = GET_POINT_LIGHT(ctxRef.data.pointLightDataBufferAddr, i);
+                direct += eval_point_light(
+                    light, inWorldPos, n, V, NoV, diffuse_color, F0, metallic, alphaR);
+                if (direct_luminance(direct) > DIRECT_SATURATION_LUMINANCE) break;
+            }
+        }
+        if (BF_BUFFER_PRESENT(ctxRef.data.spotLightDataBufferAddr)) {
+            for (uint i = 0u; i < ctxRef.data.spotLightCount; ++i) {
+                GpuSpotLight light = GET_SPOT_LIGHT(ctxRef.data.spotLightDataBufferAddr, i);
+                direct += eval_spot_light(
+                    light, inWorldPos, n, V, NoV, diffuse_color, F0, metallic, alphaR);
                 if (direct_luminance(direct) > DIRECT_SATURATION_LUMINANCE) break;
             }
         }
@@ -543,7 +590,6 @@ void main() {
 	    float ambient_scale = max(ctxRef.data.ambientStrength, 0.0);
 	    // Procedural sky mode supplies its own resolved sky ambient so a night HDRI
 	    // cube does not leave daytime geometry black.
-	    bool proceduralSky = (ctxRef.data.skyFlags & 2u) != 0u;
 	    vec3 skyAmbient = vec3(ctxRef.data.skyAmbientR, ctxRef.data.skyAmbientG, ctxRef.data.skyAmbientB);
 	    vec3 skyIrr = proceduralSky ? bf_sky_irradiance(ctxRef, n) : vec3(0.0);
     // A pure metal has no diffuse lobe, so skip the irradiance cube sample

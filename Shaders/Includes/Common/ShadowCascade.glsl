@@ -19,14 +19,13 @@ struct ShadowCascadeData {
     // x = active cascade count, y = tan(angular_radius) * softness,
     // z = cascade blend band (fraction), w = maximum PCSS radius in UV.
     vec4 params;
+    // x = 1 / shadow map size (texel size in UV), y = shadow map size.
+    vec4 params2;
 };
 
 layout(buffer_reference, std430) readonly buffer ShadowCascadeBuffer {
     ShadowCascadeData data;
 };
-
-// Shadow map resolution; must match SHADOW_MAP_SIZE in Vk_Shadow.odin.
-const int BF_SHADOW_MAP_SIZE = 2048;
 
 // PCSS: blocker search -> penumbra estimate -> variable-radius PCF. Shared by
 // Traditional.frag and the terrain shaders. `pcfTaps` is the quality knob (0 =
@@ -99,23 +98,43 @@ float bf_sample_directional_shadow(
     int cascade = bf_pcss_select_cascade(scb, viewDepth, noise);
     if (cascade < 0) return 1.0;
 
-    float texelWorld = scb.data.texelWorld[cascade];
-    float extent = max(scb.data.extent[cascade], 1e-4);
-    float depthNear = scb.data.depthNear[cascade];
-    float depthFar = scb.data.depthFar[cascade];
-    float depthScale = max(depthFar - depthNear, 1e-4);
-    float sunTan = max(scb.data.params.y, 1e-6);
+    float texelWorld = 0.0;
+    float extent = 1.0;
+    float depthScale = 1.0;
+    vec3 p = vec3(0.0);
+    vec2 uv = vec2(0.0);
+    bool in_bounds = false;
+    // A blend-band dither can select the next cascade; if the receiver lies
+    // outside that slice's box, fall back to the nearer cascade instead of
+    // treating the pixel as fully lit.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        texelWorld = scb.data.texelWorld[cascade];
+        extent = max(scb.data.extent[cascade], 1e-4);
+        float depthNear = scb.data.depthNear[cascade];
+        float depthFar = scb.data.depthFar[cascade];
+        depthScale = max(depthFar - depthNear, 1e-4);
+        vec4 lp = scb.data.viewProj[cascade] * vec4(worldPos + n * texelWorld, 1.0);
+        if (abs(lp.w) >= 1e-6) {
+            p = lp.xyz / lp.w;
+            uv = p.xy * 0.5 + 0.5;
+            if (p.z >= 0.0 && p.z <= 1.0 &&
+                uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+                in_bounds = true;
+                break;
+            }
+        }
+        if (cascade <= 0) return 1.0;
+        cascade -= 1;
+    }
+    if (!in_bounds) return 1.0;
 
-    vec4 lp = scb.data.viewProj[cascade] * vec4(worldPos + n * (2.0 * texelWorld), 1.0);
-    if (abs(lp.w) < 1e-6) return 1.0;
-    vec3 p = lp.xyz / lp.w;
-    if (p.z < 0.0 || p.z > 1.0) return 1.0;
-    vec2 uv = p.xy * 0.5 + 0.5;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 1.0;
-
-    float bias = 0.0008 + 0.0030 * (1.0 - NoL);
+    // Bias in world units scaled to the cascade's depth range; a fixed NDC bias
+    // peter-panned on the far cascade.
+    float bias = texelWorld * (1.0 + 2.0 * (1.0 - NoL)) / depthScale;
     float receiver = p.z - bias;
-    float maxRadiusUV = max(scb.data.params.w, 1.0 / float(BF_SHADOW_MAP_SIZE));
+    float sunTan = max(scb.data.params.y, 1e-6);
+    float texelUV = scb.data.params2.x;
+    float maxRadiusUV = max(scb.data.params.w, texelUV);
     float searchUV = maxRadiusUV;
     float angle = noise * 6.28318530718;
     float rc = cos(angle);
@@ -144,8 +163,7 @@ float bf_sample_directional_shadow(
 
     float avgBlocker = blockerSum / blockerCount;
     float penumbraWorld = max(receiver - avgBlocker, 0.0) * depthScale * sunTan;
-    float radiusUV = clamp(penumbraWorld / extent,
-                           1.0 / float(BF_SHADOW_MAP_SIZE), maxRadiusUV);
+    float radiusUV = clamp(penumbraWorld / extent, texelUV, maxRadiusUV);
 
     float visible = 0.0;
     for (int i = 0; i < 32; ++i) {
@@ -158,22 +176,6 @@ float bf_sample_directional_shadow(
     }
     return visible / float(taps);
 }
-
-// Draw-group table row. Only descriptorIndex is read by the vertex pass; the
-// shadow culler reads the instance range too.
-struct ShadowDrawGroup {
-    uint commandIndex;
-    uint instanceOffset;
-    uint instanceCapacity;
-    uint descriptorIndex;
-    uint materialClass;
-    uint pipeline;
-    uint shadowClass;
-};
-layout(buffer_reference, std430) readonly restrict buffer ShadowDrawGroupBuffer { ShadowDrawGroup data[]; };
-
-// Per-cascade compact instance list (one u32 payload per slot).
-layout(buffer_reference, std430) restrict buffer ShadowInstanceBuffer { uint data[]; };
 
 #define GET_SHADOW_CASCADE(addr) (addr).data
 

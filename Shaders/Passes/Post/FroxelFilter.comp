@@ -35,10 +35,15 @@ void main() {
 
     vec4 center = pc.srcAddr.cells[idx];
     float strength = clamp(pc.strength, 0.0, 1.0);
-    if (strength <= 0.0) {
-        pc.dstAddr.cells[idx] = center;
-        return;
-    }
+    	if (strength <= 0.0) {
+    		pc.dstAddr.cells[idx] = center;
+    		return;
+    	}
+    	// Empty fog cells (transmittance 1, no in-scatter) pass through untouched.
+    	if (center.a >= 0.999 && max(center.r, max(center.g, center.b)) <= 1.0e-6) {
+    		pc.dstAddr.cells[idx] = center;
+    		return;
+    	}
 
     vec4 sum = center;
     float weightSum = 1.0;

@@ -7,24 +7,18 @@
 
 package BF_GPU
 
-import "core:fmt"
 import "core:log"
 import "core:math"
-import "core:os"
 import "core:strings"
+import Core "../../Core"
 import mth "../../Core/BF_Math"
 import vma "../../dependencies/odin-vma"
 import vk "vendor:vulkan"
 
-SHADOW_MAP_SIZE :: 2048
-
-// Per-cascade culling emits one command array and one payload array per cascade;
-// scenes past either cap fall back to the shared caster list that frame.
-SHADOW_CULL_MAX_GROUPS    :: 1024
-SHADOW_CULL_MAX_INSTANCES :: 65536
-
-// Frames between cull-effectiveness stat lines when BF_GPU_SHADOW_CASCADE_STATS=1.
-SHADOW_CULL_STATS_LOG_INTERVAL :: 120
+// Low-tier devices use a quarter of the high-tier map memory (32 vs 128 MiB
+// for both maps across all cascade layers).
+SHADOW_MAP_SIZE_HIGH :: 2048
+SHADOW_MAP_SIZE_LOW  :: 1024
 
 // Same direction as the key light in Traditional.frag (toward the light). Kept
 // side-lit: near-vertical sun degrades to a roof-height map and occludes facades.
@@ -32,11 +26,9 @@ SHADOW_CULL_STATS_LOG_INTERVAL :: 120
 SHADOW_LIGHT_DIR := mth.Vec3{0.60, 0.55, -0.45}
 
 @(private)
-SHADOW_PCSS_MAX_RADIUS_UV :: f32(16.0 / f32(SHADOW_MAP_SIZE))
-
-@(private)
 Vulkan_Shadow_State :: struct {
 	initialized:    bool,
+	map_size:       u32,
 	// Static caster map (terrain + non-animated solid geometry).
 	image:          vk.Image,
 	// Array view for forward/debug samplers.
@@ -81,9 +73,7 @@ Vulkan_Shadow_State :: struct {
 	last_fit_light:    mth.Vec3,
 	have_scene_rev:    bool,
 	last_scene_live:   u32,
-	last_scene_added:  u32,
-	last_scene_updated: u32,
-	last_scene_removed: u32,
+	last_scene_change_hash: u64,
 	last_scene_terrain: u64,
 	static_layout:     vk.ImageLayout,
 	dynamic_layout:    vk.ImageLayout,
@@ -98,52 +88,12 @@ Vulkan_Shadow_State :: struct {
 	// wait ensures previous GPU work finished reading it before overwrite.
 	cascade_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	cascade_mapped:  [MAX_FRAMES_IN_FLIGHT]rawptr,
-
-	// Created only when cull is enabled. cull_commands holds SHADOW_CASCADE_MAX
-	// regions of SHADOW_CULL_MAX_GROUPS; cull_instances one payload array of
-	// SHADOW_CULL_MAX_INSTANCES per cascade.
-	cull_enabled:   bool,
-	cull_pipeline:  rawptr,
-	cull_shader:    rawptr,
-	cull_commands:  [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	cull_instances: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-
-	// Host-visible counters per cascade, written by cull and read back a couple
-	// frames later to prove the pass reduces work. Only with CASCADE_STATS=1.
-	cull_stats:         [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	cull_stats_mapped:  [MAX_FRAMES_IN_FLIGHT]rawptr,
-	cull_stats_enabled: bool,
-
-	// Static-map cache; see shadow_cache_key for dependencies.
-	cache_valid:   bool,
-	cache_key:     Shadow_Cache_Key,
-	last_key:      Shadow_Cache_Key,
-	stable_frames: u32,
 }
 
-// Per-cascade update cadence: nearest cascade refreshes every frame, then 2,
-// 4, and the far cascade only every 16 frames (static cache, no dynamic foliage).
-@(private)
-SHADOW_STATIC_PERIOD := [SHADOW_CASCADE_MAX]u64{1, 2, 4, 16}
+// Dynamic-caster refresh cadence: nearest cascades every frame, far foliage
+// every few frames, and the far cascade has no dynamic layer.
 @(private)
 SHADOW_DYNAMIC_PERIOD := [SHADOW_CASCADE_MAX]u64{1, 2, 4, 0}
-
-// Every host-observable map input: fitted cascades, culling camera and scene
-// change sets. `valid` is false when no camera resolved; cache never engages.
-Shadow_Cache_Key :: struct {
-	light:        [SHADOW_CASCADE_MAX]mth.Mat4,
-	splits:       mth.Vec4,
-	cascade_count:u32,
-	view:         mth.Mat4, // culling camera view
-	proj:         mth.Mat4, // culling camera projection (Vulkan clip space)
-	live_count:   u32,
-	added:        u32,
-	updated:      u32,
-	removed:      u32,
-	// Terrain geometry/decal revision so sculpt edits invalidate the cached map.
-	terrain:      u64,
-	valid:        bool,
-}
 
 @(private)
 VULKAN_SHADOW_STATE: Vulkan_Shadow_State
@@ -163,7 +113,9 @@ shadow_destroy_map :: proc(
 }
 
 @(private)
-shadow_create_map :: proc() -> (
+shadow_create_map :: proc(
+	size: u32,
+) -> (
 	image: vk.Image,
 	array_view: vk.ImageView,
 	render_views: [SHADOW_CASCADE_MAX]vk.ImageView,
@@ -172,7 +124,7 @@ shadow_create_map :: proc() -> (
 ) {
 	desc := image_description_default(
 		.D32_Sfloat,
-		{width = SHADOW_MAP_SIZE, height = SHADOW_MAP_SIZE},
+		{width = size, height = size},
 		{.Depth_Stencil_Attachment, .Sampled, .Transfer_Src},
 	)
 	desc.array_layers = SHADOW_CASCADE_MAX
@@ -224,26 +176,6 @@ shadow_create_map :: proc() -> (
 	return
 }
 
-// Off by default; enables per-cascade caster culling before the shadow pass.
-@(private)
-shadow_cascade_cull_parse :: proc(env: string) -> bool {
-	switch env {
-	case "", "0", "off", "false":
-		return false
-	}
-	return true
-}
-
-@(private)
-shadow_cascade_cull_enabled :: proc() -> bool {
-	return shadow_cascade_cull_parse(os.get_env_alloc("BF_GPU_SHADOW_CASCADE_CULL", context.temp_allocator))
-}
-
-@(private)
-shadow_cascade_cull_stats_enabled :: proc() -> bool {
-	return shadow_cascade_cull_parse(os.get_env_alloc("BF_GPU_SHADOW_CASCADE_STATS", context.temp_allocator))
-}
-
 // Called from vulkan_traditional_init; on failure the renderer shades no shadows.
 vulkan_shadow_init :: proc() -> bool {
 	st := &VULKAN_SHADOW_STATE
@@ -255,12 +187,16 @@ vulkan_shadow_init :: proc() -> bool {
 		return false
 	}
 
-	static_image, static_array_view, static_render_views, handle, static_ok := shadow_create_map()
+	low := gpu_low_tier() ||
+		BF_GPU_STATE.module.settings.quality_preset_resolved == Core.Quality_Preset.Low
+	map_size: u32 = low ? SHADOW_MAP_SIZE_LOW : SHADOW_MAP_SIZE_HIGH
+
+	static_image, static_array_view, static_render_views, handle, static_ok := shadow_create_map(map_size)
 	if !static_ok {
 		return false
 	}
 
-	dynamic_image, dynamic_array_view, dynamic_render_views, dynamic_handle, dynamic_ok := shadow_create_map()
+	dynamic_image, dynamic_array_view, dynamic_render_views, dynamic_handle, dynamic_ok := shadow_create_map(map_size)
 	if !dynamic_ok {
 		shadow_destroy_map(handle, static_array_view, static_render_views)
 		return false
@@ -335,17 +271,12 @@ vulkan_shadow_init :: proc() -> bool {
 	st.static_layout        = .UNDEFINED
 	st.dynamic_layout       = .UNDEFINED
 	st.maps_cleared         = false
-
-	st.cull_enabled = shadow_cascade_cull_enabled()
-	if st.cull_enabled && !vulkan_shadow_build_cull() {
-		log.warn("[BF_GPU/Vulkan] shadow: per-cascade culling unavailable; using the shared caster list")
-		st.cull_enabled = false
-	}
+	st.map_size             = map_size
 
 	st.initialized    = true
 	log.infof(
 		"[BF_GPU/Vulkan] shadow maps ready (%d² x %d cascades, static+dynamic, bindless=0x%08X)",
-		SHADOW_MAP_SIZE, SHADOW_CASCADE_MAX, st.bindless,
+		map_size, SHADOW_CASCADE_MAX, st.bindless,
 	)
 	return true
 }
@@ -377,6 +308,10 @@ vulkan_shadow_build_pipeline :: proc() -> bool {
 		depth_format           = .D32_SFLOAT,
 		depth_test             = true,
 		depth_write            = true,
+		// Non-zero factors enable depthBiasEnable so the per-cascade
+		// CmdSetDepthBias values take effect.
+		depth_bias_constant    = 1.0,
+		depth_bias_slope       = 1.0,
 		// Both faces: glTF materials are double-sided and the shell is thin, so a
 		// single-sided shadow pass would leak light through it.
 		cull_mode              = {},
@@ -396,187 +331,6 @@ vulkan_shadow_build_pipeline :: proc() -> bool {
 	return true
 }
 
-// Failure disables the feature but keeps the shadow map.
-@(private)
-vulkan_shadow_build_cull :: proc() -> bool {
-	st := &VULKAN_SHADOW_STATE
-
-	path := strings.clone_to_cstring("Passes/Shadow/ShadowCascadeCull.comp", context.temp_allocator)
-	shader := vulkan_backend_compile_shader_impl(path, "compute")
-	if shader == nil {
-		log.error("[BF_GPU/Vulkan] shadow: failed to compile ShadowCascadeCull.comp")
-		return false
-	}
-	desc := Compute_Pipeline_Description {
-		name                   = "BF_GPU.ShadowCascadeCull",
-		compute_shader         = shader,
-		push_constant_size     = u32(size_of(PC_Shadow_Cascade_Cull)),
-		descriptor_set_layouts = nil, // buffer_reference only; no bindings
-	}
-	pipeline := vulkan_create_compute_pipeline(&desc)
-	if pipeline == nil {
-		log.error("[BF_GPU/Vulkan] shadow: cascade cull pipeline build failed")
-		vulkan_backend_destroy_shader_impl(shader)
-		return false
-	}
-	st.cull_pipeline = pipeline
-	st.cull_shader = shader
-	st.cull_stats_enabled = shadow_cascade_cull_stats_enabled()
-
-	command_bytes  := vk.DeviceSize(SHADOW_CASCADE_MAX) * vk.DeviceSize(SHADOW_CULL_MAX_GROUPS) * vk.DeviceSize(size_of(GPU_Indirect_Command))
-	instance_bytes := vk.DeviceSize(SHADOW_CASCADE_MAX) * vk.DeviceSize(SHADOW_CULL_MAX_INSTANCES) * 4
-	stats_bytes    := vk.DeviceSize(SHADOW_CASCADE_MAX) * 2 * vk.DeviceSize(size_of(u32))
-	for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
-		commands, commands_ok := vulkan_create_buffer(
-			command_bytes,
-			{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .INDIRECT_BUFFER},
-			.GPU_ONLY,
-		)
-		if !commands_ok {
-			log.error("[BF_GPU/Vulkan] shadow: cascade command buffer creation failed")
-			vulkan_shadow_destroy_cull()
-			return false
-		}
-		instances, instances_ok := vulkan_create_buffer(
-			instance_bytes,
-			{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
-			.GPU_ONLY,
-		)
-		if !instances_ok {
-			vulkan_destroy_buffer_now(&commands)
-			log.error("[BF_GPU/Vulkan] shadow: cascade instance buffer creation failed")
-			vulkan_shadow_destroy_cull()
-			return false
-		}
-		st.cull_commands[slot] = commands
-		st.cull_instances[slot] = instances
-
-		if st.cull_stats_enabled {
-			stats, stats_ok := vulkan_create_buffer(
-				stats_bytes,
-				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
-				.CPU_ONLY,
-			)
-			if !stats_ok {
-				st.cull_stats_enabled = false
-				continue
-			}
-			mapped: rawptr
-			if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, stats.allocation, &mapped) != .SUCCESS || mapped == nil {
-				vulkan_destroy_buffer_now(&stats)
-				st.cull_stats_enabled = false
-				continue
-			}
-			st.cull_stats[slot] = stats
-			st.cull_stats_mapped[slot] = mapped
-		}
-	}
-	if st.cull_stats_enabled do log.info("[BF_GPU/Vulkan] shadow: per-cascade cull stats enabled")
-	log.info("[BF_GPU/Vulkan] shadow: per-cascade culling enabled")
-	return true
-}
-
-@(private)
-vulkan_shadow_destroy_cull :: proc() {
-	st := &VULKAN_SHADOW_STATE
-	for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
-		if st.cull_commands[slot].allocation != nil do vulkan_destroy_buffer_now(&st.cull_commands[slot])
-		if st.cull_instances[slot].allocation != nil do vulkan_destroy_buffer_now(&st.cull_instances[slot])
-		if st.cull_stats[slot].allocation != nil {
-			if st.cull_stats_mapped[slot] != nil {
-				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.cull_stats[slot].allocation)
-			}
-			vulkan_destroy_buffer_now(&st.cull_stats[slot])
-		}
-	}
-	st.cull_stats_mapped  = {}
-	st.cull_stats_enabled = false
-	if st.cull_pipeline != nil {
-		vulkan_backend_destroy_pipeline_impl(st.cull_pipeline)
-		st.cull_pipeline = nil
-	}
-	if st.cull_shader != nil {
-		vulkan_backend_destroy_shader_impl(st.cull_shader)
-		st.cull_shader = nil
-	}
-	st.cull_enabled = false
-}
-
-// Returns false when off or the scene exceeds fixed buffers; caller draws the
-// shared caster list once per cascade instead.
-@(private)
-shadow_record_cascade_cull :: proc(
-	cmd: vk.CommandBuffer,
-	frame_ctx: ^Frame_Context_State,
-	fid: int,
-	group_count: u32,
-) -> bool {
-	st := &VULKAN_SHADOW_STATE
-	if !st.cull_enabled || st.cull_pipeline == nil do return false
-	if group_count == 0 || group_count > u32(SHADOW_CULL_MAX_GROUPS) do return false
-	if frame_ctx.buffers[Gpu_Buffer_Kind.Global_Instance_Index].capacity > u64(SHADOW_CULL_MAX_INSTANCES) do return false
-
-	group_addr := frame_ctx.buffers[Gpu_Buffer_Kind.Global_Draw_Group].device_addr
-	if group_addr == 0 do return false
-	pipeline, layout := vulkan_pipeline_vk(st.cull_pipeline)
-	if pipeline == {} || layout == {} do return false
-
-	pc := PC_Shadow_Cascade_Cull {
-		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
-		draw_group_buffer_addr           = group_addr,
-		cascade_buffer_addr              = u64(st.cascade_buffers[fid].device_address),
-		shadow_command_buffer_addr       = u64(st.cull_commands[fid].device_address),
-		shadow_instance_buffer_addr      = u64(st.cull_instances[fid].device_address),
-		instance_stride                  = u32(SHADOW_CULL_MAX_INSTANCES),
-		cascade_count                    = st.cascade_count,
-		group_stride                     = u32(SHADOW_CULL_MAX_GROUPS),
-		group_count                      = group_count,
-	}
-	// Previous use of this slot is complete via the frame-slot timeline wait;
-	// report then zero for this frame's cull input.
-	if st.cull_stats_enabled && st.cull_stats_mapped[fid] != nil {
-		stats := cast([^]u32)st.cull_stats_mapped[fid]
-		if BF_GPU_STATE.module.frame_ctx.frame_idx % SHADOW_CULL_STATS_LOG_INTERVAL == 0 {
-			tested, kept: u64
-			for c in 0 ..< int(st.cascade_count) {
-				tested += u64(stats[c*2])
-				kept += u64(stats[c*2+1])
-			}
-			if tested > 0 {
-				fmt.printfln(
-					"[BF_GPU/SHADOWCULL] casters tested=%d kept=%d culled=%.1f%%",
-					tested, kept, 100.0 * f64(tested - kept) / f64(tested),
-				)
-			}
-		}
-		for i in 0 ..< int(SHADOW_CASCADE_MAX) * 2 do stats[i] = 0
-		pc.shadow_stats_buffer_addr = u64(st.cull_stats[fid].device_address)
-	}
-	vk.CmdBindPipeline(cmd, .COMPUTE, pipeline)
-	vk.CmdPushConstants(cmd, layout, {.COMPUTE}, 0, u32(size_of(PC_Shadow_Cascade_Cull)), cast([^]u8)&pc)
-	vk.CmdDispatch(cmd, st.cascade_count * group_count, 1, 1)
-	return true
-}
-
-// Makes compute-written commands and instance lists visible to indirect draw
-// and the shadow vertex stage.
-@(private)
-shadow_cascade_cull_barrier :: proc(cmd: vk.CommandBuffer) {
-	barrier := vk.MemoryBarrier2 {
-		sType         = .MEMORY_BARRIER_2,
-		srcStageMask  = {.COMPUTE_SHADER},
-		srcAccessMask = {.SHADER_WRITE},
-		dstStageMask  = {.DRAW_INDIRECT, .VERTEX_SHADER},
-		dstAccessMask = {.INDIRECT_COMMAND_READ, .SHADER_READ},
-	}
-	dep := vk.DependencyInfo {
-		sType              = .DEPENDENCY_INFO,
-		memoryBarrierCount = 1,
-		pMemoryBarriers    = &barrier,
-	}
-	vk.CmdPipelineBarrier2(cmd, &dep)
-}
-
 vulkan_shadow_shutdown :: proc() {
 	st := &VULKAN_SHADOW_STATE
 	if !st.initialized do return
@@ -589,7 +343,6 @@ vulkan_shadow_shutdown :: proc() {
 			vulkan_destroy_buffer_now(&st.cascade_buffers[slot])
 		}
 	}
-	vulkan_shadow_destroy_cull()
 	if st.pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.pipeline)
 	}
@@ -674,22 +427,31 @@ vec3_normalize :: proc(a: mth.Vec3) -> mth.Vec3 {
 @(private)
 shadow_light_direction :: proc() -> (d: mth.Vec3, ok: bool) {
 	d = SHADOW_LIGHT_DIR
-	// Match the shading pass order: resolved frame sun (procedural time-of-day
-	// or baked environment), then authored directional light, so cascades and
-	// shaded key light agree.
-	if sun := BF_GPU_STATE.module.resolved_sun_dir; sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2] > 1e-6 {
-		d = sun
+	// Match the shading pass: procedural time-of-day resolves its own sun/moon
+	// and ignores authored directional lights; HDRI/hybrid uses the first
+	// shadow-casting directional light, then the baked environment sun.
+	authored_used := false
+	if !BF_GPU_STATE.module.procedural_sky {
+		for light in BF_GPU_STATE.module.scene.lights {
+			if light.type != .Directional || light.intensity <= 0 || !light.casts_shadow do continue
+			// world_direction points where light shines; fit expects surface-to-light.
+			d = mth.Vec3{-light.world_direction[0], -light.world_direction[1], -light.world_direction[2]}
+			authored_used = true
+			break
+		}
+	}
+	if !authored_used {
+		if sun := BF_GPU_STATE.module.resolved_sun_dir; sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2] > 1e-6 {
+			d = sun
+			if BF_GPU_STATE.module.procedural_sky && sun[1] <= 0.02 {
+				d = Core.atmosphere_moon_direction(sun)
+			}
+		}
 	}
 	if d.x * d.x + d.y * d.y + d.z * d.z <= 1e-6 {
 		if sun := BF_GPU_STATE.module.environment.sun_direction; sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2] > 1e-6 {
 			d = sun
 		}
-	}
-	for light in BF_GPU_STATE.module.scene.lights {
-		if light.type != .Directional || light.intensity <= 0 do continue
-		// world_direction points where light shines; fit expects surface-to-light.
-		d = mth.Vec3{-light.world_direction[0], -light.world_direction[1], -light.world_direction[2]}
-		break
 	}
 	d = vec3_normalize(d)
 	return d, d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 1e-6
@@ -801,10 +563,11 @@ shadow_fit_cascade :: proc(
 
 	extent := max(max_x - min_x, max_y - min_y) * 0.5 * 1.05
 	extent = max(extent, 0.01)
-	texel := (extent * 2.0) / f32(SHADOW_MAP_SIZE)
+	map_size := f32(VULKAN_SHADOW_STATE.map_size)
+	texel := (extent * 2.0) / map_size
 	// Whole-texel extent keeps projected footprint stable across frames.
 	extent = math.ceil(extent / texel) * texel
-	texel = (extent * 2.0) / f32(SHADOW_MAP_SIZE)
+	texel = (extent * 2.0) / map_size
 
 	center_x := (min_x + max_x) * 0.5
 	center_y := (min_y + max_y) * 0.5
@@ -869,7 +632,7 @@ shadow_fit_scene_bounds :: proc() -> bool {
 	st.light_view_projs = {}
 	st.light_view_projs[0] = mat4_mul(proj, view)
 	st.texel_worlds = {}
-	st.texel_worlds[0] = (extent * 2.0) / f32(SHADOW_MAP_SIZE)
+	st.texel_worlds[0] = (extent * 2.0) / f32(st.map_size)
 	st.extents = {}
 	st.extents[0] = extent * 2.0
 	st.splits = {}
@@ -899,117 +662,6 @@ shadow_cascade_splits :: proc(near, far: f32, count: u32) -> [SHADOW_CASCADE_MAX
 	return splits
 }
 
-
-@(private)
-vulkan_shadow_fit_cascades :: proc() -> bool {
-	st := &VULKAN_SHADOW_STATE
-	gpu := &BF_GPU_STATE.module.gpu
-	index := int(gpu.frame_active_camera)
-	if index < 0 || index >= len(gpu.cameras.data) {
-		return shadow_fit_scene_bounds()
-	}
-	camera := &gpu.cameras.data[index]
-	near := max(camera.params[0], 0.01)
-	far := min(camera.params[1], BF_GPU_STATE.module.settings.shadow_max_distance)
-	if far <= near {
-		st.cascade_count = 0
-		return true
-	}
-
-	light, ok := shadow_light_direction()
-	if !ok do return false
-
-	count := shadow_cascade_count_for_taps(BF_GPU_STATE.module.settings.shadow_pcf_taps)
-	count = min(count, u32(SHADOW_CASCADE_MAX))
-	if count == 0 {
-		st.cascade_count = 0
-		return true
-	}
-
-	splits := shadow_cascade_splits(near, far, count)
-	st.cascade_count = count
-	st.light_view_projs = {}
-	st.texel_worlds = {}
-	st.extents = {}
-	st.splits = splits
-	st.depth_near = {}
-	st.depth_far = {}
-
-	for i in 0 ..< count {
-		slice_near := i == 0 ? near : splits[i - 1]
-		slice_far := splits[i]
-		if !shadow_fit_cascade(camera, light, slice_near, slice_far, splits[i], int(i)) {
-			// Degenerate cascade: fall back to scene-bounds single map.
-			return shadow_fit_scene_bounds()
-		}
-	}
-	return true
-}
-
-// Caster set is the camera-culled compact command list, so a changed camera or
-// scene is exactly a changed map; a static view keeps its map.
-@(private)
-shadow_cache_key :: proc() -> Shadow_Cache_Key {
-	st := &VULKAN_SHADOW_STATE
-	key := Shadow_Cache_Key{
-		light = st.light_view_projs,
-		splits = mth.Vec4{
-			st.splits[0], st.splits[1], st.splits[2], st.splits[3],
-		},
-		cascade_count = st.cascade_count,
-	}
-
-	scene := &BF_GPU_STATE.module.scene
-	key.live_count = scene.live_count
-	key.added      = u32(len(scene.added))
-	key.updated    = u32(len(scene.updated))
-	key.removed    = u32(len(scene.removed))
-	key.terrain    = terrain_mesh_shadow_revision()
-
-	gpu := &BF_GPU_STATE.module.gpu
-	index := int(gpu.frame_active_camera)
-	if index < 0 || index >= len(gpu.cameras.data) do return key
-	camera := gpu.cameras.data[index]
-	key.view  = camera.view
-	key.proj  = camera.proj_vulkan
-	key.valid = true
-	return key
-}
-
-// Reports whether the previously cached map may be reused. Culling samples a
-// Hi-Z pyramid trailing the camera by MAX_FRAMES_IN_FLIGHT frames, so a key is
-// only trusted after it has held long enough for the pyramid to catch up.
-@(private)
-shadow_cache_observe :: proc(
-	st: ^Vulkan_Shadow_State,
-	key: Shadow_Cache_Key,
-	enabled: bool,
-) -> bool {
-	if key == st.last_key {
-		st.stable_frames += 1
-	} else {
-		st.last_key      = key
-		st.stable_frames = 0
-	}
-	return enabled && key.valid && st.cache_valid && key == st.cache_key
-}
-
-// Publishes the frame just rendered as reusable once its key held through the
-// Hi-Z catch-up window.
-@(private)
-shadow_cache_store :: proc(st: ^Vulkan_Shadow_State, key: Shadow_Cache_Key) {
-	if !key.valid do return
-	if st.stable_frames < MAX_FRAMES_IN_FLIGHT + 1 do return
-	// One line per renderer lifetime. The frame path runs on a scheduler thread
-	// with no logger, so this prints rather than logging.
-	if !st.cache_valid {
-		fmt.printfln("[BF_GPU] shadow cascade map cached; an unchanged view now reuses it")
-	}
-	st.cache_key   = key
-	st.cache_valid = true
-}
-
-
 @(private)
 shadow_write_cascade_data :: proc(slot: int) -> bool {
 	st := &VULKAN_SHADOW_STATE
@@ -1030,12 +682,14 @@ shadow_write_cascade_data :: proc(slot: int) -> bool {
 
 	angular_radians := f32(BF_GPU_STATE.module.settings.shadow_light_angular_deg * 3.141592653589793 / 180.0)
 	sun_tan := f32(math.tan(f64(angular_radians * 0.5))) * BF_GPU_STATE.module.settings.shadow_softness
+	inv_map_size := 1.0 / f32(st.map_size)
 	data.params = mth.Vec4{
 		f32(st.cascade_count),
 		sun_tan,
 		BF_GPU_STATE.module.settings.shadow_blend_band,
-		SHADOW_PCSS_MAX_RADIUS_UV,
+		16.0 * inv_map_size,
 	}
+	data.params2 = mth.Vec4{inv_map_size, f32(st.map_size), 0, 0}
 	_ = vma.FlushAllocation(
 		BF_GPU_STATE.vulkan.allocator,
 		st.cascade_buffers[slot].allocation,
@@ -1091,6 +745,7 @@ shadow_clear_map_layers :: proc(
 	render_views: [SHADOW_CASCADE_MAX]vk.ImageView,
 ) {
 	shadow_transition_map(cmd, image, layout, .DEPTH_ATTACHMENT_OPTIMAL)
+	map_size := VULKAN_SHADOW_STATE.map_size
 	for cascade in 0 ..< SHADOW_CASCADE_MAX {
 		depth_attachment := vk.RenderingAttachmentInfo {
 			sType       = .RENDERING_ATTACHMENT_INFO,
@@ -1104,7 +759,7 @@ shadow_clear_map_layers :: proc(
 			sType = .RENDERING_INFO,
 			renderArea = vk.Rect2D {
 				offset = vk.Offset2D{x = 0, y = 0},
-				extent = vk.Extent2D{width = SHADOW_MAP_SIZE, height = SHADOW_MAP_SIZE},
+				extent = vk.Extent2D{width = map_size, height = map_size},
 			},
 			layerCount           = 1,
 			colorAttachmentCount = 0,
@@ -1115,6 +770,31 @@ shadow_clear_map_layers :: proc(
 		vk.CmdEndRendering(cmd)
 	}
 	shadow_transition_map(cmd, image, layout, .SHADER_READ_ONLY_OPTIMAL)
+}
+
+// Hashes the scene change sets that can alter the static shadow map. Dynamic
+// instances are skipped so a moving character does not invalidate the cached
+// static cascades every frame.
+@(private)
+shadow_scene_change_hash :: proc(scene: ^Render_Scene) -> u64 {
+	h := u64(0x9E3779B97F4A7C15)
+	for id in scene.added {
+		h = hash_combine_u64(h, u64(id))
+	}
+	for removal in scene.removed {
+		h = hash_combine_u64(h, u64(removal.entity.ix))
+	}
+	for id in scene.updated {
+		slot := render_instance_index(id)
+		if int(slot) < len(scene.instances) {
+			instance := scene.instances[slot]
+			if .Dynamic in instance.flags do continue
+			h = hash_combine_u64(h, u64(instance.entity.ix))
+		} else {
+			h = hash_combine_u64(h, u64(id))
+		}
+	}
+	return h
 }
 
 // Must run inside the frame command buffer, after culling wrote indirect counts
@@ -1154,18 +834,15 @@ vulkan_shadow_record :: proc(
 	camera_index := int(gpu.frame_active_camera)
 	scene := &BF_GPU_STATE.module.scene
 	terrain_rev := terrain_mesh_shadow_revision()
+	change_hash := shadow_scene_change_hash(scene)
 	scene_changed := !st.have_scene_rev ||
 		st.last_scene_live != scene.live_count ||
-		st.last_scene_added != u32(len(scene.added)) ||
-		st.last_scene_updated != u32(len(scene.updated)) ||
-		st.last_scene_removed != u32(len(scene.removed)) ||
+		st.last_scene_change_hash != change_hash ||
 		st.last_scene_terrain != terrain_rev
 	if scene_changed {
 		st.have_scene_rev = true
 		st.last_scene_live = scene.live_count
-		st.last_scene_added = u32(len(scene.added))
-		st.last_scene_updated = u32(len(scene.updated))
-		st.last_scene_removed = u32(len(scene.removed))
+		st.last_scene_change_hash = change_hash
 		st.last_scene_terrain = terrain_rev
 	}
 
@@ -1214,10 +891,9 @@ vulkan_shadow_record :: proc(
 		st.last_fit_far = far
 		st.last_fit_light = light
 
+		always_refit := !BF_GPU_STATE.module.settings.static_shadow_cache
 		for i in 0 ..< int(count) {
-			period := SHADOW_STATIC_PERIOD[i]
-			need_fit := reload_all || !st.cascade_fit_valid[i] ||
-				(camera_changed && (frame_idx % period) == 0)
+			need_fit := reload_all || !st.cascade_fit_valid[i] || camera_changed || always_refit
 			if need_fit {
 				slice_near := i == 0 ? near : splits[i - 1]
 				slice_far := splits[i]
@@ -1263,17 +939,18 @@ vulkan_shadow_record :: proc(
 	if !shadow_write_cascade_data(fid) do return false
 	cascade_buffer_addr := st.cascade_buffers[fid].device_address
 
+	map_size := st.map_size
 	viewport := vk.Viewport {
 		x        = 0.0,
 		y        = 0.0,
-		width    = f32(SHADOW_MAP_SIZE),
-		height   = f32(SHADOW_MAP_SIZE),
+		width    = f32(map_size),
+		height   = f32(map_size),
 		minDepth = 0.0,
 		maxDepth = 1.0,
 	}
 	scissor := vk.Rect2D {
 		offset = vk.Offset2D{x = 0, y = 0},
-		extent = vk.Extent2D{width = SHADOW_MAP_SIZE, height = SHADOW_MAP_SIZE},
+		extent = vk.Extent2D{width = map_size, height = map_size},
 	}
 	compaction_active := indirect_count_compaction_active(frame_ctx)
 	recorded := false
@@ -1301,7 +978,7 @@ vulkan_shadow_record :: proc(
 				sType = .RENDERING_INFO,
 				renderArea = vk.Rect2D {
 					offset = vk.Offset2D{x = 0, y = 0},
-					extent = vk.Extent2D{width = SHADOW_MAP_SIZE, height = SHADOW_MAP_SIZE},
+					extent = vk.Extent2D{width = map_size, height = map_size},
 				},
 				layerCount           = 1,
 				colorAttachmentCount = 0,
@@ -1310,7 +987,8 @@ vulkan_shadow_record :: proc(
 			}
 			vk.CmdBeginRendering(cmd_buffer, &rendering_info)
 			texel := st.texel_worlds[i]
-			vk.CmdSetDepthBias(cmd_buffer, 2.0 * texel, 0.0, 2.0 * texel)
+			depth_range := max(st.depth_far[i] - st.depth_near[i], 1e-4)
+			vk.CmdSetDepthBias(cmd_buffer, 2.0 * texel / depth_range, 0.0, 1.0)
 			pc := PC_Traditional_Meshlet_Pass {
 				frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 				render_mode                      = TR_MODE_SHADOW,
@@ -1367,7 +1045,7 @@ vulkan_shadow_record :: proc(
 				sType = .RENDERING_INFO,
 				renderArea = vk.Rect2D {
 					offset = vk.Offset2D{x = 0, y = 0},
-					extent = vk.Extent2D{width = SHADOW_MAP_SIZE, height = SHADOW_MAP_SIZE},
+					extent = vk.Extent2D{width = map_size, height = map_size},
 				},
 				layerCount           = 1,
 				colorAttachmentCount = 0,
@@ -1376,7 +1054,8 @@ vulkan_shadow_record :: proc(
 			}
 			vk.CmdBeginRendering(cmd_buffer, &rendering_info)
 			texel := st.texel_worlds[i]
-			vk.CmdSetDepthBias(cmd_buffer, 2.0 * texel, 0.0, 2.0 * texel)
+			depth_range := max(st.depth_far[i] - st.depth_near[i], 1e-4)
+			vk.CmdSetDepthBias(cmd_buffer, 2.0 * texel / depth_range, 0.0, 1.0)
 			pc := PC_Traditional_Meshlet_Pass {
 				frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 				render_mode                      = TR_MODE_SHADOW,

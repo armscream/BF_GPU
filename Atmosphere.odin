@@ -755,26 +755,31 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 	}
 
 	// The camera volume is view-dependent; skip the bake while the pose,
-	// projection and atmosphere inputs are unchanged (idle editor/paused game).
+	// projection and atmosphere inputs are unchanged. Small moves (walking,
+	// head bob) fall below the threshold so gameplay does not rebake it every
+	// frame.
 	rebuild_aerial := st.aerial_dirty
-	if cam_idx >= 0 && cam_idx < len(BF_GPU_STATE.module.gpu.cameras.data) {
+	cam_valid := cam_idx >= 0 && cam_idx < len(BF_GPU_STATE.module.gpu.cameras.data)
+	aerial_eye: [3]f32
+	aerial_forward: [3]f32
+	aerial_proj0: f32
+	aerial_proj1: f32
+	if cam_valid {
 		camera := &BF_GPU_STATE.module.gpu.cameras.data[cam_idx]
-		eye := [3]f32{camera.eye[0], camera.eye[1], camera.eye[2]}
-		fwd := [3]f32{-camera.view[8], -camera.view[9], -camera.view[10]}
-		same_pose := st.have_aerial_cam &&
-			abs(st.aerial_eye[0] - eye[0]) < 0.01 &&
-			abs(st.aerial_eye[1] - eye[1]) < 0.01 &&
-			abs(st.aerial_eye[2] - eye[2]) < 0.01 &&
-			(st.aerial_forward[0] * fwd[0] + st.aerial_forward[1] * fwd[1] + st.aerial_forward[2] * fwd[2]) > 0.999999 &&
-			abs(st.aerial_proj0 - camera.proj_vulkan[0]) < 1e-4 &&
-			abs(st.aerial_proj1 - camera.proj_vulkan[5]) < 1e-4
-		if !same_pose {
+		aerial_eye = [3]f32{camera.eye[0], camera.eye[1], camera.eye[2]}
+		aerial_forward = [3]f32{-camera.view[8], -camera.view[9], -camera.view[10]}
+		aerial_proj0 = camera.proj_vulkan[0]
+		aerial_proj1 = camera.proj_vulkan[5]
+		dx := aerial_eye[0] - st.aerial_eye[0]
+		dy := aerial_eye[1] - st.aerial_eye[1]
+		dz := aerial_eye[2] - st.aerial_eye[2]
+		forward_dot := aerial_forward[0] * st.aerial_forward[0] +
+			aerial_forward[1] * st.aerial_forward[1] +
+			aerial_forward[2] * st.aerial_forward[2]
+		if !st.have_aerial_cam || dx*dx + dy*dy + dz*dz > 0.25 || forward_dot < 0.9995 ||
+		   abs(st.aerial_proj0 - aerial_proj0) > 1e-4 ||
+		   abs(st.aerial_proj1 - aerial_proj1) > 1e-4 {
 			rebuild_aerial = true
-			st.aerial_eye = eye
-			st.aerial_forward = fwd
-			st.aerial_proj0 = camera.proj_vulkan[0]
-			st.aerial_proj1 = camera.proj_vulkan[5]
-			st.have_aerial_cam = true
 		}
 	}
 	if rebuild_aerial {
@@ -791,11 +796,20 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 		post_chain_compute_barrier(cmd)
 		st.aerial_dirty = false
 		dispatched = true
+		if cam_valid {
+			st.aerial_eye = aerial_eye
+			st.aerial_forward = aerial_forward
+			st.aerial_proj0 = aerial_proj0
+			st.aerial_proj1 = aerial_proj1
+			st.have_aerial_cam = true
+		}
 	}
 
-	// Cloud-shadow grid: rebaked every frame the procedural deck is active so
-	// drifting clouds project moving shadows onto the baked window.
+	// Cloud-shadow grid: rebaked every 4th frame the procedural deck is active
+	// so drifting clouds project moving shadows without a full FBM bake each
+	// frame.
 	if st.pipeline_cloud_shadow != nil &&
+	   (frame_ctx.frame_idx % 4) == 0 &&
 	   (fc.sky_flags & 4) != 0 &&
 	   fc.cloud_shadow_valid != 0 &&
 	   fc.cloud_shadow_buffer_addr != 0 &&

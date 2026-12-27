@@ -17,8 +17,9 @@ float bf_sh_basis(int i, vec3 d) {
 }
 
 // Cosine-convolved diffuse irradiance from the baked sky probe, scaled by the
-// live sun radiance (which already carries early sun intensity and cloud
-// attenuation). Returns zero when the probe is unavailable.
+// live sun radiance (which already carries sun intensity and cloud attenuation).
+// Uses the raw frame sun radiance, not the atmosphere twilight fallback, so a
+// night returns zero and callers fall back to the analytic sky/moon ambient.
 vec3 bf_sky_irradiance(FrameContextBuffer ctx, vec3 n) {
     if (!BF_BUFFER_PRESENT(ctx.data.skyIrradianceBufferAddr)) return vec3(0.0);
     SkyIrradianceBuffer buf = ctx.data.skyIrradianceBufferAddr;
@@ -26,8 +27,8 @@ vec3 bf_sky_irradiance(FrameContextBuffer ctx, vec3 n) {
     for (int k = 0; k < 9; ++k) {
         e += buf.data[k].rgb * bf_sh_basis(k, n);
     }
-    Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
-    return max(e, vec3(0.0)) * bf_atmo_scaled_sun_radiance(a);
+    vec3 sunRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
+    return max(e, vec3(0.0)) * sunRadiance * BF_ATMO_SUN_SCALE;
 }
 
 #endif

@@ -4226,8 +4226,8 @@ terrain_mesh_update_frame_roots :: proc() {
 	shadow_addr := vulkan_shadow_cascade_buffer_addr(slot)
 	shadow_taps := mod.settings.shadow_pcf_taps
 	shadow_enabled: u32 = 0
-	if shadow_taps > 0 && shadow_addr != 0 {
-		if _, _, ok := vulkan_shadow_static(); ok do shadow_enabled = 1
+	if shadow_taps > 0 && shadow_addr != 0 && vulkan_shadow_bindless() != INVALID_INDEX {
+		shadow_enabled = 1
 	}
 	frame_off := int(offset_of(Terrain_Root, lighting))
 	frame_bytes := int(TERRAIN_ROOT_BYTES) - frame_off
