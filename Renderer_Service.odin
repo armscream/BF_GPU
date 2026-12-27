@@ -485,6 +485,28 @@ renderer_service_set_volumetric_fog_settings :: proc(settings: ^Core.Volumetric_
 	BF_GPU_STATE.module.volumetric_fog = next
 }
 
+renderer_service_climate_settings :: proc(out: ^Core.Climate_Settings) {
+	if out == nil do return
+	out^ = BF_GPU_STATE.module.climate
+}
+
+renderer_service_set_climate_settings :: proc(settings: ^Core.Climate_Settings) {
+	if settings == nil do return
+	next := settings^
+	if u8(next.biome) >= Core.CLIMATE_BIOME_COUNT do next.biome = .Temperate
+	if u8(next.season) >= Core.CLIMATE_SEASON_COUNT do next.season = .Summer
+	next.season_phase = clamp(next.season_phase, 0.0, 1.0)
+	next.latitude_deg = clamp(next.latitude_deg, -90.0, 90.0)
+	next.elevation_m = clamp(next.elevation_m, 0.0, 20000.0)
+	next.temp_offset_c = clamp(next.temp_offset_c, -60.0, 60.0)
+	next.precip_bias = clamp(next.precip_bias, -1.0, 1.0)
+	next.humidity_bias = clamp(next.humidity_bias, -1.0, 1.0)
+	next.wind_bias = clamp(next.wind_bias, -1.0, 1.0)
+	next.dust_bias = clamp(next.dust_bias, -1.0, 1.0)
+	next.snow_line_m = clamp(next.snow_line_m, 0.0, 20000.0)
+	BF_GPU_STATE.module.climate = next
+}
+
 renderer_service_set_post_settings :: proc(settings: ^Core.Renderer_Post_Settings) {
 	if settings == nil do return
 	prev := BF_GPU_STATE.module.settings.post
@@ -1174,6 +1196,8 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.set_atmosphere_settings = renderer_service_set_atmosphere_settings
 	svc.volumetric_fog_settings = renderer_service_volumetric_fog_settings
 	svc.set_volumetric_fog_settings = renderer_service_set_volumetric_fog_settings
+	svc.climate_settings = renderer_service_climate_settings
+	svc.set_climate_settings = renderer_service_set_climate_settings
 	svc.set_debug_settings = renderer_set_debug_settings
 	svc.graphics_settings     = renderer_service_graphics_settings
 	svc.set_graphics_settings = renderer_service_set_graphics_settings

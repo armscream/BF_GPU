@@ -510,15 +510,20 @@ atmosphere_and_fog_settings_codec_round_trip :: proc(t: ^testing.T) {
 	expected_v2.day_seed = 0
 	testing.expect_value(t, decoded_v2, expected_v2)
 
-	// Time-of-day drives the sun: noon is high, midnight is below the horizon.
+	// Time-of-day drives the solar arc for the map's latitude and season.
+	climate := Core.climate_settings_default()
 	noon := atmosphere
 	noon.time_of_day = 12.0
-	noon_dir := Core.atmosphere_sun_direction(noon)
+	noon_dir := Core.atmosphere_sun_direction(noon, climate)
 	testing.expect(t, noon_dir[1] > 0.7)
 	midnight := atmosphere
 	midnight.time_of_day = 0.0
-	testing.expect(t, Core.atmosphere_sun_direction(midnight)[1] < -0.5)
-	testing.expect(t, Core.atmosphere_sun_transmittance(Core.atmosphere_sun_direction(midnight), midnight)[0] == 0)
+	winter_north := climate
+	winter_north.season = .Winter
+	winter_north.latitude_deg = 60.0
+	midnight_dir := Core.atmosphere_sun_direction(midnight, winter_north)
+	testing.expect(t, midnight_dir[1] < -0.5)
+	testing.expect(t, Core.atmosphere_sun_transmittance(midnight_dir, midnight)[0] == 0)
 	noon_tr := Core.atmosphere_sun_transmittance(noon_dir, noon)
 	testing.expect(t, noon_tr[1] > 0.4)
 	// Macro wind is deterministic per cell but varies from the global vector.

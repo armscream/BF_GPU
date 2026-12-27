@@ -47,9 +47,10 @@ Module_State :: struct {
 	settings:    GPU_Runtime_Settings,
 	// Per-map art direction pushed by BF_MapDB (or engine defaults).
 	atmosphere:      Core.Atmosphere_Settings,
+	climate:         Core.Climate_Settings,
 	volumetric_fog:  Core.Volumetric_Fog_Settings,
-	// Per-frame day weather derived from atmosphere.day_seed, plus the
-	// effective atmosphere the sky, terrain and rigs all evaluate.
+	// Per-frame day weather derived from atmosphere.day_seed inside the map
+	// climate, plus the effective atmosphere the sky, terrain and rigs evaluate.
 	weather:             Core.Day_Weather,
 	effective_atmosphere: Core.Atmosphere_Settings,
 	// Resolved per-frame key light (ambient-scaled, matching the frame context)
@@ -369,8 +370,9 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 
 	s.allocator = allocator
 	s.atmosphere = Core.atmosphere_settings_default()
+	s.climate = Core.climate_settings_default()
 	s.volumetric_fog = Core.volumetric_fog_settings_default()
-	s.weather = Core.atmosphere_day_weather(s.atmosphere)
+	s.weather = Core.weather_day_sample(s.atmosphere, s.climate)
 	s.effective_atmosphere = Core.atmosphere_apply_weather(s.atmosphere, s.weather)
 	s.settings  = sanitize_gpu_settings(settings)
 	s.settings = renderer_a_b_overrides(s.settings)
@@ -1160,7 +1162,7 @@ renderer_weather_sync :: proc(s: ^Module_State) {
 		if value, ok := strconv.parse_f32(env); ok do atmo.rayleigh = value
 	}
 	if !vulkan_atmosphere_available() && atmo.mode != .HDRI do atmo.mode = .HDRI
-	s.weather = Core.atmosphere_day_weather(atmo)
+	s.weather = Core.weather_day_sample(atmo, s.climate)
 	s.effective_atmosphere = Core.atmosphere_apply_weather(atmo, s.weather)
 }
 
@@ -1399,6 +1401,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// time of day, HDRI/Hybrid keep the environment's baked sun.
 	resolved_dir, resolved_color := Core.atmosphere_resolve_sun(
 		atmo,
+		s.climate,
 		proc_mode ? .Procedural : .HDRI,
 		s.environment.sun_direction,
 		s.environment.sun_radiance,
@@ -1516,6 +1519,22 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	frame_slot := int(BF_GPU_STATE.vulkan.frame_index)
 	fc.sky_irradiance_buffer_addr = vulkan_atmosphere_sky_irradiance_addr(frame_slot)
 	fc.terrain_time = f32(s.frame_ctx.frame_idx) / 60.0
+	fc.weather_time = fc.terrain_time
+	fc.weather_ambient_temp_c = weather.ambient_temp_c
+	fc.weather_wind_temp_c = weather.wind_temp_c
+	fc.weather_wind_chill_c = weather.wind_chill_c
+	fc.weather_overcast = weather.overcast
+	fc.weather_precip_intensity = weather.precip_intensity
+	fc.weather_storm = weather.storm_intensity
+	fc.weather_precip_type = u32(weather.precip_type)
+	weather_flags: u32 = 0
+	if weather.precip_type != .None || weather.precip_intensity > 0.0 {
+		weather_flags |= Core.WEATHER_FLAG_PRECIP_ACTIVE
+	}
+	if weather.precip_type == .Dust do weather_flags |= Core.WEATHER_FLAG_DUST_ACTIVE
+	if weather.storm_intensity > 0.0 do weather_flags |= Core.WEATHER_FLAG_STORM
+	if weather.overcast > 0.0 do weather_flags |= Core.WEATHER_FLAG_OVERCAST
+	fc.weather_flags = weather_flags
 	{
 		eye: [3]f32
 		have_eye := false

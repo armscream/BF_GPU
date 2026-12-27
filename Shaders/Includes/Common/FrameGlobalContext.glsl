@@ -467,6 +467,17 @@ struct FrameGlobalContext {
 	    // 1 = scan the full point/spot pools instead of the main-camera clusters.
 	    uint forwardPlusFullPool;
 	    uint forwardPlusFullPoolPad;
+	    // Per-frame weather state (mirrors Gpu_Frame_Global_Context.weather_*).
+	    float weatherTime;
+	    float weatherAmbientTempC;
+	    float weatherWindTempC;
+	    float weatherWindChillC;
+	    float weatherOvercast;
+	    float weatherPrecipIntensity;
+	    float weatherStorm;
+	    uint weatherPrecipType;
+	    uint weatherFlags;
+	    uint weatherPad;
 	};
 
 #ifndef __cplusplus

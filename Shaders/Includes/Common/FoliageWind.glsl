@@ -3,65 +3,11 @@
 
 // Stateless GPU foliage wind. Branch transforms are evaluated directly from the
 // baked per-vertex wind payload (pivot + branch/trunk/droop weights + phase),
-// the world wind-field grid (rebuilt with the 12-hour macro wind) and time.
-// No simulation state is stored between frames; the same function runs in the
-// main shading vertex path and the shadow pass so casters and receivers agree.
+// the shared world wind field (Common/Wind.glsl) and time. No simulation state
+// is stored between frames; the same function runs in the main shading vertex
+// path and the shadow pass so casters and receivers agree.
 
-float bf_foliage_hash1(int n) {
-    uint x = uint(n);
-    x *= 1597334677u;
-    x ^= x >> 16;
-    x *= 0x7feb352du;
-    x ^= x >> 15;
-    x *= 0x846ca68bu;
-    x ^= x >> 16;
-    return float(x & 0xFFFFu) / 65535.0;
-}
-
-float bf_foliage_noise1(float x, int seed) {
-    float fl = floor(x);
-    int i = int(fl);
-    float f = x - fl;
-    float u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    return mix(bf_foliage_hash1(i + seed), bf_foliage_hash1(i + 1 + seed), u);
-}
-
-float bf_foliage_smoother01(float t) {
-    t = clamp(t, 0.0, 1.0);
-    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-}
-
-vec3 bf_wind_field_sample(FrameContextBuffer ctx, vec2 worldXZ, out float gust) {
-    gust = 1.0;
-    vec2 fallback = vec2(ctx.data.skyWindX, ctx.data.skyWindZ);
-    if (ctx.data.windFieldValid == 0u || !BF_BUFFER_PRESENT(ctx.data.windFieldBufferAddr)) {
-        return vec3(fallback, 1.0);
-    }
-    uint size = ctx.data.windFieldSize;
-    if (size == 0u) return vec3(fallback, 1.0);
-    vec2 cell = (worldXZ - vec2(ctx.data.windFieldOriginX, ctx.data.windFieldOriginZ)) /
-        max(ctx.data.windFieldCellSize, 0.001);
-    float fsize = float(size);
-    if (cell.x < 0.0 || cell.y < 0.0 || cell.x > fsize || cell.y > fsize) {
-        return vec3(fallback, 1.0);
-    }
-    vec2 tc = cell - 0.5;
-    ivec2 i0 = ivec2(floor(tc));
-    vec2 f = fract(tc);
-    int n = int(size);
-    WindFieldBuffer field = ctx.data.windFieldBufferAddr;
-    int x0 = clamp(i0.x, 0, n - 1);
-    int y0 = clamp(i0.y, 0, n - 1);
-    int x1 = clamp(i0.x + 1, 0, n - 1);
-    int y1 = clamp(i0.y + 1, 0, n - 1);
-    vec4 c00 = field.data[y0 * n + x0];
-    vec4 c10 = field.data[y0 * n + x1];
-    vec4 c01 = field.data[y1 * n + x0];
-    vec4 c11 = field.data[y1 * n + x1];
-    vec4 c = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
-    gust = max(c.z, 0.05);
-    return vec3(c.x, c.y, gust);
-}
+#include "Wind.glsl"
 
 void bf_apply_foliage_wind(
     FrameContextBuffer ctxRef,
@@ -122,27 +68,11 @@ void bf_apply_foliage_wind(
     float coherence = smoothstep(0.5, 1.4, energy);
     float windRate = pow(max(energy / 0.6, 1.0), 0.6);
 
-    // Stateless gust pulses seeded per plant instance: a slow breath, fast
-    // variation and a random train of gust fronts. Each front attacks quickly
-    // and relaxes quicker; the floor stops very strong wind from relaxing.
+    // Shared temporal gust train seeded per plant instance (keeps the per-plant
+    // phase while using the same wind function as clouds and precipitation).
     vec3 originWorld = (transform * modelMat * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
-    int gustSeed = floatBitsToInt(originWorld.x) ^ floatBitsToInt(originWorld.z) ^
-        floatBitsToInt(modelPhase * 57.0);
     float gustTime = time * windRate;
-    float slowGust = bf_foliage_noise1(gustTime * 0.35, gustSeed);
-    float fastGust = bf_foliage_noise1(gustTime * 1.9, gustSeed + 1009);
-    float slotCoord = gustTime * 0.6 + slowGust * 0.5;
-    float slotIndex = floor(slotCoord);
-    float slotPhase = slotCoord - slotIndex;
-    float slotRand = bf_foliage_hash1(int(slotIndex) + gustSeed + 211);
-    float slotAmp = 0.2 + 0.8 * slotRand;
-    float attackT = bf_foliage_smoother01(slotPhase / 0.10);
-    float releaseT = 1.0 - bf_foliage_smoother01((slotPhase - 0.10) / 0.08);
-    float gustPulse = attackT * releaseT * slotAmp;
-    float temporalGust = 0.75 + 0.30 * slowGust +
-        0.95 * gustPulse * (0.6 + 0.4 * fastGust) + 0.12 * (fastGust - 0.5);
-    float gustFloor = mix(0.25, 0.75, coherence);
-    float gustTotal = max(gust * temporalGust, gustFloor);
+    float gustTotal = bf_wind_gust(gust, originWorld, gustTime, floatBitsToInt(modelPhase * 57.0), coherence);
     float flow = baseFlow * gustTotal;
 
     float bend = amplitude * strength * flow * 2.5;

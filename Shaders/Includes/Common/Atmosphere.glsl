@@ -1,6 +1,8 @@
 #ifndef BF_GPU_INCLUDES_COMMON_ATMOSPHERE_GLSL
 #define BF_GPU_INCLUDES_COMMON_ATMOSPHERE_GLSL
 
+#include "Wind.glsl"
+
 // Physically based atmosphere following Hillaire's LUT-driven model:
 //   * transmittance LUT (precomputed per atmosphere)
 //   * multiple-scattering LUT (isotropic 2nd+ order approximation)
@@ -651,15 +653,16 @@ vec4 bf_cloud_layer(
     // macro gaps independent of the detail-scale slider and shapes each layer
     // into dense patches with clear sky in between.
     float alt_scale = max(altitude, 400.0);
+    vec2 advect = bf_wind_advect(wind, time);
     vec2 macro_p = world_xz / alt_scale;
-    vec2 macro_wind = wind * (time / alt_scale);
+    vec2 macro_wind = advect / alt_scale;
     float macro_n = bf_cloud_fbm(macro_p * 0.55 + macro_wind * 0.55 + vec2(4.1, 9.7), 2.0, 0.5);
     float gate = smoothstep(0.20, 0.70, macro_n);
     float localCoverage = clamp(coverage * 1.9 * gate, 0.0, 1.0);
     if (localCoverage <= 0.001) return vec4(0.0);
 
     vec2 p = world_xz * (scale * cellMul);
-    vec2 windP = wind * time * (scale * cellMul);
+    vec2 windP = advect * (scale * cellMul);
     vec2 pw;
     if (lowTier) {
         float warp = bf_cloud_noise(p * 0.37 + windP * 0.5);
@@ -757,9 +760,10 @@ float bf_atmo_cloud_shadow_visibility(vec3 worldPos, vec3 lightDir, Bf_Atmospher
     float scale = max(lb.x, 0.01) / max(altitude * 0.55, 10.0);
     vec2 layerWind = a.wind * speed;
     float layerTime = a.time + lb.z;
+    vec2 advect = bf_wind_advect(layerWind, layerTime);
 
     vec2 macro_p = hit.xz / altScale;
-    vec2 macro_wind = layerWind * (layerTime / altScale);
+    vec2 macro_wind = advect / altScale;
     float macro_n = bf_cloud_fbm(
         macro_p * 0.55 + macro_wind * 0.55 + vec2(4.1, 9.7),
         lowTier ? 1.0 : 2.0, 0.5);
@@ -768,7 +772,7 @@ float bf_atmo_cloud_shadow_visibility(vec3 worldPos, vec3 lightDir, Bf_Atmospher
     if (localCoverage <= 0.001) return 1.0;
 
     vec2 p = hit.xz * (scale * cellMul);
-    vec2 windP = layerWind * layerTime * (scale * cellMul);
+    vec2 windP = advect * (scale * cellMul);
     float warp = bf_cloud_noise(p * 0.37 + windP * 0.5);
     vec2 pw = p + vec2(warp, warp * 0.7) * (lowTier ? warpAmt * 0.5 : warpAmt) + windP;
     vec2 stretched = vec2(pw.x * stretch, pw.y);
