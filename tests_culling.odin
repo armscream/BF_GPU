@@ -762,8 +762,12 @@ compact_draw_regions_split_by_material_class :: proc(t: ^testing.T) {
 	// buffer).
 	testing.expect_value(t, COMPACT_DRAW_CLASS_COUNT, u32(7))
 	// 7 x u32: command_index, instance_offset, instance_capacity, descriptor_index,
-	// material_class, pipeline, shadow_class.
+	// material_class, pipeline, shadow_class. DrawCompaction.comp and
+	// GeometryCullingCommandReset.comp index these rows as raw u32 offsets.
 	testing.expect_value(t, size_of(Gpu_Draw_Group), 28)
+	testing.expect_value(t, offset_of(Gpu_Draw_Group, command_index), 0)
+	testing.expect_value(t, offset_of(Gpu_Draw_Group, pipeline), 20)
+	testing.expect_value(t, offset_of(Gpu_Draw_Group, shadow_class), 24)
 	testing.expect_value(t, size_of(PC_Draw_Compaction), 48)
 
 	total := u64(2048)
