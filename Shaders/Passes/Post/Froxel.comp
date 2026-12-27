@@ -31,12 +31,6 @@ layout(push_constant) uniform PushConstants {
 layout(set = 2, binding = 1) uniform sampler2DArray bfShadowMap;
 layout(set = 2, binding = 5) uniform sampler2DArray bfShadowMapDynamic;
 
-float froxel_phase(float mu, float g) {
-    g = clamp(g, -0.95, 0.95);
-    float denom = max(1.0 + g * g - 2.0 * g * mu, 1e-4);
-    return (1.0 - g * g) / (12.566370614 * pow(denom, 1.5));
-}
-
 float froxel_shadow(vec3 worldPos, float viewDepth, ShadowCascadeBuffer scb) {
     if (scb.data.params.x <= 0.0) return 1.0;
     int cascade = -1;
@@ -142,7 +136,16 @@ void main() {
         }
     }
 
-    float density = clamp(baseDensity + localDensity, 0.0, 8.0);
+    // Aerosol shaft medium: hazy/dusty air adds visible shafts without raising
+    // the authored height-fog density. Mirrors the analytic bf_height_fog term.
+    Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
+    float haze = clamp(atmo.haze, 0.0, 4.0);
+    float aerosolDensity = 0.0;
+    if (haze > 0.001) {
+        aerosolDensity = BF_ATMO_AEROSOL_SHAFT_DENSITY * haze *
+            exp(-BF_ATMO_AEROSOL_SHAFT_FALLOFF * max(worldPos.y - ctx.data.fogBaseHeight, 0.0));
+    }
+    float density = clamp(baseDensity + localDensity + aerosolDensity, 0.0, 8.0);
     if (density <= 0.0) {
         pc.froxelBufferAddr.cells[idx] = result;
         return;
@@ -156,7 +159,6 @@ void main() {
     sunDir = normalize(sunDir);
     vec3 sunRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
     if (dot(sunRadiance, sunRadiance) < 1e-4) sunRadiance = vec3(1.0);
-    Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
     bool moonKey = (ctx.data.skyFlags & 2u) != 0u && atmo.sunDir.y <= 0.02;
     if (moonKey) {
         sunDir = bf_atmo_moon_dir(atmo);
@@ -167,7 +169,7 @@ void main() {
     float nightF = bf_atmo_night_factor(atmo);
     float fogNightScale = mix(1.0, BF_ATMO_NIGHT_FOG_SCALE, nightF);
     float mu = dot(rayDir, sunDir);
-    float phase = froxel_phase(mu, ctx.data.fogAnisotropy);
+    float phase = bf_atmo_two_lobe_phase(mu, ctx.data.fogAnisotropy);
     float shadow = 1.0;
     if (!moonKey) {
         shadow = froxel_shadow(worldPos, depth, pc.shadowCascadeBufferAddr);
@@ -190,8 +192,12 @@ void main() {
             (skyAmbient * 0.55 + sunRadiance * 0.06) * fogNightScale,
             mix(0.65, 1.0, nightF));
     }
+    // Overcast fog desaturates toward a flat grey veil.
+    fogColour = bf_atmo_overcast_fog_colour(fogColour, clamp(ctx.data.weatherOvercast, 0.0, 1.0));
+    vec3 aerosolScatter = bf_atmo_aerosol_scatter_tint(atmo);
     vec3 source = fogColour +
-                  sunRadiance * ctx.data.fogSunScatter * sunScale * phase * shadow * fogNightScale;
+                  sunRadiance * ctx.data.fogSunScatter * sunScale * phase * shadow * fogNightScale *
+                  aerosolScatter;
 
     // Local point and spot lights reuse the Forward+ cluster ranges instead of
     // running a second light-culling pass.
@@ -220,7 +226,7 @@ void main() {
                 float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
                 float atten = (window * window) / max(dist * dist, 1e-4);
                 vec3 L = toLight / dist;
-                float lightPhase = froxel_phase(dot(rayDir, L), ctx.data.fogAnisotropy);
+                float lightPhase = bf_atmo_two_lobe_phase(dot(rayDir, L), ctx.data.fogAnisotropy);
                 source += light.colourIntensity.rgb * light.colourIntensity.w * atten * lightPhase;
             }
         }
@@ -243,7 +249,7 @@ void main() {
                 float d2 = d * d;
                 float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
                 float atten = (window * window) / max(dist * dist, 1e-4);
-                float lightPhase = froxel_phase(dot(rayDir, L), ctx.data.fogAnisotropy);
+                float lightPhase = bf_atmo_two_lobe_phase(dot(rayDir, L), ctx.data.fogAnisotropy);
                 source += light.colourIntensity.rgb * light.colourIntensity.w * atten * cone * lightPhase;
             }
         }

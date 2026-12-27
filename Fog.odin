@@ -63,6 +63,15 @@ fog_phase_henyey_greenstein :: proc(cos_theta, anisotropy: f32) -> f32 {
 	return (1.0 - g * g) / (FOG_PHASE_FOUR_PI * math.pow(denom, 1.5))
 }
 
+// Mirrors Atmosphere.glsl::bf_atmo_two_lobe_phase: broad low-g lobe plus a
+// strong forward lobe so shafts/tyndall halos separate from overall in-scatter.
+fog_phase_two_lobe :: proc(cos_theta, anisotropy: f32) -> f32 {
+	g_broad := clamp(anisotropy * 0.45, -0.45, 0.45)
+	g_forward := clamp(0.50 + 0.45 * max(anisotropy, 0.0), 0.35, 0.95)
+	return 0.65 * fog_phase_henyey_greenstein(cos_theta, g_broad) +
+		0.35 * fog_phase_henyey_greenstein(cos_theta, g_forward)
+}
+
 @(private)
 fog_field_f32 :: proc(fields: []Core.Component_Field_Value, name: string, def: f32) -> f32 {
 	if v, ok := Core.component_field_values_find(fields, name); ok {

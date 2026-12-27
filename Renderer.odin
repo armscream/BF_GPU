@@ -1406,12 +1406,13 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		s.environment.sun_direction,
 		s.environment.sun_radiance,
 		light_ambient,
+		weather.aerosol_tint,
 	)
 	s.resolved_sun_dir = resolved_dir
 	s.resolved_sun_color = resolved_color
 	sky_ambient := [3]f32{0, 0, 0}
 	if proc_mode {
-		a := Core.atmosphere_sky_ambient(resolved_dir, atmo)
+		a := Core.atmosphere_sky_ambient(resolved_dir, atmo, weather.aerosol_tint)
 		sky_ambient = {a[0] * light_ambient, a[1] * light_ambient, a[2] * light_ambient}
 		night := Core.atmosphere_night_factor(resolved_dir)
 		if night > 0.0 {
@@ -1421,16 +1422,21 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 			sky_ambient[2] += moon_amb[2] * night * light_ambient
 		}
 	}
-	// Dense cloud cover attenuates direct sun and diffuse sky energy together so
-	// overcast maps stop reading as sunlit. HDRI mode draws no procedural cloud
-	// deck, so it must not dim the environment's baked sun.
+	// Dense cloud cover cuts direct sun hard while the grey overcast dome lifts
+	// diffuse sky ambient, so overcast maps stop reading as sunlit without going
+	// dark. HDRI mode draws no procedural cloud deck, so it keeps both at 1.
 	cloud_atten: f32 = sky_mode_u >= 1 ? Core.atmosphere_cloud_attenuation(atmo) : 1.0
+	cloud_diffuse: f32 = sky_mode_u >= 1 ? Core.atmosphere_cloud_diffuse_scale(atmo) : 1.0
 	resolved_color = {
 		resolved_color[0] * cloud_atten,
 		resolved_color[1] * cloud_atten,
 		resolved_color[2] * cloud_atten,
 	}
-	sky_ambient = {sky_ambient[0] * cloud_atten, sky_ambient[1] * cloud_atten, sky_ambient[2] * cloud_atten}
+	sky_ambient = {
+		sky_ambient[0] * cloud_diffuse,
+		sky_ambient[1] * cloud_diffuse,
+		sky_ambient[2] * cloud_diffuse,
+	}
 	s.sky_ambient_color = sky_ambient
 	s.procedural_sky = proc_mode
 	s.frame_ctx.frame_ctx.ambient_strength = light_ambient
@@ -1472,7 +1478,11 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.fog_start        = post.fog_start
 	fc.fog_max_distance = post.fog_max_distance
 	fc.fog_sun_scatter  = post.fog_sun_scatter * weather.fog_sun_scatter_scale
-	fc.fog_anisotropy   = clamp(post.fog_anisotropy + weather.fog_anisotropy_add, -0.95, 0.95)
+	// Overcast fog is more isotropic than sunlit fog.
+	fc.fog_anisotropy   = clamp(
+		(post.fog_anisotropy + weather.fog_anisotropy_add) * (1.0 - 0.35 * weather.overcast),
+		-0.95, 0.95,
+	)
 	fc.fog_color_r      = post.fog_color[0] * fog_scale
 	fc.fog_color_g      = post.fog_color[1] * fog_scale
 	fc.fog_color_b      = post.fog_color[2] * fog_scale
@@ -1527,6 +1537,10 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.weather_precip_intensity = weather.precip_intensity
 	fc.weather_storm = weather.storm_intensity
 	fc.weather_precip_type = u32(weather.precip_type)
+	fc.weather_dust_intensity = weather.dust_intensity
+	fc.weather_aerosol_r = weather.aerosol_tint[0]
+	fc.weather_aerosol_g = weather.aerosol_tint[1]
+	fc.weather_aerosol_b = weather.aerosol_tint[2]
 	weather_flags: u32 = 0
 	if weather.precip_type != .None || weather.precip_intensity > 0.0 {
 		weather_flags |= Core.WEATHER_FLAG_PRECIP_ACTIVE
@@ -1568,7 +1582,8 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	froxel_on := !gpu_low_tier() &&
 	             vfog.enabled &&
 	             (fc.fog_density * fc.fog_density_scale > 0.0 ||
-	              s.fog_volume_count > 0) &&
+	              s.fog_volume_count > 0 ||
+	              fc.sky_haze > 0.01) &&
 	             st.froxel_filtered_addr != 0 && st.pipeline_froxel != nil &&
 	             st.pipeline_froxel_filter != nil && st.pipeline_froxel_integrate != nil
 	if froxel_on {

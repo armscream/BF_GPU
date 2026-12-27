@@ -41,6 +41,7 @@ void main() {
     Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
     vec2 res = vec2(textureSize(skyViewLut, 0));
     float altitude = max(pc.cameraAltitude, 0.0);
+    float overcast = bf_atmo_overcast(a);
 
     vec3 sh[9];
     for (int i = 0; i < 9; ++i) sh[i] = vec3(0.0);
@@ -55,6 +56,9 @@ void main() {
 
         vec2 uv = bf_skyview_uv(dir, a.sunDir, altitude, res);
         vec3 L = textureLod(skyViewLut, uv, 0.0).rgb;
+        if (overcast > 0.001) {
+            L = mix(L, bf_atmo_overcast_dome_transfer(dir, a), overcast);
+        }
         for (int k = 0; k < 9; ++k) {
             sh[k] += L * sh_basis(k, dir) * weight;
         }

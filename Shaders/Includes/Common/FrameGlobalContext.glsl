@@ -477,6 +477,10 @@ struct FrameGlobalContext {
 	    float weatherStorm;
 	    uint weatherPrecipType;
 	    uint weatherFlags;
+	    float weatherDustIntensity;
+	    float weatherAerosolR;
+	    float weatherAerosolG;
+	    float weatherAerosolB;
 	    uint weatherPad;
 	};
 

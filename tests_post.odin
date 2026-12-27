@@ -207,6 +207,13 @@ fog_phase_isotropic_and_forward_scattering :: proc(t: ^testing.T) {
 	forward := fog_phase_henyey_greenstein(1.0, 0.6)
 	backward := fog_phase_henyey_greenstein(-1.0, 0.6)
 	testing.expect(t, forward > backward)
+
+	// Two-lobe phase keeps a broad lobe plus a stronger forward halo.
+	lobe_forward := fog_phase_two_lobe(1.0, 0.0)
+	lobe_backward := fog_phase_two_lobe(-1.0, 0.0)
+	lobe_side := fog_phase_two_lobe(0.0, 0.0)
+	testing.expect(t, lobe_forward > lobe_side && lobe_side > lobe_backward)
+	testing.expect(t, fog_phase_two_lobe(1.0, 0.5) > lobe_forward)
 }
 
 @(test)
@@ -523,8 +530,8 @@ atmosphere_and_fog_settings_codec_round_trip :: proc(t: ^testing.T) {
 	winter_north.latitude_deg = 60.0
 	midnight_dir := Core.atmosphere_sun_direction(midnight, winter_north)
 	testing.expect(t, midnight_dir[1] < -0.5)
-	testing.expect(t, Core.atmosphere_sun_transmittance(midnight_dir, midnight)[0] == 0)
-	noon_tr := Core.atmosphere_sun_transmittance(noon_dir, noon)
+	testing.expect(t, Core.atmosphere_sun_transmittance(midnight_dir, midnight, Core.AEROSOL_TINT_NEUTRAL)[0] == 0)
+	noon_tr := Core.atmosphere_sun_transmittance(noon_dir, noon, Core.AEROSOL_TINT_NEUTRAL)
 	testing.expect(t, noon_tr[1] > 0.4)
 	// Macro wind is deterministic per cell but varies from the global vector.
 	w0 := Core.atmosphere_wind_at(atmosphere, {10, 0, 10})
@@ -583,7 +590,11 @@ atmosphere_day_seed_weather_is_deterministic_and_bounded :: proc(t: ^testing.T) 
 	// Damp days darken the ground albedo; the effective value stays in range.
 	testing.expect(t, eff1.ground_albedo > 0.0 && eff1.ground_albedo <= 1.0)
 	testing.expect(t, w1.moon_phase >= 0.0 && w1.moon_phase <= 1.0)
-	testing.expect(t, w1.moon_intensity >= 0.05 && w1.moon_intensity <= 1.35)
+	testing.expect(t, w1.storm_intensity >= 0.0 && w1.storm_intensity <= 1.0)
+	testing.expect(t, w1.dust_intensity >= 0.0 && w1.dust_intensity <= 1.0)
+	for c in 0 ..< 3 {
+		testing.expect(t, w1.aerosol_tint[c] > 0.2 && w1.aerosol_tint[c] < 2.0)
+	}
 	testing.expect(t, w1.wind_speed >= 0.0 && w1.wind_speed <= 120.0)
 	for i in 0 ..< 3 {
 		testing.expect(t, w1.cloud_coverage[i] >= 0.0 && w1.cloud_coverage[i] <= 1.0)
@@ -597,6 +608,8 @@ atmosphere_day_seed_weather_is_deterministic_and_bounded :: proc(t: ^testing.T) 
 	neutral.day_seed = 0
 	w0 := Core.atmosphere_day_weather(neutral)
 	testing.expect(t, w0.overcast == 0.0)
+	testing.expect(t, w0.dust_intensity == 0.0)
+	testing.expect(t, w0.aerosol_tint == Core.AEROSOL_TINT_NEUTRAL)
 	testing.expect(t, w0.ground_fog == 0.0 && w0.froxel_fog == 0.0)
 	testing.expect(t, w0.fog_density_add == 0.0)
 	testing.expect(t, w0.fog_sun_scatter_scale == 1.0)

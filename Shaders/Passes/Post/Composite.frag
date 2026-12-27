@@ -158,12 +158,6 @@ float bf_fog_optical_depth(
     return density0 * (1.0 - exp(-k * span)) / k;
 }
 
-float bf_fog_phase(float cosTheta, float g) {
-    g = clamp(g, -0.95, 0.95);
-    float denom = max(1.0 + g * g - 2.0 * g * cosTheta, 1e-4);
-    return (1.0 - g * g) / (12.566370614 * pow(denom, 1.5));
-}
-
 vec4 bf_froxel_fetch(FroxelGridBuffer grid, int x, int y, int z, uint w, uint h) {
     x = clamp(x, 0, int(w) - 1);
     y = clamp(y, 0, int(h) - 1);
@@ -289,9 +283,11 @@ void bf_local_fog_volumes(
 // max distance so the sky gains aerial perspective without a finite hit.
 vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, float blend) {
     float density = ctx.data.fogDensity * max(ctx.data.fogDensityScale, 0.0) * clamp(blend, 0.0, 1.0);
+    float haze = clamp(ctx.data.skyHaze, 0.0, 4.0);
+    float aerosolDensity = BF_ATMO_AEROSOL_SHAFT_DENSITY * haze * clamp(blend, 0.0, 1.0);
     bool froxelActive = ctx.data.froxelWidth > 0u && ctx.data.froxelHeight > 0u && ctx.data.froxelSlices > 0u;
     bool localFallback = !froxelActive && ctx.data.fogVolumeCount > 0u;
-    if (density <= 0.0 && !localFallback) return scene;
+    if (density <= 0.0 && aerosolDensity <= 0.0 && !localFallback) return scene;
     uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (dense == INVALID_INDEX) return scene;
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
@@ -312,6 +308,12 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
 		cam.eye.y, dir.y, distance,
 		density, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
 		ctx.data.fogStart, fogMax);
+	if (aerosolDensity > 0.0) {
+		od += bf_fog_optical_depth(
+			cam.eye.y, dir.y, distance,
+			aerosolDensity, BF_ATMO_AEROSOL_SHAFT_FALLOFF, ctx.data.fogBaseHeight,
+			ctx.data.fogStart, fogMax);
+	}
 	float localOd = 0.0;
 	vec3 localColourWeighted = vec3(0.0);
 	if (localFallback) {
@@ -343,13 +345,13 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
      		moonKey = false;
      	}
 
-	float phase = bf_fog_phase(dot(dir, keyL), ctx.data.fogAnisotropy);
+	float phase = bf_atmo_two_lobe_phase(dot(dir, keyL), ctx.data.fogAnisotropy);
 	// Midnight fog follows the dark night sky instead of the gameplay moon
 	// ambient that keeps terrain readable, so distant fog does not glow.
 	float fogNightF = bf_atmo_night_factor(atmo);
 	float fogNightScale = mix(1.0, BF_ATMO_NIGHT_FOG_SCALE, fogNightF);
-	vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB) * fogNightScale;
-	if ((ctx.data.skyFlags & 2u) != 0u) {
+     	vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB) * fogNightScale;
+     	if ((ctx.data.skyFlags & 2u) != 0u) {
 		// Under the procedural atmosphere the in-scatter follows the sky and sun
 		// instead of reading as a fixed authored RGB.
 		vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
@@ -358,19 +360,22 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
 	     		(skyAmbient * 0.55 + keyRadiance * 0.06) * fogNightScale,
 	     		mix(0.65, 1.0, fogNightF));
 	     	}
-	if (localOd > 1e-5) {
-		vec3 localColour = localColourWeighted / localOd;
-		fogColour = mix(fogColour, localColour * fogNightScale, clamp(localOd / max(od, 1e-5), 0.0, 1.0));
-	}
-    	vec3 samplePos = cam.eye.xyz + dir * min(distance, fogMax);
+      	if (localOd > 1e-5) {
+      		vec3 localColour = localColourWeighted / localOd;
+      		fogColour = mix(fogColour, localColour * fogNightScale, clamp(localOd / max(od, 1e-5), 0.0, 1.0));
+      	}
+     	// Overcast fog desaturates toward a flat grey veil.
+     	fogColour = bf_atmo_overcast_fog_colour(fogColour, clamp(ctx.data.weatherOvercast, 0.0, 1.0));
+     	vec3 aerosolScatter = bf_atmo_aerosol_scatter_tint(atmo);
+     	vec3 samplePos = cam.eye.xyz + dir * min(distance, fogMax);
     	float viewDepth = -(cam.view * vec4(samplePos, 1.0)).z;
     	float shadow = 1.0;
     	if (!moonKey) shadow *= bf_fog_shadow_tap(samplePos, viewDepth, keyL);
     	if ((ctx.data.skyFlags & 4u) != 0u) {
     		shadow *= bf_cloud_shadow_visibility(ctx, samplePos, keyL, atmo);
     	}
-    	vec3 inscatter = fogColour + keyRadiance * ctx.data.fogSunScatter * max(ctx.data.fogSunScatterScale, 0.0) * phase * shadow * fogNightScale;
-    	return scene * transmittance + inscatter * vanish;
+     	vec3 inscatter = fogColour + keyRadiance * ctx.data.fogSunScatter * max(ctx.data.fogSunScatterScale, 0.0) * phase * shadow * fogNightScale * aerosolScatter;
+     	return scene * transmittance + inscatter * vanish;
 }
 
 vec3 bf_light_complexity() {

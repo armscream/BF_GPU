@@ -1291,8 +1291,9 @@ Gpu_Frame_Global_Context :: struct {
 	forward_plus_full_pool:    u32,
 	_forward_plus_full_pool_pad: u32,
 
-	// Per-frame weather state (Phase 2). Mirrored in FrameGlobalContext.glsl and
-	// Common/Weather.glsl; drives the thermal pass and later precipitation/drift.
+	// Per-frame weather state (Phase 2/3). Mirrored in FrameGlobalContext.glsl
+	// and Common/Weather.glsl; drives the atmosphere, thermal pass and later
+	// precipitation/drift. aerosol_* is the spectral extinction tint (1 = neutral).
 	weather_time:                 f32,
 	weather_ambient_temp_c:       f32,
 	weather_wind_temp_c:          f32,
@@ -1302,10 +1303,14 @@ Gpu_Frame_Global_Context :: struct {
 	weather_storm:                f32,
 	weather_precip_type:          u32,
 	weather_flags:                u32,
+	weather_dust_intensity:       f32,
+	weather_aerosol_r:            f32,
+	weather_aerosol_g:            f32,
+	weather_aerosol_b:            f32,
 	_weather_pad:                 u32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1920)
+#assert(size_of(Gpu_Frame_Global_Context) == 1936)
 #assert(offset_of(Gpu_Frame_Global_Context, forward_plus_full_pool) == 1872)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_time) == 1880)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_ambient_temp_c) == 1884)
@@ -1316,6 +1321,10 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, weather_storm) == 1904)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_precip_type) == 1908)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_flags) == 1912)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_dust_intensity) == 1916)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_aerosol_r) == 1920)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_aerosol_g) == 1924)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_aerosol_b) == 1928)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_buffer_addr) == 1840)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_origin_x) == 1848)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_size) == 1860)

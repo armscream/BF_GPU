@@ -86,7 +86,11 @@ void main() {
     Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
     uint mode = ctx.data.skyMode;
     float altitude = max(eye.y, 0.0);
+    // Direct sun carries cloud-cover attenuation; the sky/cloud deck scale by
+    // the recovered solar illuminance so overcast stays a bright grey ceiling.
     vec3 sunRadiance = bf_atmo_scaled_sun_radiance(atmo);
+    vec3 solarRadiance = bf_atmo_solar_radiance(atmo);
+    float overcast = bf_atmo_overcast(atmo);
 
     // Transmittance from the camera to the sun, used for the solar disc and to
     // tint the cloud deck.
@@ -97,7 +101,7 @@ void main() {
     // bf_atmosphere_from_ctx substitutes a unit radiance when the resolved sun
     // is zero, which would otherwise light midnight clouds like daytime ones.
     float sunAbove = smoothstep(-0.02, 0.04, atmo.sunDir.y);
-    vec3 cloudSun = sunRadiance * sunAbove * mix(vec3(1.0), sunTransmittance, 0.35) *
+    vec3 cloudSun = solarRadiance * sunAbove * mix(vec3(1.0), sunTransmittance, 0.35) *
                     BF_ATMO_CLOUD_SUN_SCALE;
     // Meteorologically dim moonlit fill; dense cloud cover attenuates it too so
     // overcast nights stay dark instead of glowing above the ground.
@@ -118,7 +122,7 @@ void main() {
         // Mie peak clips into an irregular white blob. Cap that near-sun term
         // against the LUT value at the mute radius while the sun is up, then
         // rebuild the aureole analytically below.
-        vec3 lutSky = transfer * sunRadiance;
+        vec3 lutSky = transfer * solarRadiance;
         float lutMute = (1.0 - smoothstep(0.0, BF_ATMO_SUN_LUT_MUTE_RADIUS, sunAngle)) *
                         smoothstep(0.0, 0.03, atmo.sunDir.y);
         if (lutMute > 0.0) {
@@ -132,11 +136,16 @@ void main() {
                 atmo.sunDir * cos(BF_ATMO_SUN_LUT_MUTE_RADIUS) +
                 side * sin(BF_ATMO_SUN_LUT_MUTE_RADIUS));
             vec2 refUV = bf_skyview_uv(refDir, atmo.sunDir, altitude, res);
-            vec3 refSky = textureLod(atmoSkyViewLut, refUV, 0.0).rgb * sunRadiance;
+            vec3 refSky = textureLod(atmoSkyViewLut, refUV, 0.0).rgb * solarRadiance;
             float capFactor = mix(BF_ATMO_SUN_LUT_CAP_EDGE, BF_ATMO_SUN_LUT_CAP, lutMute);
             lutSky = min(lutSky, refSky * capFactor);
         }
         sky = lutSky;
+        // Blend the clear sky LUT toward the analytic overcast dome.
+        if (overcast > 0.001) {
+            vec3 dome = solarRadiance * bf_atmo_overcast_dome_transfer(dir, atmo);
+            sky = mix(sky, dome, overcast);
+        }
 
         // Cloud deck first: its optical transmittance gates everything behind
         // it (sun disc, moon, stars).
@@ -156,7 +165,7 @@ void main() {
             float clearSky = smoothstep(0.25, 0.85, atmo.visibility) *
                              exp(-atmo.haze * 1.2 - atmo.mie * 0.3);
             float stars = bf_sky_stars(bf_atmo_celestial_dir(dir, atmo), atmo.time) *
-                          night * horizonFade * cloudTrans * clearSky;
+                          night * horizonFade * cloudTrans * clearSky * (1.0 - overcast);
             sky += vec3(0.85, 0.90, 1.0) * stars * viewTrans;
 
             vec3 moonDir = bf_atmo_moon_dir(atmo);
@@ -175,7 +184,7 @@ void main() {
                 float moonI = max(atmo.moonIntensity, 0.0);
                 vec3 moonCol = vec3(0.82, 0.88, 1.0) * (2.4 * lit * moonI);
                 sky += (moonCol * moonDisc + vec3(0.55, 0.65, 0.9) * (moonHalo * moonI)) *
-                       moonTrans * night * horizonFade * cloudTrans;
+                       moonTrans * night * horizonFade * cloudTrans * (1.0 - overcast);
             }
         }
 
@@ -211,17 +220,23 @@ void main() {
             atmo.sunDir, altitude, atmo, atmoTransmittanceLut);
         if (dot(sunDiscRadiance, sunDiscRadiance) > 0.0) {
             // Cloud optical transmittance hides the disc in a thick deck and
-            // leaves only a dimmed sun through thin edges / cirrus; the aureole
-            // is extinguished more gently than the disc itself.
-            sky += sunRadiance * BF_ATMO_SUN_HALO_SCALE * haloProfile * cloudTrans;
+            // leaves only a dimmed sun through thin edges / cirrus; overcast
+            // removes the disc and tightens the aureole to a faint halo.
+            float sunVisible = cloudTrans * (1.0 - overcast);
+            float haloScale = mix(1.0, 0.35, overcast);
+            sky += sunRadiance * BF_ATMO_SUN_HALO_SCALE * haloProfile * haloScale * sunVisible;
             // Keep a minimum contrast against the local sky so exposure and
             // tonemap compression cannot erode the disc below its minimum size.
             sky += max(sunDiscRadiance, sky * 4.0) * sunShape *
-                   cloudTrans * cloudTrans;
+                   cloudTrans * sunVisible;
         }
     } else {
         sky = textureLod(skyEnvironment, dir, 0.0).rgb;
         if (mode == 1u) {
+            if (overcast > 0.001) {
+                vec3 dome = solarRadiance * bf_atmo_overcast_dome_transfer(dir, atmo);
+                sky = mix(sky, dome, overcast);
+            }
             float cloudTrans = 1.0;
             vec4 clouds = bf_atmo_clouds(dir, eye, atmo, cloudSun, cloudTrans);
             sky = mix(sky, clouds.rgb, clouds.a);

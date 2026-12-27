@@ -41,6 +41,11 @@ struct Bf_Atmosphere {
     float moonPhase;
     // Day-seed visibility [0,1]; murky/overcast days dim stars.
     float visibility;
+    // Weather overcast driver [0,1], dust intensity and spectral aerosol tint
+    // (RGB multiplier; 1 = neutral).
+    float overcast;
+    vec3 aerosolTint;
+    float dust;
 };
 
 const float BF_PLANET_RADIUS = 6360000.0;
@@ -124,6 +129,12 @@ Bf_Atmosphere bf_atmosphere_from_ctx(FrameContextBuffer ctx) {
     a.moonIntensity = max(ctx.data.skyMoonIntensity, 0.0);
     a.moonPhase = ctx.data.skyMoonPhase;
     a.visibility = ctx.data.skyVisibility > 0.0 ? clamp(ctx.data.skyVisibility, 0.0, 1.0) : 1.0;
+    a.overcast = clamp(ctx.data.weatherOvercast, 0.0, 1.0);
+    a.aerosolTint = vec3(
+        ctx.data.weatherAerosolR > 0.0 ? ctx.data.weatherAerosolR : 1.0,
+        ctx.data.weatherAerosolG > 0.0 ? ctx.data.weatherAerosolG : 1.0,
+        ctx.data.weatherAerosolB > 0.0 ? ctx.data.weatherAerosolB : 1.0);
+    a.dust = clamp(ctx.data.weatherDustIntensity, 0.0, 1.0);
     return a;
 }
 
@@ -159,16 +170,58 @@ vec3 bf_atmo_celestial_dir(vec3 dir, Bf_Atmosphere a) {
     return vec3(d.x * ce + d.y * se, -d.x * se + d.y * ce, d.z);
 }
 
-// Mirrors Core.atmosphere_cloud_attenuation: dense cloud cover dims the
-// resolved sun and sky ambient together.
-float bf_atmo_cloud_attenuation(Bf_Atmosphere a) {
+// Mirrors Core.atmosphere_cloud_overcast: cirrus ice clouds do not close the
+// sky like water cloud decks do.
+float bf_atmo_cloud_overcast(Bf_Atmosphere a) {
     float total = 0.0;
     for (int i = 0; i < 3; ++i) {
-        total += clamp(a.cloudA[i].x, 0.0, 1.0) * clamp(a.cloudA[i].y, 0.0, 2.0) * (1.0 - 0.18 * float(i));
+        int kind = int(a.cloudB[i].y + 0.5);
+        float kindWeight = kind == 2 ? 0.15 : (kind == 3 ? 0.85 : 1.0);
+        total += clamp(a.cloudA[i].x, 0.0, 1.0) * clamp(a.cloudA[i].y, 0.0, 2.0) *
+                 kindWeight * (1.0 - 0.18 * float(i));
     }
     float t = clamp((total - 0.25) / 0.75, 0.0, 1.0);
-    float overcast = t * t * (3.0 - 2.0 * t);
-    return 1.0 - 0.65 * overcast;
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Effective overcast: the weather driver or a fully closed authored deck.
+float bf_atmo_overcast(Bf_Atmosphere a) {
+    return clamp(max(a.overcast, bf_atmo_cloud_overcast(a)), 0.0, 1.0);
+}
+
+// Mirrors Core.atmosphere_cloud_attenuation: direct sun through full overcast
+// drops to 0.18, while the diffuse dome below keeps the scene lit.
+float bf_atmo_cloud_attenuation(Bf_Atmosphere a) {
+    return 1.0 - 0.82 * bf_atmo_cloud_overcast(a);
+}
+
+float bf_atmo_cloud_diffuse_scale(Bf_Atmosphere a) {
+    return 1.0 + 0.15 * bf_atmo_overcast(a);
+}
+
+// The frame sun radiance carries cloud-cover attenuation for direct lighting;
+// sky and clouds need the unattenuated solar illuminance so an overcast ceiling
+// stays bright instead of dimming with the hidden sun.
+float bf_atmo_sky_sun_scale(Bf_Atmosphere a) {
+    float atten = max(bf_atmo_cloud_attenuation(a), 0.05);
+    float day = smoothstep(0.02, 0.15, a.sunDir.y);
+    return BF_ATMO_SUN_SCALE * mix(1.0, 1.0 / atten, day);
+}
+
+vec3 bf_atmo_solar_radiance(Bf_Atmosphere a) {
+    return a.sunRadiance * bf_atmo_sky_sun_scale(a);
+}
+
+// Per unit scaled solar radiance overcast dome: flat grey ceiling brighter at
+// the horizon, slightly warm when the sun is low, spectral tinted by aerosols.
+vec3 bf_atmo_overcast_dome_transfer(vec3 dir, Bf_Atmosphere a) {
+    float horizon = 1.0 - clamp(dir.y, 0.0, 1.0);
+    float lum = mix(0.34, 0.78, pow(horizon, 1.6));
+    float warm = 1.0 - smoothstep(0.0, 0.45, a.sunDir.y);
+    vec3 tint = mix(vec3(0.90, 0.94, 1.00), vec3(1.06, 0.97, 0.88), warm * 0.55);
+    tint /= max(a.aerosolTint, vec3(0.2));
+    tint /= max(dot(tint, vec3(0.3333333)), 1e-3);
+    return tint * (BF_ATMO_CLOUD_SUN_SCALE * lum * bf_atmo_cloud_diffuse_scale(a));
 }
 
 vec3 bf_atmo_moon_radiance(Bf_Atmosphere a) {
@@ -208,11 +261,15 @@ Bf_Medium bf_atmo_medium(float radiusFromCenter, Bf_Atmosphere a) {
     m.densityMie = densityMie;
     m.densityHaze = densityHaze;
     m.densityOzo = densityOzo;
+    vec3 tint = max(a.aerosolTint, vec3(0.2));
+    vec3 hazeBase = BF_BETA_HAZE * (a.haze * densityHaze);
     m.rayleighScatter = BF_BETA_RAYLEIGH * (a.rayleigh * densityRay);
     m.mieScatter = BF_BETA_MIE * (a.mie * densityMie);
-    m.hazeScatter = BF_BETA_HAZE * (a.haze * densityHaze);
+    // Spectral aerosol extinction: blue is attenuated faster than red under
+    // dust, while the scattered light is weighted toward the warm channels.
+    m.hazeScatter = hazeBase / tint;
     m.extinctionMie = m.mieScatter * 1.11;
-    m.extinctionHaze = m.hazeScatter * 1.11;
+    m.extinctionHaze = hazeBase * 1.11 * tint;
     m.extinctionRay = m.rayleighScatter;
     m.extinctionOzo = BF_BETA_OZONE * (a.ozone * densityOzo);
     m.scattering = m.rayleighScatter + m.mieScatter + m.hazeScatter;
@@ -232,6 +289,32 @@ float bf_atmo_hg_phase(float mu, float g) {
 
 float bf_atmo_mie_phase(float mu) {
     return bf_atmo_hg_phase(mu, BF_MIE_PHASE_G);
+}
+
+// Two-lobe Henyey-Greenstein phase (broad low-g + strong forward g): separates
+// the forward halo/shaft from overall in-scatter brightness. Mirrors
+// BF_GPU.fog_phase_two_lobe and shared with cloud edge forward scatter.
+float bf_atmo_two_lobe_phase(float mu, float g) {
+    float gBroad = clamp(g * 0.45, -0.45, 0.45);
+    float gForward = clamp(0.50 + 0.45 * max(g, 0.0), 0.35, 0.95);
+    return 0.65 * bf_atmo_hg_phase(mu, gBroad) + 0.35 * bf_atmo_hg_phase(mu, gForward);
+}
+
+// Aerosol shaft medium shared by the froxel and analytic fog paths. Scaled by
+// atmosphere haze so hazy sun shows shafts without raising base fog density.
+const float BF_ATMO_AEROSOL_SHAFT_DENSITY = 0.0016;
+const float BF_ATMO_AEROSOL_SHAFT_FALLOFF = 1.0 / 700.0;
+
+vec3 bf_atmo_overcast_fog_colour(vec3 colour, float overcast) {
+    float grey = dot(colour, vec3(0.2126, 0.7152, 0.0722));
+    return mix(colour, vec3(grey) * vec3(0.94, 0.97, 1.0), clamp(0.55 * overcast, 0.0, 1.0));
+}
+
+// Scatter tint for fog in-scatter during hazy/dusty days (brown dust glow).
+vec3 bf_atmo_aerosol_scatter_tint(Bf_Atmosphere a) {
+    vec3 inv = 1.0 / max(a.aerosolTint, vec3(0.2));
+    float strength = clamp(0.45 * a.haze + a.dust, 0.0, 1.0);
+    return mix(vec3(1.0), inv, strength);
 }
 
 // ---------------------------------------------------------------------------
@@ -609,12 +692,14 @@ float bf_cloud_fbm(vec2 p, float octaves, float amp) {
 vec4 bf_cloud_layer(
     vec3 dir, vec3 eye, vec3 sunDir, vec3 sunColor,
     float altitude, float coverage, float density, float scale,
-    vec2 wind, float time, int octaves, float stretch, int kind, bool lowTier,
+    vec2 wind, float time, int octaves, float stretch, int kind, float overcast, bool lowTier,
     out float transmittance
 ) {
     transmittance = 1.0;
-    if (dir.y <= 0.015 || coverage <= 0.001 || density <= 0.001) return vec4(0.0);
-    float t = (altitude - eye.y) / dir.y;
+    float oc = clamp(overcast, 0.0, 1.0);
+    float minDirY = mix(0.015, 0.002, oc);
+    if (dir.y <= minDirY || coverage <= 0.001 || density <= 0.001) return vec4(0.0);
+    float t = min((altitude - eye.y) / dir.y, 250000.0);
     if (t <= 0.0) return vec4(0.0);
     // Per-type shaping. Cumulus is billowy, stratus is a flat soft sheet,
     // cirrus is heavily sheared wisps, altocumulus is small packed cells.
@@ -658,6 +743,8 @@ vec4 bf_cloud_layer(
     vec2 macro_wind = advect / alt_scale;
     float macro_n = bf_cloud_fbm(macro_p * 0.55 + macro_wind * 0.55 + vec2(4.1, 9.7), 2.0, 0.5);
     float gate = smoothstep(0.20, 0.70, macro_n);
+    // Solid overcast closes the macro gaps instead of reading as cloud puffs.
+    gate = mix(gate, 1.0, 0.85 * oc);
     float localCoverage = clamp(coverage * 1.9 * gate, 0.0, 1.0);
     if (localCoverage <= 0.001) return vec4(0.0);
 
@@ -683,14 +770,19 @@ vec4 bf_cloud_layer(
     // Map coverage to a threshold below that mean: 0 = clear, 1 = overcast.
     float threshold = mix(0.76, 0.14, localCoverage);
     float edge = smoothstep(threshold, threshold + edgeSoft, n);
-    if (edge <= 0.001) return vec4(0.0);
+    // Solid overcast forms a continuous ceiling with a base slab; cirrus is
+    // thin ice cloud and never closes the sky the same way.
+    float slab = oc * (kind == 2 ? 0.15 : 0.65);
+    if (edge <= 0.001 && slab <= 0.0) return vec4(0.0);
 
     // Fine-scale erosion breaks smooth contours into ragged wisps so the detail
     // scale slider stays visible at close range.
     float fine = bf_cloud_fbm(stretched * 3.1 + vec2(11.3, 5.9), 2.0, 0.5);
-    edge *= mix(0.70, 1.0, fine);
+    edge = max(edge * mix(0.70, 1.0, fine), slab);
 
-    float rim = pow(max(dot(normalize(dir), sunDir) * 0.5 + 0.5, 0.0), 3.0);
+    vec3 viewDir = normalize(dir);
+    float mu = clamp(dot(viewDir, sunDir), -1.0, 1.0);
+    float rim = pow(max(mu * 0.5 + 0.5, 0.0), 3.0);
     float d = clamp(density, 0.0, 4.0);
     float thickness = clamp(smoothstep(0.0, 1.0, n) * thicknessScale, 0.0, 1.0);
     // One short sun-direction sample gives a cheap self-shadow term: cloud
@@ -698,7 +790,9 @@ vec4 bf_cloud_layer(
     vec2 sunStep = normalize(vec2(sunDir.x, sunDir.z) + vec2(1e-4)) * (0.12 + 0.22 * thickness);
     float sun_n = bf_cloud_fbm(stretched - sunStep, lowTier ? 1.0 : 2.0, 0.5 * detail);
     float selfLit = clamp(0.55 + (n - sun_n) * 2.4, 0.0, 1.0);
-    float horizon = smoothstep(0.015, 0.09, dir.y);
+    float baseDepth = clamp(thickness * d * 0.65, 0.0, 1.0);
+    // Overcast extends the deck down to the horizon instead of leaving a blue band.
+    float horizon = smoothstep(minDirY, mix(0.09, 0.025, oc), dir.y);
     // Coverage decides where the deck exists; density only controls optical
     // thickness/opacity, so both sliders have an independent visible effect.
     float optical = edge * horizon * (0.35 + 0.9 * thickness) * d * 1.6;
@@ -708,12 +802,25 @@ vec4 bf_cloud_layer(
     transmittance = exp(-optical * BF_ATMO_CLOUD_EXTINCTION * (kind == 2 ? 0.30 : 1.0));
     if (alpha <= 0.002) return vec4(0.0);
 
-    vec3 shadowTint = vec3(0.36, 0.43, 0.58) * litTint;
+    // Thick cloud bases toward the sun darken the underside of the deck.
+    vec3 shadowTint = mix(vec3(0.36, 0.43, 0.58), vec3(0.20, 0.24, 0.32), baseDepth) * litTint;
     vec3 lit = mix(shadowTint, vec3(1.0) * litTint, clamp(rim * 0.65 + selfLit * 0.55, 0.0, 1.0));
     lit *= mix(1.0 - 0.55 * clamp(thickness * d, 0.0, 1.0), 1.0, clamp(rim * 0.6 + selfLit * 0.5, 0.0, 1.0));
-    // Silver lining: thin sun-facing edges forward-scatter a bright rim.
-    float silver = rim * (1.0 - thickness) * (1.0 - thickness);
-    lit += vec3(1.0) * litTint * silver * 0.35;
+    // View-dependent edge forward scatter / silver lining: a two-lobe HG lobe
+    // centred on the sun, strongest on thin edges and ice cirrus.
+    float forwardPhase = 4.0 * PI * bf_atmo_two_lobe_phase(mu, 0.55);
+    float thin = clamp(1.0 - thickness, 0.0, 1.0) * clamp(1.0 - optical * 0.5, 0.0, 1.0);
+    float ice = kind == 2 ? 1.8 : 1.0;
+    lit += vec3(1.0) * litTint * forwardPhase * thin * thin * ice * 0.16;
+    // Multiple-scattering overcast approximation: a flat ceiling shaded by gap
+    // distance (brighter toward the horizon) and cloud base darkening.
+    if (oc > 0.0) {
+        float elev = clamp(sunDir.y, 0.0, 1.0);
+        vec3 domeTint = mix(vec3(0.98, 0.94, 0.88), vec3(0.82, 0.88, 0.96), smoothstep(0.05, 0.5, elev));
+        float gradient = mix(0.62, 0.95, clamp(1.0 - dir.y, 0.0, 1.0));
+        vec3 flatLit = domeTint * gradient * (1.0 - 0.35 * baseDepth);
+        lit = mix(lit, flatLit, oc);
+    }
     return vec4(sunColor * lit, alpha);
 }
 
@@ -726,6 +833,7 @@ float bf_atmo_cloud_shadow_visibility(vec3 worldPos, vec3 lightDir, Bf_Atmospher
     if ((a.flags & 4u) == 0u) return 1.0;
     if (lightDir.y <= 0.01) return 1.0;
     bool lowTier = (a.flags & 1u) != 0u;
+    float oc = bf_atmo_overcast(a);
 
     vec4 la = a.cloudA[0];
     vec4 lb = a.cloudB[0];
@@ -768,6 +876,7 @@ float bf_atmo_cloud_shadow_visibility(vec3 worldPos, vec3 lightDir, Bf_Atmospher
         macro_p * 0.55 + macro_wind * 0.55 + vec2(4.1, 9.7),
         lowTier ? 1.0 : 2.0, 0.5);
     float gate = smoothstep(0.20, 0.70, macro_n);
+    gate = mix(gate, 1.0, 0.85 * oc);
     float localCoverage = clamp(coverage * 1.9 * gate, 0.0, 1.0);
     if (localCoverage <= 0.001) return 1.0;
 
@@ -779,6 +888,7 @@ float bf_atmo_cloud_shadow_visibility(vec3 worldPos, vec3 lightDir, Bf_Atmospher
     float n = bf_cloud_fbm(stretched, lowTier ? 1.0 : 2.0, 0.55 * detail);
     float threshold = mix(0.76, 0.14, localCoverage);
     float edge = smoothstep(threshold, threshold + edgeSoft, n);
+    edge = max(edge, oc * (kind == 2 ? 0.15 : 0.65));
     if (edge <= 0.001) return 1.0;
 
     float thickness = clamp(smoothstep(0.0, 1.0, n) * thicknessScale, 0.0, 1.0);
@@ -823,10 +933,11 @@ vec4 bf_atmo_clouds(vec3 dir, vec3 eye, Bf_Atmosphere a, vec3 sunColor, out floa
         vec2 layerWind = a.wind * speed;
         float layerTime = a.time + lb.z;
         float layerTrans = 1.0;
+        float layerOvercast = bf_atmo_overcast(a) * (kind == 2 ? 0.15 : 1.0);
         vec4 c = bf_cloud_layer(
             nd, eye, cloudLightDir, sunColor * (1.0 - 0.12 * float(i)),
             altitude, coverage, density, scale,
-            layerWind, layerTime, octaves, 1.0, kind, lowTier, layerTrans
+            layerWind, layerTime, octaves, 1.0, kind, layerOvercast, lowTier, layerTrans
         );
         transmittance *= layerTrans;
         // Premultiplied "over": high layer behind, lower layer over it.

@@ -111,6 +111,10 @@ Atmosphere_State :: struct {
 	have_altitude: bool,
 	altitude:   f32,
 	last_mode:  u32,
+	have_overcast: bool,
+	overcast:      f32,
+	have_aerosol:  bool,
+	aerosol_tint:  [3]f32,
 
 	// Aerial volume cache key: skip the compute bake while the camera pose,
 	// projection and atmosphere inputs are unchanged.
@@ -511,6 +515,10 @@ vulkan_atmosphere_init :: proc() -> bool {
 	st.have_altitude = false
 	st.have_aerial_cam = false
 	st.last_mode = 0xFFFFFFFF
+	st.have_overcast = false
+	st.overcast = 0.0
+	st.have_aerosol = false
+	st.aerosol_tint = {1, 1, 1}
 
 	log.infof(
 		"[BF_GPU/Vulkan] atmosphere LUTs ready (lowTier=%v trans=%dx%d multi=%dx%d sky=%dx%d aerial=%dx%dx%d)",
@@ -610,6 +618,33 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 		st.multi_dirty = true
 		st.skyview_dirty = true
 		st.aerial_dirty = true
+		st.sh_dirty = {true, true}
+	}
+
+	// Spectral aerosol tint changes the haze extinction/scattering baked into
+	// the transmittance and sky LUTs. Overcast only affects the dome blend and
+	// the SH probe, so it does not invalidate the LUTs.
+	tint := [3]f32{fc.weather_aerosol_r, fc.weather_aerosol_g, fc.weather_aerosol_b}
+	if tint[0] <= 0.0 && tint[1] <= 0.0 && tint[2] <= 0.0 {
+		tint = {1, 1, 1}
+	}
+	tint_changed := !st.have_aerosol ||
+		abs(st.aerosol_tint[0] - tint[0]) > 1e-4 ||
+		abs(st.aerosol_tint[1] - tint[1]) > 1e-4 ||
+		abs(st.aerosol_tint[2] - tint[2]) > 1e-4
+	if tint_changed {
+		st.aerosol_tint = tint
+		st.have_aerosol = true
+		st.trans_dirty = true
+		st.multi_dirty = true
+		st.skyview_dirty = true
+		st.aerial_dirty = true
+		st.sh_dirty = {true, true}
+	}
+	overcast := clamp(fc.weather_overcast, 0.0, 1.0)
+	if !st.have_overcast || abs(st.overcast - overcast) > 1e-4 {
+		st.overcast = overcast
+		st.have_overcast = true
 		st.sh_dirty = {true, true}
 	}
 

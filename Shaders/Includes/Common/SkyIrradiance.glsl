@@ -27,8 +27,12 @@ vec3 bf_sky_irradiance(FrameContextBuffer ctx, vec3 n) {
     for (int k = 0; k < 9; ++k) {
         e += buf.data[k].rgb * bf_sh_basis(k, n);
     }
-    vec3 sunRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
-    return max(e, vec3(0.0)) * sunRadiance * BF_ATMO_SUN_SCALE;
+    vec3 rawSun = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
+    if (dot(rawSun, rawSun) < 1e-8) return vec3(0.0);
+    // Use the unattenuated solar illuminance so the overcast dome baked into
+    // the probe still lights the scene when direct sun is hidden.
+    Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
+    return max(e, vec3(0.0)) * rawSun * bf_atmo_sky_sun_scale(a);
 }
 
 #endif
