@@ -1,6 +1,7 @@
 #ifndef BF_GPU_PUSH_CONSTANTS_POST_PASS_PC_GLSL
 #include "../Common/FrameGlobalContext.glsl"
 #include "../Common/PostChain.glsl"
+#include "../Common/ShadowCascade.glsl"
 
 #define BF_GPU_PUSH_CONSTANTS_POST_PASS_PC_GLSL
 
@@ -35,6 +36,8 @@ struct PostPassPC {
     float colorTintG;
     float colorTintB;
     float sharpen;
+    // Directional shadow cascade table for analytic-fog shadowing.
+    ShadowCascadeBuffer shadowCascadeBufferAddr;
 };
 
 #endif

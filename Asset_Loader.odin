@@ -1935,6 +1935,10 @@ Model_Slot :: struct {
 	// use_meshlets records that this slot renders through the mesh task
 	// pipeline, so its traditional index range is not uploaded.
 	use_meshlets: bool,
+	// has_vertex_wind marks a .bmesh carrying a per-vertex wind payload.
+	has_vertex_wind: bool,
+	// Shadow caster class derived from the material and model wind flags.
+	shadow_class: u32,
 	submesh_dequant: formats.Gpu_Mesh_Dequant,
 	submesh_collider: formats.Gpu_Mesh_Collider,
 	lod_count:      u32,
@@ -2140,6 +2144,8 @@ Decoded_Model :: struct {
 	socket_nodes: []Socket_Node,
 
 	model_flags:    u32,
+	model_wind:    formats.BMODEL_Wind_Input,
+	has_model_wind: bool,
 	model_min:      mth.Vec3,
 	model_max:      mth.Vec3,
 	global_min:     mth.Vec3,
@@ -2150,7 +2156,9 @@ Decoded_Model :: struct {
 	pos_blob:            []u8,
 	attr_blob:           []u8,
 	index_blob:          []u8,
-	meta_blob:           []u8,
+	meta_blob:            []u8,
+	// Per-vertex GPU wind payload (model-global vertices), empty for non-foliage.
+	wind_blob:           []u8,
 	meshlet_descriptors: []formats.Gpu_Meshlet_Descriptor,
 	meshlet_colliders:   []formats.Gpu_Meshlet_Collider,
 	meshlet_vertices:    []u32,
@@ -2238,6 +2246,7 @@ decoded_model_destroy :: proc(loader: ^Asset_Loader, d: ^Decoded_Model) {
 	if d.attr_blob != nil do delete(d.attr_blob, loader.allocator)
 	if d.index_blob != nil do delete(d.index_blob, loader.allocator)
 	if d.meta_blob != nil do delete(d.meta_blob, loader.allocator)
+	if d.wind_blob != nil do delete(d.wind_blob, loader.allocator)
 	if d.meshlet_descriptors != nil do delete(d.meshlet_descriptors, loader.allocator)
 	if d.meshlet_colliders != nil do delete(d.meshlet_colliders, loader.allocator)
 	if d.meshlet_vertices != nil do delete(d.meshlet_vertices, loader.allocator)
@@ -2345,6 +2354,10 @@ loader_decode_model :: proc(
 		}
 		model := view.models[cell_index]
 		decoded.model_flags = model.flags
+		if wind, has_wind := formats.bmodel_wind(&view); has_wind {
+			decoded.model_wind = wind
+			decoded.has_model_wind = true
+		}
 		decoded.model_min = mth.Vec3{model.bounds_min[0], model.bounds_min[1], model.bounds_min[2]}
 		decoded.model_max = mth.Vec3{model.bounds_max[0], model.bounds_max[1], model.bounds_max[2]}
 
@@ -2380,6 +2393,10 @@ loader_decode_model :: proc(
 				view           = mesh_view,
 			}
 			model_slot_bind_submesh(&slot)
+			wind_start := int(slot.submesh.vertex_offset)
+			wind_count := int(slot.submesh.vertex_count)
+			slot.has_vertex_wind = wind_count > 0 &&
+				len(mesh_view.vertex_wind) >= (wind_start + wind_count) * size_of(formats.Gpu_Vertex_Wind)
 			// The name borrows the cached .bmesh view and the material source
 			// borrows the cache-owned .bmodel view; clone both so the decoded
 			// model owns them across the decode -> commit hand-off.
@@ -2419,6 +2436,10 @@ loader_decode_model :: proc(
 			lod_count  = u32(max(len(mesh_view.lods), 1)),
 		}
 		model_slot_bind_submesh(&slot)
+		wind_start := int(slot.submesh.vertex_offset)
+		wind_count := int(slot.submesh.vertex_count)
+		slot.has_vertex_wind = wind_count > 0 &&
+			len(mesh_view.vertex_wind) >= (wind_start + wind_count) * size_of(formats.Gpu_Vertex_Wind)
 		slot.material_name = strings.clone(slot.material_name, loader.allocator)
 		if material_source := formats.bmesh_material_source(&mesh_view);
 		   len(material_source) > 0 {
@@ -2443,9 +2464,10 @@ loader_decode_model :: proc(
 	loader_merge_bmesh_sockets(&decoded, slots[:], loader.allocator)
 
 	// Mesh shader models need cooked meshlet clusters. When the .bmesh has none
-	// the mesh registers on the traditional pipeline.
+	// the mesh registers on the traditional pipeline. Wind-animated foliage stays
+	// on the traditional pipeline so the GPU wind payload is evaluated.
 	for &slot in slots {
-		slot.use_meshlets = meshlets_enabled && len(slot.meshlet_descriptors) > 0
+		slot.use_meshlets = meshlets_enabled && len(slot.meshlet_descriptors) > 0 && !slot.has_vertex_wind
 	}
 
 	// -- compute the packed layout --
@@ -2504,6 +2526,13 @@ loader_decode_model :: proc(
 		total_meshlet_vertices   += u32(len(slot.meshlet_vertices))
 		total_meshlet_triangles  += u32(len(slot.meshlet_triangles))
 	}
+
+	any_wind := false
+	for &slot in slots {
+		if slot.has_vertex_wind do any_wind = true
+	}
+	wind_bytes := 0
+	if any_wind do wind_bytes = int(total_vertices) * size_of(formats.Gpu_Vertex_Wind)
 
 	pos_bytes := int(total_vertices) * size_of(Gpu_Vertex_Position)
 	attr_bytes := int(total_vertices) * size_of(Gpu_Vertex_Attributes)
@@ -2580,6 +2609,9 @@ loader_decode_model :: proc(
 	decoded.attr_blob = make([]u8, attr_bytes, loader.allocator)
 	decoded.index_blob = make([]u8, index_bytes, loader.allocator)
 	decoded.meta_blob = make([]u8, meta_size, loader.allocator)
+	if wind_bytes > 0 {
+		decoded.wind_blob = make([]u8, wind_bytes, loader.allocator)
+	}
 
 	model_min := decoded.model_min
 	model_max := decoded.model_max
@@ -2602,12 +2634,22 @@ loader_decode_model :: proc(
 				raw_data(view.gpu_positions[src_pos_off:]),
 				src_count * size_of(Gpu_Vertex_Position),
 			)
-			src_attr_off := int(sub.vertex_offset) * size_of(Gpu_Vertex_Attributes)
+				src_attr_off := int(sub.vertex_offset) * size_of(Gpu_Vertex_Attributes)
 			runtime.mem_copy(
 				raw_data(decoded.attr_blob[vertex_dst_attr:]),
 				raw_data(view.gpu_attributes[src_attr_off:]),
 				src_count * size_of(Gpu_Vertex_Attributes),
 			)
+			if slot.has_vertex_wind && len(decoded.wind_blob) > 0 {
+				wind_stride := size_of(formats.Gpu_Vertex_Wind)
+				src_wind_off := int(sub.vertex_offset) * wind_stride
+				dst_wind_off := dst_vertex * wind_stride
+				runtime.mem_copy(
+					raw_data(decoded.wind_blob[dst_wind_off:]),
+					raw_data(view.vertex_wind[src_wind_off:]),
+					src_count * wind_stride,
+				)
+			}
 		}
 
 		// Rewrite the packed mesh slot to the model-local slot the shader
@@ -2722,7 +2764,7 @@ loader_decode_model :: proc(
 	decoded.global_min = global_min
 	decoded.global_max = global_max
 	decoded.payload_bytes = u64(pos_bytes + attr_bytes + index_bytes + meta_size +
-		meshlet_descriptor_bytes + meshlet_collider_bytes + meshlet_vertex_bytes +
+		wind_bytes + meshlet_descriptor_bytes + meshlet_collider_bytes + meshlet_vertex_bytes +
 		meshlet_triangle_bytes + meshlet_draw_bytes)
 	decoded.total_bytes = total_bytes
 	decoded.slots = slots
@@ -2861,6 +2903,20 @@ loader_commit_model :: proc(
 		return .Failed, d.total_bytes
 	}
 
+	wind_buffer, wind_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Vertex_Buffer, .Storage_Buffer, .Shader_Device_Address},
+		len(d.wind_blob),
+		"vertex wind buffer creation failed",
+	)
+	if !wind_ok {
+		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
+		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
+		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
+		if meta_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meta_buffer)
+		return .Failed, d.total_bytes
+	}
+
 	meshlet_desc_buffer, md_ok := loader_alloc_payload(
 		loader, backend, record_id, record_source,
 		Gpu_Buffer_Usage{.Meshlet_Descriptor_Data, .Storage_Buffer, .Shader_Device_Address},
@@ -2896,6 +2952,7 @@ loader_commit_model :: proc(
 		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
 		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
 		if meta_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meta_buffer)
+		if wind_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(wind_buffer)
 		if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_desc_buffer)
 		if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_coll_buffer)
 		if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_vtx_buffer)
@@ -2913,6 +2970,7 @@ loader_commit_model :: proc(
 	if pos_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, pos_buffer, d.pos_blob)
 	if attr_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, attr_buffer, d.attr_blob)
 	if index_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, index_buffer, d.index_blob)
+	if wind_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, wind_buffer, d.wind_blob)
 	if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_desc_buffer, mem.slice_to_bytes(d.meshlet_descriptors))
 	if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_coll_buffer, mem.slice_to_bytes(d.meshlet_colliders))
 	if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_vtx_buffer, mem.slice_to_bytes(d.meshlet_vertices))
@@ -2923,6 +2981,7 @@ loader_commit_model :: proc(
 		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
 		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
 		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
+		if wind_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(wind_buffer)
 		if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_desc_buffer)
 		if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_coll_buffer)
 		if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_vtx_buffer)
@@ -2936,6 +2995,7 @@ loader_commit_model :: proc(
 	pos_address := pos_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(pos_buffer) : u64(0)
 	attr_address := attr_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(attr_buffer) : u64(0)
 	index_address := index_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(index_buffer) : u64(0)
+	wind_address := wind_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(wind_buffer) : u64(0)
 	// Real-index draws bind the shared index arena once and use absolute
 	// firstIndex values, so this model's index base inside the arena (in u32
 	// units) is folded into every command. A per-asset (non-arena) index buffer
@@ -3065,11 +3125,11 @@ loader_commit_model :: proc(
 	// Own the arena payloads so eviction can free them. A zero handle is a
 	// zero-size payload and destroy_buffer treats it as a no-op.
 	model.payload_buffers = {
-		pos_buffer, attr_buffer, index_buffer, meta_buffer,
+		pos_buffer, attr_buffer, index_buffer, meta_buffer, wind_buffer,
 		meshlet_desc_buffer, meshlet_coll_buffer, meshlet_vtx_buffer,
 		meshlet_tri_buffer, meshlet_draw_buffer,
 	}
-	model.payload_count   = 9
+	model.payload_count   = 10
 	model.socket_nodes    = d.socket_nodes
 	d.socket_nodes        = nil
 	model_id := gpu_model_register(store, record_id, model)
@@ -3106,10 +3166,24 @@ loader_commit_model :: proc(
 		(global_max[1] - global_min[1]) * 0.5,
 		(global_max[2] - global_min[2]) * 0.5,
 	}
+	// Model-level GPU wind parameters + per-slot shadow caster classes.
+	wind_flags := d.has_model_wind ? d.model_wind.flags : u32(0)
+	for &slot in slots {
+		if slot.has_vertex_wind {
+			wind_flags |= formats.BMODEL_WIND_FLAG_ENABLED | formats.BMODEL_WIND_FLAG_MATERIAL
+		}
+	}
+	for &slot in slots {
+		slot.shadow_class = loader_shadow_class_for_slot(
+			slot.material_name, wind_flags, skin_model_index != Gpu_SKIN_MODEL_ROOT,
+		)
+	}
+
 	addresses^ = Gpu_Model_Addresses {
 		vertex_positions       = pos_address,
 		vertex_attributes      = attr_address,
 		indices                = index_address,
+		vertex_wind            = wind_address,
 		mesh_colliders         = meta_address + u64(off_collider),
 		lod_descriptors        = meta_address + u64(off_lod),
 		mesh_dequant           = meta_address + u64(off_dequant),
@@ -3120,6 +3194,14 @@ loader_commit_model :: proc(
 		meshlet_colliders        = meshlet_coll_address,
 		node_transforms        = loader.node_address,
 		skin_model_index       = skin_model_index,
+		wind_flags             = wind_flags,
+		wind_params0 = mth.Vec4{
+			d.model_wind.strength,
+			d.model_wind.speed,
+			d.model_wind.rolling,
+			d.model_wind.amplitude,
+		},
+		wind_params1 = mth.Vec4{d.model_wind.droop, d.model_wind.phase, 0, 0},
 		is_ready               = queued == 0 ? 1 : 0,
 		vertex_count           = total_vertices,
 		index_count            = total_indices,
@@ -3190,6 +3272,26 @@ loader_commit_models :: proc(
 		}
 	}
 	return loaded
+}
+
+// loader_shadow_class_for_slot maps a mesh slot's material and model wind
+// flags to the compact shadow caster region it renders into.
+@(private)
+loader_shadow_class_for_slot :: proc(material_name: string, wind_flags: u32, skinned: bool) -> u32 {
+	if skinned do return SHADOW_CASTER_CLASS_ANIMATED
+	if (wind_flags & (formats.BMODEL_WIND_FLAG_ENABLED | formats.BMODEL_WIND_FLAG_MATERIAL)) == 0 {
+		return SHADOW_CASTER_CLASS_SOLID
+	}
+	lower := strings.to_lower(material_name, context.temp_allocator)
+	if strings.contains(lower, "frond") || strings.contains(lower, "palm") {
+		return SHADOW_CASTER_CLASS_FROND
+	}
+	if strings.contains(lower, "leaf") || strings.contains(lower, "needle") ||
+	   strings.contains(lower, "foliage") || strings.contains(lower, "branch") ||
+	   strings.contains(lower, "limb") {
+		return SHADOW_CASTER_CLASS_LEAF
+	}
+	return SHADOW_CASTER_CLASS_SOLID
 }
 
 // slot_is_ready checks the compact vertex layout marker and the submesh's
@@ -3411,6 +3513,7 @@ loader_build_allocations :: proc(
 		for lod in 0 ..< ASSET_LOD_SLOTS {
 			alloc := Gpu_Mesh_Allocation {
 				material_class = material_class,
+				shadow_class   = slot.shadow_class,
 			}
 			active := lod < int(slot.lod_count)
 			if active {

@@ -488,6 +488,7 @@ atmosphere_and_fog_settings_codec_round_trip :: proc(t: ^testing.T) {
 		cloud_time_offset = 125.0,
 		wind_direction    = 1.3,
 		wind_speed        = 22.0,
+		day_seed          = 0x0123456789ABCDEF,
 		cloud_layers      = {
 			{coverage = 0.6, density = 0.8, altitude = 3200.0, speed = 0.4, scale = 1.2, kind = .Stratus},
 			{coverage = 0.3, density = 0.4, altitude = 6000.0, speed = 1.1, scale = 0.9, kind = .Altocumulus},
@@ -498,6 +499,16 @@ atmosphere_and_fog_settings_codec_round_trip :: proc(t: ^testing.T) {
 	decoded_atmo, atmo_ok := Core.atmosphere_settings_decode(encoded_atmo[:])
 	testing.expect(t, atmo_ok)
 	testing.expect_value(t, decoded_atmo, atmosphere)
+
+	// The pre-seed 112-byte record still decodes with a neutral day seed.
+	legacy_v2: [Core.ATMOSPHERE_SETTINGS_V2_SIZE]u8
+	copy(legacy_v2[:108], encoded_atmo[:108])
+	decoded_v2, v2_ok := Core.atmosphere_settings_decode(legacy_v2[:])
+	testing.expect(t, v2_ok)
+	testing.expect_value(t, decoded_v2.day_seed, u64(0))
+	expected_v2 := atmosphere
+	expected_v2.day_seed = 0
+	testing.expect_value(t, decoded_v2, expected_v2)
 
 	// Time-of-day drives the sun: noon is high, midnight is below the horizon.
 	noon := atmosphere
@@ -536,6 +547,130 @@ atmosphere_and_fog_settings_codec_round_trip :: proc(t: ^testing.T) {
 	testing.expect(t, !short_atmo)
 	_, short_fog := Core.volumetric_fog_settings_decode(encoded_fog[:len(encoded_fog) - 1])
 	testing.expect(t, !short_fog)
+}
+
+@(test)
+atmosphere_day_seed_weather_is_deterministic_and_bounded :: proc(t: ^testing.T) {
+	base := Core.atmosphere_settings_default()
+	base.day_seed = 0xDEADBEEFCAFEBABE
+
+	w1 := Core.atmosphere_day_weather(base)
+	w2 := Core.atmosphere_day_weather(base)
+	testing.expect(t, w1 == w2, "weather is deterministic for one seed")
+	eff1 := Core.atmosphere_apply_weather(base, w1)
+	eff2 := Core.atmosphere_apply_weather(base, w2)
+	testing.expect(t, eff1 == eff2)
+	testing.expect(t, eff1.wind_direction == w1.wind_direction)
+	testing.expect(t, eff1.wind_speed == w1.wind_speed)
+
+	testing.expect(t, w1.overcast >= 0.0 && w1.overcast <= 1.0)
+	testing.expect(t, w1.visibility >= 0.10 && w1.visibility <= 1.0)
+	testing.expect(t, w1.haze >= 0.0 && w1.haze <= 1.0)
+	testing.expect(t, w1.ozone_scale >= 0.85 && w1.ozone_scale <= 1.15)
+	testing.expect(t, eff1.ozone >= base.ozone * 0.85 && eff1.ozone <= base.ozone * 1.15)
+	testing.expect(t, w1.ground_fog >= 0.0 && w1.ground_fog <= 1.0)
+	testing.expect(t, w1.froxel_fog >= 0.0 && w1.froxel_fog <= 1.0)
+	testing.expect(t, w1.froxel_density_scale > 0.0)
+	testing.expect(t, w1.fog_sun_scatter_scale >= 0.60 && w1.fog_sun_scatter_scale <= 2.20)
+	testing.expect(t, w1.fog_anisotropy_add >= 0.0 && w1.fog_anisotropy_add <= 0.30)
+	testing.expect(t, w1.fog_density_add >= 0.0 && w1.fog_density_add <= 0.055)
+	testing.expect(t, w1.fog_falloff_scale >= 1.0)
+	// Damp days darken the ground albedo; the effective value stays in range.
+	testing.expect(t, eff1.ground_albedo > 0.0 && eff1.ground_albedo <= 1.0)
+	testing.expect(t, w1.moon_phase >= 0.0 && w1.moon_phase <= 1.0)
+	testing.expect(t, w1.moon_intensity >= 0.05 && w1.moon_intensity <= 1.35)
+	testing.expect(t, w1.wind_speed >= 0.0 && w1.wind_speed <= 120.0)
+	for i in 0 ..< 3 {
+		testing.expect(t, w1.cloud_coverage[i] >= 0.0 && w1.cloud_coverage[i] <= 1.0)
+		testing.expect(t, w1.cloud_density[i] >= 0.0 && w1.cloud_density[i] <= 4.0)
+		testing.expect(t, w1.cloud_altitude[i] >= 10.0 && w1.cloud_altitude[i] <= 60000.0)
+		testing.expect(t, w1.cloud_scale[i] >= 0.05 && w1.cloud_scale[i] <= 8.0)
+	}
+
+	// Seed 0 is the authored look, not a generated day.
+	neutral := base
+	neutral.day_seed = 0
+	w0 := Core.atmosphere_day_weather(neutral)
+	testing.expect(t, w0.overcast == 0.0)
+	testing.expect(t, w0.ground_fog == 0.0 && w0.froxel_fog == 0.0)
+	testing.expect(t, w0.fog_density_add == 0.0)
+	testing.expect(t, w0.fog_sun_scatter_scale == 1.0)
+	testing.expect(t, w0.fog_anisotropy_add == 0.0)
+	testing.expect(t, w0.wind_direction == neutral.wind_direction)
+	testing.expect(t, w0.wind_speed == neutral.wind_speed)
+	testing.expect(t, Core.atmosphere_apply_weather(neutral, w0) == neutral)
+
+	other := base
+	other.day_seed = 0x12345678
+	wo := Core.atmosphere_day_weather(other)
+	testing.expect(t, w1 != wo, "different seeds produce different days")
+	testing.expect(t, Core.atmosphere_moon_ambient(w1)[0] != 0)
+	testing.expect(t, Core.atmosphere_moon_direction({0, 1, 0})[1] > 0.0)
+}
+
+@(test)
+atmosphere_day_seed_weather_distribution_spans_clear_to_stormy :: proc(t: ^testing.T) {
+	settings := Core.atmosphere_settings_default()
+	min_overcast: f32 = 1.0
+	max_overcast: f32 = 0.0
+	max_ground_fog: f32 = 0.0
+	max_froxel_fog: f32 = 0.0
+	max_fog_density_add: f32 = 0.0
+	max_fog_scatter: f32 = 0.0
+	max_fog_aniso: f32 = 0.0
+	min_visibility: f32 = 1.0
+	min_wind: f32 = 1.0e9
+	max_wind: f32 = 0.0
+	low_seed: u64
+	high_seed: u64
+	low_overcast: f32 = 1.0
+	high_overcast: f32 = -1.0
+
+	for i in 1 ..= 512 {
+		settings.day_seed = u64(i) * 0x9E3779B97F4A7C15
+		w := Core.atmosphere_day_weather(settings)
+		min_overcast = min(min_overcast, w.overcast)
+		max_overcast = max(max_overcast, w.overcast)
+		max_ground_fog = max(max_ground_fog, w.ground_fog)
+		max_froxel_fog = max(max_froxel_fog, w.froxel_fog)
+		max_fog_density_add = max(max_fog_density_add, w.fog_density_add)
+		max_fog_scatter = max(max_fog_scatter, w.fog_sun_scatter_scale)
+		max_fog_aniso = max(max_fog_aniso, w.fog_anisotropy_add)
+		min_visibility = min(min_visibility, w.visibility)
+		min_wind = min(min_wind, w.wind_speed)
+		max_wind = max(max_wind, w.wind_speed)
+		if w.overcast > high_overcast {
+			high_overcast = w.overcast
+			high_seed = settings.day_seed
+		}
+		if w.overcast < low_overcast {
+			low_overcast = w.overcast
+			low_seed = settings.day_seed
+		}
+	}
+	testing.expect(t, min_overcast < 0.15, "some days stay nearly clear")
+	testing.expect(t, max_overcast > 0.85, "some days turn fully overcast")
+	testing.expect(t, max_ground_fog > 0.55, "some days bring heavy ground fog")
+	testing.expect(t, max_froxel_fog > 0.65, "some days bring heavy froxel fog")
+	testing.expect(t, max_fog_density_add > 0.007, "foggy days add fog density above authored maps")
+	testing.expect(t, max_fog_scatter > 1.25, "damp days increase fog sun scatter")
+	testing.expect(t, max_fog_aniso > 0.10, "damp days increase forward fog scattering")
+	testing.expect(t, min_visibility < 0.70, "some days reduce visibility")
+	testing.expect(t, min_wind < settings.wind_speed * 0.45)
+	testing.expect(t, max_wind > settings.wind_speed * 1.25)
+
+	// A stormy day raises effective cloud/fog over a clear day.
+	low := settings
+	low.day_seed = low_seed
+	low_eff := Core.atmosphere_effective_settings(low)
+	high := settings
+	high.day_seed = high_seed
+	high_eff := Core.atmosphere_effective_settings(high)
+	testing.expect(t, high_eff.cloud_layers[0].coverage > low_eff.cloud_layers[0].coverage)
+	low_weather := Core.atmosphere_day_weather(low)
+	high_weather := Core.atmosphere_day_weather(high)
+	testing.expect(t, high_weather.fog_density_scale > low_weather.fog_density_scale)
+	testing.expect(t, high_eff.wind_speed != low_eff.wind_speed || high_eff.wind_direction != low_eff.wind_direction)
 }
 
 @(test)

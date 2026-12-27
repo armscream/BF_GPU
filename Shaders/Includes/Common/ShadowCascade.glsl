@@ -88,7 +88,7 @@ int bf_pcss_select_cascade(ShadowCascadeBuffer scb, float viewDepth, float noise
 }
 
 float bf_sample_directional_shadow(
-    sampler2DArray shadowMap, ShadowCascadeBuffer scb,
+    sampler2DArray shadowMap, sampler2DArray shadowMapDynamic, ShadowCascadeBuffer scb,
     vec3 worldPos, vec3 n, float NoL, float viewDepth, vec2 pixelCoord,
     int pcfTaps, bool enabled
 ) {
@@ -129,9 +129,14 @@ float bf_sample_directional_shadow(
         if (i >= blockerTaps) break;
         vec2 offset = bf_pcss_disk(i, blockerTaps, rc, rs) * searchUV;
         vec2 suv = clamp(uv + offset, 0.0, 1.0);
-        float depth = textureLod(shadowMap, vec3(suv, float(cascade)), 0.0).r;
-        if (depth < receiver) {
-            blockerSum += depth;
+        float sDepth = textureLod(shadowMap, vec3(suv, float(cascade)), 0.0).r;
+        float dDepth = textureLod(shadowMapDynamic, vec3(suv, float(cascade)), 0.0).r;
+        if (sDepth < receiver) {
+            blockerSum += sDepth;
+            blockerCount += 1.0;
+        }
+        if (dDepth < receiver) {
+            blockerSum += dDepth;
             blockerCount += 1.0;
         }
     }
@@ -147,8 +152,9 @@ float bf_sample_directional_shadow(
         if (i >= taps) break;
         vec2 offset = bf_pcss_disk(i, taps, rc, rs) * radiusUV;
         vec2 suv = clamp(uv + offset, 0.0, 1.0);
-        float depth = textureLod(shadowMap, vec3(suv, float(cascade)), 0.0).r;
-        visible += (receiver <= depth) ? 1.0 : 0.0;
+        float sDepth = textureLod(shadowMap, vec3(suv, float(cascade)), 0.0).r;
+        float dDepth = textureLod(shadowMapDynamic, vec3(suv, float(cascade)), 0.0).r;
+        visible += (receiver <= sDepth && receiver <= dDepth) ? 1.0 : 0.0;
     }
     return visible / float(taps);
 }
@@ -162,6 +168,7 @@ struct ShadowDrawGroup {
     uint descriptorIndex;
     uint materialClass;
     uint pipeline;
+    uint shadowClass;
 };
 layout(buffer_reference, std430) readonly restrict buffer ShadowDrawGroupBuffer { ShadowDrawGroup data[]; };
 

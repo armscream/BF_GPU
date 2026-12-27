@@ -423,6 +423,11 @@ Renderer_Diagnostics :: struct {
 		shadow_cascades:         u32,
 		shadow_texel_world:      f32,
 		shadow_pcss_taps:         u32,
+		// Last shadow record's caster-map update counters (static vs dynamic
+		// cascade layers, plus cascades skipped that frame).
+		shadow_static_updates:   u32,
+		shadow_dynamic_updates:  u32,
+		shadow_skipped_cascades: u32,
 		specular_aa:             bool,
 		// Resolved architecture profile; pairs with `descriptor_backend` so a
 		// diagnostics file states the classified hardware and backend in use.
@@ -818,8 +823,11 @@ diag_record_pipeline_audit :: proc(scene: ^Render_Scene, gpu: ^GPU_Scene, store:
 		t.shadow_pcf_taps   = gpu.settings.shadow_pcf_taps
 		t.shadow_pcss_taps  = shadow_pcss_taps_for_quality(gpu.settings.shadow_pcf_taps)
 		if VULKAN_SHADOW_STATE.initialized {
-			t.shadow_cascades    = VULKAN_SHADOW_STATE.cascade_count
-			t.shadow_texel_world = VULKAN_SHADOW_STATE.texel_worlds[0]
+			t.shadow_cascades         = VULKAN_SHADOW_STATE.cascade_count
+			t.shadow_texel_world      = VULKAN_SHADOW_STATE.texel_worlds[0]
+			t.shadow_static_updates   = VULKAN_SHADOW_STATE.diag_static_updates
+			t.shadow_dynamic_updates  = VULKAN_SHADOW_STATE.diag_dynamic_updates
+			t.shadow_skipped_cascades = VULKAN_SHADOW_STATE.diag_skipped_cascades
 		}
 		t.specular_aa       = gpu.settings.specular_antialiasing
 	}
@@ -1371,12 +1379,13 @@ strings.write_string(&sb, "\"cpu_bridge\":")
 	wf(&sb, "{\"tile\":%d,\"slices\":%d,\"point_factor\":%d,\"spot_factor\":%d,\"hiz_mips\":%d," +
 		"\"frames\":%d,\"upload_ring_slot\":%d,\"upload_ring_total\":%d,\"upload_ring_peak\":%d," +
 		"\"gpu_culling\":%v,\"morton\":%v,\"morton_warp\":%v,\"async_compute\":%v,\"descriptor_backend\":%d," +
-		"\"vsync\":%d,\"frame_limit\":%d,\"target_ms\":%.3f,\"shadow_taps\":%d,\"shadow_cascades\":%d,\"shadow_texel\":%.3f,\"shadow_pcss_taps\":%d,\"specular_aa\":%v},",
+		"\"vsync\":%d,\"frame_limit\":%d,\"target_ms\":%.3f,\"shadow_taps\":%d,\"shadow_cascades\":%d,\"shadow_texel\":%.3f,\"shadow_pcss_taps\":%d,\"shadow_static_updates\":%d,\"shadow_dynamic_updates\":%d,\"shadow_skipped_cascades\":%d,\"specular_aa\":%v},",
 		t.tile_size, t.cluster_slices, t.point_list_factor, t.spot_list_factor, t.hiz_mips,
 		t.frames_in_flight, t.upload_ring_slot_bytes, t.upload_ring_total_bytes, t.upload_ring_peak_bytes,
 		t.gpu_culling, t.morton, t.morton_warp, t.async_compute, t.descriptor_backend,
 		t.vsync_mode, t.frame_rate_limit, t.target_frame_ms, t.shadow_pcf_taps, t.shadow_cascades,
-		t.shadow_texel_world, t.shadow_pcss_taps, t.specular_aa)
+		t.shadow_texel_world, t.shadow_pcss_taps, t.shadow_static_updates, t.shadow_dynamic_updates,
+		t.shadow_skipped_cascades, t.specular_aa)
 	strings.write_string(&sb, "\"profile\":")
 	pf := t.profile
 	wf(&sb, "{\"vendor\":\"%s\",\"family\":\"%s\",\"discrete\":%d," +
@@ -1957,7 +1966,7 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 	t := d.tuning
 	appendf(&sb,
 		"Tuning - tile=%d slices=%d point_factor=%d spot_factor=%d hiz_mips=%d frames=%d" +
-			" upload_ring=%dMiB total=%dMiB peak=%dMiB gpu_culling=%v morton=%v morton_warp=%v async_compute=%v descriptor_backend=%d vsync=%d frame_limit=%d target_ms=%.3f shadow_taps=%d cascades=%d texel=%.3f pcss_taps=%d specular_aa=%v\n",
+			" upload_ring=%dMiB total=%dMiB peak=%dMiB gpu_culling=%v morton=%v morton_warp=%v async_compute=%v descriptor_backend=%d vsync=%d frame_limit=%d target_ms=%.3f shadow_taps=%d cascades=%d texel=%.3f pcss_taps=%d shadow_updates=static:%d/dynamic:%d/skipped:%d specular_aa=%v\n",
 		t.tile_size, t.cluster_slices, t.point_list_factor, t.spot_list_factor, t.hiz_mips,
 		t.frames_in_flight,
 		t.upload_ring_slot_bytes / (1024 * 1024),
@@ -1965,7 +1974,8 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 		t.upload_ring_peak_bytes / (1024 * 1024),
 		t.gpu_culling, t.morton, t.morton_warp, t.async_compute, t.descriptor_backend,
 		t.vsync_mode, t.frame_rate_limit, t.target_frame_ms, t.shadow_pcf_taps, t.shadow_cascades,
-		t.shadow_texel_world, t.shadow_pcss_taps, t.specular_aa,
+		t.shadow_texel_world, t.shadow_pcss_taps, t.shadow_static_updates, t.shadow_dynamic_updates,
+		t.shadow_skipped_cascades, t.specular_aa,
 	)
 	pf := t.profile
 	appendf(&sb,

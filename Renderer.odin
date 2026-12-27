@@ -48,6 +48,10 @@ Module_State :: struct {
 	// Per-map art direction pushed by BF_MapDB (or engine defaults).
 	atmosphere:      Core.Atmosphere_Settings,
 	volumetric_fog:  Core.Volumetric_Fog_Settings,
+	// Per-frame day weather derived from atmosphere.day_seed, plus the
+	// effective atmosphere the sky, terrain and rigs all evaluate.
+	weather:             Core.Day_Weather,
+	effective_atmosphere: Core.Atmosphere_Settings,
 	// Resolved per-frame key light (ambient-scaled, matching the frame context)
 	// and procedural-sky ambient, shared by terrain/shadows/shading.
 	resolved_sun_dir:   [3]f32,
@@ -366,6 +370,8 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 	s.allocator = allocator
 	s.atmosphere = Core.atmosphere_settings_default()
 	s.volumetric_fog = Core.volumetric_fog_settings_default()
+	s.weather = Core.atmosphere_day_weather(s.atmosphere)
+	s.effective_atmosphere = Core.atmosphere_apply_weather(s.atmosphere, s.weather)
 	s.settings  = sanitize_gpu_settings(settings)
 	s.settings = renderer_a_b_overrides(s.settings)
 	if env := os.get_env_alloc("BF_GPU_AO", context.temp_allocator); len(env) > 0 {
@@ -1118,12 +1124,53 @@ render_cull_trace :: proc(s: ^Module_State) {
 	)
 }
 
+// renderer_weather_sync folds env overrides and the map's day seed into the
+// per-frame effective atmosphere. Runs before GPU scene update so rig wind and
+// terrain roots share the same day wind as the sky and fog.
+@(private)
+renderer_weather_sync :: proc(s: ^Module_State) {
+	atmo := s.atmosphere
+	if env := os.get_env_alloc("BF_GPU_TIME_OF_DAY", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do atmo.time_of_day = value
+	}
+	if env := os.get_env_alloc("BF_GPU_SKY_MODE", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_uint(env); ok {
+			atmo.mode = Core.Atmosphere_Mode(min(value, uint(2)))
+		}
+	}
+	if env := os.get_env_alloc("BF_GPU_DAY_SEED", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_u64(env); ok do atmo.day_seed = value
+	}
+	if env := os.get_env_alloc("BF_GPU_SUN_AZIMUTH", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do atmo.sun_azimuth = value
+	}
+	if env := os.get_env_alloc("BF_GPU_SUN_INTENSITY", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do atmo.sun_intensity = value
+	}
+	if env := os.get_env_alloc("BF_GPU_MIE", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do atmo.mie = value
+	}
+	if env := os.get_env_alloc("BF_GPU_HAZE", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do atmo.haze = value
+	}
+	if env := os.get_env_alloc("BF_GPU_OZONE", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do atmo.ozone = value
+	}
+	if env := os.get_env_alloc("BF_GPU_RAYLEIGH", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do atmo.rayleigh = value
+	}
+	if !vulkan_atmosphere_available() && atmo.mode != .HDRI do atmo.mode = .HDRI
+	s.weather = Core.atmosphere_day_weather(atmo)
+	s.effective_atmosphere = Core.atmosphere_apply_weather(atmo, s.weather)
+}
+
 // Produces the GPU_Scene mirror from Render_Scene. The frame-context mirror is a
 // separate node so the DAG can order it explicitly.
 render_upload_scene_step :: proc(raw_ctx: rawptr) {
 	_ = raw_ctx
 	s := &BF_GPU_STATE.module
 	if !s.initialized do return
+	renderer_weather_sync(s)
 
 	// Rebuild multisampled targets before the upload stage captures any handle.
 	if s.aa_switch_pending {
@@ -1165,6 +1212,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	_ = raw_ctx
 	s := &BF_GPU_STATE.module
 	if !s.initialized do return
+	renderer_weather_sync(s)
 	if !s.upload_scene_ok do return
 
 	// Default off until the Hi-Z state below proves a matched previous-frame pyramid.
@@ -1337,20 +1385,11 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	ambient := s.settings.ambient_light
 	if !(ambient >= 0.0 && ambient <= 8.0) do ambient = 1.0
 
-	// Per-map Hillaire atmosphere + cloud deck. Defaults are HDRI-only for legacy
-	// maps; the editor writes an ATMOSPHERE section for authored art direction.
-	atmo := s.atmosphere
-	if env := os.get_env_alloc("BF_GPU_TIME_OF_DAY", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do atmo.time_of_day = value
-	}
+	// Per-map Hillaire atmosphere + cloud deck with the day's seeded weather
+	// already folded into the effective atmosphere.
+	atmo := s.effective_atmosphere
+	weather := s.weather
 	sky_mode_u := u32(atmo.mode)
-	if env := os.get_env_alloc("BF_GPU_SKY_MODE", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_uint(env); ok do sky_mode_u = u32(value)
-	}
-	if !vulkan_atmosphere_available() && sky_mode_u > 0 {
-		// Procedural/hybrid needs the baked LUTs; fall back to the authored HDRI.
-		sky_mode_u = 0
-	}
 	proc_mode := sky_mode_u == u32(Core.Atmosphere_Mode.Procedural)
 	// Procedural skies carry their own sun/ambient brightness (time of day and
 	// sun_intensity). The map's environment intensity scales an HDRI environment,
@@ -1372,6 +1411,13 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	if proc_mode {
 		a := Core.atmosphere_sky_ambient(resolved_dir, atmo)
 		sky_ambient = {a[0] * light_ambient, a[1] * light_ambient, a[2] * light_ambient}
+		night := Core.atmosphere_night_factor(resolved_dir)
+		if night > 0.0 {
+			moon_amb := Core.atmosphere_moon_ambient(weather)
+			sky_ambient[0] += moon_amb[0] * night * light_ambient
+			sky_ambient[1] += moon_amb[1] * night * light_ambient
+			sky_ambient[2] += moon_amb[2] * night * light_ambient
+		}
 	}
 	// Dense cloud cover attenuates direct sun and diffuse sky energy together so
 	// overcast maps stop reading as sunlit. HDRI mode draws no procedural cloud
@@ -1397,13 +1443,34 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc := &s.frame_ctx.frame_ctx
 	post := s.settings.post
 	fog_scale := environment_light_scale(&s.environment) * light_ambient
-	fc.fog_density      = post.fog_density
-	fc.fog_falloff      = post.fog_falloff
-	fc.fog_base_height  = post.fog_base_height
+	fc.fog_density      = post.fog_density * weather.fog_density_scale + weather.fog_density_add
+	fc.fog_falloff      = clamp(post.fog_falloff * weather.fog_falloff_scale, 0.0, 1.0)
+	fc.fog_base_height  = post.fog_base_height + weather.fog_base_height_add
+	// Seeded ground/froxel fog hugs the map's terrain floor instead of sitting
+	// underground when a map left its authored base at the world origin. Use
+	// the terrain height under the active camera so foggy days layer mist onto
+	// the ground the player actually sees (a global scene minimum can sit far
+	// below elevated dunes/hills).
+	if weather.fog_density_add > 0.0 {
+		ground_y: f32
+		ground_ok := false
+		if s.gpu.frame_active_camera_entity != INVALID_INDEX {
+			if dense := sparse_map_dense(&s.gpu.sparse.cameras, s.gpu.frame_active_camera_entity);
+			   dense != INVALID_INDEX && int(dense) < len(s.gpu.cameras.data) {
+				eye := s.gpu.cameras.data[dense].eye
+				ground_y, ground_ok = Core.engine_runtime_terrain_height_at(eye.x, eye.z)
+			}
+		}
+		if ground_ok {
+			fc.fog_base_height = max(fc.fog_base_height, ground_y)
+		} else if s.scene_bounds_valid {
+			fc.fog_base_height = max(fc.fog_base_height, s.scene_bounds_min.y)
+		}
+	}
 	fc.fog_start        = post.fog_start
 	fc.fog_max_distance = post.fog_max_distance
-	fc.fog_sun_scatter  = post.fog_sun_scatter
-	fc.fog_anisotropy   = post.fog_anisotropy
+	fc.fog_sun_scatter  = post.fog_sun_scatter * weather.fog_sun_scatter_scale
+	fc.fog_anisotropy   = clamp(post.fog_anisotropy + weather.fog_anisotropy_add, -0.95, 0.95)
 	fc.fog_color_r      = post.fog_color[0] * fog_scale
 	fc.fog_color_g      = post.fog_color[1] * fog_scale
 	fc.fog_color_b      = post.fog_color[2] * fog_scale
@@ -1420,6 +1487,9 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.sky_ground_albedo = atmo.ground_albedo
 	fc.sky_time = f32(s.frame_ctx.frame_idx) / 60.0 + atmo.cloud_time_offset
 	fc.sky_time_of_day = atmo.time_of_day
+	fc.sky_moon_intensity = weather.moon_intensity
+	fc.sky_moon_phase = weather.moon_phase
+	fc.sky_visibility = weather.visibility
 	wind := Core.atmosphere_wind_vector(atmo)
 	fc.sky_wind_x = wind[0]
 	fc.sky_wind_z = wind[2]
@@ -1427,7 +1497,12 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	for i in 0 ..< 3 {
 		layer := atmo.cloud_layers[i]
 		fc.sky_cloud_layer_a[i] = {layer.coverage, layer.density, layer.altitude, layer.speed}
-		fc.sky_cloud_layer_b[i] = {layer.scale, f32(layer.kind), f32(i) * 17.0 + atmo.cloud_time_offset, 0.0}
+		fc.sky_cloud_layer_b[i] = {
+			layer.scale,
+			f32(layer.kind),
+			f32(i) * 17.0 + atmo.cloud_time_offset + weather.cloud_layer_time[i],
+			0.0,
+		}
 	}
 	fc.sky_ambient = sky_ambient
 	flags: u32 = 0
@@ -1436,16 +1511,30 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// Bit 2: procedural cloud deck active (sky_mode >= 1). HDRI mode draws
 	// none, so cloud shadows and cloud attenuation must stay off there.
 	if sky_mode_u >= 1 do flags |= 4
+	// Bit 3: the day seed is active; moon phase comes from the weather sample.
+	if atmo.day_seed != 0 do flags |= 8
 	fc.sky_flags = flags
 	frame_slot := int(BF_GPU_STATE.vulkan.frame_index)
 	fc.sky_irradiance_buffer_addr = vulkan_atmosphere_sky_irradiance_addr(frame_slot)
 	fc.terrain_time = f32(s.frame_ctx.frame_idx) / 60.0
+	{
+		eye: [3]f32
+		have_eye := false
+		if dense := sparse_map_dense(&s.gpu.sparse.cameras, s.gpu.frame_active_camera_entity);
+		   dense != INVALID_INDEX && int(dense) < len(s.gpu.cameras.data) {
+			cam_eye := s.gpu.cameras.data[dense].eye
+			eye = [3]f32{cam_eye.x, cam_eye.y, cam_eye.z}
+			have_eye = true
+		}
+		wind_field_sync(fc, atmo, eye, have_eye)
+		cloud_shadow_sync(fc, eye, have_eye)
+	}
 
-	// Per-map volumetric fog tuning.
+	// Per-map volumetric fog tuning folded with the day's fog sample.
 	vfog := s.volumetric_fog
-	fc.fog_density_scale = vfog.density_scale
+	fc.fog_density_scale = vfog.density_scale * weather.froxel_density_scale
 	fc.fog_sun_scatter_scale = vfog.sun_scatter_scale
-	fc.fog_height_fog_blend = vfog.height_fog_blend
+	fc.fog_height_fog_blend = clamp(vfog.height_fog_blend * weather.height_fog_blend_scale, 0.0, 1.0)
 	fc.fog_filter_strength = vfog.filter_strength
 	renderer_extract_fog_volumes(s)
 	if s.fog_volume_count > 0 && s.fog_volume_addr != 0 {
@@ -1460,10 +1549,10 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	st := &BF_GPU_STATE.vulkan.post_chain
 	froxel_on := !gpu_low_tier() &&
 	             vfog.enabled &&
-	             (s.settings.post.fog_density * vfog.density_scale > 0.0 ||
+	             (fc.fog_density * fc.fog_density_scale > 0.0 ||
 	              s.fog_volume_count > 0) &&
 	             st.froxel_filtered_addr != 0 && st.pipeline_froxel != nil &&
-	             st.pipeline_froxel_filter != nil
+	             st.pipeline_froxel_filter != nil && st.pipeline_froxel_integrate != nil
 	if froxel_on {
 		fc.froxel_grid_buffer_addr = st.froxel_filtered_addr
 		fc.froxel_width = FROXEL_GRID_WIDTH

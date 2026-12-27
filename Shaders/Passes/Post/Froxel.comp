@@ -12,6 +12,7 @@
 #include "../../Includes/Common/Camera.glsl"
 #include "../../Includes/Common/ShadowCascade.glsl"
 #include "../../Includes/Common/Atmosphere.glsl"
+#include "../../Includes/Common/CloudShadow.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -28,6 +29,7 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 layout(set = 2, binding = 1) uniform sampler2DArray bfShadowMap;
+layout(set = 2, binding = 5) uniform sampler2DArray bfShadowMapDynamic;
 
 float froxel_phase(float mu, float g) {
     g = clamp(g, -0.95, 0.95);
@@ -37,21 +39,37 @@ float froxel_phase(float mu, float g) {
 
 float froxel_shadow(vec3 worldPos, float viewDepth, ShadowCascadeBuffer scb) {
     if (scb.data.params.x <= 0.0) return 1.0;
-    int cascade = 0;
+    int cascade = -1;
     for (int i = 0; i < 4; ++i) {
-        if (float(i) < scb.data.params.x && viewDepth <= scb.data.splitDistance[i]) {
+        if (float(i) >= scb.data.params.x) break;
+        if (viewDepth <= scb.data.splitDistance[i]) {
             cascade = i;
             break;
         }
     }
+    if (cascade < 0) return 1.0;
     vec4 lp = scb.data.viewProj[cascade] * vec4(worldPos, 1.0);
     if (abs(lp.w) < 1e-5) return 1.0;
     vec3 p = lp.xyz / lp.w;
     if (p.z < 0.0 || p.z > 1.0) return 1.0;
     vec2 uv = p.xy * 0.5 + 0.5;
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 1.0;
-    float d = textureLod(bfShadowMap, vec3(uv, float(cascade)), 0.0).r;
-    return d >= p.z - 0.0015 ? 1.0 : 0.0;
+    float receiver = p.z - 0.0015;
+    // Rotated 4-tap PCF softens shaft edges instead of a hard single tap.
+    float noise = bf_pcss_noise(worldPos.xz * 2.17 + vec2(viewDepth * 0.37));
+    float angle = noise * 6.28318530718;
+    float rc = cos(angle);
+    float rs = sin(angle);
+    float radiusUV = 1.5 / float(BF_SHADOW_MAP_SIZE);
+    float visible = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec2 offset = bf_pcss_disk(i, 4, rc, rs) * radiusUV;
+        vec2 suv = clamp(uv + offset, 0.0, 1.0);
+        float d = textureLod(bfShadowMap, vec3(suv, float(cascade)), 0.0).r;
+        float dd = textureLod(bfShadowMapDynamic, vec3(suv, float(cascade)), 0.0).r;
+        visible += (receiver <= d && receiver <= dd) ? 1.0 : 0.0;
+    }
+    return visible * 0.25;
 }
 
 void main() {
@@ -138,9 +156,25 @@ void main() {
     sunDir = normalize(sunDir);
     vec3 sunRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
     if (dot(sunRadiance, sunRadiance) < 1e-4) sunRadiance = vec3(1.0);
+    Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
+    bool moonKey = (ctx.data.skyFlags & 2u) != 0u && atmo.sunDir.y <= 0.02;
+    if (moonKey) {
+        sunDir = bf_atmo_moon_dir(atmo);
+        sunRadiance = bf_atmo_moon_radiance(atmo) * bf_atmo_night_factor(atmo);
+    }
+    // Midnight fog follows the dark night sky instead of the gameplay moon
+    // ambient that keeps terrain readable, so distant fog does not glow.
+    float nightF = bf_atmo_night_factor(atmo);
+    float fogNightScale = mix(1.0, BF_ATMO_NIGHT_FOG_SCALE, nightF);
     float mu = dot(rayDir, sunDir);
     float phase = froxel_phase(mu, ctx.data.fogAnisotropy);
-    float shadow = froxel_shadow(worldPos, depth, pc.shadowCascadeBufferAddr);
+    float shadow = 1.0;
+    if (!moonKey) {
+        shadow = froxel_shadow(worldPos, depth, pc.shadowCascadeBufferAddr);
+    }
+    if ((ctx.data.skyFlags & 4u) != 0u) {
+        shadow *= bf_cloud_shadow_visibility(ctx, worldPos, sunDir, atmo);
+    }
     float sunScale = max(ctx.data.fogSunScatterScale, 0.0);
 
     vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB);
@@ -148,7 +182,16 @@ void main() {
         vec3 localColour = localColourWeighted / localDensity;
         fogColour = mix(fogColour, localColour, clamp(localDensity / max(density, 1e-5), 0.0, 1.0));
     }
-    vec3 source = fogColour + sunRadiance * ctx.data.fogSunScatter * sunScale * phase * shadow;
+    fogColour *= fogNightScale;
+    if ((ctx.data.skyFlags & 2u) != 0u) {
+        vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
+        fogColour = mix(
+            fogColour,
+            (skyAmbient * 0.55 + sunRadiance * 0.06) * fogNightScale,
+            mix(0.65, 1.0, nightF));
+    }
+    vec3 source = fogColour +
+                  sunRadiance * ctx.data.fogSunScatter * sunScale * phase * shadow * fogNightScale;
 
     // Local point and spot lights reuse the Forward+ cluster ranges instead of
     // running a second light-culling pass.
@@ -176,7 +219,9 @@ void main() {
                 float d2 = d * d;
                 float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
                 float atten = (window * window) / max(dist * dist, 1e-4);
-                source += light.colourIntensity.rgb * light.colourIntensity.w * atten * 0.07957747;
+                vec3 L = toLight / dist;
+                float lightPhase = froxel_phase(dot(rayDir, L), ctx.data.fogAnisotropy);
+                source += light.colourIntensity.rgb * light.colourIntensity.w * atten * lightPhase;
             }
         }
         if (ctx.data.enableForwardPlusSpotLights != 0u) {
@@ -198,7 +243,8 @@ void main() {
                 float d2 = d * d;
                 float window = clamp(1.0 - d2 * d2, 0.0, 1.0);
                 float atten = (window * window) / max(dist * dist, 1e-4);
-                source += light.colourIntensity.rgb * light.colourIntensity.w * atten * cone * 0.07957747;
+                float lightPhase = froxel_phase(dot(rayDir, L), ctx.data.fogAnisotropy);
+                source += light.colourIntensity.rgb * light.colourIntensity.w * atten * cone * lightPhase;
             }
         }
     }

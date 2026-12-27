@@ -12,6 +12,7 @@
 #include "../../../Includes/Common/Material.glsl"
 #include "../../../Includes/Common/IndirectCommand.glsl"
 #include "../../../Includes/Common/ShadowCascade.glsl"
+#include "../../../Includes/Common/FoliageWind.glsl"
 
 layout(location = 0) out vec3 outNormal;
 layout(location = 1) out vec4 outTangent;
@@ -316,6 +317,11 @@ void main() {
 
     // 9. Calculate Final World Position and Outputs
     vec4 worldPos = transform.transform * finalModelMat * vec4(localPosition, 1.0);
+    vec3 windNormal = normalize((transform.transformIT * finalModelMatIT * vec4(localNormal, 0.0)).xyz);
+    // Shadow and main passes share this displacement so casters match receivers.
+    vec3 windWorldPos = worldPos.xyz;
+    bf_apply_foliage_wind(ctxRef, addrs, transform.transform, finalModelMat, realVertexIndex, windWorldPos, windNormal);
+    worldPos = vec4(windWorldPos, 1.0);
     // The shadow pass reuses this shader with the cascade's light view-projection.
     mat4 viewProj = (ctxRef.data.cameraBufferAddr).data[cameraDenseIndex].viewProjVulkan;
     if (pc.renderMode == 1u) {
@@ -329,7 +335,7 @@ void main() {
     outHidden = skinHidden ? 1.0 : 0.0;
 
     outWorldPos = worldPos.xyz;
-    outNormal = (transform.transformIT * finalModelMatIT * vec4(localNormal, 0.0)).xyz;
+    outNormal = windNormal;
     outTangent = vec4((transform.transform * finalModelMat * vec4(localTangent, 0.0)).xyz, tangentHandedness);
     outUV = localUV;
 

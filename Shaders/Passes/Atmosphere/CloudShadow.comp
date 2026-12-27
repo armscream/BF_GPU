@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Bakes the world-space cloud-shadow transmittance grid. Each texel maps to a
+// ground point in the camera-centred square carried by the push constants; the
+// dominant cloud layer is projected along the sun direction with the same
+// analytic visibility used as the sampling fallback. Rebaking per frame lets
+// drifting clouds cast moving shadows while receivers only do a bilinear fetch.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Atmosphere.glsl"
+#include "../../Includes/PushConstants/AtmospherePC.glsl"
+
+layout(push_constant) uniform PushConstants {
+    AtmospherePC pc;
+};
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    if (!BF_BUFFER_PRESENT(ctx.data.cloudShadowBufferAddr)) return;
+    CloudShadowBuffer outBuf = ctx.data.cloudShadowBufferAddr;
+    Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
+    float extent = max(pc.pad2, 1.0);
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.width), float(pc.height));
+    vec3 worldPos = vec3(pc.pad0 + uv.x * extent, 0.0, pc.pad1 + uv.y * extent);
+    outBuf.data[gid.y * pc.width + gid.x] = bf_atmo_cloud_shadow_visibility(worldPos, a.sunDir, a);
+}

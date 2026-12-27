@@ -5,7 +5,7 @@
 
 #include "../SharedGpuTypes.glsl"
 
-// Rows are the host Gpu_Draw_Group (6 u32): commandIndex at 0, pipeline at 5.
+// Rows are the host Gpu_Draw_Group (7 u32): commandIndex at 0, pipeline at 6.
 layout(buffer_reference, std430) restrict buffer ActiveCommandTable { uint data[]; };
 
 struct ModelMeshCullingPC {

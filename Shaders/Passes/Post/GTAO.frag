@@ -36,9 +36,16 @@ float gtao_hash(vec2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+// Nearest depth belongs to a texel centre, so reconstruct at that centre instead
+// of the (half-res) sample UV. A sub-texel UV mismatch tilts the reconstructed
+// plane normal at grazing angles and shows up as screen-row self-occlusion.
+vec2 gtao_depth_uv(vec2 uv, vec2 size) {
+    return clamp((floor(uv * size) + 0.5) / size, 0.5 / size, 1.0 - 0.5 / size);
+}
+
 // Returns tan(elevation) of the highest occluder along `dir`. Samples behind
 // the tangent plane or past the radius do not contribute.
-float gtao_horizon(vec3 p, vec3 n, vec3 dir, float radius, uint steps, mat4 proj, mat4 invProj) {
+float gtao_horizon(vec3 p, vec3 n, vec3 dir, float radius, uint steps, mat4 proj, mat4 invProj, vec2 depthSize) {
     float horizon = 0.0;
     float stepSize = radius / float(steps);
     for (uint i = 1u; i <= steps; ++i) {
@@ -52,9 +59,10 @@ float gtao_horizon(vec3 p, vec3 n, vec3 dir, float radius, uint steps, mat4 proj
                          proj[1][1] * sampleP.y + proj[3][1]);
         vec2 uv = clip / w * 0.5 + 0.5;
         if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break;
-        float depth = textureLod(sceneDepth, uv, 0.0).r;
+        vec2 suv = gtao_depth_uv(uv, depthSize);
+        float depth = textureLod(sceneDepth, suv, 0.0).r;
         if (depth >= 1.0) break;
-        vec3 s = ReconstructViewPosition(uv, depth, invProj);
+        vec3 s = ReconstructViewPosition(suv, depth, invProj);
         vec3 d = s - p;
         if (dot(d, dir) <= 0.0) continue;
         float tangent = length(d - n * dot(d, n));
@@ -79,21 +87,23 @@ void main() {
     }
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 
-    float depth = textureLod(sceneDepth, outUV, 0.0).r;
+    vec2 depthSize = vec2(textureSize(sceneDepth, 0));
+    vec2 baseUV = gtao_depth_uv(outUV, depthSize);
+    float depth = textureLod(sceneDepth, baseUV, 0.0).r;
     if (depth >= 1.0) {
         return;
     }
-    vec3 p = ReconstructViewPosition(outUV, depth, cam.projVulkanInv);
+    vec3 p = ReconstructViewPosition(baseUV, depth, cam.projVulkanInv);
 
-    vec2 texel = 1.0 / vec2(textureSize(sceneDepth, 0));
-    float depthR = textureLod(sceneDepth, outUV + vec2(texel.x, 0.0), 0.0).r;
-    float depthU = textureLod(sceneDepth, outUV + vec2(0.0, texel.y), 0.0).r;
+    vec2 texel = 1.0 / depthSize;
+    float depthR = textureLod(sceneDepth, baseUV + vec2(texel.x, 0.0), 0.0).r;
+    float depthU = textureLod(sceneDepth, baseUV + vec2(0.0, texel.y), 0.0).r;
     vec3 n;
     if (depthR >= 1.0 || depthU >= 1.0) {
         n = normalize(-p);
     } else {
-        vec3 pr = ReconstructViewPosition(outUV + vec2(texel.x, 0.0), depthR, cam.projVulkanInv);
-        vec3 pu = ReconstructViewPosition(outUV + vec2(0.0, texel.y), depthU, cam.projVulkanInv);
+        vec3 pr = ReconstructViewPosition(baseUV + vec2(texel.x, 0.0), depthR, cam.projVulkanInv);
+        vec3 pu = ReconstructViewPosition(baseUV + vec2(0.0, texel.y), depthU, cam.projVulkanInv);
         n = cross(pr - p, pu - p);
         float nLength = length(n);
         n = nLength > 1e-8 ? n / nLength : normalize(-p);
@@ -109,7 +119,6 @@ void main() {
     // and the projection, not on surface slope, so steep close-up terrain keeps
     // its AO. Once the radius is only a few pixels the occlusion is subpixel and
     // the per-pixel slice noise dominates, so fade the term out with distance.
-    vec2 depthSize = vec2(textureSize(sceneDepth, 0));
     float projScale = abs(cam.projVulkan[1][1]) * depthSize.y * 0.5;
     float radiusPixels = pc.radius * projScale / max(abs(p.z), 1e-4);
     float aoFade = smoothstep(4.0, 12.0, radiusPixels);
@@ -133,8 +142,8 @@ void main() {
     for (uint s = 0u; s < slices; ++s) {
         float phi = noise + (float(s) + 0.5) * 6.2831853 / float(slices);
         vec3 dir = tangent * cos(phi) + bitangent * sin(phi);
-        float h1 = gtao_horizon(p, n, dir, pc.radius, steps, cam.projVulkan, cam.projVulkanInv);
-        float h2 = gtao_horizon(p, n, -dir, pc.radius, steps, cam.projVulkan, cam.projVulkanInv);
+        float h1 = gtao_horizon(p, n, dir, pc.radius, steps, cam.projVulkan, cam.projVulkanInv, depthSize);
+        float h2 = gtao_horizon(p, n, -dir, pc.radius, steps, cam.projVulkan, cam.projVulkanInv, depthSize);
         // Cosine-weighted visible arc of the slice plane.
         visibility += 0.5 * (inversesqrt(1.0 + h1 * h1) + inversesqrt(1.0 + h2 * h2));
     }

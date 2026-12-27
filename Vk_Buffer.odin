@@ -73,8 +73,8 @@ vulkan_buffer_layout_init :: proc() {
 		.Global_Model_Allocation                = {capacity = 16_384, stride = size_of(Gpu_Model_Allocation)},
 		.Global_Mesh_Allocation                 = {capacity = 65_536, stride = size_of(Gpu_Mesh_Allocation)},
 
-		.Global_Compact_Indirect_Command        = {capacity = 65_536, stride = size_of(GPU_Indirect_Command)},
-		.Global_Compact_Indirect_Command_Descriptor = {capacity = 65_536, stride = 4},
+		.Global_Compact_Indirect_Command        = {capacity = 131_072, stride = size_of(GPU_Indirect_Command)},
+		.Global_Compact_Indirect_Command_Descriptor = {capacity = 131_072, stride = 4},
 		.Global_Compact_Draw_Count              = {capacity = u64(COMPACT_DRAW_CLASS_COUNT), stride = 4},
 		// One per (mesh, material, lod, raster, pipeline, domain); a Bistro-scale
 		// map has ~19k. Mid-stream resize corrupts in-flight GPU state.

@@ -26,6 +26,7 @@
 #include "../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../Includes/Common/Camera.glsl"
 #include "../../Includes/Common/Atmosphere.glsl"
+#include "../../Includes/Common/CloudShadow.glsl"
 #include "../../Includes/Common/Light.glsl"
 #include "../../Includes/PushConstants/PostPassPC.glsl"
 
@@ -41,6 +42,7 @@ layout(set = 0, binding = 4) uniform sampler2D compositeAO;
 layout(set = 0, binding = 6) uniform sampler2D compositeAORaw;
 layout(set = 0, binding = 7) uniform sampler2D compositeHiz;
 layout(set = 0, binding = 8) uniform sampler2DArray compositeShadow;
+layout(set = 0, binding = 14) uniform sampler2DArray compositeShadowDynamic;
 layout(set = 0, binding = 9) uniform sampler2D compositeOverdraw;
 layout(set = 0, binding = 13) uniform sampler3D compositeAerial;
 
@@ -204,6 +206,36 @@ vec4 bf_froxel_sample(FrameContextBuffer ctx, vec2 uv, float viewDepth, float ne
     return mix(v0, v1, fz);
 }
 
+// Single-cascade rotated 4-tap shadowing for the analytic fog path so low-tier
+// and blended height fog still show coarse light shafts.
+float bf_fog_shadow_tap(vec3 worldPos, float viewDepth, vec3 lightDir) {
+    if (lightDir.y <= 0.01 || !BF_BUFFER_PRESENT(pc.shadowCascadeBufferAddr)) return 1.0;
+    ShadowCascadeBuffer scb = pc.shadowCascadeBufferAddr;
+    float noise = bf_pcss_noise(gl_FragCoord.xy);
+    int cascade = bf_pcss_select_cascade(scb, viewDepth, noise);
+    if (cascade < 0) return 1.0;
+    vec4 lp = scb.data.viewProj[cascade] * vec4(worldPos, 1.0);
+    if (abs(lp.w) < 1e-6) return 1.0;
+    vec3 p = lp.xyz / lp.w;
+    if (p.z < 0.0 || p.z > 1.0) return 1.0;
+    vec2 uv = p.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 1.0;
+    float receiver = p.z - 0.0015;
+    float angle = noise * 6.28318530718;
+    float rc = cos(angle);
+    float rs = sin(angle);
+    float radiusUV = 1.0 / float(BF_SHADOW_MAP_SIZE);
+    float visible = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec2 offset = bf_pcss_disk(i, 4, rc, rs) * radiusUV;
+        vec2 suv = clamp(uv + offset, 0.0, 1.0);
+        float d = textureLod(compositeShadow, vec3(suv, float(cascade)), 0.0).r;
+        float dd = textureLod(compositeShadowDynamic, vec3(suv, float(cascade)), 0.0).r;
+        visible += (receiver <= d && receiver <= dd) ? 1.0 : 0.0;
+    }
+    return visible * 0.25;
+}
+
 // Scene-referred fog: attenuate the shaded colour and add the ambient + sun
 // in-scattering. Depth >= 1 is sky; the path is clamped to the configured
 // max distance so the sky gains aerial perspective without a finite hit.
@@ -231,29 +263,52 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
     		density, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
     		ctx.data.fogStart, fogMax);
     	float transmittance = exp(-max(od, 0.0));
+    	float vanish = 1.0 - transmittance;
+    	if (vanish <= 1e-5) return scene;
 
     	// Key light mirrors Traditional.frag so the scattering glow matches the
     	// direct term.
     	vec3 envSun = vec3(ctx.data.sunDirX, ctx.data.sunDirY, ctx.data.sunDirZ);
     	vec3 keyL = dot(envSun, envSun) > 0.25 ? normalize(envSun) : normalize(vec3(0.60, 0.55, -0.45));
     	vec3 keyRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
+    	Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
+    	bool moonKey = (ctx.data.skyFlags & 2u) != 0u && atmo.sunDir.y <= 0.02;
+    	if (moonKey) {
+    		keyL = bf_atmo_moon_dir(atmo);
+    		keyRadiance = bf_atmo_moon_radiance(atmo) * bf_atmo_night_factor(atmo);
+    	}
     	if (dot(keyRadiance, keyRadiance) < 1e-4) keyRadiance = vec3(1.15, 1.12, 1.06);
     	if (ctx.data.directionLightCount > 0u && BF_BUFFER_PRESENT(ctx.data.directionLightDataBufferAddr)) {
     		GpuDirectionalLight first = GET_DIRECTIONAL_LIGHT(ctx.data.directionLightDataBufferAddr, 0u);
     		keyL = normalize(first.directionIntensity.xyz);
     		keyRadiance = first.colour.rgb * first.directionIntensity.w;
+    		moonKey = false;
     	}
 
-    	float phase = bf_fog_phase(dot(dir, keyL), ctx.data.fogAnisotropy);
-    	vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB);
-    	if ((ctx.data.skyFlags & 2u) != 0u) {
-    		// Under the procedural atmosphere the in-scatter follows the sky and sun
-    		// instead of reading as a fixed authored RGB.
-    		vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
-    		fogColour = mix(fogColour, skyAmbient * 0.55 + keyRadiance * 0.06, 0.65);
+	float phase = bf_fog_phase(dot(dir, keyL), ctx.data.fogAnisotropy);
+	// Midnight fog follows the dark night sky instead of the gameplay moon
+	// ambient that keeps terrain readable, so distant fog does not glow.
+	float fogNightF = bf_atmo_night_factor(atmo);
+	float fogNightScale = mix(1.0, BF_ATMO_NIGHT_FOG_SCALE, fogNightF);
+	vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB) * fogNightScale;
+	if ((ctx.data.skyFlags & 2u) != 0u) {
+		// Under the procedural atmosphere the in-scatter follows the sky and sun
+		// instead of reading as a fixed authored RGB.
+		vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
+		fogColour = mix(
+			fogColour,
+			(skyAmbient * 0.55 + keyRadiance * 0.06) * fogNightScale,
+			mix(0.65, 1.0, fogNightF));
+	}
+    	vec3 samplePos = cam.eye.xyz + dir * min(distance, fogMax);
+    	float viewDepth = -(cam.view * vec4(samplePos, 1.0)).z;
+    	float shadow = 1.0;
+    	if (!moonKey) shadow *= bf_fog_shadow_tap(samplePos, viewDepth, keyL);
+    	if ((ctx.data.skyFlags & 4u) != 0u) {
+    		shadow *= bf_cloud_shadow_visibility(ctx, samplePos, keyL, atmo);
     	}
-    	vec3 inscatter = fogColour + keyRadiance * ctx.data.fogSunScatter * max(ctx.data.fogSunScatterScale, 0.0) * phase;
-    	return scene * transmittance + inscatter * (1.0 - transmittance);
+    	vec3 inscatter = fogColour + keyRadiance * ctx.data.fogSunScatter * max(ctx.data.fogSunScatterScale, 0.0) * phase * shadow * fogNightScale;
+    	return scene * transmittance + inscatter * vanish;
 }
 
 vec3 bf_light_complexity() {
@@ -334,6 +389,8 @@ void main() {
         vec2 local = vec2(outUV.x * 2.0 - float(cx), outUV.y * 2.0 - float(cy));
         uint layer = cy * 2u + cx;
         float d = texture(compositeShadow, vec3(local, float(layer))).r;
+        float dd = texture(compositeShadowDynamic, vec3(local, float(layer))).r;
+        d = min(d, dd);
         vec3 col = vec3(1.0 - clamp(d, 0.0, 1.0));
         // Green seams separate the four cascades.
         if (local.x < 0.003 || local.x > 0.997 || local.y < 0.003 || local.y > 0.997) {

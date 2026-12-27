@@ -337,6 +337,9 @@ Gpu_Model_Addresses :: struct {
 	// shader indexes it with the mesh slot carried in the vertex's
 	// packed index.
 	mesh_dequant:             u64,
+	// Optional per-vertex foliage wind payload (Gpu_Vertex_Wind). Zero when
+	// the model carries no wind section.
+	vertex_wind:              u64,
 
 	is_ready:             u32,
 	vertex_count:         u32,
@@ -345,14 +348,18 @@ Gpu_Model_Addresses :: struct {
 	mesh_count:           u32,
 	mesh_dequant_count:   u32,
 
+	// Model-level wind parameters: 0 = strength, speed, rolling, amplitude;
+	// 1 = droop, phase, reserved, reserved.
+	wind_params0:    mth.Vec4,
+	wind_params1:    mth.Vec4,
+
 	// skin_model_index selects this model's entry in the Gpu_Skin_Model table
-	// (Gpu_SKIN_MODEL_ROOT for a static mesh). It occupies the first std430 pad
-	// word before the 16-byte-aligned collider.
+	// (Gpu_SKIN_MODEL_ROOT for a static mesh).
 	skin_model_index:     u32,
-	// std430 layout: GpuMeshCollider starts with a vec3 (16-byte alignment), so
-	// std430 pads to byte 144 and the array stride becomes 192 instead of 184.
-	// This trailing pad keeps that alignment explicit.
-	_std430_pad1:         u32,
+	// BMODEL_WIND_FLAG_* set for this model.
+	wind_flags:           u32,
+	// Keeps GpuMeshCollider (vec3, 16-byte alignment) at byte 192.
+	_std430_pad1:         [2]u32,
 
 	global_collider: Gpu_Mesh_Collider,
 }
@@ -360,10 +367,13 @@ Gpu_Model_Addresses :: struct {
 // Fail the build if the std430 contract shifts; every model read after index 0
 // would be silently corrupted.
 #assert(size_of(Gpu_Mesh_Collider) == 48)
-#assert(offset_of(Gpu_Model_Addresses, is_ready) == 112)
-#assert(offset_of(Gpu_Model_Addresses, skin_model_index) == 136)
-#assert(offset_of(Gpu_Model_Addresses, global_collider) == 144)
-#assert(size_of(Gpu_Model_Addresses) == 192)
+#assert(offset_of(Gpu_Model_Addresses, is_ready) == 120)
+#assert(offset_of(Gpu_Model_Addresses, wind_params0) == 144)
+#assert(offset_of(Gpu_Model_Addresses, wind_params1) == 160)
+#assert(offset_of(Gpu_Model_Addresses, skin_model_index) == 176)
+#assert(offset_of(Gpu_Model_Addresses, wind_flags) == 180)
+#assert(offset_of(Gpu_Model_Addresses, global_collider) == 192)
+#assert(size_of(Gpu_Model_Addresses) == 240)
 
 // Mirrors Shared/Asset_Formats.Gpu_Mesh_Dequant and Mesh.glsl::GpuMeshDequant:
 // position_scale/bias (per-unit scale, local minimum), uv_scale/bias. Four
@@ -426,7 +436,16 @@ Gpu_Draw_Group :: struct {
 	// 0 = traditional, 1 = meshlet. The reset pass clears the command this row
 	// points at; compaction only consumes pipeline 0 rows.
 	pipeline:          u32,
+	// Shadow caster class bitfield (SHADOW_CASTER_CLASS_*).
+	shadow_class:      u32,
 }
+
+// Shadow caster categories used to split the static and dynamic cascade maps.
+SHADOW_CASTER_CLASS_SOLID    :: u32(1 << 0)
+SHADOW_CASTER_CLASS_BRANCH   :: u32(1 << 1)
+SHADOW_CASTER_CLASS_LEAF     :: u32(1 << 2)
+SHADOW_CASTER_CLASS_FROND    :: u32(1 << 3)
+SHADOW_CASTER_CLASS_ANIMATED :: u32(1 << 4)
 
 // Mirrors Mesh.glsl::GpuMeshletDescriptor.
 Gpu_Meshlet_Descriptor :: struct {
@@ -480,7 +499,9 @@ Gpu_Mesh_Allocation :: struct {
 	// Render_Material_Class of the mesh's material. Read by the host-side
 	// draw-group table so compaction can bucket the command by class.
 	material_class:      u32,
-	padding:             [2]u32,
+	// Shadow caster class (SHADOW_CASTER_CLASS_*), copied into Gpu_Draw_Group.
+	shadow_class:        u32,
+	padding:             u32,
 	indirect_indices:    [PIPELINE_COUNT][MATERIAL_RENDER_COUNT]u32,
 	instance_offsets:    [PIPELINE_COUNT][MATERIAL_RENDER_COUNT]u32,
 	active_types:        [PIPELINE_COUNT][MATERIAL_RENDER_COUNT]u32,
@@ -764,12 +785,18 @@ forward_plus_cluster_light_budget :: #force_inline proc(
 // opaque and transparent passes stop rasterizing each other's geometry, and
 // the opaque pass can bind a backface-culling pipeline for single-sided
 // materials while double-sided ones keep the no-cull pipeline. The class is
-// encoded per mesh in Gpu_Mesh_Allocation.material_class. Mirrors
+// encoded per mesh in Gpu_Mesh_Allocation.material_class. Regions 3..6 mirror
+// the shadow caster classes so the shadow pass can draw static and dynamic
+// casters into separate maps without re-filtering. Mirrors
 // COMPACT_DRAW_CLASS_COUNT in DrawCompaction.comp.
-COMPACT_DRAW_CLASS_COUNT :: u32(3)
-COMPACT_CLASS_OPAQUE_BACK :: u32(0) // opaque, single-sided (hardware cull back)
-COMPACT_CLASS_OPAQUE_NONE :: u32(1) // opaque, double-sided (no cull)
-COMPACT_CLASS_TRANSPARENT :: u32(2) // transparent (no cull)
+COMPACT_DRAW_CLASS_COUNT :: u32(7)
+COMPACT_CLASS_OPAQUE_BACK      :: u32(0) // opaque, single-sided (hardware cull back)
+COMPACT_CLASS_OPAQUE_NONE      :: u32(1) // opaque, double-sided (no cull)
+COMPACT_CLASS_TRANSPARENT      :: u32(2) // transparent (no cull)
+COMPACT_CLASS_SHADOW_STATIC    :: u32(3) // static casters (SOLID)
+COMPACT_CLASS_SHADOW_FOLIAGE   :: u32(4) // wind branches + leaves (LEAF/BRANCH)
+COMPACT_CLASS_SHADOW_FROND     :: u32(5) // wind fronds (FROND, skipped in cascade 1)
+COMPACT_CLASS_SHADOW_ANIMATED  :: u32(6) // skinned/animated actors (ANIMATED)
 
 // Mirrors Light.glsl::ForwardPlusClusterRange; offsets index the global
 // point / spot light lists.
@@ -1206,9 +1233,39 @@ Gpu_Frame_Global_Context :: struct {
 	sky_irradiance_buffer_addr: u64,
 	terrain_time:               f32,
 	_sky_frame_pad0:            f32,
+	// Day-seed weather moon controls (mirrored into Atmosphere.glsl).
+	sky_moon_intensity:         f32,
+	sky_moon_phase:             f32,
+	// Day-seed visibility [0,1]; dims stars and long-range scattering on murky days.
+	sky_visibility:              f32,
+	_sky_frame_pad2:            f32,
+
+	// Cloud-plane transmittance map (512x512 f32 storage buffer) and its
+	// world-space window. cloud_shadow_valid is 0 until the first bake lands.
+	cloud_shadow_buffer_addr:   u64,
+	cloud_shadow_origin_x:      f32,
+	cloud_shadow_origin_z:      f32,
+	cloud_shadow_extent:        f32,
+	cloud_shadow_size:          u32,
+	cloud_shadow_valid:         u32,
+	_cloud_shadow_pad:          u32,
+
+	// 64x64 world wind field (vec4 per cell: wind x/z, gust, unused), rebuilt
+	// with the 12-hour macro wind and when the camera leaves the window.
+	wind_field_buffer_addr:     u64,
+	wind_field_origin_x:        f32,
+	wind_field_origin_z:        f32,
+	wind_field_cell_size:       f32,
+	wind_field_size:            u32,
+	wind_field_valid:           u32,
+	_wind_field_pad:            u32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1792)
+#assert(size_of(Gpu_Frame_Global_Context) == 1872)
+#assert(offset_of(Gpu_Frame_Global_Context, wind_field_buffer_addr) == 1840)
+#assert(offset_of(Gpu_Frame_Global_Context, wind_field_origin_x) == 1848)
+#assert(offset_of(Gpu_Frame_Global_Context, wind_field_size) == 1860)
+#assert(offset_of(Gpu_Frame_Global_Context, cloud_shadow_buffer_addr) == 1808)
 #assert(offset_of(Gpu_Frame_Global_Context, fog_density_scale) == 1616)
 #assert(offset_of(Gpu_Frame_Global_Context, fog_volume_buffer_addr) == 1632)
 #assert(offset_of(Gpu_Frame_Global_Context, fog_volume_count) == 1640)
@@ -1218,6 +1275,9 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, sky_cloud_layer_b) == 1728)
 #assert(offset_of(Gpu_Frame_Global_Context, sky_irradiance_buffer_addr) == 1776)
 #assert(offset_of(Gpu_Frame_Global_Context, terrain_time) == 1784)
+#assert(offset_of(Gpu_Frame_Global_Context, sky_moon_intensity) == 1792)
+#assert(offset_of(Gpu_Frame_Global_Context, sky_moon_phase) == 1796)
+#assert(offset_of(Gpu_Frame_Global_Context, sky_visibility) == 1800)
 // Offsets of the virtual-texture addresses the material shader reads through
 // FrameGlobalContext; must match FrameGlobalContext.glsl (std430).
 #assert(offset_of(Gpu_Frame_Global_Context, culling_stats_buffer_addr) == 1352)

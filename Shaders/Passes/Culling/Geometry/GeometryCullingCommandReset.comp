@@ -48,11 +48,11 @@ void main() {
     }
 
     // Clear only the commands the loader actually published this frame. Rows
-    // are Gpu_Draw_Group (6 u32): commandIndex at 0, pipeline at 5.
+    // are Gpu_Draw_Group (7 u32): commandIndex at 0, pipeline at 6.
     if (id >= pc.activeCommandCount) return;
-    uint base = id * 6u;
+    uint base = id * 7u;
     uint cmd  = pc.activeCommandBufferAddr.data[base + 0u];
-    uint pipe = pc.activeCommandBufferAddr.data[base + 5u];
+    uint pipe = pc.activeCommandBufferAddr.data[base + 6u];
 
     if (pipe == 0u) {
         if (cmd < ctx.data.globalTraditionalCommandsCount) {

@@ -552,6 +552,15 @@ render_pass_shadow :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		{.DEPTH_STENCIL_ATTACHMENT_WRITE},
 		true,
 	)
+	render_declare_image(
+		&pass,
+		VULKAN_SHADOW_STATE.dynamic_image,
+		{.DEPTH},
+		.DEPTH_ATTACHMENT_OPTIMAL,
+		stage,
+		{.DEPTH_STENCIL_ATTACHMENT_WRITE},
+		true,
+	)
 	reads := []Gpu_Buffer_Kind {
 		// Shadow reuses Traditional.vert, which resolves the draw descriptor then the
 		// per-instance entity id; declaring both orders culling before shadow.
@@ -660,7 +669,16 @@ render_pass_traditional :: proc(ctx: ^Frame_Context_State, image_index: u32) -> 
 		VULKAN_SHADOW_STATE.image,
 		{.DEPTH},
 		.SHADER_READ_ONLY_OPTIMAL,
-		{.FRAGMENT_SHADER},
+		{.FRAGMENT_SHADER, .COMPUTE_SHADER},
+		{.SHADER_READ},
+		false,
+	)
+	render_declare_image(
+		&pass,
+		VULKAN_SHADOW_STATE.dynamic_image,
+		{.DEPTH},
+		.SHADER_READ_ONLY_OPTIMAL,
+		{.FRAGMENT_SHADER, .COMPUTE_SHADER},
 		{.SHADER_READ},
 		false,
 	)

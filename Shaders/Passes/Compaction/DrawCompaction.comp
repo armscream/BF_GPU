@@ -22,10 +22,19 @@
 // Wavefront-sized via specialization constant (constant_id = 0).
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-// Opaque (single-sided cull-back, double-sided no-cull) and transparent share
-// the compact buffers through three regions of compactClassCapacity commands
-// each (see COMPACT_DRAW_CLASS_COUNT in Gpu_Types.odin).
-#define COMPACT_DRAW_CLASS_COUNT 3u
+// Shadow caster regions appended after the material regions (see
+// Gpu_Types.odin COMPACT_CLASS_SHADOW_*).
+#define COMPACT_DRAW_CLASS_COUNT 7u
+#define COMPACT_CLASS_SHADOW_STATIC   3u
+#define COMPACT_CLASS_SHADOW_FOLIAGE  4u
+#define COMPACT_CLASS_SHADOW_FROND    5u
+#define COMPACT_CLASS_SHADOW_ANIMATED 6u
+
+#define SHADOW_CASTER_SOLID    (1u << 0)
+#define SHADOW_CASTER_BRANCH   (1u << 1)
+#define SHADOW_CASTER_LEAF     (1u << 2)
+#define SHADOW_CASTER_FROND    (1u << 3)
+#define SHADOW_CASTER_ANIMATED (1u << 4)
 
 struct DrawGroup {
     uint commandIndex;
@@ -34,6 +43,7 @@ struct DrawGroup {
     uint descriptorIndex;
     uint materialClass;
     uint pipeline;
+    uint shadowClass;
 };
 
 layout(buffer_reference, std430) readonly restrict buffer DrawGroupBuffer { DrawGroup data[]; };
@@ -71,7 +81,26 @@ void main() {
     uint materialClass = min(drawGroup.materialClass, COMPACT_DRAW_CLASS_COUNT - 1u);
     uint base = materialClass * pc.compactClassCapacity;
     uint slot = atomicAdd(GET_DISPATCH_DRAW_COUNT_AT(pc.compactCountBufferAddr, materialClass), 1u);
-    if (slot >= pc.compactClassCapacity) return;
-    GET_VK_DRAW_INDEXED_CMD(pc.compactCommandBufferAddr, base + slot) = command;
-    (pc.compactDescriptorBufferAddr).data[base + slot] = drawGroup.descriptorIndex;
+    if (slot < pc.compactClassCapacity) {
+    	GET_VK_DRAW_INDEXED_CMD(pc.compactCommandBufferAddr, base + slot) = command;
+        (pc.compactDescriptorBufferAddr).data[base + slot] = drawGroup.descriptorIndex;
+    }
+
+    // Shadow caster regions: the same command is appended to the region that
+    // owns this mesh's shadow class so the static/dynamic shadow passes draw it
+    // without re-filtering the candidate list. Foliage branches share the leaf
+    // region (trunk/bark/roots stay static).
+    uint shadowRegion = 0xFFFFFFFFu;
+    if ((drawGroup.shadowClass & SHADOW_CASTER_SOLID) != 0u) shadowRegion = COMPACT_CLASS_SHADOW_STATIC;
+    else if ((drawGroup.shadowClass & SHADOW_CASTER_FROND) != 0u) shadowRegion = COMPACT_CLASS_SHADOW_FROND;
+    else if ((drawGroup.shadowClass & (SHADOW_CASTER_LEAF | SHADOW_CASTER_BRANCH)) != 0u) shadowRegion = COMPACT_CLASS_SHADOW_FOLIAGE;
+    else if ((drawGroup.shadowClass & SHADOW_CASTER_ANIMATED) != 0u) shadowRegion = COMPACT_CLASS_SHADOW_ANIMATED;
+    if (shadowRegion != 0xFFFFFFFFu) {
+        uint shadowBase = shadowRegion * pc.compactClassCapacity;
+        uint shadowSlot = atomicAdd(GET_DISPATCH_DRAW_COUNT_AT(pc.compactCountBufferAddr, shadowRegion), 1u);
+        if (shadowSlot < pc.compactClassCapacity) {
+            GET_VK_DRAW_INDEXED_CMD(pc.compactCommandBufferAddr, shadowBase + shadowSlot) = command;
+            (pc.compactDescriptorBufferAddr).data[shadowBase + shadowSlot] = drawGroup.descriptorIndex;
+        }
+    }
 }

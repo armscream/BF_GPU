@@ -80,11 +80,13 @@ Atmosphere_State :: struct {
 	pipeline_skyview: rawptr,
 	pipeline_aerial:  rawptr,
 	pipeline_irradiance: rawptr,
+	pipeline_cloud_shadow: rawptr,
 	shader_trans:     rawptr,
 	shader_multi:     rawptr,
 	shader_skyview:   rawptr,
 	shader_aerial:    rawptr,
 	shader_irradiance: rawptr,
+	shader_cloud_shadow: rawptr,
 
 	// Per-frame sky irradiance SH probe written by SkyIrradiance.comp.
 	irradiance_buffers: [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
@@ -188,12 +190,14 @@ atmo_destroy_pipeline :: proc(shader: ^rawptr, pipeline: ^rawptr) {
 
 vulkan_atmosphere_shutdown :: proc() {
 	st := atmo_state()
+	vulkan_cloud_shadow_shutdown()
 	if BF_GPU_STATE.vulkan.device != nil {
 		atmo_destroy_pipeline(&st.shader_trans, &st.pipeline_trans)
 		atmo_destroy_pipeline(&st.shader_multi, &st.pipeline_multi)
 		atmo_destroy_pipeline(&st.shader_skyview, &st.pipeline_skyview)
 		atmo_destroy_pipeline(&st.shader_aerial, &st.pipeline_aerial)
 		atmo_destroy_pipeline(&st.shader_irradiance, &st.pipeline_irradiance)
+		atmo_destroy_pipeline(&st.shader_cloud_shadow, &st.pipeline_cloud_shadow)
 
 		for &buf in st.irradiance_buffers {
 			if buf.buffer != {} do vulkan_destroy_buffer_now(&buf)
@@ -466,6 +470,26 @@ vulkan_atmosphere_init :: proc() -> bool {
 	st.shader_aerial = shader_aerial
 	st.shader_irradiance = shader_irradiance
 
+	// Optional cloud-shadow bake. It owns no descriptor set: inputs come from
+	// the frame context and the output grid is written through a buffer
+	// reference, so the pipeline only needs push constants.
+	if shader_cloud := vulkan_backend_compile_shader_impl(
+		cstring_source("Passes/Atmosphere/CloudShadow.comp"), cstring_source("compute"),
+	); shader_cloud != nil {
+		cdesc := Compute_Pipeline_Description {
+			name               = "BF_GPU.CloudShadow",
+			compute_shader     = shader_cloud,
+			push_constant_size = u32(size_of(PC_Atmosphere)),
+		}
+		if cp := vulkan_create_compute_pipeline(&cdesc); cp != nil {
+			st.shader_cloud_shadow = shader_cloud
+			st.pipeline_cloud_shadow = cp
+		} else {
+			vulkan_backend_destroy_shader_impl(shader_cloud)
+			log.warn("[BF_GPU/Vulkan] atmosphere: cloud shadow pipeline unavailable")
+		}
+	}
+
 	// The SH probe buffers stay GPU-only; the compute pass writes them through a
 	// buffer reference and the shading passes read the same address.
 	for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
@@ -542,6 +566,23 @@ atmo_dispatch :: proc(
 
 // Records any LUT bakes required by the current frame and leaves a
 // compute-to-graphics barrier so fragment sampling sees the new contents.
+// (Cloud-shadow bake shares the same push constants but binds no set.)
+@(private)
+cloud_shadow_dispatch :: proc(
+	cmd: vk.CommandBuffer,
+	pipeline: rawptr,
+	pc: PC_Atmosphere,
+	gx, gy: u32,
+) {
+	if pipeline == nil do return
+	vk_pipeline, layout := vulkan_pipeline_vk(pipeline)
+	if vk_pipeline == {} || layout == {} do return
+	vk.CmdBindPipeline(cmd, .COMPUTE, vk_pipeline)
+	pc_copy := pc
+	vk.CmdPushConstants(cmd, layout, {.COMPUTE}, 0, u32(size_of(PC_Atmosphere)), transmute([^]u8)&pc_copy)
+	vk.CmdDispatch(cmd, max(gx, 1), max(gy, 1), 1)
+}
+
 vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_State) -> bool {
 	st := atmo_state()
 	if cmd == {} || frame_ctx == nil do return false
@@ -749,6 +790,29 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 			(st.aerial.width + 7) / 8, (st.aerial.height + 7) / 8, (st.aerial.depth + 3) / 4)
 		post_chain_compute_barrier(cmd)
 		st.aerial_dirty = false
+		dispatched = true
+	}
+
+	// Cloud-shadow grid: rebaked every frame the procedural deck is active so
+	// drifting clouds project moving shadows onto the baked window.
+	if st.pipeline_cloud_shadow != nil &&
+	   (fc.sky_flags & 4) != 0 &&
+	   fc.cloud_shadow_valid != 0 &&
+	   fc.cloud_shadow_buffer_addr != 0 &&
+	   fc.cloud_shadow_size > 0 {
+		pc := PC_Atmosphere {
+			frame_global_context_buffer_addr = frame_addr,
+			width  = fc.cloud_shadow_size,
+			height = fc.cloud_shadow_size,
+			depth  = 1,
+			flags  = flags,
+			pad0   = fc.cloud_shadow_origin_x,
+			pad1   = fc.cloud_shadow_origin_z,
+			pad2   = fc.cloud_shadow_extent,
+		}
+		groups := (fc.cloud_shadow_size + 7) / 8
+		cloud_shadow_dispatch(cmd, st.pipeline_cloud_shadow, pc, groups, groups)
+		post_chain_compute_barrier(cmd)
 		dispatched = true
 	}
 

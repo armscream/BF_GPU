@@ -9,6 +9,7 @@
 #include "../../../Includes/Common/Light.glsl"
 #include "../../../Includes/Common/ShadowCascade.glsl"
 #include "../../../Includes/Common/SkyIrradiance.glsl"
+#include "../../../Includes/Common/CloudShadow.glsl"
 #include "../../../Includes/Utils/Color.glsl"
 #include "../../../Includes/Utils/LodFade.glsl"
 #include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
@@ -22,6 +23,7 @@ layout(push_constant) uniform PushConstants {
 // per fragment on the reference iGPU, and this pass is the biggest consumer
 // (up to 18 shadow taps plus two environment lookups per pixel).
 layout(set = 2, binding = 1) uniform sampler2DArray bfShadowMap;
+layout(set = 2, binding = 5) uniform sampler2DArray bfShadowMapDynamic;
 layout(set = 2, binding = 2) uniform samplerCube bfEnvironment;
 layout(set = 2, binding = 3) uniform samplerCube bfIrradiance;
 layout(set = 2, binding = 4) uniform sampler2D bfBrdfLut;
@@ -427,11 +429,11 @@ void main() {
             vec3 L = normalize(light.directionIntensity.xyz);
             float NoL = max(dot(n, L), 0.0);
             float shadow = (light.flags.y != 0u)
-                ? bf_sample_directional_shadow(bfShadowMap, pc.shadowCascadeBufferAddr, inWorldPos, n, NoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u)
+                ? bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, pc.shadowCascadeBufferAddr, inWorldPos, n, NoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u)
                 : 1.0;
             if ((ctxRef.data.skyFlags & 4u) != 0u) {
-                shadow *= bf_atmo_cloud_shadow_visibility(
-                    inWorldPos, L, bf_atmosphere_from_ctx(ctxRef));
+                shadow *= bf_cloud_shadow_visibility(
+                    ctxRef, inWorldPos, L, bf_atmosphere_from_ctx(ctxRef));
             }
             direct += eval_direct_light(
                 n, V, NoV, L, light.colour.rgb * light.directionIntensity.w,
@@ -439,14 +441,27 @@ void main() {
             if (direct_luminance(direct) > DIRECT_SATURATION_LUMINANCE) break;
         }
     } else {
-        float shadow_sun = bf_sample_directional_shadow(bfShadowMap, pc.shadowCascadeBufferAddr, inWorldPos, n, keyNoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u);
+        Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctxRef);
+        float shadow_sun = bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, pc.shadowCascadeBufferAddr, inWorldPos, n, keyNoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u);
         if ((ctxRef.data.skyFlags & 4u) != 0u) {
-            shadow_sun *= bf_atmo_cloud_shadow_visibility(
-                inWorldPos, keyL, bf_atmosphere_from_ctx(ctxRef));
+            shadow_sun *= bf_cloud_shadow_visibility(ctxRef, inWorldPos, keyL, atmo);
         }
         direct += eval_direct_light(
             n, V, NoV, keyL, keyRadiance,
             diffuse_color, F0, metallic, alphaR, shadow_sun);
+        // Procedural night key: the moon lights the ground and props like a
+        // cool directional sun, attenuated by the cloud deck.
+        float moonNight = bf_atmo_night_factor(atmo);
+        if ((ctxRef.data.skyFlags & 2u) != 0u && moonNight > 0.001) {
+            vec3 moonL = bf_atmo_moon_dir(atmo);
+            vec3 moonRad = bf_atmo_moon_radiance(atmo) * moonNight;
+            if ((ctxRef.data.skyFlags & 4u) != 0u) {
+                moonRad *= bf_cloud_shadow_visibility(ctxRef, inWorldPos, moonL, atmo);
+            }
+            direct += eval_direct_light(
+                n, V, NoV, moonL, moonRad,
+                diffuse_color, F0, metallic, alphaR, 1.0);
+        }
     }
 
     // Clustered Forward+ point / spot lights. The cluster culling pass wrote

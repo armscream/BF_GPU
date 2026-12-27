@@ -1251,24 +1251,29 @@ gpu_rig_cpu_eval_slot :: proc(
 	}
 }
 
+@(private = "file")
+rig_wind_nonzero :: proc(w: [3]f32) -> bool {
+	return w[0] * w[0] + w[1] * w[1] + w[2] * w[2] > 1e-8
+}
+
 // rig_sample_entity_wind reads the chunk-cell wind for one render instance.
-// Chunk membership is preferred; preview or out-of-world instances fall back
-// to position sampling so authored wind still previews.
+// Authored cell wind wins when present; unset cells and preview/out-of-world
+// instances fall back to the seeded atmosphere wind with per-cell variation.
 @(private = "file")
 rig_sample_entity_wind :: proc(scene: ^Render_Scene, instance: Render_Instance) -> [4]f32 {
 	sample: [3]f32
-	if Core.engine_ecs_sample_wind(handle_from_entity(instance.entity), &sample) {
+	if Core.engine_ecs_sample_wind(handle_from_entity(instance.entity), &sample) &&
+	   rig_wind_nonzero(sample) {
 		return {sample[0], sample[1], sample[2], 1}
 	}
 	if scene != nil && int(instance.transform_index) < len(scene.transforms) {
 		world := scene.transforms[instance.transform_index].world
 		position := [3]f32{world[12], world[13], world[14]}
-		if Core.engine_ecs_sample_wind_at_position(position, &sample) {
+		if Core.engine_ecs_sample_wind_at_position(position, &sample) &&
+		   rig_wind_nonzero(sample) {
 			return {sample[0], sample[1], sample[2], 1}
 		}
-		// No authored cell wind: derive the map's macro wind with deterministic
-		// per-cell variation so every chunk shares direction/speed predictably.
-		wind := Core.atmosphere_wind_at(BF_GPU_STATE.module.atmosphere, position)
+		wind := Core.atmosphere_wind_at(BF_GPU_STATE.module.effective_atmosphere, position)
 		return {wind[0], wind[1], wind[2], 1}
 	}
 	return {}

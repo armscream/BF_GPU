@@ -36,7 +36,7 @@ GPU_Model :: struct {
 	// triangle indices / draw descriptors). The GPU reads only the device
 	// addresses in Gpu_Model_Addresses. Eviction destroys these; they are never
 	// uploaded or serialized, so GPU_Model's GPU-visible layout is unchanged.
-	payload_buffers: [9]Gpu_Buffer_Handle,
+	payload_buffers: [10]Gpu_Buffer_Handle,
 	payload_count:   u8,
 	// Host-only named node hierarchy for static socket resolution. Names are
 	// owned by the store allocator; eviction/destroy frees them.

@@ -8,10 +8,12 @@
 #include "FrameGlobalContext.glsl"
 #include "ShadowCascade.glsl"
 #include "SkyIrradiance.glsl"
+#include "CloudShadow.glsl"
 #include "../Utils/Color.glsl"
 
 // Static per-pass scene resources (same set 2 bindings as Traditional.frag).
 layout(set = 2, binding = 1) uniform sampler2DArray bfShadowMap;
+layout(set = 2, binding = 5) uniform sampler2DArray bfShadowMapDynamic;
 layout(set = 2, binding = 2) uniform samplerCube bfEnvironment;
 layout(set = 2, binding = 3) uniform samplerCube bfIrradiance;
 layout(set = 2, binding = 4) uniform sampler2D bfBrdfLut;
@@ -119,11 +121,11 @@ vec3 bf_terrain_direct(
             vec3 L = normalize(light.directionIntensity.xyz);
             float NoL = max(dot(N, L), 0.0);
             float shadow = (light.flags.y != 0u)
-                ? bf_sample_directional_shadow(bfShadowMap, scb, worldPos, N, NoL, viewDepth, gl_FragCoord.xy, shadowTaps, shadowEnabled)
+                ? bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, scb, worldPos, N, NoL, viewDepth, gl_FragCoord.xy, shadowTaps, shadowEnabled)
                 : 1.0;
             if ((ctx.data.skyFlags & 4u) != 0u) {
-                shadow *= bf_atmo_cloud_shadow_visibility(
-                    worldPos, L, bf_atmosphere_from_ctx(ctx));
+                shadow *= bf_cloud_shadow_visibility(
+                    ctx, worldPos, L, bf_atmosphere_from_ctx(ctx));
             }
             direct += bf_tl_eval_direct(
                 N, V, noV, L, light.colour.rgb * light.directionIntensity.w,
@@ -131,15 +133,27 @@ vec3 bf_terrain_direct(
             if (bf_tl_luminance(direct) > 24.0) break;
         }
     } else {
+        Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
         float shadow_sun = bf_sample_directional_shadow(
-            bfShadowMap, scb, worldPos, N, keyNoL, viewDepth, gl_FragCoord.xy, shadowTaps, shadowEnabled);
+            bfShadowMap, bfShadowMapDynamic, scb, worldPos, N, keyNoL, viewDepth, gl_FragCoord.xy, shadowTaps, shadowEnabled);
         if ((ctx.data.skyFlags & 4u) != 0u) {
-            shadow_sun *= bf_atmo_cloud_shadow_visibility(
-                worldPos, keyL, bf_atmosphere_from_ctx(ctx));
+            shadow_sun *= bf_cloud_shadow_visibility(ctx, worldPos, keyL, atmo);
         }
         direct += bf_tl_eval_direct(
             N, V, noV, keyL, keyRadiance, diffuse_color, F0, metallic, alphaR, shadow_sun,
             anisotropy, tangent, bitangent);
+        // Procedural night key: moonlit terrain matches the moon-lit clouds.
+        float moonNight = bf_atmo_night_factor(atmo);
+        if ((ctx.data.skyFlags & 2u) != 0u && moonNight > 0.001) {
+            vec3 moonL = bf_atmo_moon_dir(atmo);
+            vec3 moonRad = bf_atmo_moon_radiance(atmo) * moonNight;
+            if ((ctx.data.skyFlags & 4u) != 0u) {
+                moonRad *= bf_cloud_shadow_visibility(ctx, worldPos, moonL, atmo);
+            }
+            direct += bf_tl_eval_direct(
+                N, V, noV, moonL, moonRad, diffuse_color, F0, metallic, alphaR, 1.0,
+                anisotropy, tangent, bitangent);
+        }
     }
 
     if ((ctx.data.enableForwardPlusPointLights != 0u || ctx.data.enableForwardPlusSpotLights != 0u) &&

@@ -20,8 +20,9 @@ TR_TRADITIONAL_BUCKET_COUNT :: u32(4)
 ML_MESHLET_BUCKET_COUNT      :: u32(4)
 
 // Sentinel for "draw every material class" (shadow / overdraw). Opaque and
-// transparent use 0 and 1, matching Render_Material_Class.
-TR_DRAW_CLASS_ALL :: u32(COMPACT_DRAW_CLASS_COUNT)
+// transparent use 0..2; compact regions 3..6 hold shadow caster classes.
+TR_DRAW_CLASS_ALL :: u32(3)
+MATERIAL_COMPACT_CLASS_COUNT :: u32(3)
 
 // Commands each material-class region can hold. Must match the shader's
 // push-constant compactClassCapacity.
@@ -102,6 +103,55 @@ indirect_count_compacted_count_meshlet :: proc(bucket_counts: []u32) -> u32 {
 
 // Issues vkCmdDrawIndexedIndirectCount over the compacted list, or the sparse
 // full-array draw when compaction is unavailable.
+indirect_count_record_compact_region :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	frame: ^Frame_Context_State,
+	material_class: u32,
+	push_layout: vk.PipelineLayout = {},
+	push_pc: ^PC_Traditional_Meshlet_Pass = nil,
+) -> bool {
+	if cmd_buffer == {} || frame == nil do return false
+	if !indirect_count_compaction_active(frame) do return false
+
+	compact_handle := frame.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command].handle
+	compact_entry, compact_ok := VULKAN_BUFFER_MAP[compact_handle]
+	if !compact_ok || compact_entry == nil || compact_entry.buffer == {} do return false
+	count_handle := frame.buffers[Gpu_Buffer_Kind.Global_Compact_Draw_Count].handle
+	count_entry, count_ok := VULKAN_BUFFER_MAP[count_handle]
+	if !count_ok || count_entry == nil || count_entry.buffer == {} do return false
+
+	compact_capacity := frame.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command].capacity
+	class_capacity := compact_draw_class_capacity(compact_capacity)
+	max_draws := u32(BF_GPU_STATE.module.gpu.frame_draw_group_count)
+	max_draws = u32(min(u64(max_draws), class_capacity))
+	if max_draws == 0 do return true
+	class := min(material_class, COMPACT_DRAW_CLASS_COUNT - 1)
+
+	if push_layout != {} && push_pc != nil {
+		pc_class := push_pc^
+		pc_class.base_descriptor_offset = compact_descriptor_class_base(compact_capacity, class)
+		vk.CmdPushConstants(
+			cmd_buffer,
+			push_layout,
+			{.VERTEX, .FRAGMENT},
+			0,
+			TR_PC_BYTE_SIZE,
+			cast([^]u8)&pc_class,
+		)
+	}
+
+	vk.CmdDrawIndexedIndirectCount(
+		cmd_buffer,
+		compact_entry.buffer,
+		vk.DeviceSize(compact_draw_class_region(compact_capacity, class) * u64(TR_STRIDE_BYTES)),
+		count_entry.buffer,
+		vk.DeviceSize(u64(class) * 4),
+		max_draws,
+		TR_STRIDE_BYTES,
+	)
+	return true
+}
+
 indirect_count_record_traditional :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame: ^Frame_Context_State,
@@ -115,58 +165,16 @@ indirect_count_record_traditional :: proc(
 	if !vulkan_traditional_initialized() do return true
 
 	if indirect_count_compaction_active(frame) {
-		// Shadow and overdraw passes need every class.
+		// Overdraw passes need every material class; shadow regions are drawn
+		// explicitly by the shadow pass, never through TR_DRAW_CLASS_ALL.
 		if material_class == TR_DRAW_CLASS_ALL {
 			ok := true
-			for class in u32(0) ..< COMPACT_DRAW_CLASS_COUNT {
-				ok = indirect_count_record_traditional(cmd_buffer, frame, class, push_layout, push_pc) && ok
+			for class in u32(0) ..< MATERIAL_COMPACT_CLASS_COUNT {
+				ok = indirect_count_record_compact_region(cmd_buffer, frame, class, push_layout, push_pc) && ok
 			}
 			return ok
 		}
-		class := min(material_class, COMPACT_DRAW_CLASS_COUNT - 1)
-
-		compact_handle := frame.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command].handle
-		compact_entry, compact_ok := VULKAN_BUFFER_MAP[compact_handle]
-		if !compact_ok || compact_entry == nil || compact_entry.buffer == {} {
-			return true
-		}
-		count_handle := frame.buffers[Gpu_Buffer_Kind.Global_Compact_Draw_Count].handle
-		count_entry, count_ok := VULKAN_BUFFER_MAP[count_handle]
-		if !count_ok || count_entry == nil || count_entry.buffer == {} {
-			return true
-		}
-
-		compact_capacity := frame.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command].capacity
-		class_capacity := compact_draw_class_capacity(compact_capacity)
-		max_draws := u32(BF_GPU_STATE.module.gpu.frame_draw_group_count)
-		max_draws = u32(min(u64(max_draws), class_capacity))
-		if max_draws == 0 do return true
-
-		// Each class draw restarts gl_DrawID at zero, so the shader needs the class
-		// base added; without it transparent draws resolve opaque descriptors.
-		if push_layout != {} && push_pc != nil {
-			pc_class := push_pc^
-			pc_class.base_descriptor_offset = compact_descriptor_class_base(compact_capacity, class)
-			vk.CmdPushConstants(
-				cmd_buffer,
-				push_layout,
-				{.VERTEX, .FRAGMENT},
-				0,
-				TR_PC_BYTE_SIZE,
-				cast([^]u8)&pc_class,
-			)
-		}
-
-		vk.CmdDrawIndexedIndirectCount(
-			cmd_buffer,
-			compact_entry.buffer,
-			vk.DeviceSize(compact_draw_class_region(compact_capacity, class) * u64(TR_STRIDE_BYTES)),
-			count_entry.buffer,
-			vk.DeviceSize(u64(class) * 4),
-			max_draws,
-			TR_STRIDE_BYTES,
-		)
-		return true
+		return indirect_count_record_compact_region(cmd_buffer, frame, material_class, push_layout, push_pc)
 	}
 
 	// Sparse fallback: draw the whole resident command array; the fragment shader
@@ -330,7 +338,7 @@ vulkan_compact_count_sample :: proc(slot: int) {
 	mapped := state.slots[slot].mapped
 	if mapped == nil do return
 	total: u32 = 0
-	for c in 0 ..< int(COMPACT_DRAW_CLASS_COUNT) do total += mapped[c]
+	for c in 0 ..< int(MATERIAL_COMPACT_CLASS_COUNT) do total += mapped[c]
 	LATEST_COMPACT_DRAW_COUNT = total
 	LATEST_COMPACT_DRAW_COUNT_VALID = true
 }
@@ -493,7 +501,6 @@ vulkan_record_compaction :: proc(
 		frame.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command_Descriptor].capacity,
 	)
 	compact_class_capacity := compact_draw_class_capacity(compact_capacity)
-	group_count = u32(min(u64(group_count), compact_class_capacity))
 	if group_count == 0 do return true
 
 	pipeline, layout := vulkan_pipeline_vk(VULKAN_COMPACTION_STATE.pipeline)
@@ -584,7 +591,7 @@ vulkan_record_compaction :: proc(
 			vk.CmdPushConstants(
 				cmd_buffer, sort_layout, {.COMPUTE}, 0, u32(size_of(PC_Sort_Compact)), cast([^]u8)&spc,
 			)
-			vk.CmdDispatch(cmd_buffer, COMPACT_DRAW_CLASS_COUNT, 1, 1)
+			vk.CmdDispatch(cmd_buffer, 2, 1, 1)
 			vulkan_culling_barrier_compute_to_compute(cmd_buffer)
 		}
 	}

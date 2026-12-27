@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Integrates the spatially filtered per-slice froxel cells front-to-back along
+// each (x, y) column, in place. Each cell becomes the accumulated in-scatter
+// radiance (rgb) and transmittance (a) from the camera to the end of that
+// slice, so Composite's single sample applies the full fog path.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/PostChain.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    FroxelGridBuffer gridAddr;
+    uint width;
+    uint height;
+    uint slices;
+    uint pad;
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) return;
+
+    vec3 accum = vec3(0.0);
+    float transmittance = 1.0;
+    for (uint z = 0u; z < pc.slices; ++z) {
+        uint idx = (z * pc.height + y) * pc.width + x;
+        vec4 local = pc.gridAddr.cells[idx];
+        accum += transmittance * local.rgb;
+        transmittance *= clamp(local.a, 0.0, 1.0);
+        pc.gridAddr.cells[idx] = vec4(accum, transmittance);
+    }
+}

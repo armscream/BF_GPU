@@ -107,6 +107,22 @@ struct DebugMeshletInstance {
 
 layout(buffer_reference, std430) readonly restrict buffer PositionBuffer         { GpuVertexPosition data[]; };
 layout(buffer_reference, std430) readonly restrict buffer AttributeBuffer        { GpuVertexAttributes data[]; };
+
+// Optional per-vertex foliage wind payload (formats.Gpu_Vertex_Wind).
+// pivot is the model-space branch attachment point; packed holds unorm8
+// branch, trunk, droop weights and phase.
+struct GpuVertexWind {
+    vec3 pivot;
+    uint packed;
+};
+layout(buffer_reference, std430) readonly restrict buffer VertexWindBuffer     { GpuVertexWind data[]; };
+
+// 64x64 world wind field: per cell (windX, windZ, gust scale, unused).
+layout(buffer_reference, std430) readonly restrict buffer WindFieldBuffer     { vec4 data[]; };
+// Baked 512x512 cloud-shadow transmittance grid (world XZ window). Written by
+// CloudShadow.comp and read through the frame context; non-readonly because
+// the bake pass writes it.
+layout(buffer_reference, std430) buffer CloudShadowBuffer   { float data[]; };
 layout(buffer_reference, std430) readonly restrict buffer IndexBuffer            { uint data[]; };
 layout(buffer_reference, std430) readonly restrict buffer DescriptorBuffer       { MeshDrawDescriptor data[]; };
 layout(buffer_reference, std430) readonly restrict buffer MeshletDrawDescBuffer  { GpuMeshletDrawDescriptor data[]; };
@@ -138,6 +154,8 @@ struct GpuModelAddresses {
     MeshletColliderBuffer meshletColliders;
     NodeBuffer nodeTransforms;
     MeshDequantBuffer meshDequant;
+    // Optional foliage wind payload and model-level wind parameters.
+    VertexWindBuffer vertexWind;
 
     uint isReady;
     uint vertexCount;
@@ -145,9 +163,15 @@ struct GpuModelAddresses {
     uint averageLodIndexCount;
     uint meshCount;
     uint meshDequantCount;
+    // x = strength, y = speed, z = rolling, w = amplitude.
+    vec4 windParams0;
+    // x = droop, y = phase, z.w reserved.
+    vec4 windParams1;
     // Selects this model's GpuSkinModel entry (0xFFFFFFFF for a static mesh).
     uint skinModelIndex;
-    uint skinPad;
+    // BMODEL_WIND_FLAG_* bits.
+    uint windFlags;
+    uvec2 windPad;
 
     GpuMeshCollider globalCollider;
 };

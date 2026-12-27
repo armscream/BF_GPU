@@ -442,6 +442,28 @@ struct FrameGlobalContext {
 	    SkyIrradianceBuffer skyIrradianceBufferAddr;
 	    float terrainTime;
 	    float skyFramePad0;
+	    // Day-seed weather moon controls.
+	    float skyMoonIntensity;
+	    float skyMoonPhase;
+	    // Day-seed visibility [0,1]; dims stars on murky nights.
+	    float skyVisibility;
+	    float skyFramePad2;
+	    // Baked cloud-shadow transmittance map and its world-space window.
+	    CloudShadowBuffer cloudShadowBufferAddr;
+	    float cloudShadowOriginX;
+	    float cloudShadowOriginZ;
+	    float cloudShadowExtent;
+	    uint cloudShadowSize;
+	    uint cloudShadowValid;
+	    uint cloudShadowPad;
+	    // World wind field (64x64 vec4 cells: windX, windZ, gust, unused).
+	    WindFieldBuffer windFieldBufferAddr;
+	    float windFieldOriginX;
+	    float windFieldOriginZ;
+	    float windFieldCellSize;
+	    uint windFieldSize;
+	    uint windFieldValid;
+	    uint windFieldPad;
 	};
 
 #ifndef __cplusplus

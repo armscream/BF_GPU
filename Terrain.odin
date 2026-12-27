@@ -2961,12 +2961,15 @@ terrain_scene_bounds :: proc(lo, hi: ^mth.Vec3, found: ^bool) {
 			hi.z = max(hi.z, state.origin.z + span)
 			min_y := state.origin.y
 			max_y := state.origin.y
-			if clip := &state.clip; clip.valid {
-				n := min(len(clip.blocks), int(TERRAIN_CLIP_SAMPLES))
+			if clip := &state.clip; clip.valid && clip.chunk_count > 0 {
+				n := min(int(clip.chunk_count), len(clip.chunks))
+				if n > 0 {
+					min_y = clip.chunks[0].min_y
+					max_y = clip.chunks[0].max_y
+				}
 				for j in 0 ..< n {
-					h := clip.blocks[j]
-					min_y = min(min_y, h)
-					max_y = max(max_y, h)
+					min_y = min(min_y, clip.chunks[j].min_y)
+					max_y = max(max_y, clip.chunks[j].max_y)
 				}
 			}
 			lo.y = min(lo.y, min_y)
@@ -4214,10 +4217,10 @@ terrain_mesh_update_frame_roots :: proc() {
 	sun_color := mod.resolved_sun_color
 	sky_amb := mod.sky_ambient_color
 	procedural: f32 = mod.procedural_sky ? 1.0 : 0.0
-	wind := Core.atmosphere_wind_vector(mod.atmosphere)
+	wind := Core.atmosphere_wind_vector(mod.effective_atmosphere)
 	wind_time := [4]f32{
 		wind[0], wind[2], f32(frame_id) / 60.0,
-		max(mod.atmosphere.wind_speed, 0.0),
+		max(mod.effective_atmosphere.wind_speed, 0.0),
 	}
 	frame_addr := mod.frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
 	shadow_addr := vulkan_shadow_cascade_buffer_addr(slot)

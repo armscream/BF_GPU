@@ -315,6 +315,7 @@ vulkan_traditional_init :: proc() -> bool {
 vulkan_traditional_shutdown :: proc() {
 	// Idempotent: init failure paths call this before `initialized` is set.
 	vulkan_shadow_shutdown()
+	vulkan_wind_field_shutdown()
 	vulkan_traditional_destroy_pipelines()
 
 	vulkan_traditional_destroy_msaa_resolve()
@@ -1164,10 +1165,19 @@ vulkan_traditional_write_scene_sets :: proc(slot: int) {
 		shadow_view = env_view
 		shadow_sampler = env_sampler
 	}
+	shadow_dynamic_view, shadow_dynamic_sampler, dynamic_ok := vulkan_shadow_dynamic()
+	if !dynamic_ok {
+		shadow_dynamic_view = shadow_view
+		shadow_dynamic_sampler = shadow_sampler
+	}
 
 	vulkan_descriptor_update_per_pass_scene(
-		slot, shadow_view, shadow_sampler, env_view, env_sampler,
-		irr_view, irr_sampler, brdf_view, brdf_sampler,
+		slot,
+		shadow_view, shadow_sampler,
+		shadow_dynamic_view, shadow_dynamic_sampler,
+		env_view, env_sampler,
+		irr_view, irr_sampler,
+		brdf_view, brdf_sampler,
 	)
 }
 

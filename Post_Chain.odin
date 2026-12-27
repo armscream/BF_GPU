@@ -369,6 +369,7 @@ Post_Chain_State :: struct {
 	pipeline_exposure_adapt:     rawptr,
 	pipeline_froxel:             rawptr,
 	pipeline_froxel_filter:      rawptr,
+	pipeline_froxel_integrate:   rawptr,
 
 	post_vertex_shader:    rawptr,
 	post_sky_shader:       rawptr,
@@ -383,6 +384,7 @@ Post_Chain_State :: struct {
 	post_exposure_adapt_shader:     rawptr,
 	post_froxel_shader:             rawptr,
 	post_froxel_filter_shader:      rawptr,
+	post_froxel_integrate_shader:   rawptr,
 
 	// HDR and bloom are bindless; AO, AO raw, LDR, Hi-Z and shadow are sampled
 	// through the chain's static descriptor set.
@@ -437,10 +439,10 @@ Post_Chain_State :: struct {
 }
 
 POST_STATIC_SET_COUNT :: MAX_FRAMES_IN_FLIGHT
-// Bindings 0..13: scene targets, environment, depth, AO, LDR, Hi-Z, shadow,
-// overdraw and the four atmosphere LUTs. Extension post effects sample their
-// own targets through bindless.
-POST_STATIC_BINDING_COUNT :: 14
+// Bindings 0..14: scene targets, environment, depth, AO, LDR, Hi-Z, static
+// shadow, overdraw, the four atmosphere LUTs and the dynamic shadow map.
+// Extension post effects sample their own targets through bindless.
+POST_STATIC_BINDING_COUNT :: 15
 
 // Froxel grid dimensions. The buffer is 128 * 72 * 64 * RGBA16F (~9 MiB).
 FROXEL_GRID_WIDTH  :: u32(128)
@@ -472,9 +474,11 @@ PC_Post_Pass :: struct {
 	// Upscale sharpening strength (0 = off); FXAA uses it as an RCAS-style
 	// unsharp mask on the scaled resolve.
 	sharpen:                          f32,
+	// Directional shadow cascades for analytic-fog shadowing.
+	shadow_cascade_buffer_addr:      u64,
 }
 
-#assert(size_of(PC_Post_Pass) == 88)
+#assert(size_of(PC_Post_Pass) == 96)
 
 // Push-constant block shared by the exposure histogram / adaptation compute pair.
 PC_Exposure :: struct {
@@ -517,6 +521,17 @@ PC_FroxelFilter :: struct {
 }
 
 #assert(size_of(PC_FroxelFilter) == 40)
+
+// Front-to-back froxel column integration push constants.
+PC_FroxelIntegrate :: struct {
+	grid_addr: u64,
+	width:     u32,
+	height:    u32,
+	slices:    u32,
+	_pad:      u32,
+}
+
+#assert(size_of(PC_FroxelIntegrate) == 24)
 
 // Dedicated smaller block for the GTAO and GTAO-denoise fragment passes.
 PC_GTAO :: struct {
@@ -1109,6 +1124,12 @@ post_chain_write_sets :: proc(slot: int) {
 		shadow_view = view
 		shadow_sampler = shadow_s
 	}
+	shadow_dynamic_view := shadow_view
+	shadow_dynamic_sampler := shadow_sampler
+	if view, shadow_s, ok := vulkan_shadow_dynamic(); ok {
+		shadow_dynamic_view = view
+		shadow_dynamic_sampler = shadow_s
+	}
 	overdraw_view := st.overdraw.view
 	if overdraw_view == {} do overdraw_view = st.hdr.view
 
@@ -1127,6 +1148,7 @@ post_chain_write_sets :: proc(slot: int) {
 		{sampler = sampler, imageView = vulkan_atmosphere_view_multi(), imageLayout = .GENERAL},
 		{sampler = sampler, imageView = vulkan_atmosphere_view_sky(), imageLayout = .GENERAL},
 		{sampler = sampler, imageView = vulkan_atmosphere_view_aerial(), imageLayout = .GENERAL},
+		{sampler = shadow_dynamic_sampler, imageView = shadow_dynamic_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
 	if !st.set_cache_valid[slot] {
@@ -1478,6 +1500,29 @@ post_chain_build_pipelines :: proc() -> bool {
 	}
 	st.post_froxel_filter_shader = filter_shader
 	st.pipeline_froxel_filter    = filter_pipeline
+
+	integrate_shader := vulkan_backend_compile_shader_impl(
+		cstring_source("Passes/Post/FroxelIntegrate.comp"),
+		cstring_source("compute"),
+	)
+	if integrate_shader == nil {
+		log.warn("[BF_GPU/Vulkan] post chain: froxel integrate shader unavailable; analytic fog only")
+		return true
+	}
+	integrate_desc := Compute_Pipeline_Description {
+		name                   = "BF_GPU.Post.FroxelIntegrate",
+		compute_shader         = integrate_shader,
+		push_constant_size     = u32(size_of(PC_FroxelIntegrate)),
+		descriptor_set_layouts = nil,
+	}
+	integrate_pipeline := vulkan_create_compute_pipeline(&integrate_desc)
+	if integrate_pipeline == nil {
+		vulkan_backend_destroy_shader_impl(integrate_shader)
+		log.warn("[BF_GPU/Vulkan] post chain: froxel integrate pipeline unavailable; analytic fog only")
+		return true
+	}
+	st.post_froxel_integrate_shader = integrate_shader
+	st.pipeline_froxel_integrate    = integrate_pipeline
 	return true
 }
 
@@ -1488,7 +1533,7 @@ post_chain_destroy_pipelines :: proc() {
 		st.pipeline_sky, st.pipeline_editor_grid, st.pipeline_bloom, st.pipeline_composite,
 		st.pipeline_ssao, st.pipeline_gtao, st.pipeline_gtao_denoise, st.pipeline_fxaa,
 		st.pipeline_exposure_histogram, st.pipeline_exposure_adapt, st.pipeline_froxel,
-		st.pipeline_froxel_filter,
+		st.pipeline_froxel_filter, st.pipeline_froxel_integrate,
 	}) {
 		if p != nil do vulkan_backend_destroy_pipeline_impl(p)
 	}
@@ -1497,7 +1542,7 @@ post_chain_destroy_pipelines :: proc() {
 		st.post_composite_shader, st.post_ssao_shader,
 		st.post_gtao_shader, st.post_gtao_denoise_shader, st.post_fxaa_shader,
 		st.post_exposure_histogram_shader, st.post_exposure_adapt_shader, st.post_froxel_shader,
-		st.post_froxel_filter_shader,
+		st.post_froxel_filter_shader, st.post_froxel_integrate_shader,
 	}) {
 		if s != nil do vulkan_backend_destroy_shader_impl(s)
 	}
@@ -1604,7 +1649,7 @@ post_chain_record :: proc(
 	}
 	exposure := post_chain_resolved_exposure(settings, exposure_state_addr)
 	if !debug_view_raw_geometry() {
-		_ = post_chain_record_froxel(cmd, frame_ctx, settings)
+		_ = post_chain_record_froxel(cmd, frame_ctx)
 	}
 
 	debug_flags := post_chain_debug_flags()
@@ -1653,8 +1698,8 @@ post_chain_record :: proc(
 		post_chain_draw_fullscreen(cmd, bloom_layout, st.post_sets[slot], PC_Post_Pass {
 			frame_global_context_buffer_addr = frame_addr,
 			exposure_state_buffer_addr       = exposure_state_addr,
-			param  = 1.0 / f32(st.render_extent.width),
-			param2 = 1.0 / f32(st.render_extent.height),
+			param  = 1.0 / f32(max(st.bloom.extent.width, 1)),
+			param2 = 1.0 / f32(max(st.bloom.extent.height, 1)),
 			exposure = exposure,
 		})
 		vk.CmdEndRendering(cmd)
@@ -1740,6 +1785,7 @@ post_chain_record :: proc(
 		color_tint_r                     = settings.color_tint[0],
 		color_tint_g                     = settings.color_tint[1],
 		color_tint_b                     = settings.color_tint[2],
+		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(slot),
 	})
 	vk.CmdEndRendering(cmd)
 
@@ -2123,10 +2169,10 @@ EXPOSURE_HISTOGRAM_GROUPS :: u32(8)
 post_chain_record_froxel :: proc(
 	cmd: vk.CommandBuffer,
 	frame_ctx: ^Frame_Context_State,
-	settings: Post_Settings,
 ) -> bool {
 	st := &BF_GPU_STATE.vulkan.post_chain
 	if st.pipeline_froxel == nil || st.pipeline_froxel_filter == nil ||
+	   st.pipeline_froxel_integrate == nil ||
 	   st.froxel_grid.buffer == {} || st.froxel_grid_addr == 0 ||
 	   st.froxel_filtered.buffer == {} || st.froxel_filtered_addr == 0 {
 		return false
@@ -2134,7 +2180,8 @@ post_chain_record_froxel :: proc(
 	if gpu_low_tier() do return false
 	vfog := BF_GPU_STATE.module.volumetric_fog
 	if !vfog.enabled do return false
-	if settings.fog_density * vfog.density_scale <= 0.0 && BF_GPU_STATE.module.fog_volume_count == 0 {
+	fc := &frame_ctx.frame_ctx
+	if fc.fog_density * fc.fog_density_scale <= 0.0 && fc.fog_volume_count == 0 {
 		return false
 	}
 
@@ -2187,6 +2234,24 @@ post_chain_record_froxel :: proc(
 			(FROXEL_GRID_WIDTH + 7) / 8,
 			(FROXEL_GRID_HEIGHT + 7) / 8,
 			FROXEL_GRID_SLICES,
+		)
+	}
+	post_chain_compute_barrier(cmd)
+	if integrate_pipeline, integrate_layout := vulkan_pipeline_vk(st.pipeline_froxel_integrate);
+	   integrate_pipeline != {} && integrate_layout != {} {
+		ipc := PC_FroxelIntegrate {
+			grid_addr = st.froxel_filtered_addr,
+			width     = FROXEL_GRID_WIDTH,
+			height    = FROXEL_GRID_HEIGHT,
+			slices    = FROXEL_GRID_SLICES,
+		}
+		vk.CmdBindPipeline(cmd, .COMPUTE, integrate_pipeline)
+		vk.CmdPushConstants(cmd, integrate_layout, {.COMPUTE}, 0, u32(size_of(PC_FroxelIntegrate)), transmute([^]u8)&ipc)
+		vk.CmdDispatch(
+			cmd,
+			(FROXEL_GRID_WIDTH + 7) / 8,
+			(FROXEL_GRID_HEIGHT + 7) / 8,
+			1,
 		)
 	}
 	frame_recorder_compute_to_graphics_barrier(cmd)

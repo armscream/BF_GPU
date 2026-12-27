@@ -562,7 +562,7 @@ TERRAIN_MESH_VERTEX_BYTES :: vk.DeviceSize(size_of(Debug_Line_Vertex) * TERRAIN_
 // Preview overlay meshes use the generic vertex-colour solid pipeline instead of
 // the terrain material. All extra layers share one buffer per frame slot,
 // concatenated at record time.
-PREVIEW_MESH_MAX_VERTICES :: 65536
+PREVIEW_MESH_MAX_VERTICES :: 131072
 PREVIEW_MESH_VERTEX_BYTES :: vk.DeviceSize(size_of(Debug_Line_Vertex) * PREVIEW_MESH_MAX_VERTICES)
 
 // PC_Debug_Lines mirrors Shaders/Passes/Debug/Line.vert; the vec4 line

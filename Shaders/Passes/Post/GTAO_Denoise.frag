@@ -31,6 +31,12 @@ vec3 gtao_decode_normal(vec3 enc) {
     return len > 1e-4 ? n / len : vec3(0.0, 0.0, 1.0);
 }
 
+// Nearest depth belongs to a texel centre; reconstruct at that centre so the
+// plane-offset weight uses positions that match the sampled texels.
+vec2 gtao_depth_uv(vec2 uv, vec2 size) {
+    return clamp((floor(uv * size) + 0.5) / size, 0.5 / size, 1.0 - 0.5 / size);
+}
+
 void main() {
     outColor = vec4(1.0);
 
@@ -44,12 +50,14 @@ void main() {
     }
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 
-    float centerDepth = textureLod(sceneDepth, outUV, 0.0).r;
+    vec2 depthSize = vec2(textureSize(sceneDepth, 0));
+    vec2 centerUV = gtao_depth_uv(outUV, depthSize);
+    float centerDepth = textureLod(sceneDepth, centerUV, 0.0).r;
     if (centerDepth >= 1.0) {
         return;
     }
-    vec3 centerP = ReconstructViewPosition(outUV, centerDepth, cam.projVulkanInv);
-    vec2 depthTexel = 1.0 / vec2(textureSize(sceneDepth, 0));
+    vec3 centerP = ReconstructViewPosition(centerUV, centerDepth, cam.projVulkanInv);
+    vec2 depthTexel = 1.0 / depthSize;
 
     vec4 centerRaw = textureLod(rawAO, outUV, 0.0);
     vec3 centerN = gtao_decode_normal(centerRaw.gba);
@@ -70,10 +78,11 @@ void main() {
 
     for (int i = 0; i < 8; ++i) {
         vec2 uv = outUV + offsets[i];
-        float depth = textureLod(sceneDepth, uv, 0.0).r;
+        vec2 duv = gtao_depth_uv(uv, depthSize);
+        float depth = textureLod(sceneDepth, duv, 0.0).r;
         if (depth >= 1.0) continue;
         vec4 raw = textureLod(rawAO, uv, 0.0);
-        vec3 p = ReconstructViewPosition(uv, depth, cam.projVulkanInv);
+        vec3 p = ReconstructViewPosition(duv, depth, cam.projVulkanInv);
         vec3 n = gtao_decode_normal(raw.gba);
         // Weight by the distance out of the centre tangent plane, not the raw
         // view-space z delta: on a sloped or distant surface neighbouring pixels

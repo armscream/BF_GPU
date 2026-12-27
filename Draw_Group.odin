@@ -225,6 +225,7 @@ draw_group_set_build :: proc(
 draw_group_row_batch_less :: proc(a, b: Gpu_Draw_Group) -> bool {
 	if a.pipeline != b.pipeline do return a.pipeline < b.pipeline
 	if a.material_class != b.material_class do return a.material_class < b.material_class
+	if a.shadow_class != b.shadow_class do return a.shadow_class < b.shadow_class
 	if a.command_index != b.command_index do return a.command_index < b.command_index
 	if a.descriptor_index != b.descriptor_index do return a.descriptor_index < b.descriptor_index
 	return a.instance_offset < b.instance_offset
@@ -237,7 +238,8 @@ draw_group_row_identical :: proc(a, b: Gpu_Draw_Group) -> bool {
 	       a.instance_capacity == b.instance_capacity &&
 	       a.descriptor_index == b.descriptor_index &&
 	       a.material_class == b.material_class &&
-	       a.pipeline == b.pipeline
+	       a.pipeline == b.pipeline &&
+	       a.shadow_class == b.shadow_class
 }
 
 // Sorts by pipeline state and folds identical duplicate rows in place.
@@ -303,6 +305,7 @@ draw_group_set_build_table :: proc(set: ^Draw_Group_Set, gpu: ^GPU_Scene) {
 					descriptor_index  = mesh_alloc.descriptor_index,
 					material_class    = mesh_alloc.material_class,
 					pipeline          = u32(pipeline),
+					shadow_class      = mesh_alloc.shadow_class,
 				})
 			}
 		}

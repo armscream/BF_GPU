@@ -1623,6 +1623,7 @@ extension_host_composite_view :: proc(desc: ^Extension_Composite_Desc) -> bool {
 		{sampler = sampler, imageView = vulkan_atmosphere_view_multi(), imageLayout = .GENERAL},
 		{sampler = sampler, imageView = vulkan_atmosphere_view_sky(), imageLayout = .GENERAL},
 		{sampler = sampler, imageView = vulkan_atmosphere_view_aerial(), imageLayout = .GENERAL},
+		{sampler = sampler, imageView = fallback_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
 	for i in 0 ..< POST_STATIC_BINDING_COUNT {
@@ -1688,6 +1689,7 @@ extension_host_composite_view :: proc(desc: ^Extension_Composite_Desc) -> bool {
 		color_tint_r                     = settings.color_tint[0],
 		color_tint_g                     = settings.color_tint[1],
 		color_tint_b                     = settings.color_tint[2],
+		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(int(BF_GPU_STATE.vulkan.frame_index)),
 	}
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline_composite)
 	if pipeline == {} || layout == {} {
@@ -1844,6 +1846,7 @@ post_chain_pc_for_frame :: proc() -> PC_Post_Pass {
 		color_tint_r = settings.color_tint[0],
 		color_tint_g = settings.color_tint[1],
 		color_tint_b = settings.color_tint[2],
+		shadow_cascade_buffer_addr = vulkan_shadow_cascade_buffer_addr(int(BF_GPU_STATE.vulkan.frame_index)),
 	}
 }
 

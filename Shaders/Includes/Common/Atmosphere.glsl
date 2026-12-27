@@ -34,6 +34,11 @@ struct Bf_Atmosphere {
     vec2 wind;
     float timeOfDay;
     uint flags;
+    // Day-seed moon brightness and phase (legacy phase uses timeOfDay).
+    float moonIntensity;
+    float moonPhase;
+    // Day-seed visibility [0,1]; murky/overcast days dim stars.
+    float visibility;
 };
 
 const float BF_PLANET_RADIUS = 6360000.0;
@@ -41,6 +46,10 @@ const float BF_ATMOSPHERE_HEIGHT = 100000.0;
 const float BF_ATMOSPHERE_TOP_RADIUS = BF_PLANET_RADIUS + BF_ATMOSPHERE_HEIGHT;
 const float BF_RAYLEIGH_HEIGHT = 8000.0;
 const float BF_MIE_HEIGHT = 1200.0;
+// Haze is a taller, broadly scattering aerosol veil, distinct from the low,
+// strongly forward-peaked Mie layer so the Haze control reads as visibility.
+const float BF_HAZE_HEIGHT = 2600.0;
+const float BF_HAZE_PHASE_G = 0.35;
 const float BF_OZONE_CENTER = 25000.0;
 const float BF_OZONE_WIDTH = 15000.0;
 const float BF_MIE_PHASE_G = 0.76;
@@ -55,6 +64,19 @@ const float BF_ATMO_SUN_SCALE = 16.0;
 // from the sky/disc scale because clouds scatter the incoming irradiance
 // (albedo/pi), not the sun's radiance.
 const float BF_ATMO_CLOUD_SUN_SCALE = 0.05;
+// Moonlit cloud radiance relative to bf_atmo_moon_radiance. Calibrated so a
+// full moon shows a dim blue-grey deck; denser overcast and weaker moons fall
+// back to near-black instead of matching daylight cloud brightness.
+const float BF_ATMO_MOON_CLOUD_SCALE = 0.30;
+// Midnight fog follows the dark night sky rather than the gameplay moon ambient
+// that keeps terrain readable, so distant fog does not glow brighter than the
+// sky.
+const float BF_ATMO_NIGHT_FOG_SCALE = 0.14;
+// Direct-light extinction through a cloud deck, in units of the cloud optical
+// depth. The visual coverage uses 1 - exp(-optical); sources behind the deck
+// (sun disc, stars, moon) use exp(-optical * K) so even a default cumulus deck
+// fully hides the sun at normal density while thin edges still transmit.
+const float BF_ATMO_CLOUD_EXTINCTION = 6.0;
 
 // Camera aerial volume covers these view distances. The z axis is square-root
 // distributed: w = sqrt(distance / (sliceCount * BF_AERIAL_SLICE_METERS)).
@@ -67,14 +89,21 @@ const float BF_ATMO_SUN_DISC_SCALE = 60.0;
 
 const vec3 BF_BETA_RAYLEIGH = vec3(5.8e-6, 13.5e-6, 33.1e-6);
 const vec3 BF_BETA_MIE = vec3(21.0e-6);
-const vec3 BF_BETA_OZONE = vec3(0.650e-6, 1.881e-6, 0.085e-6);
+const vec3 BF_BETA_HAZE = vec3(18.0e-6);
+// Slightly above Earth's vertical column so the Ozone slider is clearly visible
+// at every sun elevation while still keeping blue-hour colour shifts natural.
+const vec3 BF_BETA_OZONE = vec3(0.975e-6, 2.8215e-6, 0.1275e-6);
 
 Bf_Atmosphere bf_atmosphere_from_ctx(FrameContextBuffer ctx) {
     Bf_Atmosphere a;
     vec3 s = vec3(ctx.data.sunDirX, ctx.data.sunDirY, ctx.data.sunDirZ);
     a.sunDir = dot(s, s) > 1e-4 ? normalize(s) : normalize(vec3(0.55, 0.55, -0.45));
     a.sunRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
-    if (dot(a.sunRadiance, a.sunRadiance) < 1e-6) a.sunRadiance = vec3(1.0);
+    // The LUT bakes assume unit solar irradiance; substitute it for missing
+    // radiance during daylight and civil twilight. Deep below the horizon the
+    // resolved sun is legitimately zero, and keeping the fallback there lit the
+    // sky-view / aerial LUTs and sky irradiance probe at midnight.
+    if (dot(a.sunRadiance, a.sunRadiance) < 1e-6 && a.sunDir.y > -0.12) a.sunRadiance = vec3(1.0);
     a.rayleigh = max(ctx.data.skyRayleigh, 0.0);
     a.mie = max(ctx.data.skyMie, 0.0);
     a.ozone = max(ctx.data.skyOzone, 0.0);
@@ -90,6 +119,9 @@ Bf_Atmosphere bf_atmosphere_from_ctx(FrameContextBuffer ctx) {
     a.wind = vec2(ctx.data.skyWindX, ctx.data.skyWindZ);
     a.timeOfDay = ctx.data.skyTimeOfDay;
     a.flags = ctx.data.skyFlags;
+    a.moonIntensity = max(ctx.data.skyMoonIntensity, 0.0);
+    a.moonPhase = ctx.data.skyMoonPhase;
+    a.visibility = ctx.data.skyVisibility > 0.0 ? clamp(ctx.data.skyVisibility, 0.0, 1.0) : 1.0;
     return a;
 }
 
@@ -97,6 +129,48 @@ vec3 bf_atmo_scaled_sun_radiance(Bf_Atmosphere a) {
     // sunRadiance already carries the resolved sun intensity (Core.atmosphere_
     // resolve_sun applies it once); do not multiply by sunIntensity again.
     return a.sunRadiance * BF_ATMO_SUN_SCALE;
+}
+
+vec3 bf_atmo_moon_dir(Bf_Atmosphere a) {
+    vec3 m = vec3(-a.sunDir.x, abs(a.sunDir.y) + 0.16, -a.sunDir.z);
+    return dot(m, m) > 1e-6 ? normalize(m) : vec3(0.0, 1.0, 0.0);
+}
+
+float bf_atmo_moon_phase_angle(Bf_Atmosphere a) {
+    if ((a.flags & 8u) != 0u) return a.moonPhase * 6.28318530718;
+    return (a.timeOfDay / 24.0) * 6.28318530718;
+}
+
+float bf_atmo_night_factor(Bf_Atmosphere a) {
+    return 1.0 - smoothstep(-0.10, 0.12, a.sunDir.y);
+}
+
+// Maps a world-space view direction into the star-fixed celestial frame that
+// shares the sun's daily arc. The star field therefore sweeps across the sky
+// with time of day along with the moon instead of staying world-locked.
+vec3 bf_atmo_celestial_dir(vec3 dir, Bf_Atmosphere a) {
+    float el = asin(clamp(a.sunDir.y, -1.0, 1.0));
+    float az = atan(a.sunDir.z, a.sunDir.x);
+    float ca = cos(az), sa = sin(az);
+    vec3 d = vec3(dir.x * ca + dir.z * sa, dir.y, -dir.x * sa + dir.z * ca);
+    float ce = cos(el), se = sin(el);
+    return vec3(d.x * ce + d.y * se, -d.x * se + d.y * ce, d.z);
+}
+
+// Mirrors Core.atmosphere_cloud_attenuation: dense cloud cover dims the
+// resolved sun and sky ambient together.
+float bf_atmo_cloud_attenuation(Bf_Atmosphere a) {
+    float total = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        total += clamp(a.cloudA[i].x, 0.0, 1.0) * clamp(a.cloudA[i].y, 0.0, 2.0) * (1.0 - 0.18 * float(i));
+    }
+    float t = clamp((total - 0.25) / 0.75, 0.0, 1.0);
+    float overcast = t * t * (3.0 - 2.0 * t);
+    return 1.0 - 0.65 * overcast;
+}
+
+vec3 bf_atmo_moon_radiance(Bf_Atmosphere a) {
+    return vec3(0.42, 0.52, 0.86) * (0.55 * max(a.moonIntensity, 0.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -107,12 +181,15 @@ struct Bf_Medium {
     vec3 scattering;
     vec3 rayleighScatter;
     vec3 mieScatter;
+    vec3 hazeScatter;
     vec3 extinction;
     vec3 extinctionMie;
+    vec3 extinctionHaze;
     vec3 extinctionRay;
     vec3 extinctionOzo;
     float densityRay;
     float densityMie;
+    float densityHaze;
     float densityOzo;
 };
 
@@ -120,20 +197,24 @@ Bf_Medium bf_atmo_medium(float radiusFromCenter, Bf_Atmosphere a) {
     float altitude = max(radiusFromCenter - BF_PLANET_RADIUS, 0.0);
     float densityRay = exp(-altitude / BF_RAYLEIGH_HEIGHT);
     float densityMie = exp(-altitude / BF_MIE_HEIGHT);
+    float densityHaze = exp(-altitude / BF_HAZE_HEIGHT);
     float x = (altitude - BF_OZONE_CENTER) / BF_OZONE_WIDTH;
     float densityOzo = max(1.0 - x * x, 0.0);
 
     Bf_Medium m;
     m.densityRay = densityRay;
     m.densityMie = densityMie;
+    m.densityHaze = densityHaze;
     m.densityOzo = densityOzo;
     m.rayleighScatter = BF_BETA_RAYLEIGH * (a.rayleigh * densityRay);
-    m.mieScatter = BF_BETA_MIE * ((a.mie + a.haze) * densityMie);
+    m.mieScatter = BF_BETA_MIE * (a.mie * densityMie);
+    m.hazeScatter = BF_BETA_HAZE * (a.haze * densityHaze);
     m.extinctionMie = m.mieScatter * 1.11;
+    m.extinctionHaze = m.hazeScatter * 1.11;
     m.extinctionRay = m.rayleighScatter;
     m.extinctionOzo = BF_BETA_OZONE * (a.ozone * densityOzo);
-    m.scattering = m.rayleighScatter + m.mieScatter;
-    m.extinction = m.extinctionRay + m.extinctionMie + m.extinctionOzo;
+    m.scattering = m.rayleighScatter + m.mieScatter + m.hazeScatter;
+    m.extinction = m.extinctionRay + m.extinctionMie + m.extinctionHaze + m.extinctionOzo;
     return m;
 }
 
@@ -141,11 +222,14 @@ float bf_atmo_rayleigh_phase(float mu) {
     return (3.0 / (16.0 * PI)) * (1.0 + mu * mu);
 }
 
-float bf_atmo_mie_phase(float mu) {
-    float g = BF_MIE_PHASE_G;
+float bf_atmo_hg_phase(float mu, float g) {
     float g2 = g * g;
     float denom = max(1.0 + g2 - 2.0 * g * mu, 1e-4);
     return (1.0 - g2) / (4.0 * PI * pow(denom, 1.5));
+}
+
+float bf_atmo_mie_phase(float mu) {
+    return bf_atmo_hg_phase(mu, BF_MIE_PHASE_G);
 }
 
 // ---------------------------------------------------------------------------
@@ -329,19 +413,37 @@ vec3 bf_atmo_optical_depth(vec3 origin, vec3 dir, Bf_Atmosphere a, int sampleCou
     return od;
 }
 
-// The solar disc and its transmittance through the atmosphere.
-vec3 bf_atmo_sun_disc(
-    vec3 dir, vec3 sunDir, float altitude, Bf_Atmosphere a, sampler2D transLut
+// Solar disc angular radii (radians) used by the sky pass to project a
+// screen-space circular disc. Slightly larger than the true 0.27 deg radius so
+// the disc reads clearly at gameplay FOVs.
+const float BF_ATMO_SUN_INNER_RADIUS = 0.0110;
+const float BF_ATMO_SUN_OUTER_RADIUS = 0.0155;
+// Minimum on-screen disc radius so tiny render scales still show a sun.
+const float BF_ATMO_SUN_MIN_RADIUS_PX = 4.0;
+// Circular analytic aureole (angular radii, radians) that replaces the LUT's
+// near-sun Mie peak in the sky pass. Its radiance stays below clipping so only
+// the disc itself reads as a hard white shape.
+const float BF_ATMO_SUN_HALO_CORE_RADIUS = 0.022;
+const float BF_ATMO_SUN_HALO_WIDE_RADIUS = 0.085;
+const float BF_ATMO_SUN_HALO_SCALE = 0.10;
+// Angular radius over which the sky-view LUT's near-sun term is capped. The
+// LUT's vertical resolution is too coarse there to shape a halo, and its peak
+// can otherwise clip to an irregular white blob. The cap is relative to the
+// LUT radiance at this radius (so it follows exposure and time of day) and
+// relaxes to the original trace at the boundary.
+const float BF_ATMO_SUN_LUT_MUTE_RADIUS = 0.15;
+const float BF_ATMO_SUN_LUT_CAP = 0.75;
+const float BF_ATMO_SUN_LUT_CAP_EDGE = 4.0;
+
+// Solar disc radiance before the circular screen-space shape is applied.
+vec3 bf_atmo_sun_disc_radiance(
+    vec3 sunDir, float altitude, Bf_Atmosphere a, sampler2D transLut
 ) {
-    float cosAngle = dot(dir, sunDir);
-    // ~0.24 deg inner / 0.32 deg outer radius, matching the HDRI sun size.
-    float disc = smoothstep(0.9999844, 0.9999912, cosAngle);
-    if (disc <= 0.0) return vec3(0.0);
     float cameraRadius = BF_PLANET_RADIUS + max(altitude, 0.0);
     vec3 origin = vec3(0.0, cameraRadius, 0.0);
     if (bf_ray_sphere_nearest(origin, sunDir, BF_PLANET_RADIUS) >= 0.0) return vec3(0.0);
     vec3 trans = bf_transmittance_lookup(transLut, cameraRadius, clamp(sunDir.y, -1.0, 1.0));
-    return bf_atmo_scaled_sun_radiance(a) * trans * disc * BF_ATMO_SUN_DISC_SCALE;
+    return bf_atmo_scaled_sun_radiance(a) * trans * BF_ATMO_SUN_DISC_SCALE;
 }
 
 // ---------------------------------------------------------------------------
@@ -407,7 +509,8 @@ Bf_Integrate bf_atmo_integrate(
         vec3 phaseTimesScatter;
         if (useMiePhase) {
             phaseTimesScatter = m.rayleighScatter * bf_atmo_rayleigh_phase(mu) +
-                                m.mieScatter * bf_atmo_mie_phase(mu);
+                                m.mieScatter * bf_atmo_mie_phase(mu) +
+                                m.hazeScatter * bf_atmo_hg_phase(mu, BF_HAZE_PHASE_G);
         } else {
             phaseTimesScatter = m.scattering * (1.0 / (4.0 * PI));
         }
@@ -504,8 +607,10 @@ float bf_cloud_fbm(vec2 p, float octaves, float amp) {
 vec4 bf_cloud_layer(
     vec3 dir, vec3 eye, vec3 sunDir, vec3 sunColor,
     float altitude, float coverage, float density, float scale,
-    vec2 wind, float time, int octaves, float stretch, int kind, bool lowTier
+    vec2 wind, float time, int octaves, float stretch, int kind, bool lowTier,
+    out float transmittance
 ) {
+    transmittance = 1.0;
     if (dir.y <= 0.015 || coverage <= 0.001 || density <= 0.001) return vec4(0.0);
     float t = (altitude - eye.y) / dir.y;
     if (t <= 0.0) return vec4(0.0);
@@ -595,6 +700,9 @@ vec4 bf_cloud_layer(
     // thickness/opacity, so both sliders have an independent visible effect.
     float optical = edge * horizon * (0.35 + 0.9 * thickness) * d * 1.6;
     float alpha = clamp(1.0 - exp(-optical), 0.0, 1.0) * alphaMul;
+    // Light behind the deck is extinguished by the cloud's optical depth.
+    // Cirrus is thin ice cloud, so it dims rather than blocks.
+    transmittance = exp(-optical * BF_ATMO_CLOUD_EXTINCTION * (kind == 2 ? 0.30 : 1.0));
     if (alpha <= 0.002) return vec4(0.0);
 
     vec3 shadowTint = vec3(0.36, 0.43, 0.58) * litTint;
@@ -676,9 +784,13 @@ float bf_atmo_cloud_shadow_visibility(vec3 worldPos, vec3 lightDir, Bf_Atmospher
     return 1.0 - clamp(alpha * 0.85, 0.0, 0.92);
 }
 
-vec4 bf_atmo_clouds(vec3 dir, vec3 eye, Bf_Atmosphere a, vec3 sunColor) {
+vec4 bf_atmo_clouds(vec3 dir, vec3 eye, Bf_Atmosphere a, vec3 sunColor, out float transmittance) {
     vec3 nd = normalize(dir);
+    transmittance = 1.0;
     bool lowTier = (a.flags & 1u) != 0u;
+    // Night clouds are moon-lit (and moon-shaded) instead of lit by the
+    // below-horizon sun direction.
+    vec3 cloudLightDir = a.sunDir.y <= 0.02 ? bf_atmo_moon_dir(a) : a.sunDir;
     int layers = 3;
     // Composite far/high layers first, then nearer/lower decks over them.
     vec3 premul = vec3(0.0);
@@ -706,11 +818,13 @@ vec4 bf_atmo_clouds(vec3 dir, vec3 eye, Bf_Atmosphere a, vec3 sunColor) {
         // and the layer seed offset keep levels moving independently.
         vec2 layerWind = a.wind * speed;
         float layerTime = a.time + lb.z;
+        float layerTrans = 1.0;
         vec4 c = bf_cloud_layer(
-            nd, eye, a.sunDir, sunColor * (1.0 - 0.12 * float(i)),
+            nd, eye, cloudLightDir, sunColor * (1.0 - 0.12 * float(i)),
             altitude, coverage, density, scale,
-            layerWind, layerTime, octaves, 1.0, kind, lowTier
+            layerWind, layerTime, octaves, 1.0, kind, lowTier, layerTrans
         );
+        transmittance *= layerTrans;
         // Premultiplied "over": high layer behind, lower layer over it.
         premul = c.rgb * c.a + premul * (1.0 - c.a);
         accA = c.a + accA * (1.0 - c.a);
