@@ -9,6 +9,7 @@
 #include "ShadowCascade.glsl"
 #include "SkyIrradiance.glsl"
 #include "CloudShadow.glsl"
+#include "Weather.glsl"
 #include "../Utils/Color.glsl"
 
 // Static per-pass scene resources (same set 2 bindings as Traditional.frag).

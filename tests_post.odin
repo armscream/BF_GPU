@@ -828,3 +828,19 @@ graphics_settings_shadow_quality_maps_to_pcf_taps :: proc(t: ^testing.T) {
 		testing.expect_value(t, Core.graphics_settings_shadow_quality(&settings), p.quality)
 	}
 }
+
+@(test)
+weather_precip_instance_count_scales_with_intensity_and_tier :: proc(t: ^testing.T) {
+	testing.expect_value(t, weather_precip_instance_count(u32(Core.Precip_Type.None), 1.0, false), u32(0))
+	testing.expect_value(t, weather_precip_instance_count(u32(Core.Precip_Type.Dust), 1.0, false), u32(0))
+	testing.expect_value(t, weather_precip_instance_count(u32(Core.Precip_Type.Rain), 0.0, false), u32(0))
+	heavy := weather_precip_instance_count(u32(Core.Precip_Type.Rain), 1.0, false)
+	light := weather_precip_instance_count(u32(Core.Precip_Type.Rain), 0.25, false)
+	low := weather_precip_instance_count(u32(Core.Precip_Type.Rain), 1.0, true)
+	snow := weather_precip_instance_count(u32(Core.Precip_Type.Snow), 1.0, false)
+	testing.expect_value(t, heavy, WEATHER_PRECIP_MAX_INSTANCES)
+	testing.expect(t, light > 0 && light < heavy)
+	testing.expect(t, low > 0 && low < heavy)
+	testing.expect(t, snow > 0 && snow < heavy)
+	testing.expect(t, weather_precip_instance_count(u32(Core.Precip_Type.Sleet), 0.001, false) >= 32)
+}

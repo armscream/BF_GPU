@@ -257,14 +257,16 @@ void main() {
     vec3 viewDir = normalize(vec3(pc.eye_xy.x, pc.eye_xy.y, pc.eye_z) - v_world);
     float NoV = max(dot(normal, viewDir), 1e-4);
     float roughness = 0.86;
-    float alphaR = roughness * roughness;
-    vec3 F0 = vec3(0.04);
+    float metallic = 0.0;
     vec3 albedo = colour;
     FrameContextBuffer ctxRef = pc.terrain.frame_global_context_buffer_addr;
+    bf_weather_surface_response(ctxRef.data, normal, albedo, roughness, metallic);
+    float alphaR = roughness * roughness;
+    vec3 F0 = vec3(0.04);
     ShadowCascadeBuffer scb = pc.terrain.shadow_cascade_buffer_addr;
     	vec3 direct = bf_terrain_direct(
         		ctxRef, scb, v_world, normal, viewDir, NoV,
-        		albedo, F0, 0.0, roughness, alphaR,
+        		albedo, F0, metallic, roughness, alphaR,
         		0.0, vec3(0.0), vec3(0.0),
         		int(pc.terrain.shadow_pcf_taps), pc.terrain.shadow_enabled != 0u);
     vec3 ambient = bf_terrain_ambient_diffuse(ctxRef, normal, albedo, 1.0);

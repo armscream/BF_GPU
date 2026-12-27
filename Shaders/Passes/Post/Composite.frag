@@ -26,6 +26,7 @@
 #include "../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../Includes/Common/Camera.glsl"
 #include "../../Includes/Common/Atmosphere.glsl"
+#include "../../Includes/Common/Weather.glsl"
 #include "../../Includes/Common/CloudShadow.glsl"
 #include "../../Includes/Common/Light.glsl"
 #include "../../Includes/PushConstants/PostPassPC.glsl"
@@ -378,6 +379,27 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
      	return scene * transmittance + inscatter * vanish;
 }
 
+// Heavy-rain screen streaks: a few scrolling anisotropic hash layers along the
+// screen-projected fall direction. Display-linear overlay applied after exposure.
+float bf_rain_streaks(vec2 uv, vec2 dir, float aspect, float time, float density) {
+    vec2 perp = vec2(-dir.y, dir.x);
+    vec2 p = vec2(dot(uv, perp) * aspect, dot(uv, dir));
+    p.y -= time * 2.6;
+    float acc = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        float sc = 16.0 + float(i) * 11.0;
+        vec2 q = p * vec2(sc * 0.55, sc * 0.24) + float(i) * 19.7;
+        vec2 cell = floor(q);
+        vec2 f = fract(q);
+        float h = fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);
+        float gate = step(1.0 - density * 0.62, h);
+        float x = 1.0 - smoothstep(0.0, 0.13, abs(f.x - 0.5));
+        float y = smoothstep(0.0, 0.16, f.y) * (1.0 - smoothstep(0.82, 1.0, f.y));
+        acc += gate * x * y * (0.45 + 0.55 * fract(h * 13.7));
+    }
+    return clamp(acc, 0.0, 1.0);
+}
+
 vec3 bf_light_complexity() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     if (!BF_BUFFER_PRESENT(ctx.data.forwardPlusClusterRangeBufferAddr) || ctx.data.tileSize == 0u ||
@@ -552,6 +574,21 @@ void main() {
         scene = bf_height_fog(scene, sampleUV, sceneDepth, fogCtx, fogCtx.data.fogHeightFogBlend);
     }
     vec3 sceneLinear = (scene + bloom * pc.param) * exposure;
+    if ((fogCtx.data.skyFlags & 1u) == 0u &&
+        fogCtx.data.weatherPrecipType == BF_PRECIP_RAIN &&
+        fogCtx.data.weatherPrecipIntensity > 0.45) {
+        float rainStrength = smoothstep(0.45, 1.0, fogCtx.data.weatherPrecipIntensity);
+        float aspect = max(fogCtx.data.screenWidth, 1.0) / max(fogCtx.data.screenHeight, 1.0);
+        vec2 rainDir = vec2(0.0, 1.0);
+        uint rainCamDense = GET_SPARSE_INDEX(fogCtx.data.cameraSparseMapBufferAddr, fogCtx.data.activeCameraEntity);
+        if (rainCamDense != INVALID_INDEX) {
+            CameraComponent rainCam = GET_CAMERA(fogCtx.data.cameraBufferAddr, rainCamDense);
+            vec3 camWind = mat3(rainCam.view) * vec3(fogCtx.data.skyWindX, 0.0, fogCtx.data.skyWindZ);
+            rainDir = normalize(vec2(clamp(camWind.x * 0.10, -0.55, 0.55), 1.0));
+        }
+        float streak = bf_rain_streaks(outUV, rainDir, aspect, fogCtx.data.weatherTime, rainStrength);
+        sceneLinear += vec3(0.48, 0.56, 0.70) * (streak * rainStrength * 0.42);
+    }
     vec3 color = bf_tonemap(sceneLinear, pc.tonemap);
 
     // Display-referred colour grading. The neutral values take the same path as

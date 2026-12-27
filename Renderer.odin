@@ -52,6 +52,10 @@ Module_State :: struct {
 	// Per-frame day weather derived from atmosphere.day_seed inside the map
 	// climate, plus the effective atmosphere the sky, terrain and rigs evaluate.
 	weather:             Core.Day_Weather,
+	// Accumulated surface wetness/snow cover driven by the current day weather.
+	weather_surface:       Core.Weather_Surface_State,
+	weather_surface_seen:  Core.Day_Weather,
+	weather_surface_valid: bool,
 	effective_atmosphere: Core.Atmosphere_Settings,
 	// Resolved per-frame key light (ambient-scaled, matching the frame context)
 	// and procedural-sky ambient, shared by terrain/shadows/shading.
@@ -1410,6 +1414,15 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	)
 	s.resolved_sun_dir = resolved_dir
 	s.resolved_sun_color = resolved_color
+	if !s.weather_surface_valid || s.weather != s.weather_surface_seen {
+		s.weather_surface = {}
+		s.weather_surface_seen = weather
+		s.weather_surface_valid = true
+	}
+	sun_factor := clamp(resolved_dir[1], 0.0, 1.0) * (1.0 - 0.75 * weather.overcast)
+	s.weather_surface = Core.weather_surface_step(
+		s.weather_surface, weather, s.frame_dt, sun_factor,
+	)
 	sky_ambient := [3]f32{0, 0, 0}
 	if proc_mode {
 		a := Core.atmosphere_sky_ambient(resolved_dir, atmo, weather.aerosol_tint)
@@ -1541,6 +1554,8 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.weather_aerosol_r = weather.aerosol_tint[0]
 	fc.weather_aerosol_g = weather.aerosol_tint[1]
 	fc.weather_aerosol_b = weather.aerosol_tint[2]
+	fc.weather_wetness = s.weather_surface.wetness
+	fc.weather_snow_cover = s.weather_surface.snow_cover
 	weather_flags: u32 = 0
 	if weather.precip_type != .None || weather.precip_intensity > 0.0 {
 		weather_flags |= Core.WEATHER_FLAG_PRECIP_ACTIVE

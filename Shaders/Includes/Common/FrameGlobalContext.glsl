@@ -482,6 +482,10 @@ struct FrameGlobalContext {
 	    float weatherAerosolG;
 	    float weatherAerosolB;
 	    uint weatherPad;
+	    float weatherWetness;
+	    float weatherSnowCover;
+	    uint weatherPad0;
+	    uint weatherPad1;
 	};
 
 #ifndef __cplusplus

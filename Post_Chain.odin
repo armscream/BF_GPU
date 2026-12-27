@@ -370,6 +370,7 @@ Post_Chain_State :: struct {
 	pipeline_froxel:             rawptr,
 	pipeline_froxel_filter:      rawptr,
 	pipeline_froxel_integrate:   rawptr,
+	pipeline_precip:             rawptr,
 
 	post_vertex_shader:    rawptr,
 	post_sky_shader:       rawptr,
@@ -385,6 +386,8 @@ Post_Chain_State :: struct {
 	post_froxel_shader:             rawptr,
 	post_froxel_filter_shader:      rawptr,
 	post_froxel_integrate_shader:   rawptr,
+	post_precip_vert_shader:        rawptr,
+	post_precip_frag_shader:        rawptr,
 
 	// HDR and bloom are bindless; AO, AO raw, LDR, Hi-Z and shadow are sampled
 	// through the chain's static descriptor set.
@@ -553,6 +556,28 @@ POST_FLAG_AO_ACTIVE     :: u32(1 << 2)
 POST_FLAG_BLOOM_ACTIVE  :: u32(1 << 3)
 POST_FLAG_FXAA_LOW      :: u32(1 << 4)
 POST_FLAG_FXAA_SHARPEN_ONLY :: u32(1 << 5)
+
+// Precip instanced billboard budgets (rain/sleet/snow share the budget; snow
+// uses fewer, larger flakes).
+WEATHER_PRECIP_MAX_INSTANCES :: u32(6144)
+WEATHER_PRECIP_LOW_TIER_INSTANCES :: u32(2048)
+
+// weather_precip_instance_count scales the procedural precip draw to the day's
+// precipitation intensity and the active quality tier.
+weather_precip_instance_count :: proc(
+	precip_type: u32,
+	intensity: f32,
+	low_tier: bool,
+) -> u32 {
+	if precip_type == u32(Core.Precip_Type.None) || precip_type == u32(Core.Precip_Type.Dust) {
+		return 0
+	}
+	if !(intensity > 0.0) do return 0
+	cap := low_tier ? WEATHER_PRECIP_LOW_TIER_INSTANCES : WEATHER_PRECIP_MAX_INSTANCES
+	if precip_type == u32(Core.Precip_Type.Snow) do cap = cap * 2 / 3
+	count := u32(math.ceil(f32(cap) * clamp(intensity, 0.0, 1.0)))
+	return max(count, u32(32))
+}
 
 
 vulkan_post_chain_initialized :: proc() -> bool {
@@ -1268,9 +1293,11 @@ post_chain_build_pipelines :: proc() -> bool {
 		{"Passes/Post/GTAO.frag", "fragment"},
 		{"Passes/Post/GTAO_Denoise.frag", "fragment"},
 		{"Passes/Post/Fxaa.frag", "fragment"},
+		{"Passes/Particle/Precip.vert", "vertex"},
+		{"Passes/Particle/Precip.frag", "fragment"},
 	}
 
-	shaders: [9]rawptr
+	shaders: [11]rawptr
 	for source, i in sources {
 		cpath := cstring_source(source.path)
 		shaders[i] = vulkan_backend_compile_shader_impl(cpath, cstring_source(source.stage))
@@ -1290,6 +1317,8 @@ post_chain_build_pipelines :: proc() -> bool {
 	st.post_gtao_shader           = shaders[6]
 	st.post_gtao_denoise_shader   = shaders[7]
 	st.post_fxaa_shader           = shaders[8]
+	st.post_precip_vert_shader    = shaders[9]
+	st.post_precip_frag_shader    = shaders[10]
 
 	post_layouts := []vk.DescriptorSetLayout{st.post_static_layout}
 	hdr_format := st.hdr.format
@@ -1372,9 +1401,22 @@ post_chain_build_pipelines :: proc() -> bool {
 	fxaa_desc.depth_format = .UNDEFINED
 	fxaa_pipeline := vulkan_create_graphics_pipeline(&fxaa_desc)
 
+	precip_desc := common
+	precip_desc.name = "BF_GPU.Post.Precipitation"
+	precip_desc.vertex_shader = shaders[9]
+	precip_desc.fragment_shader = shaders[10]
+	precip_desc.push_constant_size = u32(size_of(PC_Frame_Context_Only))
+	precip_desc.blend_enable = true
+	precip_desc.depth_test = false
+	precip_desc.depth_write = false
+	precip_formats := [1]vk.Format{hdr_format}
+	precip_desc.color_formats = precip_formats[:]
+	precip_desc.depth_format = .UNDEFINED
+	precip_pipeline := vulkan_create_graphics_pipeline(&precip_desc)
+
 	if sky_pipeline == nil || bloom_pipeline == nil || composite_pipeline == nil ||
 	   ssao_pipeline == nil || gtao_pipeline == nil || gtao_denoise_pipeline == nil ||
-	   fxaa_pipeline == nil {
+	   fxaa_pipeline == nil || precip_pipeline == nil {
 		log.error("[BF_GPU/Vulkan] post chain: graphics pipeline creation failed")
 		if sky_pipeline != nil do vulkan_backend_destroy_pipeline_impl(sky_pipeline)
 		if grid_pipeline != nil do vulkan_backend_destroy_pipeline_impl(grid_pipeline)
@@ -1384,6 +1426,7 @@ post_chain_build_pipelines :: proc() -> bool {
 		if gtao_pipeline != nil do vulkan_backend_destroy_pipeline_impl(gtao_pipeline)
 		if gtao_denoise_pipeline != nil do vulkan_backend_destroy_pipeline_impl(gtao_denoise_pipeline)
 		if fxaa_pipeline != nil do vulkan_backend_destroy_pipeline_impl(fxaa_pipeline)
+		if precip_pipeline != nil do vulkan_backend_destroy_pipeline_impl(precip_pipeline)
 		for s in shaders do vulkan_backend_destroy_shader_impl(s)
 		st.post_vertex_shader = nil
 		st.post_sky_shader = nil
@@ -1394,6 +1437,8 @@ post_chain_build_pipelines :: proc() -> bool {
 		st.post_gtao_shader = nil
 		st.post_gtao_denoise_shader = nil
 		st.post_fxaa_shader = nil
+		st.post_precip_vert_shader = nil
+		st.post_precip_frag_shader = nil
 		return false
 	}
 	st.pipeline_sky = sky_pipeline
@@ -1404,6 +1449,7 @@ post_chain_build_pipelines :: proc() -> bool {
 	st.pipeline_gtao = gtao_pipeline
 	st.pipeline_gtao_denoise = gtao_denoise_pipeline
 	st.pipeline_fxaa = fxaa_pipeline
+	st.pipeline_precip = precip_pipeline
 
 	// Sample HDR through the bindless set	// Sample HDR through the bindless set, so they need the full layout triple.
 	compute_layouts := vulkan_descriptor_pipeline_layouts()
@@ -1533,7 +1579,7 @@ post_chain_destroy_pipelines :: proc() {
 		st.pipeline_sky, st.pipeline_editor_grid, st.pipeline_bloom, st.pipeline_composite,
 		st.pipeline_ssao, st.pipeline_gtao, st.pipeline_gtao_denoise, st.pipeline_fxaa,
 		st.pipeline_exposure_histogram, st.pipeline_exposure_adapt, st.pipeline_froxel,
-		st.pipeline_froxel_filter, st.pipeline_froxel_integrate,
+		st.pipeline_froxel_filter, st.pipeline_froxel_integrate, st.pipeline_precip,
 	}) {
 		if p != nil do vulkan_backend_destroy_pipeline_impl(p)
 	}
@@ -1543,6 +1589,7 @@ post_chain_destroy_pipelines :: proc() {
 		st.post_gtao_shader, st.post_gtao_denoise_shader, st.post_fxaa_shader,
 		st.post_exposure_histogram_shader, st.post_exposure_adapt_shader, st.post_froxel_shader,
 		st.post_froxel_filter_shader, st.post_froxel_integrate_shader,
+		st.post_precip_vert_shader, st.post_precip_frag_shader,
 	}) {
 		if s != nil do vulkan_backend_destroy_shader_impl(s)
 	}
@@ -1614,6 +1661,58 @@ post_chain_draw_fullscreen :: proc(
 	vk.CmdDraw(cmd, 3, 1, 0, 0)
 }
 
+// Camera-wrapped precipitation billboards drawn into HDR after geometry. The
+// scene depth image is read-only in the post chain, so the shader fades sprites
+// into geometry instead of needing a second depth attachment.
+@(private)
+post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_State) {
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if st.pipeline_precip == nil || st.hdr.image == {} do return
+	fc := &frame_ctx.frame_ctx
+	precip_type := fc.weather_precip_type
+	intensity := clamp(fc.weather_precip_intensity, 0.0, 1.0)
+	count := weather_precip_instance_count(precip_type, intensity, gpu_low_tier())
+	if count == 0 do return
+
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
+	if slot < 0 || slot >= POST_STATIC_SET_COUNT do return
+	pipeline, layout := vulkan_pipeline_vk(st.pipeline_precip)
+	if pipeline == {} || layout == {} do return
+	if st.post_sets[slot] == {} do return
+
+	post_chain_transition_color(cmd, st.hdr.image, st.hdr.layout, .COLOR_ATTACHMENT_OPTIMAL)
+	st.hdr.layout = .COLOR_ATTACHMENT_OPTIMAL
+
+	attachment := vk.RenderingAttachmentInfo {
+		sType       = .RENDERING_ATTACHMENT_INFO,
+		imageView   = st.hdr.view,
+		imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
+		loadOp      = .LOAD,
+		storeOp     = .STORE,
+	}
+	info := vk.RenderingInfo {
+		sType                = .RENDERING_INFO,
+		renderArea           = vk.Rect2D{offset = {0, 0}, extent = st.render_extent},
+		layerCount           = 1,
+		colorAttachmentCount = 1,
+		pColorAttachments    = &attachment,
+	}
+	vk.CmdBeginRendering(cmd, &info)
+	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	post_chain_set_viewport(cmd, st.render_extent)
+	sets := [1]vk.DescriptorSet{st.post_sets[slot]}
+	vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
+	pc := PC_Frame_Context_Only {
+		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+	}
+	vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Frame_Context_Only)), transmute([^]u8)&pc)
+	vk.CmdDraw(cmd, 6, count, 0, 0)
+	vk.CmdEndRendering(cmd)
+
+	post_chain_transition_color(cmd, st.hdr.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+	st.hdr.layout = .SHADER_READ_ONLY_OPTIMAL
+}
+
 // Called once per frame after geometry; false only for a fatal recording error.
 post_chain_record :: proc(
 	cmd: vk.CommandBuffer,
@@ -1683,6 +1782,8 @@ post_chain_record :: proc(
 		case .Off:
 		}
 	}
+
+	if !debug_raw do post_chain_record_precipitation(cmd, frame_ctx)
 
 	bloom_available := !debug_raw && (settings.bloom || (debug_flags & POST_FLAG_DEBUG_BLOOM) != 0) &&
 	                   st.bloom.image != {} && st.pipeline_bloom != nil

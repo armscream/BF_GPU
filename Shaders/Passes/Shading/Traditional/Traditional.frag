@@ -10,6 +10,7 @@
 #include "../../../Includes/Common/ShadowCascade.glsl"
 #include "../../../Includes/Common/SkyIrradiance.glsl"
 #include "../../../Includes/Common/CloudShadow.glsl"
+#include "../../../Includes/Common/Weather.glsl"
 #include "../../../Includes/Utils/Color.glsl"
 #include "../../../Includes/Utils/LodFade.glsl"
 #include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
@@ -399,6 +400,9 @@ void main() {
     }
     roughness = clamp(roughness, 0.045, 1.0);
     metallic  = clamp(metallic, 0.0, 1.0);
+    vec3 surfaceAlbedo = albedo.rgb;
+    bf_weather_surface_response(ctxRef.data, n, surfaceAlbedo, roughness, metallic);
+    albedo.rgb = surfaceAlbedo;
 
     // Specular anti-aliasing: widen roughness by the screen-space normal
     // variance so high-frequency normal maps cannot produce sub-pixel
