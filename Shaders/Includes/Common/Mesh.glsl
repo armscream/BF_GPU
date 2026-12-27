@@ -117,6 +117,23 @@ struct GpuVertexWind {
 };
 layout(buffer_reference, std430) readonly restrict buffer VertexWindBuffer     { GpuVertexWind data[]; };
 
+// One placement of a model base mesh (BMODEL_Mesh_Instance). transform maps
+// the shared base mesh into model space; transformIT is the normal matrix.
+// windPivot is model-space and windPacked uses the GpuVertexWind packing.
+// boundsMin/boundsMax are the placement's model-space AABB and lodMask is the
+// set of LODs that carry this placement; culling uses both per placement.
+struct GpuMeshInstance {
+    mat4 transform;
+    mat4 transformIT;
+    vec3 windPivot;
+    uint windPacked;
+    vec3 boundsMin;
+    uint lodMask;
+    vec3 boundsMax;
+    uint padding;
+};
+layout(buffer_reference, std430) readonly restrict buffer MeshInstanceBuffer   { GpuMeshInstance data[]; };
+
 // 64x64 world wind field: per cell (windX, windZ, gust scale, unused).
 layout(buffer_reference, std430) readonly restrict buffer WindFieldBuffer     { vec4 data[]; };
 // Baked 512x512 cloud-shadow transmittance grid (world XZ window). Written by
@@ -171,7 +188,8 @@ struct GpuModelAddresses {
     uint skinModelIndex;
     // BMODEL_WIND_FLAG_* bits.
     uint windFlags;
-    uvec2 windPad;
+    // Per-mesh-instance transform/wind table; absent on legacy models.
+    MeshInstanceBuffer meshInstances;
 
     GpuMeshCollider globalCollider;
 };

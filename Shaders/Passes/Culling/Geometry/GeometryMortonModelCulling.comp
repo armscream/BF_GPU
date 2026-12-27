@@ -194,10 +194,12 @@ void bf_cull_body(FrameContextBuffer ctx) {
 
                 // Write Instance ID (and encode full visibility flag in the MSB).
                 uint payload = SET_BIT_TO(entityId, 31, visibility == INTERSECTION_INSIDE);
-                if (BfEmitLodDraws(
-                    ctx, mAlloc.meshAllocationOffset + (m * 4),
-                    pipeIdx, matType, sel, payload,
-                    link.modelDenseIndex, denseIndex, modelComp.materialOffset)) {
+                if (BfEmitMeshDraws(
+                    ctx, mAlloc, addrs, m,
+                    pipeIdx, matType, sel,
+                    transform.transform, visibility == INTERSECTION_INSIDE,
+                    camera, depthPyramid, pc.occlusionMode, pc.lodBias, pc.lodCount,
+                    payload, link.modelDenseIndex, denseIndex, modelComp.materialOffset)) {
                     CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_MESH_VISIBLE);
                 }
             }

@@ -859,6 +859,15 @@ upload_pool_entry :: proc(kind: Gpu_Buffer_Kind, data: []$T) -> Upload_Pool_Entr
 	return {kind = kind, data = raw_data(data), count = u32(len(data)), stride = u32(size_of(T))}
 }
 
+// upload_pool_entry_count uploads only `count` leading elements of `data`; used
+// for the instance tables whose backing pool is pre-sized to a fixed capacity
+// while only the assigned range cursor is live.
+@(private = "file")
+upload_pool_entry_count :: proc(kind: Gpu_Buffer_Kind, data: []$T, count: int) -> Upload_Pool_Entry {
+	n := clamp(count, 0, len(data))
+	return {kind = kind, data = raw_data(data), count = u32(n), stride = u32(size_of(T))}
+}
+
 @(private = "file")
 upload_pool_entries :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -985,8 +994,8 @@ vulkan_upload_scene :: proc(
 		// Consumed by the compaction pass. The per-slot mapping is host-only.
 		upload_pool_entry(.Global_Draw_Group, gpu.draw_groups.table[:]),
 		// GPU culling writes these; CPU visibility bridge fills them on devices
-		// without device-scope atomics.
-		upload_pool_entry(.Global_Instance_Index, gpu.instance_indices[:]),
+		// without device-scope atomics. Only the assigned range cursor is live.
+		upload_pool_entry_count(.Global_Instance_Index, gpu.instance_indices[:], int(gpu.instance_cursor)),
 		// Indexed by gl_DrawID; append order must match indirect-command order.
 		upload_pool_entry(.Global_Indirect_Command_Descriptor, gpu.draw_descriptors.data[:]),
 		// Per transform dense slot; culling shaders resolve the model through it.
@@ -994,6 +1003,15 @@ vulkan_upload_scene :: proc(
 	}
 	table_ok := upload_pool_entries(cmd_buffer, frame, gpu, uploads[:])
 	ok = ok && table_ok
+	if gpu.cpu_visibility {
+		meta_count := min(int(gpu.instance_cursor), len(gpu.instance_meta))
+		if meta_count > 0 {
+			ok = ok && vulkan_record_pool_upload(
+				cmd_buffer, frame, gpu, .Global_Instance_Meta,
+				raw_data(gpu.instance_meta), u32(meta_count), u32(size_of(Gpu_Instance_Meta)),
+			)
+		}
+	}
 
 	ok &= vulkan_record_scalar_upload(
 		cmd_buffer,

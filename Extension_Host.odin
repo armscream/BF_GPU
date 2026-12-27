@@ -1741,6 +1741,7 @@ extension_host_add_secondary_camera :: proc(
 	if inv, ok := mat4_inverse(cam.proj_vulkan); ok do cam.proj_vulkan_inv = inv
 	cam.view_proj_vulkan = mat4_mul(cam.proj_vulkan, cam.view)
 	if inv, ok := mat4_inverse(cam.view_proj_vulkan); ok do cam.view_proj_vulkan_inv = inv
+	cam.frustum = frustum_planes_from_view_proj(cam.view_proj_vulkan)
 	cam.params = mth.Vec4{near, far, 0, 0}
 	dense := u32(len(gpu.cameras.data))
 	append(&gpu.cameras.data, cam)

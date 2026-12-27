@@ -250,14 +250,20 @@ bool BfEmitMeshDraw(
     MeshAllocationInfo meshAlloc = GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, meshAllocBase + lod);
     if (meshAlloc.activeTypes[pipeIdx][matType] != 1u) return false;
 
+    // One model entity expands to instanceCount GPU instances (one per modular
+    // socket placement); legacy models carry 1. The meshlet path is disabled
+    // for instanced models, so it stays single-instance.
+    uint instCount = max(meshAlloc.instanceCount, 1u);
+    if (pipeIdx == PIPELINE_MESHLET) instCount = 1u;
+
     uint slotIndex = 0u;
     uint indirectIdx = meshAlloc.indirectIndices[pipeIdx][matType];
     if (pipeIdx == PIPELINE_MESHLET) {
         slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
-            ctx.data.globalMeshletCommandBufferAddr, indirectIdx), 1u);
+            ctx.data.globalMeshletCommandBufferAddr, indirectIdx), instCount);
     } else {
         slotIndex = atomicAdd(GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(
-            ctx.data.globalIndirectCommandBufferAddr, indirectIdx), 1u);
+            ctx.data.globalIndirectCommandBufferAddr, indirectIdx), instCount);
     }
 
     // The fast path bypasses the mesh-culling pass, so it must publish the
@@ -268,9 +274,16 @@ bool BfEmitMeshDraw(
         atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.data.globalDrawCountBufferAddr), 1u);
     }
 
-    GET_INSTANCE(ctx.data.globalInstanceIndexBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) = payload;
-    GET_INSTANCE_META(ctx.data.globalInstanceMetaBufferAddr, meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex) =
-        GpuInstanceMeta(modelDense, transformDense, materialOffset, lodFade);
+    uint baseOffset = meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex;
+    for (uint k = 0u; k < instCount; ++k) {
+        uint fade = lodFade;
+        if (meshAlloc.instanceCount > 0u) {
+            fade |= ((meshAlloc.instanceStart + k) & BF_LOD_FADE_MESH_MASK) << BF_LOD_FADE_MESH_SHIFT;
+        }
+        GET_INSTANCE(ctx.data.globalInstanceIndexBufferAddr, baseOffset + k) = payload;
+        GET_INSTANCE_META(ctx.data.globalInstanceMetaBufferAddr, baseOffset + k) =
+            GpuInstanceMeta(modelDense, transformDense, materialOffset, fade);
+    }
     return true;
 }
 
@@ -312,6 +325,239 @@ bool BfEmitLodDraws(
             sel.fade | (1u << BF_LOD_FADE_COARSE_BIT));
     }
     return emitted;
+}
+
+// BfMeshSliceHasDraw reports whether one (mesh, lod) allocation can draw the
+// requested pipeline/material bucket. Crossfade relies on both slices being
+// present, otherwise the dither would punch holes in the surface.
+bool BfMeshSliceHasDraw(
+    FrameContextBuffer ctx,
+    uint meshAllocBase,
+    uint lod,
+    uint pipeIdx,
+    uint matType
+) {
+    if (lod >= LOD_ASSET_SLOTS) return false;
+    MeshAllocationInfo slice = GET_MESH_ALLOC(
+        ctx.data.globalMeshAllocationBufferAddr, meshAllocBase + lod);
+    return slice.activeTypes[pipeIdx][matType] == 1u && slice.instanceCount > 0u;
+}
+
+// BfResolveMaskedLod picks the nearest LOD present in `mask` to `desired`,
+// walking finer first and then coarser. A shared placement is only baked at
+// the bits in its mask, so an unmasked level would otherwise drop the draw.
+uint BfResolveMaskedLod(uint mask, uint desired, uint lodCount) {
+    if (lodCount == 0u) return 0u;
+    desired = min(desired, lodCount - 1u);
+    for (uint l = desired + 1u; l > 0u; --l) {
+        uint idx = l - 1u;
+        if ((mask & (1u << idx)) != 0u) return idx;
+    }
+    for (uint l = desired + 1u; l < lodCount; ++l) {
+        if ((mask & (1u << l)) != 0u) return l;
+    }
+    return desired;
+}
+
+// BfEmitInstanceDraw appends one explicit placement to the indirect command of
+// a (mesh, lod) slice. Unlike BfEmitMeshDraw it reserves one slot at a time,
+// because per-instance culling admits a variable subset of the slice.
+bool BfEmitInstanceDraw(
+    FrameContextBuffer ctx,
+    MeshAllocationInfo meshAlloc,
+    uint pipeIdx,
+    uint matType,
+    uint payload,
+    uint modelDense,
+    uint transformDense,
+    uint materialOffset,
+    uint instanceIndex,
+    uint lodFade
+) {
+    if (meshAlloc.activeTypes[pipeIdx][matType] != 1u) return false;
+
+    uint slotIndex = 0u;
+    uint indirectIdx = meshAlloc.indirectIndices[pipeIdx][matType];
+    if (pipeIdx == PIPELINE_MESHLET) {
+        slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
+            ctx.data.globalMeshletCommandBufferAddr, indirectIdx), 1u);
+    } else {
+        slotIndex = atomicAdd(GET_GLOBAL_TRADITIONAL_INSTANCE_COUNT(
+            ctx.data.globalIndirectCommandBufferAddr, indirectIdx), 1u);
+    }
+
+    if (pipeIdx != PIPELINE_MESHLET && slotIndex == 0u && BF_BUFFER_PRESENT(ctx.data.globalDrawCountBufferAddr)) {
+        atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.data.globalDrawCountBufferAddr), 1u);
+    }
+
+    uint writeIndex = meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex;
+    uint fade = lodFade | ((instanceIndex & BF_LOD_FADE_MESH_MASK) << BF_LOD_FADE_MESH_SHIFT);
+    GET_INSTANCE(ctx.data.globalInstanceIndexBufferAddr, writeIndex) = payload;
+    GET_INSTANCE_META(ctx.data.globalInstanceMetaBufferAddr, writeIndex) =
+        GpuInstanceMeta(modelDense, transformDense, materialOffset, fade);
+    return true;
+}
+
+// BfEmitInstancedLodDraws culls and LOD-selects each placement in a model's
+// GpuMeshInstance table.
+//
+// A single-bit LOD mask marks a placement baked for one generated LOD (the
+// foliage per-LOD socket sets); it follows the mesh-level selection so LOD sets
+// never mix. A multi-bit mask marks a placement shared across LODs; it selects
+// its own LOD from its own world bounds. Every surviving placement is emitted to
+// the slice matching its selected LOD.
+//
+// Requires CullingMath.glsl and Occlusion.glsl to be included before this file.
+bool BfEmitInstancedLodDraws(
+    FrameContextBuffer ctx,
+    ModelAllocationInfo modelAlloc,
+    GpuModelAddresses addrs,
+    uint meshIndex,
+    uint pipeIdx,
+    uint matType,
+    LodSelection meshSel,
+    mat4 entityTransform,
+    bool parentFullyInside,
+    CameraComponent camera,
+    sampler2D depthPyramid,
+    uint occlusionMode,
+    float globalBias,
+    uint sceneLodCount,
+    uint payload,
+    uint modelDense,
+    uint transformDense,
+    uint materialOffset
+) {
+    uint meshAllocBase = modelAlloc.meshAllocationOffset + meshIndex * LOD_ASSET_SLOTS;
+    uint lodCount = min(sceneLodCount, modelAlloc.lodCount);
+    if (lodCount == 0u) lodCount = 1u;
+    lodCount = min(lodCount, LOD_ASSET_SLOTS);
+
+    bool testFrustum = !parentFullyInside && ctx.data.enableMeshFrustumCulling == 1;
+    bool skinned = addrs.skinModelIndex != 0xFFFFFFFFu;
+    bool testOcclusion = !skinned && ctx.data.enableMeshOcclusionCulling == 1;
+    vec2 screenRes = vec2(ctx.data.screenWidth, ctx.data.screenHeight);
+    bool crossfadeMaterial = matType < 4u && pipeIdx != PIPELINE_MESHLET;
+
+    bool emitted = false;
+    for (uint lod = 0u; lod < lodCount; ++lod) {
+        MeshAllocationInfo slice = GET_MESH_ALLOC(
+            ctx.data.globalMeshAllocationBufferAddr, meshAllocBase + lod);
+        if (slice.activeTypes[pipeIdx][matType] != 1u) continue;
+        if (slice.instanceCount == 0u) continue;
+
+        // Mesh-level crossfade for single-LOD placements.
+        bool meshFade = crossfadeMaterial && meshSel.fade > 0u &&
+            BfMeshSliceHasDraw(ctx, meshAllocBase, meshSel.lod, pipeIdx, matType);
+        bool meshFineHere = (lod == meshSel.lod);
+        bool meshCoarseHere = meshFade && (lod == meshSel.coarseLod) &&
+            (meshSel.coarseLod != meshSel.lod);
+        bool meshMatches = meshFineHere || meshCoarseHere;
+        uint meshFadeValue = 0u;
+        if (meshFineHere && meshFade) {
+            meshFadeValue = meshSel.fade;
+        } else if (meshCoarseHere) {
+            meshFadeValue = meshSel.fade | (1u << BF_LOD_FADE_COARSE_BIT);
+        }
+
+        for (uint k = 0u; k < slice.instanceCount; ++k) {
+            uint instanceIndex = slice.instanceStart + k;
+            GpuMeshInstance inst = addrs.meshInstances.data[instanceIndex];
+            uint mask = inst.lodMask;
+            if ((mask & (1u << lod)) == 0u) continue;
+            bool singleLod = (mask & (mask - 1u)) == 0u;
+
+            // Single-LOD placements follow the mesh-level selection; skip before
+            // the bounds work when this slice is not part of that selection.
+            if (singleLod && !meshMatches) continue;
+
+            vec3 worldMin;
+            vec3 worldMax;
+            TransformAABB(inst.boundsMin, inst.boundsMax, entityTransform, worldMin, worldMax);
+            vec3 center = (worldMin + worldMax) * 0.5;
+            vec3 halfExtents = (worldMax - worldMin) * 0.5;
+            float radius = length(halfExtents);
+
+            if (testFrustum) {
+                uint vis = TestFrustum(center, radius, worldMin, worldMax, camera);
+                if (vis == INTERSECTION_OUTSIDE) continue;
+            }
+            if (testOcclusion && IsAABBOccludedByMode(
+                worldMin, worldMax,
+                camera.view, camera.projVulkan, camera.params.x, camera.params.y,
+                depthPyramid, screenRes, occlusionMode)) {
+                continue;
+            }
+
+            uint fade = meshFadeValue;
+            if (!singleLod) {
+                float screenSizePixels = CalculateSphereScreenSizePerspective(
+                    center, radius, camera.view, camera.projVulkan, camera.params.x, screenRes);
+                float cameraDistance = length(center - camera.eye.xyz);
+                LodSelection instSel = BfSelectLod(
+                    modelAlloc, addrs.lodDescriptors, meshIndex, screenSizePixels,
+                    radius, cameraDistance, globalBias, sceneLodCount);
+                uint resolvedFine = BfResolveMaskedLod(mask, instSel.lod, lodCount);
+                uint resolvedCoarse = BfResolveMaskedLod(mask, instSel.coarseLod, lodCount);
+                bool fineHere = (lod == resolvedFine);
+                bool fineDrawable = BfMeshSliceHasDraw(
+                    ctx, meshAllocBase, resolvedFine, pipeIdx, matType);
+                bool coarseAllowed = crossfadeMaterial && instSel.fade > 0u &&
+                    resolvedCoarse != resolvedFine && fineDrawable &&
+                    BfMeshSliceHasDraw(ctx, meshAllocBase, resolvedCoarse, pipeIdx, matType);
+                bool coarseHere = coarseAllowed && (lod == resolvedCoarse);
+                if (!fineHere && !coarseHere) continue;
+                fade = 0u;
+                if (coarseHere) {
+                    fade = instSel.fade | (1u << BF_LOD_FADE_COARSE_BIT);
+                } else if (coarseAllowed) {
+                    fade = instSel.fade;
+                }
+            }
+
+            if (BfEmitInstanceDraw(
+                ctx, slice, pipeIdx, matType, payload,
+                modelDense, transformDense, materialOffset, instanceIndex, fade)) {
+                emitted = true;
+            }
+        }
+    }
+    return emitted;
+}
+
+// BfEmitMeshDraws is the shared emit entry point used by every culling variant.
+// Instanced models cull/select per placement; legacy models keep the single
+// mesh-slice emit.
+bool BfEmitMeshDraws(
+    FrameContextBuffer ctx,
+    ModelAllocationInfo modelAlloc,
+    GpuModelAddresses addrs,
+    uint meshIndex,
+    uint pipeIdx,
+    uint matType,
+    LodSelection sel,
+    mat4 entityTransform,
+    bool parentFullyInside,
+    CameraComponent camera,
+    sampler2D depthPyramid,
+    uint occlusionMode,
+    float globalBias,
+    uint sceneLodCount,
+    uint payload,
+    uint modelDense,
+    uint transformDense,
+    uint materialOffset
+) {
+    if (BF_BUFFER_PRESENT(addrs.meshInstances)) {
+        return BfEmitInstancedLodDraws(
+            ctx, modelAlloc, addrs, meshIndex, pipeIdx, matType, sel,
+            entityTransform, parentFullyInside, camera, depthPyramid,
+            occlusionMode, globalBias, sceneLodCount, payload,
+            modelDense, transformDense, materialOffset);
+    }
+    return BfEmitLodDraws(
+        ctx, modelAlloc.meshAllocationOffset + meshIndex * LOD_ASSET_SLOTS,
+        pipeIdx, matType, sel, payload, modelDense, transformDense, materialOffset);
 }
 
 #endif

@@ -316,6 +316,26 @@ Gpu_Meshlet_Collider :: struct {
 	padding2:  f32,
 }
 
+// Mirrors Mesh.glsl::GpuMeshInstance. One placement of a model base mesh:
+// transform + inverse-transpose for shading, optional model-space wind payload
+// for modular foliage, and the model-space AABB + LOD mask used by the culling
+// shaders for per-placement frustum/occlusion culling and LOD selection.
+Gpu_Mesh_Instance :: struct {
+	transform:    [16]f32,
+	transform_it: [16]f32,
+	wind_pivot:   [3]f32,
+	wind_packed:  u32,
+	bounds_min:   [3]f32,
+	lod_mask:     u32,
+	bounds_max:   [3]f32,
+	_pad:         u32,
+}
+#assert(size_of(Gpu_Mesh_Instance) == 176)
+#assert(offset_of(Gpu_Mesh_Instance, wind_packed) == 140)
+#assert(offset_of(Gpu_Mesh_Instance, bounds_min) == 144)
+#assert(offset_of(Gpu_Mesh_Instance, lod_mask) == 156)
+#assert(offset_of(Gpu_Mesh_Instance, bounds_max) == 160)
+
 // Mirrors Mesh.glsl::GpuModelAddresses. Sub-buffers are fetched by
 // buffer_device_address, so their addresses must be written here for the
 // culling and shading shaders to reach them through FrameGlobalContext.
@@ -358,8 +378,9 @@ Gpu_Model_Addresses :: struct {
 	skin_model_index:     u32,
 	// BMODEL_WIND_FLAG_* set for this model.
 	wind_flags:           u32,
-	// Keeps GpuMeshCollider (vec3, 16-byte alignment) at byte 192.
-	_std430_pad1:         [2]u32,
+	// Optional per-mesh-instance transform/wind table (Gpu_Mesh_Instance). Zero
+	// for legacy models without explicit mesh instances.
+	mesh_instances:       u64,
 
 	global_collider: Gpu_Mesh_Collider,
 }
@@ -372,6 +393,7 @@ Gpu_Model_Addresses :: struct {
 #assert(offset_of(Gpu_Model_Addresses, wind_params1) == 160)
 #assert(offset_of(Gpu_Model_Addresses, skin_model_index) == 176)
 #assert(offset_of(Gpu_Model_Addresses, wind_flags) == 180)
+#assert(offset_of(Gpu_Model_Addresses, mesh_instances) == 184)
 #assert(offset_of(Gpu_Model_Addresses, global_collider) == 192)
 #assert(size_of(Gpu_Model_Addresses) == 240)
 
@@ -501,7 +523,10 @@ Gpu_Mesh_Allocation :: struct {
 	material_class:      u32,
 	// Shadow caster class (SHADOW_CASTER_CLASS_*), copied into Gpu_Draw_Group.
 	shadow_class:        u32,
-	padding:             u32,
+	// Range in the model's Gpu_Mesh_Instance table; each visible entity emits
+	// instance_start..instance_start+instance_count into this command.
+	instance_start:      u32,
+	instance_count:      u32,
 	indirect_indices:    [PIPELINE_COUNT][MATERIAL_RENDER_COUNT]u32,
 	instance_offsets:    [PIPELINE_COUNT][MATERIAL_RENDER_COUNT]u32,
 	active_types:        [PIPELINE_COUNT][MATERIAL_RENDER_COUNT]u32,

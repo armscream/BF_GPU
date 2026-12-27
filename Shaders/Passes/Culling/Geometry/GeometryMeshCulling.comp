@@ -182,10 +182,12 @@ void bf_cull_body(FrameContextBuffer ctx) {
         // mirror (Gpu_Draw_Group.instanceOffset) points at the same slot, and the
         // compaction pass emits the command from it.
         uint payload = SET_BIT_TO(pureEntityId, 31, visibility == INTERSECTION_INSIDE);
-        BfEmitLodDraws(
-            ctx, mAlloc.meshAllocationOffset + (m * 4),
-            pipeIdx, matType, sel, payload,
-            sparseIdx, transformIdx, modelComp.materialOffset);
+        BfEmitMeshDraws(
+            ctx, mAlloc, addrs, m,
+            pipeIdx, matType, sel,
+            transform.transform, visibility == INTERSECTION_INSIDE,
+            camera, depthPyramid, pc.occlusionMode, pc.lodBias, pc.lodCount,
+            payload, sparseIdx, transformIdx, modelComp.materialOffset);
     }
 }
 

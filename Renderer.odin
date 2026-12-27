@@ -1306,11 +1306,10 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		cluster_far,
 	)
 
-	// GPU culling authored the per-visible-instance meta table this frame; the
-	// CPU visibility bridge writes the instance list on the host without it.
-	if !s.gpu.cpu_visibility {
-		s.frame_ctx.frame_ctx.instance_meta_valid = 1
-	}
+	// Both culling paths author the per-visible-instance meta table: GPU
+	// culling writes it in the visibility pass, the CPU bridge fills the host
+	// mirror that uploads with the instance list.
+	s.frame_ctx.frame_ctx.instance_meta_valid = 1
 
 	// Time is frame-indexed at 60 Hz so captures are deterministic.
 	{

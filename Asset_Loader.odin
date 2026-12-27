@@ -625,6 +625,8 @@ asset_evict_model :: proc(
 		// max_instances == 0 marks the allocation dead: the range assigner skips
 		// it, returning its instance slots to the cursor.
 		alloc.max_instances = 0
+		if alloc_index < len(gpu.model_instance_scales) do gpu.model_instance_scales[alloc_index] = 0
+		if alloc_index < len(gpu.model_instance_bases) do gpu.model_instance_bases[alloc_index] = INVALID_INDEX
 		mesh_end := alloc.mesh_alloc_offset + alloc.mesh_alloc_count
 		for mi in int(alloc.mesh_alloc_offset)..<int(mesh_end) {
 			if mi >= len(gpu.mesh_allocations.data) do break
@@ -1937,6 +1939,13 @@ Model_Slot :: struct {
 	use_meshlets: bool,
 	// has_vertex_wind marks a .bmesh carrying a per-vertex wind payload.
 	has_vertex_wind: bool,
+	// Explicit mesh instances: per-LOD ranges into Decoded_Model.mesh_instances.
+	// A base mesh can participate in different LODs with different socket sets,
+	// so each baked LOD gets its own contiguous instance slice. Legacy models
+	// carry one identity instance (start 0, count 1) on every LOD.
+	instance_starts:    [ASSET_LOD_SLOTS]u32,
+	instance_counts:    [ASSET_LOD_SLOTS]u32,
+	has_instance_wind:  bool,
 	// Shadow caster class derived from the material and model wind flags.
 	shadow_class: u32,
 	submesh_dequant: formats.Gpu_Mesh_Dequant,
@@ -2142,6 +2151,11 @@ Decoded_Model :: struct {
 	// socket_nodes is the .bmodel named-node table, owned. Transferred to the
 	// GPU_Model on commit; freed otherwise.
 	socket_nodes: []Socket_Node,
+	// Explicit mesh instances (Gpu_Mesh_Instance), owned. Ordered by base slot
+	// and LOD, referenced by Model_Slot.instance_starts/counts.
+	mesh_instances:      []Gpu_Mesh_Instance,
+	has_mesh_instances:  bool,
+	has_instance_wind:   bool,
 
 	model_flags:    u32,
 	model_wind:    formats.BMODEL_Wind_Input,
@@ -2241,6 +2255,7 @@ decoded_model_destroy :: proc(loader: ^Asset_Loader, d: ^Decoded_Model) {
 	if len(d.source) > 0 do delete(d.source, loader.allocator)
 	if len(d.error) > 0 do delete(d.error, loader.allocator)
 	if len(d.skel_source) > 0 do delete(d.skel_source, loader.allocator)
+	if d.mesh_instances != nil do delete(d.mesh_instances, loader.allocator)
 	socket_nodes_destroy(d.socket_nodes, loader.allocator)
 	if d.pos_blob != nil do delete(d.pos_blob, loader.allocator)
 	if d.attr_blob != nil do delete(d.attr_blob, loader.allocator)
@@ -2253,6 +2268,221 @@ decoded_model_destroy :: proc(loader: ^Asset_Loader, d: ^Decoded_Model) {
 	if d.meshlet_triangles != nil do delete(d.meshlet_triangles, loader.allocator)
 	if d.meshlet_draws != nil do delete(d.meshlet_draws, loader.allocator)
 	d^ = {}
+}
+
+@(private)
+loader_bounds_valid :: proc(bounds_min, bounds_max: [3]f32) -> bool {
+	for axis in 0 ..< 3 {
+		if !(bounds_max[axis] > bounds_min[axis]) do return false
+		if math.is_nan(bounds_min[axis]) || math.is_nan(bounds_max[axis]) ||
+		   math.is_inf(bounds_min[axis], 0) || math.is_inf(bounds_max[axis], 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// loader_transform_bounds transforms an AABB by a model-space mesh-instance
+// matrix so base-mesh colliders cover every socket placement.
+@(private)
+loader_transform_bounds :: proc(
+	bounds_min, bounds_max: [3]f32,
+	m: mth.Mat4,
+) -> (out_min, out_max: [3]f32) {
+	out_min = {1e30, 1e30, 1e30}
+	out_max = {-1e30, -1e30, -1e30}
+	for corner in 0 ..< 8 {
+		p := mth.Vec3 {
+			(corner & 1) != 0 ? bounds_max[0] : bounds_min[0],
+			(corner & 2) != 0 ? bounds_max[1] : bounds_min[1],
+			(corner & 4) != 0 ? bounds_max[2] : bounds_min[2],
+		}
+		world := mth.mat4_transform_point(m, p)
+		for axis in 0 ..< 3 {
+			out_min[axis] = min(out_min[axis], world[axis])
+			out_max[axis] = max(out_max[axis], world[axis])
+		}
+	}
+	return
+}
+
+@(private)
+loader_collider_from_bounds :: proc(bounds_min, bounds_max: [3]f32) -> formats.Gpu_Mesh_Collider {
+	center := formats.Vec3 {
+		x = (bounds_min[0] + bounds_max[0]) * 0.5,
+		y = (bounds_min[1] + bounds_max[1]) * 0.5,
+		z = (bounds_min[2] + bounds_max[2]) * 0.5,
+	}
+	half := mth.Vec3 {
+		(bounds_max[0] - bounds_min[0]) * 0.5,
+		(bounds_max[1] - bounds_min[1]) * 0.5,
+		(bounds_max[2] - bounds_min[2]) * 0.5,
+	}
+	return formats.Gpu_Mesh_Collider {
+		center   = center,
+		radius   = math.sqrt(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]),
+		aabb_min = formats.Vec3{x = bounds_min[0], y = bounds_min[1], z = bounds_min[2]},
+		aabb_max = formats.Vec3{x = bounds_max[0], y = bounds_max[1], z = bounds_max[2]},
+	}
+}
+
+// loader_expand_mesh_instances converts explicit BMODEL_Mesh_Instance records
+// into per-LOD Gpu_Mesh_Instance slices. An instance carries a LOD mask so a
+// socket set can shrink at higher LODs; each (base slot, LOD) range ends up
+// contiguous so the culling shader can walk instanceStart..instanceStart+count.
+// Each record stores its transformed model-space bounds and clipped LOD mask so
+// culling can reject and select LOD per placement. It also unions the
+// transformed base-mesh bounds per slot, which stays the mesh-level collider.
+@(private)
+loader_expand_mesh_instances :: proc(
+	slots: []Model_Slot,
+	explicit: []formats.BMODEL_Mesh_Instance,
+	allocator: mem.Allocator,
+) -> (
+	instances: []Gpu_Mesh_Instance,
+	has_wind: bool,
+	err: string,
+	ok: bool,
+) {
+	if len(slots) == 0 do return nil, false, "model has no mesh slots", false
+	for &slot in slots {
+		slot.instance_starts = {}
+		slot.instance_counts = {}
+		slot.has_instance_wind = false
+	}
+	// Snapshot each base mesh's local bounds before instance transforms overwrite
+	// slot.bounds_min/max with the world-space union.
+	source_min := make([][3]f32, len(slots), allocator)
+	defer delete(source_min, allocator)
+	source_max := make([][3]f32, len(slots), allocator)
+	defer delete(source_max, allocator)
+	for &slot, slot_i in slots {
+		local_min := slot.bounds_min
+		local_max := slot.bounds_max
+		if !loader_bounds_valid(local_min, local_max) {
+			local_min = {
+				slot.submesh_collider.aabb_min.x,
+				slot.submesh_collider.aabb_min.y,
+				slot.submesh_collider.aabb_min.z,
+			}
+			local_max = {
+				slot.submesh_collider.aabb_max.x,
+				slot.submesh_collider.aabb_max.y,
+				slot.submesh_collider.aabb_max.z,
+			}
+		}
+		source_min[slot_i] = local_min
+		source_max[slot_i] = local_max
+	}
+	counts := make([]u32, len(slots) * ASSET_LOD_SLOTS, allocator)
+	defer delete(counts, allocator)
+	for raw in explicit {
+		if raw.mesh_index >= u32(len(slots)) {
+			return nil, false, "mesh instance references an invalid base mesh", false
+		}
+		slot := &slots[int(raw.mesh_index)]
+		avail := min(slot.lod_count, u32(ASSET_LOD_SLOTS))
+		avail_mask: u32 = avail >= u32(ASSET_LOD_SLOTS) ? (u32(1) << ASSET_LOD_SLOTS) - 1 : (u32(1) << avail) - 1
+		mask := formats.bmodel_instance_lod_mask(raw.flags) & avail_mask
+		for lod in 0 ..< ASSET_LOD_SLOTS {
+			if (mask & (u32(1) << u32(lod))) != 0 {
+				counts[int(raw.mesh_index) * ASSET_LOD_SLOTS + lod] += 1
+			}
+		}
+	}
+	cursor := make([]u32, len(slots) * ASSET_LOD_SLOTS, allocator)
+	defer delete(cursor, allocator)
+	total: u32 = 0
+	for slot_i in 0 ..< len(slots) {
+		for lod in 0 ..< ASSET_LOD_SLOTS {
+			idx := slot_i * ASSET_LOD_SLOTS + lod
+			cursor[idx] = total
+			slots[slot_i].instance_starts[lod] = total
+			slots[slot_i].instance_counts[lod] = counts[idx]
+			total += counts[idx]
+		}
+	}
+
+	converted := make([]Gpu_Mesh_Instance, len(explicit), allocator)
+	defer delete(converted, allocator)
+	masks := make([]u32, len(explicit), allocator)
+	defer delete(masks, allocator)
+	bounds_set := make([]bool, len(slots), allocator)
+	defer delete(bounds_set, allocator)
+	for raw, raw_i in explicit {
+		slot := &slots[int(raw.mesh_index)]
+		avail := min(slot.lod_count, u32(ASSET_LOD_SLOTS))
+		avail_mask: u32 = avail >= u32(ASSET_LOD_SLOTS) ? (u32(1) << ASSET_LOD_SLOTS) - 1 : (u32(1) << avail) - 1
+		mask := formats.bmodel_instance_lod_mask(raw.flags) & avail_mask
+		masks[raw_i] = mask
+		if mask == 0 do continue
+
+		position := mth.Vec3{raw.position[0], raw.position[1], raw.position[2]}
+		scale := mth.Vec3{raw.scale[0], raw.scale[1], raw.scale[2]}
+		valid := true
+		for axis in 0 ..< 3 {
+			if !(scale[axis] > 0) || math.is_nan(position[axis]) || math.is_nan(scale[axis]) {
+				valid = false
+			}
+		}
+		if !valid {
+			return nil, false, "mesh instance has an invalid transform", false
+		}
+		rotation := quaternion(
+			w = raw.rotation[3], x = raw.rotation[0], y = raw.rotation[1], z = raw.rotation[2],
+		)
+		if raw.rotation[0] * raw.rotation[0] + raw.rotation[1] * raw.rotation[1] +
+		   raw.rotation[2] * raw.rotation[2] + raw.rotation[3] * raw.rotation[3] <= 1e-8 {
+			rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
+		}
+		instance_mat := mth.mat4_from_trs(position, rotation, scale)
+		instance_it := mat4_from_mat3(mat3_normal_from_mat4(instance_mat))
+		wind := (raw.flags & formats.BMODEL_INSTANCE_FLAG_WIND) != 0
+		slot_i := int(raw.mesh_index)
+		trans_min, trans_max := loader_transform_bounds(
+			source_min[slot_i], source_max[slot_i], instance_mat,
+		)
+		dst := &converted[raw_i]
+		dst.transform = instance_mat
+		dst.transform_it = instance_it
+		dst.wind_pivot = raw.wind_pivot
+		dst.wind_packed = wind ? raw.wind_packed : 0
+		dst.bounds_min = trans_min
+		dst.bounds_max = trans_max
+		dst.lod_mask = mask
+		if wind {
+			slot.has_instance_wind = true
+			has_wind = true
+		}
+		if !bounds_set[slot_i] {
+			slot.bounds_min = trans_min
+			slot.bounds_max = trans_max
+			bounds_set[slot_i] = true
+		} else {
+			for axis in 0 ..< 3 {
+				slot.bounds_min[axis] = min(slot.bounds_min[axis], trans_min[axis])
+				slot.bounds_max[axis] = max(slot.bounds_max[axis], trans_max[axis])
+			}
+		}
+	}
+	for &slot, slot_i in slots {
+		if !bounds_set[slot_i] do continue
+		slot.submesh_collider = loader_collider_from_bounds(slot.bounds_min, slot.bounds_max)
+	}
+
+	instances = make([]Gpu_Mesh_Instance, int(total), allocator)
+	for raw, raw_i in explicit {
+		mask := masks[raw_i]
+		if mask == 0 do continue
+		slot_i := int(raw.mesh_index)
+		for lod in 0 ..< ASSET_LOD_SLOTS {
+			if (mask & (u32(1) << u32(lod))) == 0 do continue
+			idx := slot_i * ASSET_LOD_SLOTS + lod
+			instances[cursor[idx]] = converted[raw_i]
+			cursor[idx] += 1
+		}
+	}
+	return instances, has_wind, "", true
 }
 
 // loader_decode_model reads and packs one model on a gather worker. It performs
@@ -2361,7 +2591,7 @@ loader_decode_model :: proc(
 		decoded.model_min = mth.Vec3{model.bounds_min[0], model.bounds_min[1], model.bounds_min[2]}
 		decoded.model_max = mth.Vec3{model.bounds_max[0], model.bounds_max[1], model.bounds_max[2]}
 
-		for entry in view.meshes[model.mesh_offset:][:model.mesh_count] {
+		for entry, entry_index in view.meshes[model.mesh_offset:][:model.mesh_count] {
 			source := formats.bmodel_mesh_source(&view, entry)
 			mesh_bytes, mesh_ok, mesh_new := loader_read_bmesh(loader, source)
 			if !mesh_ok {
@@ -2397,6 +2627,13 @@ loader_decode_model :: proc(
 			wind_count := int(slot.submesh.vertex_count)
 			slot.has_vertex_wind = wind_count > 0 &&
 				len(mesh_view.vertex_wind) >= (wind_start + wind_count) * size_of(formats.Gpu_Vertex_Wind)
+			// An explicit per-mesh material name override lets shared modular
+			// meshes bind a species material slot without recooking the source.
+			global_mesh_index := int(model.mesh_offset) + entry_index
+			if override_name := formats.bmodel_mesh_material_name(&view, global_mesh_index);
+			   len(override_name) > 0 {
+				slot.material_name = override_name
+			}
 			// The name borrows the cached .bmesh view and the material source
 			// borrows the cache-owned .bmodel view; clone both so the decoded
 			// model owns them across the decode -> commit hand-off.
@@ -2407,6 +2644,41 @@ loader_decode_model :: proc(
 				slot.material_source = strings.clone(material_source, loader.allocator)
 			}
 			append(&slots, slot)
+		}
+
+		// Expand explicit mesh instances (one base mesh drawn at N socket
+		// transforms). Legacy models keep one identity instance per base mesh.
+		explicit_instances: []formats.BMODEL_Mesh_Instance
+		if len(view.mesh_instance_ranges) > 0 && int(cell_index) < len(view.mesh_instance_ranges) {
+			range := view.mesh_instance_ranges[int(cell_index)]
+			if int(range.offset) + int(range.count) > len(view.mesh_instances) {
+				decoded.status = .Failed
+				decoded.error = strings.clone("mesh instance range is out of bounds", loader.allocator)
+				decoded.total_bytes = total_bytes
+				return
+			}
+			explicit_instances = view.mesh_instances[int(range.offset):][:int(range.count)]
+		}
+		if len(explicit_instances) > 0 {
+			instances, instance_wind, inst_err, inst_ok := loader_expand_mesh_instances(
+				slots[:], explicit_instances, loader.allocator,
+			)
+			if !inst_ok {
+				decoded.status = .Failed
+				decoded.error = strings.clone(inst_err, loader.allocator)
+				decoded.total_bytes = total_bytes
+				return
+			}
+			decoded.mesh_instances = instances
+			decoded.has_mesh_instances = true
+			decoded.has_instance_wind = instance_wind
+		} else {
+			for &slot in slots {
+				for lod in 0 ..< ASSET_LOD_SLOTS {
+					slot.instance_starts[lod] = 0
+					slot.instance_counts[lod] = 1
+				}
+			}
 		}
 	} else if shared {
 		// BMODEL magic but unparseable: do not fall through to the legacy path,
@@ -2448,6 +2720,10 @@ loader_decode_model :: proc(
 		slot.mesh_key = strings.clone(record_source, loader.allocator)
 		slot.bounds_min = mth.Vec3{slot.submesh_collider.aabb_min.x, slot.submesh_collider.aabb_min.y, slot.submesh_collider.aabb_min.z}
 		slot.bounds_max = mth.Vec3{slot.submesh_collider.aabb_max.x, slot.submesh_collider.aabb_max.y, slot.submesh_collider.aabb_max.z}
+		for lod in 0 ..< ASSET_LOD_SLOTS {
+			slot.instance_starts[lod] = 0
+			slot.instance_counts[lod] = 1
+		}
 		decoded.model_min = slot.bounds_min
 		decoded.model_max = slot.bounds_max
 		fmt.printfln("[BF_GPU] model %q has no .bmodel; using legacy single-mesh layout", record_source)
@@ -2464,10 +2740,19 @@ loader_decode_model :: proc(
 	loader_merge_bmesh_sockets(&decoded, slots[:], loader.allocator)
 
 	// Mesh shader models need cooked meshlet clusters. When the .bmesh has none
-	// the mesh registers on the traditional pipeline. Wind-animated foliage stays
-	// on the traditional pipeline so the GPU wind payload is evaluated.
+	// the mesh registers on the traditional pipeline. Wind-animated foliage and
+	// instanced modular models stay on the traditional pipeline so the per-vertex
+	// wind payload and per-mesh-instance transform are evaluated.
 	for &slot in slots {
-		slot.use_meshlets = meshlets_enabled && len(slot.meshlet_descriptors) > 0 && !slot.has_vertex_wind
+		slot.use_meshlets = meshlets_enabled && len(slot.meshlet_descriptors) > 0 &&
+			!slot.has_vertex_wind && !decoded.has_mesh_instances
+		if decoded.has_mesh_instances {
+			slot.meshlet_descriptors = nil
+			slot.meshlet_vertices = nil
+			slot.meshlet_triangles = nil
+			slot.meshlet_colliders = nil
+			slot.meshlet_draws = nil
+		}
 	}
 
 	// -- compute the packed layout --
@@ -2765,7 +3050,8 @@ loader_decode_model :: proc(
 	decoded.global_max = global_max
 	decoded.payload_bytes = u64(pos_bytes + attr_bytes + index_bytes + meta_size +
 		wind_bytes + meshlet_descriptor_bytes + meshlet_collider_bytes + meshlet_vertex_bytes +
-		meshlet_triangle_bytes + meshlet_draw_bytes)
+		meshlet_triangle_bytes + meshlet_draw_bytes +
+		len(decoded.mesh_instances) * size_of(Gpu_Mesh_Instance))
 	decoded.total_bytes = total_bytes
 	decoded.slots = slots
 	keep_slots = true
@@ -2917,6 +3203,22 @@ loader_commit_model :: proc(
 		return .Failed, d.total_bytes
 	}
 
+	instance_bytes := len(d.mesh_instances) * size_of(Gpu_Mesh_Instance)
+	instance_buffer, instance_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Mesh_Descriptor_Data, .Storage_Buffer, .Shader_Device_Address},
+		instance_bytes,
+		"mesh instance buffer creation failed",
+	)
+	if !instance_ok {
+		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
+		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
+		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
+		if meta_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meta_buffer)
+		if wind_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(wind_buffer)
+		return .Failed, d.total_bytes
+	}
+
 	meshlet_desc_buffer, md_ok := loader_alloc_payload(
 		loader, backend, record_id, record_source,
 		Gpu_Buffer_Usage{.Meshlet_Descriptor_Data, .Storage_Buffer, .Shader_Device_Address},
@@ -2953,6 +3255,7 @@ loader_commit_model :: proc(
 		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
 		if meta_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meta_buffer)
 		if wind_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(wind_buffer)
+		if instance_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(instance_buffer)
 		if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_desc_buffer)
 		if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_coll_buffer)
 		if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_vtx_buffer)
@@ -2971,6 +3274,7 @@ loader_commit_model :: proc(
 	if attr_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, attr_buffer, d.attr_blob)
 	if index_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, index_buffer, d.index_blob)
 	if wind_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, wind_buffer, d.wind_blob)
+	if instance_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, instance_buffer, mem.slice_to_bytes(d.mesh_instances))
 	if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_desc_buffer, mem.slice_to_bytes(d.meshlet_descriptors))
 	if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_coll_buffer, mem.slice_to_bytes(d.meshlet_colliders))
 	if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_vtx_buffer, mem.slice_to_bytes(d.meshlet_vertices))
@@ -2982,6 +3286,7 @@ loader_commit_model :: proc(
 		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
 		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
 		if wind_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(wind_buffer)
+		if instance_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(instance_buffer)
 		if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_desc_buffer)
 		if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_coll_buffer)
 		if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_vtx_buffer)
@@ -2996,6 +3301,7 @@ loader_commit_model :: proc(
 	attr_address := attr_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(attr_buffer) : u64(0)
 	index_address := index_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(index_buffer) : u64(0)
 	wind_address := wind_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(wind_buffer) : u64(0)
+	instance_address := instance_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(instance_buffer) : u64(0)
 	// Real-index draws bind the shared index arena once and use absolute
 	// firstIndex values, so this model's index base inside the arena (in u32
 	// units) is folded into every command. A per-asset (non-arena) index buffer
@@ -3127,9 +3433,9 @@ loader_commit_model :: proc(
 	model.payload_buffers = {
 		pos_buffer, attr_buffer, index_buffer, meta_buffer, wind_buffer,
 		meshlet_desc_buffer, meshlet_coll_buffer, meshlet_vtx_buffer,
-		meshlet_tri_buffer, meshlet_draw_buffer,
+		meshlet_tri_buffer, meshlet_draw_buffer, instance_buffer,
 	}
-	model.payload_count   = 10
+	model.payload_count   = 11
 	model.socket_nodes    = d.socket_nodes
 	d.socket_nodes        = nil
 	model_id := gpu_model_register(store, record_id, model)
@@ -3173,6 +3479,9 @@ loader_commit_model :: proc(
 			wind_flags |= formats.BMODEL_WIND_FLAG_ENABLED | formats.BMODEL_WIND_FLAG_MATERIAL
 		}
 	}
+	if d.has_instance_wind {
+		wind_flags |= formats.BMODEL_WIND_FLAG_ENABLED | formats.BMODEL_WIND_FLAG_MATERIAL
+	}
 	for &slot in slots {
 		slot.shadow_class = loader_shadow_class_for_slot(
 			slot.material_name, wind_flags, skin_model_index != Gpu_SKIN_MODEL_ROOT,
@@ -3193,6 +3502,7 @@ loader_commit_model :: proc(
 		meshlet_draw_descriptors = meshlet_draw_address,
 		meshlet_colliders        = meshlet_coll_address,
 		node_transforms        = loader.node_address,
+		mesh_instances         = instance_address,
 		skin_model_index       = skin_model_index,
 		wind_flags             = wind_flags,
 		wind_params0 = mth.Vec4{
@@ -3217,7 +3527,7 @@ loader_commit_model :: proc(
 	}
 
 	// Model / mesh allocation tables + indirect commands.
-	loader_build_allocations(store, gpu, record_id, model_id, first_mesh, slots, slot_materials, index_arena_base_u32)
+	loader_build_allocations(store, gpu, record_id, model_id, first_mesh, slots, slot_materials, index_arena_base_u32, d.mesh_instances)
 	fmt.printfln("[BF_GPU] model %q registered modelId=%d meshes=%d commands=%d", record_source, model_id, len(slots), len(gpu.indirect_commands))
 
 	Core.asset_set_refs(loader.db, record_id, nil)
@@ -3443,6 +3753,7 @@ loader_build_allocations :: proc(
 	slots: []Model_Slot,
 	materials: []GPU_Material_ID,
 	index_arena_base_u32: u32,
+	instances: []Gpu_Mesh_Instance,
 ) {
 	// Highest LOD count across the model's meshes: the GPU selector must not pick
 	// a level past this, or the inactive slot silently drops the draw.
@@ -3459,8 +3770,19 @@ loader_build_allocations :: proc(
 		baked_lods = max(baked_lods, count)
 	}
 
+	// One entity expands to at most this many GPU instances on any command.
+	// Different LODs can carry different socket counts, so take the max across
+	// every (slot, LOD) range.
+	max_instances_per_entity: u32 = 1
+	for &slot in slots {
+		for lod in 0 ..< ASSET_LOD_SLOTS {
+			if slot.instance_counts[lod] > max_instances_per_entity {
+				max_instances_per_entity = slot.instance_counts[lod]
+			}
+		}
+	}
 	model_alloc := Gpu_Model_Allocation {
-		max_instances     = ASSET_INSTANCE_CAPACITY,
+		max_instances     = max(ASSET_INSTANCE_CAPACITY, max_instances_per_entity),
 		mesh_alloc_offset = u32(len(gpu.mesh_allocations.data)),
 		mesh_alloc_count  = u32(len(slots)) * ASSET_LOD_SLOTS,
 		lod_count         = baked_lods,
@@ -3468,6 +3790,15 @@ loader_build_allocations :: proc(
 		lod_override      = Core.ASSET_LOD_AUTO,
 	}
 	append(&gpu.model_allocations.data, model_alloc)
+	append(&gpu.model_instance_scales, max_instances_per_entity)
+	// CPU bridge mirror: only materialise the host copy when the bridge is
+	// active; the GPU path reads the device buffer.
+	instance_base: u32 = INVALID_INDEX
+	if gpu.cpu_visibility && len(instances) > 0 {
+		instance_base = u32(len(gpu.cpu_mesh_instances))
+		append(&gpu.cpu_mesh_instances, ..instances)
+	}
+	append(&gpu.model_instance_bases, instance_base)
 	gpu.model_allocations.dense_used = u32(len(gpu.model_allocations.data))
 	gpu_scene_mark_asset_dirty(gpu, .Global_Model_Allocation)
 
@@ -3514,8 +3845,13 @@ loader_build_allocations :: proc(
 			alloc := Gpu_Mesh_Allocation {
 				material_class = material_class,
 				shadow_class   = slot.shadow_class,
+				instance_start = slot.instance_starts[lod],
+				instance_count = slot.instance_counts[lod],
 			}
-			active := lod < int(slot.lod_count)
+			// A base mesh with no socket placement on this LOD has nothing to draw;
+			// skipping it keeps its command inactive so no stray instance index
+			// reaches a slot.
+			active := lod < int(slot.lod_count) && slot.instance_counts[lod] > 0
 			if active {
 				entry := Gpu_LOD_Descriptor{}
 				if lod < len(slot.lods) {

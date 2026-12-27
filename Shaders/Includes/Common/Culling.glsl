@@ -56,7 +56,9 @@ uint BfProxyMode(ModelAllocationInfo a, float distance) {
 struct MeshAllocationInfo { 
     uint descriptorIndex; 
     uint materialClass;
-    uint padding[2]; 
+    uint shadowClass;
+    uint instanceStart;
+    uint instanceCount;
     uint indirectIndices[PIPELINE_COUNT][MATERIAL_RENDER_COUNT];
     uint instanceOffsets[PIPELINE_COUNT][MATERIAL_RENDER_COUNT];
     uint activeTypes[PIPELINE_COUNT][MATERIAL_RENDER_COUNT];

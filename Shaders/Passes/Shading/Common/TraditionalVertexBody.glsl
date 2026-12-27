@@ -13,6 +13,7 @@
 #include "../../../Includes/Common/IndirectCommand.glsl"
 #include "../../../Includes/Common/ShadowCascade.glsl"
 #include "../../../Includes/Common/FoliageWind.glsl"
+#include "../../../Includes/Utils/LodFade.glsl"
 
 layout(location = 0) out vec3 outNormal;
 layout(location = 1) out vec4 outTangent;
@@ -101,12 +102,14 @@ void main() {
     uint transformDenseIndex;
     uint materialOffset;
     uint lodFade = 0u;
+    uint meshInstanceIndex = 0u;
     if (useInstanceMeta) {
         GpuInstanceMeta meta = GET_INSTANCE_META(ctxRef.data.globalInstanceMetaBufferAddr, instanceIndex);
         modelDenseIndex = meta.modelDense;
         transformDenseIndex = meta.transformDense;
         materialOffset = meta.materialOffset;
         lodFade = meta.lodFade;
+        meshInstanceIndex = (lodFade >> BF_LOD_FADE_MESH_SHIFT) & BF_LOD_FADE_MESH_MASK;
     } else {
         modelDenseIndex = GET_SPARSE_INDEX(ctxRef.data.modelSparseMapBufferAddr, entityId);
         transformDenseIndex = GET_SPARSE_INDEX(ctxRef.data.transformSparseMapBufferAddr, entityId);
@@ -175,6 +178,24 @@ void main() {
     vec3 localTangent = decodeGpuTangent(attr);
     float tangentHandedness = decodeGpuHandedness(attr);
     vec2 localUV = decodeGpuUV(attr, dequant);
+
+    // Shared modular base meshes are placed by a per-mesh-instance transform.
+    // Legacy models have no meshInstances buffer and stay identity here.
+    bool hasMeshInstance = false;
+    mat4 meshInstanceMat = mat4(1.0);
+    vec3 instanceWindPivot = vec3(0.0);
+    uint instanceWindPacked = 0u;
+    if (BF_BUFFER_PRESENT(addrs.meshInstances)) {
+        GpuMeshInstance meshInstance = addrs.meshInstances.data[meshInstanceIndex];
+        meshInstanceMat = meshInstance.transform;
+        mat4 meshInstanceMatIT = meshInstance.transformIT;
+        localPosition = (meshInstanceMat * vec4(localPosition, 1.0)).xyz;
+        localNormal = normalize((meshInstanceMatIT * vec4(localNormal, 0.0)).xyz);
+        localTangent = normalize((meshInstanceMatIT * vec4(localTangent, 0.0)).xyz);
+        instanceWindPivot = meshInstance.windPivot;
+        instanceWindPacked = meshInstance.windPacked;
+        hasMeshInstance = true;
+    }
 
     // 5. Fetch Transform and Camera
     TransformComponent transform = GET_TRANSFORM(ctxRef.data.transformBufferAddr, transformDenseIndex);
@@ -305,7 +326,11 @@ void main() {
     vec3 windNormal = normalize((transform.transformIT * finalModelMatIT * vec4(localNormal, 0.0)).xyz);
     // Shadow and main passes share this displacement so casters match receivers.
     vec3 windWorldPos = worldPos.xyz;
-    bf_apply_foliage_wind(ctxRef, addrs, transform.transform, finalModelMat, realVertexIndex, windWorldPos, windNormal);
+	    bf_apply_foliage_wind(
+	        ctxRef, addrs, transform.transform, finalModelMat, realVertexIndex,
+	        hasMeshInstance, meshInstanceMat, instanceWindPivot, instanceWindPacked,
+	        windWorldPos, windNormal
+	    );
     worldPos = vec4(windWorldPos, 1.0);
     // The shadow pass reuses this shader with the cascade's light view-projection.
     mat4 viewProj = (ctxRef.data.cameraBufferAddr).data[cameraDenseIndex].viewProjVulkan;

@@ -412,6 +412,14 @@ GPU_Scene :: struct {
 	material_lookup:             Material_Lookup,
 	pipeline_lookup:             Pipeline_Lookup,
 	model_allocations:           Model_Allocation_Pool,
+	// Host-only parallel to model_allocations: max GPU instances one model entity
+	// contributes per command (socket placements of a shared base mesh).
+	model_instance_scales:       [dynamic]u32,
+	// CPU visibility bridge mirrors: per-model base index into cpu_mesh_instances
+	// (INVALID_INDEX when the model has no placement table or the bridge is off),
+	// and the flat host copy of every model's Gpu_Mesh_Instance table.
+	model_instance_bases:        [dynamic]u32,
+	cpu_mesh_instances:          [dynamic]Gpu_Mesh_Instance,
 	mesh_allocations:            Mesh_Allocation_Pool,
 	// Host-only cook data for CPU bridge LOD mirroring (one collider + four
 	// target errors per mesh, indexed like mesh_allocations; not uploaded).
@@ -481,6 +489,9 @@ GPU_Scene :: struct {
 	meshlet_indirect_commands:   [dynamic]GPU_Meshlet_Indirect_Command,
 	meshlet_draw_descriptors:    [dynamic]Gpu_Mesh_Draw_Descriptor,
 	instance_indices:            [dynamic]u32,
+	// Host-authored per-instance meta for the CPU visibility bridge, indexed
+	// parallel to instance_indices. Uploaded only when cpu_visibility is set.
+	instance_meta:               [dynamic]Gpu_Instance_Meta,
 	cpu_visibility:              bool,
 	// Payloads queued by the loader; copied at the next frame's upload pass before
 	// any culling or shading reads them.
@@ -632,6 +643,9 @@ gpu_scene_init :: proc(
 	gpu.material_lookup.data = make([dynamic]u32, 0, STREAM_COMMAND_CAPACITY, allocator)
 	gpu.pipeline_lookup.data = make([dynamic]u32, 0, STREAM_COMMAND_CAPACITY, allocator)
 	gpu.model_allocations.data = make([dynamic]Gpu_Model_Allocation, 0, STREAM_POOL_CAPACITY, allocator)
+	gpu.model_instance_scales = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
+	gpu.model_instance_bases = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
+	gpu.cpu_mesh_instances = make([dynamic]Gpu_Mesh_Instance, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.mesh_allocations.data = make([dynamic]Gpu_Mesh_Allocation, 0, STREAM_COMMAND_CAPACITY, allocator)
 	gpu.mesh_colliders = make([dynamic]Gpu_Mesh_Collider, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.mesh_lod_errors = make([dynamic][ASSET_LOD_SLOTS]f32, 0, STREAM_COMMAND_CAPACITY, allocator)
@@ -669,6 +683,7 @@ gpu_scene_init :: proc(
 	gpu.meshlet_indirect_commands = make([dynamic]GPU_Meshlet_Indirect_Command, 0, STREAM_COMMAND_CAPACITY, allocator)
 	gpu.meshlet_draw_descriptors = make([dynamic]Gpu_Mesh_Draw_Descriptor, 0, STREAM_COMMAND_CAPACITY, allocator)
 	gpu.instance_indices = make([dynamic]u32, 0, INSTANCE_INDEX_INITIAL_CAPACITY, allocator)
+	gpu.instance_meta = make([dynamic]Gpu_Instance_Meta, 0, INSTANCE_INDEX_INITIAL_CAPACITY, allocator)
 	gpu.instance_groups = make([dynamic]u32, 0, INSTANCE_INDEX_INITIAL_CAPACITY, allocator)
 	gpu.pending_asset_uploads = make([dynamic]Pending_Asset_Upload, 0, 8192, allocator)
 	gpu.pending_model_uploads = make(map[GPU_Model_ID]u32, allocator)
@@ -708,6 +723,9 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.material_lookup.data)
 	delete(gpu.pipeline_lookup.data)
 	delete(gpu.model_allocations.data)
+	delete(gpu.model_instance_scales)
+	delete(gpu.model_instance_bases)
+	delete(gpu.cpu_mesh_instances)
 	delete(gpu.mesh_allocations.data)
 	delete(gpu.mesh_colliders)
 	delete(gpu.mesh_lod_errors)
@@ -767,6 +785,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.meshlet_indirect_commands)
 	delete(gpu.meshlet_draw_descriptors)
 	delete(gpu.instance_indices)
+	delete(gpu.instance_meta)
 	delete(gpu.instance_groups)
 	for &pending in gpu.pending_asset_uploads { if pending.data != nil do delete(pending.data, gpu.allocator) }
 	delete(gpu.pending_asset_uploads)
@@ -1048,7 +1067,13 @@ gpu_scene_assign_instance_ranges :: proc(
 	cursor: u32 = start_cursor
 	for i in start_model..<len(gpu.model_allocations.data) {
 		capacity: u32 = ASSET_INSTANCE_CAPACITY
-		if i < len(capacities) do capacity = capacities[i]
+		if i < len(capacities) {
+			capacity = capacities[i]
+		} else if i < len(gpu.model_instance_scales) {
+			// Seed at least one entity's worth of modular instances; the capacity
+			// sync multiplies this by the number of live entities later.
+			capacity = max(capacity, gpu.model_instance_scales[i])
+		}
 		if capacity == 0 {
 			// Evicted model: leave allocation dead, no range; cursor not advanced, so
 			// its instance slots are reclaimed.
@@ -1093,6 +1118,11 @@ gpu_scene_assign_instance_ranges :: proc(
 		old_len := len(gpu.instance_indices)
 		resize(&gpu.instance_indices, new_capacity)
 		for i in old_len..<new_capacity do gpu.instance_indices[i] = INVALID_INDEX
+	}
+	if len(gpu.instance_meta) < int(cursor) {
+		new_capacity := max(len(gpu.instance_meta), int(INSTANCE_INDEX_INITIAL_CAPACITY))
+		for new_capacity < int(cursor) do new_capacity *= 2
+		resize(&gpu.instance_meta, new_capacity)
 	}
 
 	// Ranges and capacities moved; allocation tables need a fresh upload even
@@ -1139,15 +1169,19 @@ gpu_scene_sync_instance_capacity :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) 
 			required[i] = 0
 			continue
 		}
-		want := gpu_scene_next_pow2(max(counts[i], ASSET_INSTANCE_CAPACITY))
-		if want > ASSET_INSTANCE_CAPACITY_MAX {
+		scale: u32 = 1
+		if i < len(gpu.model_instance_scales) && gpu.model_instance_scales[i] > 0 {
+			scale = gpu.model_instance_scales[i]
+		}
+		needed := u64(counts[i]) * u64(scale)
+		want_u64 := max(needed, u64(ASSET_INSTANCE_CAPACITY))
+		want := gpu_scene_next_pow2(u32(min(want_u64, u64(ASSET_INSTANCE_CAPACITY_MAX))))
+		if want_u64 > u64(ASSET_INSTANCE_CAPACITY_MAX) {
 			want = ASSET_INSTANCE_CAPACITY_MAX
-			if counts[i] > ASSET_INSTANCE_CAPACITY_MAX {
-				log.warnf(
-					"[BF_GPU] model %d needs %d instances; capping at %d (split it across chunks)",
-					i, counts[i], ASSET_INSTANCE_CAPACITY_MAX,
-				)
-			}
+			log.warnf(
+				"[BF_GPU] model %d needs %d instances (%d entities x %d placements); capping at %d (split it across chunks)",
+				i, needed, counts[i], scale, ASSET_INSTANCE_CAPACITY_MAX,
+			)
 		}
 		required[i] = want
 		if want > gpu.model_allocations.data[i].max_instances do needs_resize = true
@@ -1165,6 +1199,65 @@ gpu_scene_sync_instance_capacity :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) 
 // Mirrors ProjectSpherePerspective from Occlusion.glsl: projected sphere
 // footprint in pixels. Returns 0 (keep LOD0) for a sphere behind the near plane
 // or a degenerate projection.
+// Mirror of BfSelectLod's LOD choice: pinned override, distance table, then the
+// cooked-error heuristic with the model's bias added to the frame bias.
+@(private)
+cpu_bridge_select_lod :: proc(
+	gpu: ^GPU_Scene,
+	model_alloc: Gpu_Model_Allocation,
+	mesh_slot: int,
+	world_center: mth.Vec3,
+	world_radius: f32,
+	lod_local_radius: f32,
+	camera_distance: f32,
+	camera: ^Gpu_Camera,
+	screen_w, screen_h: f32,
+	lod_count: u32,
+	force_lod0: bool,
+) -> u32 {
+	if force_lod0 || lod_count <= 1 do return 0
+	if model_alloc.lod_override != Core.ASSET_LOD_AUTO {
+		return min(model_alloc.lod_override, lod_count - 1)
+	}
+	if model_alloc.lod_distance[0] > 0 {
+		lod := lod_count - 1
+		for l in 0 ..< int(lod_count) {
+			if camera_distance <= model_alloc.lod_distance[l] {
+				lod = u32(l)
+				break
+			}
+		}
+		return lod
+	}
+	screen_size := cpu_screen_size_pixels(camera, world_center, world_radius, screen_w, screen_h)
+	errors: [ASSET_LOD_SLOTS]f32
+	if mesh_slot + int(ASSET_LOD_SLOTS) <= len(gpu.mesh_lod_errors) {
+		errors = gpu.mesh_lod_errors[mesh_slot]
+	}
+	return lod_select_from_screen_error(
+		errors[:],
+		screen_size,
+		lod_local_radius,
+		gpu.settings.lod_bias + model_alloc.lod_bias,
+		lod_count,
+	)
+}
+
+// Mirror of BfResolveMaskedLod: nearest available placement LOD, finer first.
+@(private)
+cpu_resolve_masked_lod :: proc(mask, desired, lod_count: u32) -> u32 {
+	if lod_count == 0 do return 0
+	d := min(desired, lod_count - 1)
+	for l := d + 1; l > 0; l -= 1 {
+		idx := l - 1
+		if (mask & (u32(1) << idx)) != 0 do return idx
+	}
+	for l := d + 1; l < lod_count; l += 1 {
+		if (mask & (u32(1) << l)) != 0 do return l
+	}
+	return d
+}
+
 @(private)
 cpu_screen_size_pixels :: proc(
 	camera: ^Gpu_Camera,
@@ -1438,10 +1531,17 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	}
 	cpu_bridge_structure_reserve(structure, len(scene.instances))
 
-	if len(gpu.instance_indices) < INSTANCE_INDEX_INITIAL_CAPACITY {
-		resize(&gpu.instance_indices, INSTANCE_INDEX_INITIAL_CAPACITY)
+	// Only slots inside an assigned command range are ever read. Resetting only
+	// the range cursor keeps host work and the per-frame upload proportional to
+	// the scene instead of the 1M pool floor.
+	used_slots := int(gpu.instance_cursor)
+	if used_slots > len(gpu.instance_indices) {
+		resize(&gpu.instance_indices, used_slots)
 	}
-	for i in 0 ..< len(gpu.instance_indices) {
+	if used_slots > len(gpu.instance_meta) {
+		resize(&gpu.instance_meta, used_slots)
+	}
+	for i in 0 ..< used_slots {
 		gpu.instance_indices[i] = INVALID_INDEX
 	}
 	for &cmd in gpu.indirect_commands do cmd.instance_count = 0
@@ -1592,42 +1692,22 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 				}
 				gpu.cpu_bridge_stats.meshes_visible += 1
 
-				lod: u32 = 0
-				if !force_lod0 && lod_count > 1 {
-					if model_alloc.lod_override != Core.ASSET_LOD_AUTO {
-						lod = min(model_alloc.lod_override, lod_count - 1)
-					} else if model_alloc.lod_distance[0] > 0 {
-						lod = lod_count - 1
-						for l in 0 ..< int(lod_count) {
-							if camera_distance <= model_alloc.lod_distance[l] {
-								lod = u32(l)
-								break
-							}
-						}
-					} else {
-						screen_size := cpu_screen_size_pixels(active_camera, world_center, world_radius, screen_w, screen_h)
-						errors: [ASSET_LOD_SLOTS]f32
-						if mesh_slot + int(ASSET_LOD_SLOTS) <= len(gpu.mesh_lod_errors) {
-							errors = gpu.mesh_lod_errors[mesh_slot]
-						}
-						lod = lod_select_from_screen_error(
-							errors[:],
-							screen_size,
-							lod_local_radius,
-							gpu.settings.lod_bias + model_alloc.lod_bias,
-							lod_count,
-						)
-					}
-				}
+				lod := cpu_bridge_select_lod(
+					gpu, model_alloc, mesh_slot, world_center, world_radius,
+					lod_local_radius, camera_distance, active_camera,
+					screen_w, screen_h, lod_count, force_lod0,
+				)
 
 				// Walk down to nearest baked LOD so meshes with fewer cooked levels
 				// than the model maximum are not dropped.
 				resolved: ^Gpu_Mesh_Allocation = nil
+				resolved_lod: u32 = 0
 				lod_try := lod
 				for {
 					alloc := &gpu.mesh_allocations.data[mesh_slot + int(lod_try)]
 					if alloc.active_types[PIPELINE_TRADITIONAL][0] == 1 {
 						resolved = alloc
+						resolved_lod = lod_try
 						break
 					}
 					if lod_try == 0 do break
@@ -1635,6 +1715,93 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 				}
 				if resolved == nil do continue
 
+				material_offset := INVALID_INDEX
+				if slot < len(gpu.models.data) do material_offset = gpu.models.data[slot].material_offset
+
+				// Per-placement parity with the GPU path when the host copy exists.
+				cpu_base := INVALID_INDEX
+				if int(alloc_index) < len(gpu.model_instance_bases) {
+					cpu_base = gpu.model_instance_bases[alloc_index]
+				}
+				if cpu_base != INVALID_INDEX {
+					slice_lod_count := min(lod_count, u32(ASSET_LOD_SLOTS))
+					for slice_lod in 0 ..< slice_lod_count {
+						slice := &gpu.mesh_allocations.data[mesh_slot + int(slice_lod)]
+						if slice.active_types[PIPELINE_TRADITIONAL][0] != 1 do continue
+						if slice.instance_count == 0 do continue
+						slice_start := int(cpu_base) + int(slice.instance_start)
+						if slice_start + int(slice.instance_count) > len(gpu.cpu_mesh_instances) do continue
+						for k in 0 ..< int(slice.instance_count) {
+							inst := gpu.cpu_mesh_instances[slice_start + k]
+							mask := inst.lod_mask
+							if (mask & (u32(1) << slice_lod)) == 0 do continue
+							single := (mask & (mask - 1)) == 0
+							if single && slice_lod != resolved_lod do continue
+							local_center := mth.Vec3{
+								(inst.bounds_min[0] + inst.bounds_max[0]) * 0.5,
+								(inst.bounds_min[1] + inst.bounds_max[1]) * 0.5,
+								(inst.bounds_min[2] + inst.bounds_max[2]) * 0.5,
+							}
+							local_half := mth.Vec3{
+								(inst.bounds_max[0] - inst.bounds_min[0]) * 0.5,
+								(inst.bounds_max[1] - inst.bounds_min[1]) * 0.5,
+								(inst.bounds_max[2] - inst.bounds_min[2]) * 0.5,
+							}
+							inst_center := mat4_transform_point(transform, local_center)
+							inst_radius := mth.vec3_len(local_half) * instance_scale
+							if use_frustum && sphere_outside_frustum_cpu(inst_center, inst_radius, frustum) {
+								gpu.cpu_bridge_stats.meshes_culled += 1
+								continue
+							}
+							if !single {
+								dx_i := inst_center.x - eye.x
+								dy_i := inst_center.y - eye.y
+								dz_i := inst_center.z - eye.z
+								inst_distance := math.sqrt(dx_i * dx_i + dy_i * dy_i + dz_i * dz_i) * (use_frustum ? 1.0 : 0.0)
+								inst_lod := cpu_bridge_select_lod(
+									gpu, model_alloc, mesh_slot, inst_center, inst_radius,
+									inst_radius, inst_distance, active_camera,
+									screen_w, screen_h, lod_count, force_lod0,
+								)
+								inst_lod = cpu_resolve_masked_lod(mask, inst_lod, slice_lod_count)
+								if inst_lod != slice_lod do continue
+							}
+							cmd_i := slice.indirect_indices[PIPELINE_TRADITIONAL][0]
+							if int(cmd_i) >= len(gpu.indirect_commands) do continue
+							cap := model_alloc.max_instances
+							if int(slice.descriptor_index) < len(gpu.draw_descriptors.data) {
+								cap = gpu.draw_descriptors.data[slice.descriptor_index].max_instances
+							}
+							if counts[cmd_i] >= cap {
+								if !overflow_reported {
+									log.warnf(
+										"[BF_GPU] instance range for model %d is full (%d slots); extra instances are dropped",
+										alloc_index, cap,
+									)
+									overflow_reported = true
+								}
+								continue
+							}
+							write_slot := int(slice.instance_offsets[PIPELINE_TRADITIONAL][0]) + int(counts[cmd_i])
+							if write_slot >= len(gpu.instance_indices) do continue
+							if write_slot >= len(gpu.instance_meta) {
+								resize(&gpu.instance_meta, write_slot + 1)
+							}
+							gpu.instance_indices[write_slot] = u32(instance.entity.ix)
+							gpu.instance_meta[write_slot] = Gpu_Instance_Meta{
+								model_dense = u32(slot),
+								transform_dense = u32(slot),
+								material_offset = material_offset,
+								lod_fade = ((slice.instance_start + u32(k)) & 0x7FFFFF) << 8,
+							}
+							counts[cmd_i] += 1
+							if cmd_i + 1 > draw_count do draw_count = cmd_i + 1
+						}
+					}
+					continue
+				}
+
+				// Legacy/fallback: one identity instance per mesh slice.
 				cmd_index := resolved.indirect_indices[PIPELINE_TRADITIONAL][0]
 				instance_offset := resolved.instance_offsets[PIPELINE_TRADITIONAL][0]
 				if int(cmd_index) >= len(gpu.indirect_commands) do continue
@@ -1643,7 +1810,9 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 				if int(resolved.descriptor_index) < len(gpu.draw_descriptors.data) {
 					capacity = gpu.draw_descriptors.data[resolved.descriptor_index].max_instances
 				}
-				if counts[cmd_index] >= capacity {
+				inst_count := resolved.instance_count
+				if inst_count == 0 do continue
+				if counts[cmd_index] + inst_count > capacity {
 					if !overflow_reported {
 						log.warnf(
 							"[BF_GPU] instance range for model %d is full (%d slots); extra instances are dropped",
@@ -1655,9 +1824,20 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 				}
 
 				write_slot := int(instance_offset) + int(counts[cmd_index])
-				if write_slot >= len(gpu.instance_indices) do continue
-				gpu.instance_indices[write_slot] = u32(instance.entity.ix)
-				counts[cmd_index] += 1
+				if write_slot + int(inst_count) > len(gpu.instance_indices) do continue
+				if write_slot + int(inst_count) > len(gpu.instance_meta) {
+					resize(&gpu.instance_meta, write_slot + int(inst_count))
+				}
+				for k in 0 ..< int(inst_count) {
+					gpu.instance_indices[write_slot + k] = u32(instance.entity.ix)
+					gpu.instance_meta[write_slot + k] = Gpu_Instance_Meta {
+						model_dense = u32(slot),
+						transform_dense = u32(slot),
+						material_offset = material_offset,
+						lod_fade = ((resolved.instance_start + u32(k)) & 0x7FFFFF) << 8,
+					}
+				}
+				counts[cmd_index] += inst_count
 				if cmd_index + 1 > draw_count do draw_count = cmd_index + 1
 			}
 		}

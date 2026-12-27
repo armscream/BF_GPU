@@ -15,6 +15,9 @@
 
 #define BF_LOD_FADE_COARSE_BIT 31u
 #define BF_LOD_FADE_THRESHOLD_MASK 0xFFu
+// Bits 8..30 carry the model mesh-instance index (0 for legacy models).
+#define BF_LOD_FADE_MESH_SHIFT 8u
+#define BF_LOD_FADE_MESH_MASK 0x7FFFFFu
 
 // Ordered 4x4 Bayer dither in [0, 1). A spatially fixed pattern keeps the
 // crossfade stable under camera motion; an IGN noise would shimmer.
