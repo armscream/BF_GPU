@@ -12,6 +12,7 @@
 #include "../../Includes/Common/Camera.glsl"
 #include "../../Includes/Common/ShadowCascade.glsl"
 #include "../../Includes/Common/Atmosphere.glsl"
+#include "../../Includes/Common/Weather.glsl"
 #include "../../Includes/Common/CloudShadow.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -145,7 +146,41 @@ void main() {
         aerosolDensity = BF_ATMO_AEROSOL_SHAFT_DENSITY * haze *
             exp(-BF_ATMO_AEROSOL_SHAFT_FALLOFF * max(worldPos.y - ctx.data.fogBaseHeight, 0.0));
     }
-    float density = clamp(baseDensity + localDensity + aerosolDensity, 0.0, 8.0);
+    // Weather drift medium: ground-hugging blowing snow / sandstorm driven by
+    // the advected drift noise, plus a moving squall front slab. Mirrors the
+    // analytic bf_height_fog terms in Composite.frag.
+    uint weatherFlags = ctx.data.weatherFlags;
+    vec2 weatherWind = vec2(ctx.data.skyWindX, ctx.data.skyWindZ);
+    float weatherTime = ctx.data.weatherTime;
+    float driftIntensity = clamp(ctx.data.weatherDriftIntensity, 0.0, 1.0);
+    float driftDensity = 0.0;
+    float squallDensity = 0.0;
+    vec3 weatherColourWeighted = vec3(0.0);
+    if (driftIntensity > 0.001) {
+        float yAbove = max(worldPos.y - ctx.data.weatherDriftBase, 0.0);
+        float driftHeight = max(ctx.data.weatherDriftHeight, 0.1);
+        float profile = exp(-max(ctx.data.weatherDriftFalloff, 0.0) * yAbove);
+        profile *= 1.0 - smoothstep(driftHeight * 0.75, driftHeight * 1.35, yAbove);
+        float noise = bf_weather_drift_noise(worldPos.xz, weatherWind, weatherTime, driftHeight);
+        bool sand = (weatherFlags & WEATHER_FLAG_SANDSTORM) != 0u;
+        float densityScale = sand ? BF_WEATHER_DRIFT_DUST_DENSITY : BF_WEATHER_DRIFT_SNOW_DENSITY;
+        driftDensity = densityScale * driftIntensity * profile * noise;
+        weatherColourWeighted += (sand ? BF_WEATHER_DRIFT_DUST_COLOUR : BF_WEATHER_DRIFT_SNOW_COLOUR) *
+            driftDensity;
+    }
+    float squallIntensity = clamp(ctx.data.weatherSquall, 0.0, 1.0);
+    if (squallIntensity > 0.001) {
+        float front = bf_weather_front(worldPos.xz, weatherWind, weatherTime);
+        float wall = bf_weather_squall_wall(front, squallIntensity);
+        float yAbove = max(worldPos.y - ctx.data.weatherDriftBase, 0.0);
+        float squallFalloff = max(ctx.data.weatherDriftFalloff * 0.20, 0.006);
+        float wallProfile = exp(-squallFalloff * yAbove) *
+            (1.0 - smoothstep(BF_WEATHER_SQUALL_HEIGHT * 0.6, BF_WEATHER_SQUALL_HEIGHT, yAbove));
+        squallDensity = BF_WEATHER_SQUALL_DENSITY * wall * wallProfile;
+        weatherColourWeighted += BF_WEATHER_SQUALL_COLOUR * squallDensity;
+    }
+    float weatherDensity = driftDensity + squallDensity;
+    float density = clamp(baseDensity + localDensity + aerosolDensity + weatherDensity, 0.0, 8.0);
     if (density <= 0.0) {
         pc.froxelBufferAddr.cells[idx] = result;
         return;
@@ -169,7 +204,13 @@ void main() {
     float nightF = bf_atmo_night_factor(atmo);
     float fogNightScale = mix(1.0, BF_ATMO_NIGHT_FOG_SCALE, nightF);
     float mu = dot(rayDir, sunDir);
-    float phase = bf_atmo_two_lobe_phase(mu, ctx.data.fogAnisotropy);
+    // Blowing snow is a near-isotropic scatterer; dust and squalls keep the
+    // scene's forward fog phase.
+    float snowFraction = 0.0;
+    if ((weatherFlags & WEATHER_FLAG_SNOW_DRIFT) != 0u && weatherDensity > 1e-5) {
+        snowFraction = clamp(driftDensity / weatherDensity, 0.0, 1.0);
+    }
+    float phase = bf_atmo_two_lobe_phase(mu, mix(ctx.data.fogAnisotropy, 0.05, snowFraction * 0.85));
     float shadow = 1.0;
     if (!moonKey) {
         shadow = froxel_shadow(worldPos, depth, pc.shadowCascadeBufferAddr);
@@ -183,6 +224,10 @@ void main() {
     if (localDensity > 0.0) {
         vec3 localColour = localColourWeighted / localDensity;
         fogColour = mix(fogColour, localColour, clamp(localDensity / max(density, 1e-5), 0.0, 1.0));
+    }
+    if (weatherDensity > 1e-5) {
+        vec3 weatherColour = weatherColourWeighted / weatherDensity;
+        fogColour = mix(fogColour, weatherColour, clamp(weatherDensity / max(density, 1e-5), 0.0, 1.0));
     }
     fogColour *= fogNightScale;
     if ((ctx.data.skyFlags & 2u) != 0u) {

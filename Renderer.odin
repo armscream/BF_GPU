@@ -56,6 +56,9 @@ Module_State :: struct {
 	weather_surface:       Core.Weather_Surface_State,
 	weather_surface_seen:  Core.Day_Weather,
 	weather_surface_valid: bool,
+	// Ground-hugging drift layer and squall front derived from the day weather
+	// and the live snow cover.
+	weather_drift: Core.Weather_Drift,
 	effective_atmosphere: Core.Atmosphere_Settings,
 	// Resolved per-frame key light (ambient-scaled, matching the frame context)
 	// and procedural-sky ambient, shared by terrain/shadows/shading.
@@ -1130,6 +1133,20 @@ render_cull_trace :: proc(s: ^Module_State) {
 	)
 }
 
+// renderer_ground_height_under_active_camera samples the runtime terrain under
+// the active camera. Used to anchor fog and weather drift near the ground.
+@(private)
+renderer_ground_height_under_active_camera :: proc(s: ^Module_State) -> (height: f32, ok: bool) {
+	if s.gpu.frame_active_camera_entity != INVALID_INDEX {
+		if dense := sparse_map_dense(&s.gpu.sparse.cameras, s.gpu.frame_active_camera_entity);
+		   dense != INVALID_INDEX && int(dense) < len(s.gpu.cameras.data) {
+			eye := s.gpu.cameras.data[dense].eye
+			return Core.engine_runtime_terrain_height_at(eye.x, eye.z)
+		}
+	}
+	return 0, false
+}
+
 // renderer_weather_sync folds env overrides and the map's day seed into the
 // per-frame effective atmosphere. Runs before GPU scene update so rig wind and
 // terrain roots share the same day wind as the sky and fog.
@@ -1423,6 +1440,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	s.weather_surface = Core.weather_surface_step(
 		s.weather_surface, weather, s.frame_dt, sun_factor,
 	)
+	s.weather_drift = Core.weather_drift_at(weather, s.weather_surface.snow_cover)
 	sky_ambient := [3]f32{0, 0, 0}
 	if proc_mode {
 		a := Core.atmosphere_sky_ambient(resolved_dir, atmo, weather.aerosol_tint)
@@ -1473,20 +1491,24 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// the ground the player actually sees (a global scene minimum can sit far
 	// below elevated dunes/hills).
 	if weather.fog_density_add > 0.0 {
-		ground_y: f32
-		ground_ok := false
-		if s.gpu.frame_active_camera_entity != INVALID_INDEX {
-			if dense := sparse_map_dense(&s.gpu.sparse.cameras, s.gpu.frame_active_camera_entity);
-			   dense != INVALID_INDEX && int(dense) < len(s.gpu.cameras.data) {
-				eye := s.gpu.cameras.data[dense].eye
-				ground_y, ground_ok = Core.engine_runtime_terrain_height_at(eye.x, eye.z)
-			}
-		}
+		ground_y, ground_ok := renderer_ground_height_under_active_camera(s)
 		if ground_ok {
 			fc.fog_base_height = max(fc.fog_base_height, ground_y)
 		} else if s.scene_bounds_valid {
 			fc.fog_base_height = max(fc.fog_base_height, s.scene_bounds_min.y)
 		}
+	}
+	// Drift medium ground reference: runtime terrain under the camera, falling
+	// back to the scene floor / authored fog base / climate elevation. The GPU
+	// froxel grid has no terrain-height binding, so the layer is anchored to
+	// this per-frame ground height instead of sampling a heightfield per cell.
+	drift_base := fc.fog_base_height
+	if ground_y, ground_ok := renderer_ground_height_under_active_camera(s); ground_ok {
+		drift_base = ground_y
+	} else if s.scene_bounds_valid {
+		drift_base = s.scene_bounds_min.y
+	} else if s.climate.elevation_m != 0 {
+		drift_base = s.climate.elevation_m
 	}
 	fc.fog_start        = post.fog_start
 	fc.fog_max_distance = post.fog_max_distance
@@ -1514,7 +1536,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.sky_time_of_day = atmo.time_of_day
 	fc.sky_moon_intensity = weather.moon_intensity
 	fc.sky_moon_phase = weather.moon_phase
-	fc.sky_visibility = weather.visibility
+	fc.sky_visibility = Core.weather_effective_visibility(weather, s.weather_surface.snow_cover)
 	wind := Core.atmosphere_wind_vector(atmo)
 	fc.sky_wind_x = wind[0]
 	fc.sky_wind_z = wind[2]
@@ -1556,6 +1578,12 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.weather_aerosol_b = weather.aerosol_tint[2]
 	fc.weather_wetness = s.weather_surface.wetness
 	fc.weather_snow_cover = s.weather_surface.snow_cover
+	drift := s.weather_drift
+	fc.weather_drift_intensity = drift.intensity
+	fc.weather_drift_base = drift_base
+	fc.weather_drift_height = drift.height
+	fc.weather_drift_falloff = drift.falloff
+	fc.weather_squall = drift.squall
 	weather_flags: u32 = 0
 	if weather.precip_type != .None || weather.precip_intensity > 0.0 {
 		weather_flags |= Core.WEATHER_FLAG_PRECIP_ACTIVE
@@ -1563,6 +1591,15 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	if weather.precip_type == .Dust do weather_flags |= Core.WEATHER_FLAG_DUST_ACTIVE
 	if weather.storm_intensity > 0.0 do weather_flags |= Core.WEATHER_FLAG_STORM
 	if weather.overcast > 0.0 do weather_flags |= Core.WEATHER_FLAG_OVERCAST
+	if drift.intensity > 0.0 {
+		weather_flags |= Core.WEATHER_FLAG_DRIFT_ACTIVE
+		switch drift.kind {
+		case .Snow: weather_flags |= Core.WEATHER_FLAG_SNOW_DRIFT
+		case .Dust: weather_flags |= Core.WEATHER_FLAG_SANDSTORM
+		case .None:
+		}
+	}
+	if drift.squall > 0.0 do weather_flags |= Core.WEATHER_FLAG_SQUALL
 	fc.weather_flags = weather_flags
 	{
 		eye: [3]f32
@@ -1598,7 +1635,9 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	             vfog.enabled &&
 	             (fc.fog_density * fc.fog_density_scale > 0.0 ||
 	              s.fog_volume_count > 0 ||
-	              fc.sky_haze > 0.01) &&
+	              fc.sky_haze > 0.01 ||
+	              fc.weather_drift_intensity > 0.0 ||
+	              fc.weather_squall > 0.0) &&
 	             st.froxel_filtered_addr != 0 && st.pipeline_froxel != nil &&
 	             st.pipeline_froxel_filter != nil && st.pipeline_froxel_integrate != nil
 	if froxel_on {

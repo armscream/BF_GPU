@@ -117,6 +117,10 @@ void main() {
     rel = mod(rel + box * 0.5, box) - box * 0.5;
     vec3 world = eye + rel;
 
+    // Sub-day fronts and storm cells modulate the local intensity so squalls
+    // and lulls pass over the player without changing the instance budget.
+    intensity = clamp(intensity * bf_weather_precip_modulation(ctx.data, world.xz, time), 0.0, 1.0);
+
     float dist = length(world - eye);
     float nearFade = smoothstep(0.35, 1.3, dist);
     vec3 absRel = abs(rel);

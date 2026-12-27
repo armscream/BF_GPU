@@ -1291,9 +1291,10 @@ Gpu_Frame_Global_Context :: struct {
 	forward_plus_full_pool:    u32,
 	_forward_plus_full_pool_pad: u32,
 
-	// Per-frame weather state (Phase 2/3/4). Mirrored in FrameGlobalContext.glsl
-	// and Common/Weather.glsl; drives the atmosphere, thermal pass, precipitation
-	// and surface cover. aerosol_* is the spectral extinction tint (1 = neutral).
+	// Per-frame weather state (Phase 2/3/4/5). Mirrored in FrameGlobalContext.glsl
+	// and Common/Weather.glsl; drives the atmosphere, thermal pass, precipitation,
+	// surface cover and ground drift. aerosol_* is the spectral extinction tint
+	// (1 = neutral).
 	weather_time:                 f32,
 	weather_ambient_temp_c:       f32,
 	weather_wind_temp_c:          f32,
@@ -1310,11 +1311,15 @@ Gpu_Frame_Global_Context :: struct {
 	_weather_pad:                 u32,
 	weather_wetness:              f32,
 	weather_snow_cover:           f32,
+	weather_drift_intensity:      f32,
+	weather_drift_base:           f32,
+	weather_drift_height:         f32,
+	weather_drift_falloff:        f32,
+	weather_squall:               f32,
 	_weather_pad0:                u32,
-	_weather_pad1:                u32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1952)
+#assert(size_of(Gpu_Frame_Global_Context) == 1968)
 #assert(offset_of(Gpu_Frame_Global_Context, forward_plus_full_pool) == 1872)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_time) == 1880)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_ambient_temp_c) == 1884)
@@ -1332,8 +1337,12 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, _weather_pad) == 1932)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_wetness) == 1936)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_snow_cover) == 1940)
-#assert(offset_of(Gpu_Frame_Global_Context, _weather_pad0) == 1944)
-#assert(offset_of(Gpu_Frame_Global_Context, _weather_pad1) == 1948)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_drift_intensity) == 1944)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_drift_base) == 1948)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_drift_height) == 1952)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_drift_falloff) == 1956)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_squall) == 1960)
+#assert(offset_of(Gpu_Frame_Global_Context, _weather_pad0) == 1964)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_buffer_addr) == 1840)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_origin_x) == 1848)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_size) == 1860)

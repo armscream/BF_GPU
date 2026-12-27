@@ -13,6 +13,19 @@ const uint WEATHER_FLAG_PRECIP_ACTIVE = 1u;
 const uint WEATHER_FLAG_DUST_ACTIVE = 2u;
 const uint WEATHER_FLAG_STORM = 4u;
 const uint WEATHER_FLAG_OVERCAST = 8u;
+const uint WEATHER_FLAG_DRIFT_ACTIVE = 16u;
+const uint WEATHER_FLAG_SNOW_DRIFT = 32u;
+const uint WEATHER_FLAG_SANDSTORM = 64u;
+const uint WEATHER_FLAG_SQUALL = 128u;
+
+// Mirrors Core/atmosphere.odin WEATHER_DRIFT_* / WEATHER_SQUALL_* constants.
+const float BF_WEATHER_DRIFT_DUST_DENSITY = 0.085;
+const float BF_WEATHER_DRIFT_SNOW_DENSITY = 0.030;
+const float BF_WEATHER_SQUALL_DENSITY = 0.050;
+const float BF_WEATHER_SQUALL_HEIGHT = 90.0;
+const vec3 BF_WEATHER_DRIFT_DUST_COLOUR = vec3(0.72, 0.56, 0.36);
+const vec3 BF_WEATHER_DRIFT_SNOW_COLOUR = vec3(0.80, 0.86, 0.94);
+const vec3 BF_WEATHER_SQUALL_COLOUR = vec3(0.56, 0.60, 0.66);
 
 // Mirrors Core.Precip_Type ordinals.
 const uint BF_PRECIP_NONE = 0u;
@@ -105,6 +118,83 @@ void bf_weather_surface_response(
         roughness = mix(roughness, 0.72, snow);
         metallic = mix(metallic, 0.0, snow);
     }
+}
+
+// ---- Sub-day fronts, storm cells and drift noise -------------------------
+// Mirrors the pure helpers in Core/atmosphere.odin. No persistent state.
+
+float bf_weather_hash2(ivec2 p, int seed) {
+    uint x = uint(p.x) * 1597334677u;
+    x ^= uint(p.y) * 3812015801u;
+    x ^= uint(seed) * 2798796415u;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return float(x & 0xFFFFu) / 65535.0;
+}
+
+float bf_weather_value_noise(vec2 p, int seed) {
+    vec2 fl = floor(p);
+    vec2 f = p - fl;
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    ivec2 i = ivec2(fl);
+    float a = bf_weather_hash2(i, seed);
+    float b = bf_weather_hash2(i + ivec2(1, 0), seed);
+    float c = bf_weather_hash2(i + ivec2(0, 1), seed);
+    float d = bf_weather_hash2(i + ivec2(1, 1), seed);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// 0..1 front envelope advected along the mean wind. Mirrors Core.weather_front_at.
+float bf_weather_front(vec2 worldXZ, vec2 wind, float time) {
+    float speed = length(wind);
+    vec2 dir = speed > 1e-4 ? wind / speed : vec2(1.0, 0.0);
+    float along = dot(worldXZ, dir);
+    float across = dot(worldXZ, vec2(-dir.y, dir.x));
+    float frontSpeed = max(speed * 0.65, 1.5);
+    float adv = along - time * frontSpeed;
+    float slow = bf_weather_value_noise(vec2(adv / 260.0, across / 520.0), 17);
+    float fast = bf_weather_value_noise(vec2(adv / 90.0 + time * 0.03, across / 160.0), 43);
+    return clamp(0.65 * slow + 0.35 * fast, 0.0, 1.0);
+}
+
+// 0..1 storm-cell mask drifting with the wind. Mirrors Core.weather_storm_cell_at.
+float bf_weather_storm_cell(vec2 worldXZ, vec2 wind, float time) {
+    vec2 p = (worldXZ - wind * time * 0.45) / 512.0;
+    ivec2 c = ivec2(floor(p));
+    float h = bf_weather_hash2(c, 91);
+    return smoothstep(0.55, 0.85, h);
+}
+
+// Advected two-octave drift density noise (mean ~0.85, range 0..1.8).
+float bf_weather_drift_noise(vec2 worldXZ, vec2 wind, float time, float height) {
+    float speed = length(wind);
+    vec2 dir = speed > 1e-4 ? wind / speed : vec2(1.0, 0.0);
+    float advSpeed = max(speed * 0.55, 0.8);
+    vec2 p = worldXZ - dir * (time * advSpeed);
+    float f1 = 1.0 / max(height * 1.5, 2.0);
+    float f2 = 1.0 / max(height * 0.55, 0.8);
+    float n1 = bf_weather_value_noise(p * f1 + vec2(7.3, 1.7), 101);
+    float n2 = bf_weather_value_noise(p * f2 + vec2(19.1, 5.3), 211);
+    return clamp(0.35 + 1.05 * (0.62 * n1 + 0.38 * n2), 0.0, 1.8);
+}
+
+// Sub-day precipitation modulation shared by particles and cloud/fog consumers.
+float bf_weather_precip_modulation(FrameGlobalContext w, vec2 worldXZ, float time) {
+    vec2 wind = vec2(w.skyWindX, w.skyWindZ);
+    float front = bf_weather_front(worldXZ, wind, time);
+    float cell = bf_weather_storm_cell(worldXZ, wind, time);
+    return clamp(
+        0.65 + 0.55 * front + 0.45 * cell * clamp(w.weatherStorm, 0.0, 1.0),
+        0.25, 1.35);
+}
+
+// Squall front wall profile (0..1) used by the froxel and analytic fog paths.
+float bf_weather_squall_wall(float front, float intensity) {
+    float wall = smoothstep(0.56, 0.68, front) * (1.0 - smoothstep(0.80, 0.94, front));
+    return wall * clamp(intensity, 0.0, 1.0);
 }
 
 #endif

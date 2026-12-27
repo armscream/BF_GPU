@@ -288,7 +288,13 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
     float aerosolDensity = BF_ATMO_AEROSOL_SHAFT_DENSITY * haze * clamp(blend, 0.0, 1.0);
     bool froxelActive = ctx.data.froxelWidth > 0u && ctx.data.froxelHeight > 0u && ctx.data.froxelSlices > 0u;
     bool localFallback = !froxelActive && ctx.data.fogVolumeCount > 0u;
-    if (density <= 0.0 && aerosolDensity <= 0.0 && !localFallback) return scene;
+    // The froxel grid already integrates the drift/squall medium; only the
+    // analytic fallback adds it here.
+    float weatherBlend = froxelActive ? 0.0 : 1.0;
+    float driftIntensity = clamp(ctx.data.weatherDriftIntensity, 0.0, 1.0) * weatherBlend;
+    float squallIntensity = clamp(ctx.data.weatherSquall, 0.0, 1.0) * weatherBlend;
+    if (density <= 0.0 && aerosolDensity <= 0.0 && !localFallback &&
+        driftIntensity <= 0.001 && squallIntensity <= 0.001) return scene;
     uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (dense == INVALID_INDEX) return scene;
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
@@ -305,6 +311,31 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
     	}
     	if (depth >= 1.0) distance = fogMax;
 
+	// Weather drift medium: the analytic path samples the advected drift noise
+	// and squall wall at the mid-distance point instead of integrating the
+	// 3D noise along the ray. The froxel path integrates it per cell.
+	uint weatherFlags = ctx.data.weatherFlags;
+	vec2 weatherWind = vec2(ctx.data.skyWindX, ctx.data.skyWindZ);
+	float weatherTime = ctx.data.weatherTime;
+	float driftDensity = 0.0;
+	float squallDensity = 0.0;
+	if (driftIntensity > 0.001 || squallIntensity > 0.001) {
+		vec3 midPos = cam.eye.xyz + dir * min(distance, fogMax) * 0.5;
+		if (driftIntensity > 0.001) {
+			float noise = bf_weather_drift_noise(
+				midPos.xz, weatherWind, weatherTime, max(ctx.data.weatherDriftHeight, 0.1));
+			bool sand = (weatherFlags & WEATHER_FLAG_SANDSTORM) != 0u;
+			float densityScale = sand ? BF_WEATHER_DRIFT_DUST_DENSITY : BF_WEATHER_DRIFT_SNOW_DENSITY;
+			driftDensity = densityScale * driftIntensity * noise * 0.85;
+		}
+		if (squallIntensity > 0.001) {
+			float front = bf_weather_front(midPos.xz, weatherWind, weatherTime);
+			float wall = bf_weather_squall_wall(front, squallIntensity);
+			squallDensity = BF_WEATHER_SQUALL_DENSITY * wall * 0.85;
+		}
+	}
+	float weatherDensity = driftDensity + squallDensity;
+
 	float od = bf_fog_optical_depth(
 		cam.eye.y, dir.y, distance,
 		density, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
@@ -313,6 +344,18 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
 		od += bf_fog_optical_depth(
 			cam.eye.y, dir.y, distance,
 			aerosolDensity, BF_ATMO_AEROSOL_SHAFT_FALLOFF, ctx.data.fogBaseHeight,
+			ctx.data.fogStart, fogMax);
+	}
+	if (driftDensity > 0.0) {
+		od += bf_fog_optical_depth(
+			cam.eye.y, dir.y, distance,
+			driftDensity, ctx.data.weatherDriftFalloff, ctx.data.weatherDriftBase,
+			ctx.data.fogStart, fogMax);
+	}
+	if (squallDensity > 0.0) {
+		od += bf_fog_optical_depth(
+			cam.eye.y, dir.y, distance,
+			squallDensity, max(ctx.data.weatherDriftFalloff * 0.20, 0.006), ctx.data.weatherDriftBase,
 			ctx.data.fogStart, fogMax);
 	}
 	float localOd = 0.0;
@@ -346,12 +389,31 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
      		moonKey = false;
      	}
 
-	float phase = bf_atmo_two_lobe_phase(dot(dir, keyL), ctx.data.fogAnisotropy);
+	float snowFraction = 0.0;
+	if ((weatherFlags & WEATHER_FLAG_SNOW_DRIFT) != 0u && weatherDensity > 1e-5) {
+		snowFraction = clamp(driftDensity / weatherDensity, 0.0, 1.0);
+	}
+	float phase = bf_atmo_two_lobe_phase(
+		dot(dir, keyL), mix(ctx.data.fogAnisotropy, 0.05, snowFraction * 0.85));
 	// Midnight fog follows the dark night sky instead of the gameplay moon
 	// ambient that keeps terrain readable, so distant fog does not glow.
 	float fogNightF = bf_atmo_night_factor(atmo);
 	float fogNightScale = mix(1.0, BF_ATMO_NIGHT_FOG_SCALE, fogNightF);
-     	vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB) * fogNightScale;
+     	vec3 fogColour = vec3(ctx.data.fogColorR, ctx.data.fogColorG, ctx.data.fogColorB);
+	if (weatherDensity > 1e-5) {
+		vec3 weatherColour = BF_WEATHER_SQUALL_COLOUR;
+		if (driftDensity > 0.0) {
+			vec3 driftColour = (weatherFlags & WEATHER_FLAG_SANDSTORM) != 0u
+				? BF_WEATHER_DRIFT_DUST_COLOUR : BF_WEATHER_DRIFT_SNOW_COLOUR;
+			weatherColour = mix(
+				BF_WEATHER_SQUALL_COLOUR, driftColour,
+				clamp(driftDensity / weatherDensity, 0.0, 1.0));
+		}
+		float weatherWeight = clamp(
+			weatherDensity / max(density + aerosolDensity + weatherDensity, 1e-5), 0.0, 1.0);
+		fogColour = mix(fogColour, weatherColour, weatherWeight);
+	}
+	fogColour *= fogNightScale;
      	if ((ctx.data.skyFlags & 2u) != 0u) {
 		// Under the procedural atmosphere the in-scatter follows the sky and sun
 		// instead of reading as a fixed authored RGB.
