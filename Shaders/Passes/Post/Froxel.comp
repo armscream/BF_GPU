@@ -153,55 +153,68 @@ void main() {
     bool sand = (weatherFlags & WEATHER_FLAG_SANDSTORM) != 0u;
     vec2 weatherWind = vec2(ctx.data.skyWindX, ctx.data.skyWindZ);
     float weatherTime = ctx.data.weatherTime;
+    float weatherSpeed = length(weatherWind);
     float driftIntensity = clamp(ctx.data.weatherDriftIntensity, 0.0, 1.0);
     float driftDensity = 0.0;
     float squallDensity = 0.0;
     vec3 weatherColourWeighted = vec3(0.0);
-    if (driftIntensity > 0.001) {
-        float ground = bf_weather_ground_height(ctx.data, worldPos.xz);
-        float driftHeight = max(ctx.data.weatherDriftHeight, 0.1);
-        float profile = bf_weather_drift_profile(
-            worldPos, ground, weatherWind, weatherTime,
-            driftHeight, ctx.data.weatherDriftFalloff, sand);
-        float noise = bf_weather_drift_density_noise(
-            bf_weather_drift_noise(worldPos.xz, weatherWind, weatherTime, driftHeight), sand);
-        float gust = bf_weather_gust_activity(
-            worldPos, weatherWind, weatherTime, sand ? 11.0 : 23.0);
-        float densityScale = sand ? BF_WEATHER_DRIFT_DUST_DENSITY : BF_WEATHER_DRIFT_SNOW_DENSITY;
-        driftDensity = densityScale * driftIntensity * profile * noise * gust;
-        weatherColourWeighted += (sand ? BF_WEATHER_DRIFT_DUST_COLOUR : BF_WEATHER_DRIFT_SNOW_COLOUR) *
-            driftDensity;
-    }
-    float squallIntensity = clamp(ctx.data.weatherSquall, 0.0, 1.0);
-    if (squallIntensity > 0.001) {
-        float front = bf_weather_front(worldPos.xz, weatherWind, weatherTime);
-        float wall = bf_weather_squall_wall(front, squallIntensity);
-        float ground = bf_weather_ground_height(ctx.data, worldPos.xz);
-        float yAbove = max(worldPos.y - ground, 0.0);
-        float squallFalloff = max(ctx.data.weatherDriftFalloff * 0.20, 0.006);
-        float wallProfile = exp(-squallFalloff * yAbove) *
-            (1.0 - smoothstep(BF_WEATHER_SQUALL_HEIGHT * 0.6, BF_WEATHER_SQUALL_HEIGHT, yAbove));
-        float squallGust = bf_weather_gust_activity(worldPos, weatherWind, weatherTime, 37.0);
-        float squallMod = 0.20 + 0.80 * clamp(squallGust, 0.0, 1.6);
-        squallDensity = BF_WEATHER_SQUALL_DENSITY * wall * wallProfile * squallMod;
-        weatherColourWeighted += BF_WEATHER_SQUALL_COLOUR * squallDensity;
-    }
-    // Wind-driven rain spray: a low, gusty ground-hugging veil of blown water
-    // that reads differently from the tall squall wall and clears in lulls.
     float sprayDensity = 0.0;
+    float driftLift = bf_weather_gust_lift(driftIntensity, weatherSpeed);
+    float squallLift = bf_weather_gust_lift(clamp(ctx.data.weatherSquall, 0.0, 1.0), weatherSpeed);
+    float rainSpray = 0.0;
     if ((ctx.data.weatherPrecipType == BF_PRECIP_RAIN || ctx.data.weatherPrecipType == BF_PRECIP_SLEET) &&
         ctx.data.weatherPrecipIntensity > 0.001) {
-        float rainSpray = clamp(ctx.data.weatherPrecipIntensity, 0.0, 1.0) *
-            smoothstep(2.0, 11.0, length(weatherWind));
-        if (rainSpray > 0.001) {
-            float sprayHeight = 1.4 + 3.2 * rainSpray;
-            float sprayFalloff = max(2.5 / sprayHeight, 0.02);
-            float ground = bf_weather_ground_height(ctx.data, worldPos.xz);
+        rainSpray = clamp(ctx.data.weatherPrecipIntensity, 0.0, 1.0) *
+            smoothstep(2.0, 11.0, weatherSpeed);
+    }
+    float sprayLift = bf_weather_gust_lift(rainSpray, weatherSpeed);
+    float driftFalloff = bf_weather_drift_falloff(ctx.data.weatherDriftFalloff, driftLift);
+    if (!bf_weather_sheltered(ctx.data, worldPos)) {
+        float ground = bf_weather_ground_height(ctx.data, worldPos.xz);
+        if (driftIntensity > 0.001) {
+            float driftHeight = max(ctx.data.weatherDriftHeight, 0.1);
             float profile = bf_weather_drift_profile(
-                worldPos, ground, weatherWind, weatherTime, sprayHeight, sprayFalloff, false);
-            float noise = bf_weather_drift_noise(
-                worldPos.xz + vec2(17.0, -9.0), weatherWind, weatherTime, sprayHeight);
-            float gust = bf_weather_gust_activity(worldPos, weatherWind, weatherTime, 53.0);
+                worldPos, ground, weatherWind, weatherTime,
+                driftHeight, driftFalloff, sand, driftLift);
+            float noise = bf_weather_drift_density_noise(
+                bf_weather_drift_noise(worldPos.xz, weatherWind, weatherTime, driftHeight), sand);
+            float gust = bf_weather_gust_activity(
+                worldPos, ground, weatherWind, weatherTime, sand ? 11.0 : 23.0, driftLift);
+            float densityScale = sand ? BF_WEATHER_DRIFT_DUST_DENSITY : BF_WEATHER_DRIFT_SNOW_DENSITY;
+            driftDensity = densityScale * driftIntensity * profile * noise * gust;
+            weatherColourWeighted += (sand ? BF_WEATHER_DRIFT_DUST_COLOUR : BF_WEATHER_DRIFT_SNOW_COLOUR) *
+                driftDensity;
+        }
+        float squallIntensity = clamp(ctx.data.weatherSquall, 0.0, 1.0);
+        if (squallIntensity > 0.001) {
+            float front = bf_weather_front(worldPos.xz, weatherWind, weatherTime);
+            float wall = bf_weather_squall_wall(front, squallIntensity);
+            float yAbove = max(worldPos.y - ground, 0.0);
+            float squallHeight = BF_WEATHER_SQUALL_HEIGHT * (0.72 + 0.55 * squallLift);
+            float squallFalloff = max(
+                ctx.data.weatherDriftFalloff * 0.20 / (1.0 + 0.60 * squallLift), 0.004);
+            float wallProfile = exp(-squallFalloff * yAbove) *
+                (1.0 - smoothstep(squallHeight * 0.6, squallHeight, yAbove));
+            float squallGust = bf_weather_gust_activity(
+                worldPos, ground, weatherWind, weatherTime, 37.0, squallLift);
+            float squallMod = 0.16 + 0.84 * clamp(squallGust, 0.0, 2.0);
+            float squallMist = bf_weather_mist_density_noise(bf_weather_drift_noise(
+                worldPos.xz + vec2(-13.0, 7.0), weatherWind, weatherTime,
+                12.0 + 14.0 * squallLift));
+            squallDensity = BF_WEATHER_SQUALL_DENSITY * wall * wallProfile * squallMod * squallMist;
+            weatherColourWeighted += BF_WEATHER_SQUALL_COLOUR * squallDensity;
+        }
+        // Wind-driven rain spray: a low, gusty ground-hugging veil of blown water
+        // that reads differently from the tall squall wall and clears in lulls.
+        if (rainSpray > 0.001) {
+            float sprayHeight = (1.4 + 3.2 * rainSpray) * (1.0 + 0.80 * sprayLift);
+            float sprayFalloff = max(2.5 / max(sprayHeight, 0.1), 0.02);
+            float profile = bf_weather_drift_profile(
+                worldPos, ground, weatherWind, weatherTime, sprayHeight, sprayFalloff, false, sprayLift);
+            float noise = bf_weather_mist_density_noise(bf_weather_drift_noise(
+                worldPos.xz + vec2(17.0, -9.0), weatherWind, weatherTime, sprayHeight));
+            float gust = bf_weather_gust_activity(
+                worldPos, ground, weatherWind, weatherTime, 53.0, sprayLift);
             sprayDensity = BF_WEATHER_RAIN_SPRAY_DENSITY * rainSpray * profile * noise * gust;
             weatherColourWeighted += BF_WEATHER_RAIN_SPRAY_COLOUR * sprayDensity;
         }

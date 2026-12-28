@@ -629,9 +629,9 @@ POST_FLAG_GODRAYS_ACTIVE :: u32(1 << 6)
 POST_FLAG_ANALYTIC_FOG_ACTIVE :: u32(1 << 7)
 
 // Precip instanced billboard budgets (rain/sleet/snow share the budget; snow
-// uses fewer, larger flakes).
-WEATHER_PRECIP_MAX_INSTANCES :: u32(6144)
-WEATHER_PRECIP_LOW_TIER_INSTANCES :: u32(2048)
+// uses fewer, larger flakes). Storm headroom lets heavy storms thicken rain.
+WEATHER_PRECIP_MAX_INSTANCES :: u32(12288)
+WEATHER_PRECIP_LOW_TIER_INSTANCES :: u32(3072)
 WEATHER_PRECIP_SPLASH_MAX_INSTANCES :: u32(1536)
 
 // weather_precip_splash_count scales ground splash ripples to rain/sleet
@@ -652,10 +652,13 @@ weather_precip_splash_count :: proc(
 }
 
 // weather_precip_instance_count scales the procedural precip draw to the day's
-// precipitation intensity and the active quality tier.
+// precipitation intensity, storm strength and the active quality tier. Storms
+// claim extra headroom so heavy rain thickens instead of forming uniform
+// sheets; the base draw stays moderate.
 weather_precip_instance_count :: proc(
 	precip_type: u32,
 	intensity: f32,
+	storm: f32,
 	low_tier: bool,
 ) -> u32 {
 	if precip_type == u32(Core.Precip_Type.None) || precip_type == u32(Core.Precip_Type.Dust) {
@@ -664,7 +667,8 @@ weather_precip_instance_count :: proc(
 	if !(intensity > 0.0) do return 0
 	cap := low_tier ? WEATHER_PRECIP_LOW_TIER_INSTANCES : WEATHER_PRECIP_MAX_INSTANCES
 	if precip_type == u32(Core.Precip_Type.Snow) do cap = cap * 2 / 3
-	count := u32(math.ceil(f32(cap) * clamp(intensity, 0.0, 1.0)))
+	scale := clamp(intensity, 0.0, 1.0) * (0.75 + 0.25 * clamp(storm, 0.0, 1.0))
+	count := u32(math.ceil(f32(cap) * scale))
 	return max(count, u32(32))
 }
 
@@ -1927,7 +1931,7 @@ post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame
 	fc := &frame_ctx.frame_ctx
 	precip_type := fc.weather_precip_type
 	intensity := clamp(fc.weather_precip_intensity, 0.0, 1.0)
-	count := weather_precip_instance_count(precip_type, intensity, gpu_low_tier())
+	count := weather_precip_instance_count(precip_type, intensity, fc.weather_storm, gpu_low_tier())
 	if count == 0 do return
 
 	slot := int(BF_GPU_STATE.vulkan.frame_index)

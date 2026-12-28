@@ -30,6 +30,7 @@ const vec3 BF_WEATHER_DRIFT_DUST_COLOUR = vec3(0.78, 0.55, 0.30);
 const vec3 BF_WEATHER_DRIFT_SNOW_COLOUR = vec3(0.86, 0.92, 0.99);
 const vec3 BF_WEATHER_SQUALL_COLOUR = vec3(0.44, 0.49, 0.57);
 const vec3 BF_WEATHER_RAIN_SPRAY_COLOUR = vec3(0.54, 0.60, 0.68);
+const uint BF_WEATHER_SHELTER_MAX = 16u;
 
 // Mirrors Core.Precip_Type ordinals.
 const uint BF_PRECIP_NONE = 0u;
@@ -100,26 +101,74 @@ float bf_weather_thermal_surface(
 }
 
 // Weather-driven surface cover shared by Traditional and terrain shading. Wet
-// surfaces darken and sharpen; snow blends upward-facing surfaces toward a
-// bright matte coat.
+// surfaces darken and sharpen; snow/dust blend upward-facing surfaces toward
+// their coat colours. All three use sparse noisy patches so a full cover flag
+// never reads as a uniform blanket.
 float bf_weather_value_noise(vec2 p, int seed);
+float bf_weather_ground_height(FrameGlobalContext w, vec2 worldXZ);
+bool bf_weather_sheltered(FrameGlobalContext w, vec3 worldPos);
 
-// Sparse, noisy ground snow mask: wind-aligned drifts with bare gaps so full
-// cover never reads as a solid white blanket.
-float bf_weather_snow_patch(vec3 worldPos, vec2 wind, float cover) {
-    float c = clamp(cover, 0.0, 1.0);
-    if (c <= 0.0) return 0.0;
+// Wind-aligned two-octave ground noise: long drifts along the wind broken up
+// by finer variation across it.
+float bf_weather_cover_noise(
+    vec3 worldPos, vec2 wind, float alongScale, float sideScale,
+    vec2 offset, int seed
+) {
     float speed = length(wind);
     vec2 dir = speed > 1e-4 ? wind / speed : vec2(1.0, 0.0);
     vec2 across = vec2(-dir.y, dir.x);
-    float along = dot(worldPos.xz, dir);
-    float side = dot(worldPos.xz, across);
-    float n1 = bf_weather_value_noise(vec2(along / 8.5, side / 3.2) + vec2(3.7, 8.1), 541);
-    float n2 = bf_weather_value_noise(vec2(along / 2.7, side / 1.4) + vec2(11.3, 5.7), 547);
-    float snowNoise = 0.62 * n1 + 0.38 * n2;
-    float threshold = mix(0.86, 0.62, c);
-    float mask = smoothstep(threshold - 0.09, threshold + 0.14, snowNoise);
-    return mask * clamp(c * 1.2, 0.0, 1.0);
+    vec2 p = vec2(dot(worldPos.xz, dir), dot(worldPos.xz, across));
+    float n1 = bf_weather_value_noise(
+        vec2(p.x / alongScale, p.y / sideScale) + offset, seed);
+    float n2 = bf_weather_value_noise(
+        vec2(p.x / (alongScale * 0.32), p.y / (sideScale * 0.44)) +
+        offset.yx + vec2(7.6, -2.4), seed + 6);
+    return 0.62 * n1 + 0.38 * n2;
+}
+
+// Map a 0..1 cover amount to a sparse noisy mask: low cover only touches the
+// high-noise patches, full cover still leaves bare gaps between drifts.
+float bf_weather_ground_patch(
+    vec3 worldPos, vec2 wind, float cover,
+    float alongScale, float sideScale, vec2 offset, int seed, float thresholdFull
+) {
+    float c = clamp(cover, 0.0, 1.0);
+    if (c <= 0.0) return 0.0;
+    float n = bf_weather_cover_noise(worldPos, wind, alongScale, sideScale, offset, seed);
+    float threshold = mix(0.86, thresholdFull, c);
+    return smoothstep(threshold - 0.09, threshold + 0.14, n) * clamp(c * 1.2, 0.0, 1.0);
+}
+
+float bf_weather_snow_patch(vec3 worldPos, vec2 wind, float cover) {
+    return bf_weather_ground_patch(worldPos, wind, cover, 8.5, 3.2, vec2(3.7, 8.1), 541, 0.62);
+}
+
+float bf_weather_dust_patch(vec3 worldPos, vec2 wind, float cover) {
+    return bf_weather_ground_patch(worldPos, wind, cover, 11.0, 4.4, vec2(6.2, 2.9), 613, 0.62);
+}
+
+float bf_weather_water_patch(vec3 worldPos, vec2 wind, float cover) {
+    return bf_weather_ground_patch(worldPos, wind, cover, 5.6, 2.9, vec2(9.4, 5.1), 677, 0.58);
+}
+
+// 0..1 pooling mask: compares the local ground height against its surroundings
+// so puddles collect in depressions and stay off raised props. Returns 1 when
+// no heightfield exists (tiled maps) and the patch noise alone drives puddles.
+float bf_weather_puddle_lowspot(FrameGlobalContext w, vec3 worldPos) {
+    if (w.terrainHeightValid == 0u) return 1.0;
+    float h0 = bf_weather_ground_height(w, worldPos.xz);
+    float fit = 1.0 - smoothstep(0.20, 0.75, abs(worldPos.y - h0));
+    if (fit <= 0.0) return 0.0;
+    const float R = 2.3;
+    float hs = 0.25 * (
+        bf_weather_ground_height(w, worldPos.xz + vec2(R, 0.0)) +
+        bf_weather_ground_height(w, worldPos.xz + vec2(-R, 0.0)) +
+        bf_weather_ground_height(w, worldPos.xz + vec2(0.0, R)) +
+        bf_weather_ground_height(w, worldPos.xz + vec2(0.0, -R)));
+    float depression = hs - h0;
+    // Depressions collect the strongest pools; level ground keeps a low
+    // baseline so flat maps still show sparse puddles under the patch mask.
+    return mix(0.30, 1.0, smoothstep(0.02, 0.28, depression)) * fit;
 }
 
 void bf_weather_surface_response(
@@ -130,29 +179,67 @@ void bf_weather_surface_response(
     inout float roughness,
     inout float metallic
 ) {
+    float wet = clamp(w.weatherWetness, 0.0, 1.0);
+    float puddles = clamp(w.weatherPuddles, 0.0, 1.0);
+    float dustCover = clamp(w.weatherDustCover, 0.0, 1.0);
+    float snowCover = clamp(w.weatherSnowCover, 0.0, 1.0);
+    if (wet <= 0.0 && puddles <= 0.0 && dustCover <= 0.0 && snowCover <= 0.0) return;
+    if (bf_weather_sheltered(w, worldPos)) return;
+
     vec3 n = normalize(N);
     float up = clamp(n.y, 0.0, 1.0);
     up = up * up * (3.0 - 2.0 * up);
-    float wet = clamp(w.weatherWetness, 0.0, 1.0);
+    vec2 wind = vec2(w.skyWindX, w.skyWindZ);
     if (wet > 0.0) {
-        float puddle = wet * (0.55 + 0.45 * up);
-        albedo *= mix(1.0, 0.66, puddle);
-        roughness = clamp(mix(roughness, min(roughness * 0.45, 0.16), puddle), 0.045, 1.0);
+        float damp = bf_weather_water_patch(worldPos, wind, wet) * (0.55 + 0.45 * up);
+        albedo *= mix(1.0, 0.66, damp);
+        roughness = clamp(mix(roughness, min(roughness * 0.45, 0.16), damp), 0.045, 1.0);
     }
-    float dust = clamp(w.weatherDustCover, 0.0, 1.0) * smoothstep(0.15, 0.70, n.y);
+    if (puddles > 0.0) {
+        float mask = bf_weather_water_patch(worldPos, wind, puddles);
+        if (mask > 0.0) {
+            float flatness = smoothstep(0.84, 0.97, n.y);
+            float pool = clamp(mask * flatness * bf_weather_puddle_lowspot(w, worldPos), 0.0, 1.0);
+            if (pool > 0.0) {
+                albedo = mix(albedo, albedo * 0.48 + vec3(0.012, 0.018, 0.024), pool * 0.90);
+                roughness = mix(roughness, 0.035, pool);
+                metallic = mix(metallic, 0.0, pool);
+            }
+        }
+    }
+    float dust = bf_weather_dust_patch(worldPos, wind, dustCover) * smoothstep(0.15, 0.70, n.y);
     if (dust > 0.0) {
         vec3 dustColour = BF_WEATHER_DRIFT_DUST_COLOUR * mix(1.0, 0.62, wet);
         albedo = mix(albedo, dustColour, dust * 0.80);
         roughness = mix(roughness, 0.88, dust);
         metallic = mix(metallic, 0.0, dust);
     }
-    float snow = bf_weather_snow_patch(worldPos, vec2(w.skyWindX, w.skyWindZ), w.weatherSnowCover) *
-        smoothstep(0.15, 0.70, n.y);
+    float snow = bf_weather_snow_patch(worldPos, wind, snowCover) * smoothstep(0.15, 0.70, n.y);
     if (snow > 0.0) {
         albedo = mix(albedo, vec3(0.80, 0.84, 0.90), snow);
         roughness = mix(roughness, 0.72, snow);
         metallic = mix(metallic, 0.0, snow);
     }
+}
+
+// True when the world position lies inside an authored weather shelter (a fog
+// volume flagged block_weather). Sheltered regions skip precipitation, ground
+// media and surface wetness/snow/dust/puddles.
+bool bf_weather_sheltered(FrameGlobalContext w, vec3 worldPos) {
+    if (w.weatherShelterCount == 0u || !BF_BUFFER_PRESENT(w.weatherShelterBufferAddr)) return false;
+    WeatherShelterBuffer shelters = w.weatherShelterBufferAddr;
+    WeatherShelter bounds = shelters.data[0];
+    if (worldPos.x < bounds.boxMin.x || worldPos.y < bounds.boxMin.y ||
+        worldPos.z < bounds.boxMin.z || worldPos.x > bounds.boxMax.x ||
+        worldPos.y > bounds.boxMax.y || worldPos.z > bounds.boxMax.z) return false;
+    uint count = min(w.weatherShelterCount, BF_WEATHER_SHELTER_MAX);
+    for (uint i = 0u; i < count; ++i) {
+        WeatherShelter s = shelters.data[i + 1u];
+        if (worldPos.x >= s.boxMin.x && worldPos.y >= s.boxMin.y &&
+            worldPos.z >= s.boxMin.z && worldPos.x <= s.boxMax.x &&
+            worldPos.y <= s.boxMax.y && worldPos.z <= s.boxMax.z) return true;
+    }
+    return false;
 }
 
 // ---- Sub-day fronts, storm cells and drift noise -------------------------
@@ -216,18 +303,35 @@ float bf_weather_drift_noise(vec2 worldXZ, vec2 wind, float time, float height) 
     return clamp(0.35 + 1.05 * (0.62 * n1 + 0.38 * n2), 0.0, 1.8);
 }
 
-// Sand and snow drift both break into sparse, noisy patches: sand concentrates
-// into thicker billowing walls, snow into thin wind-blown wisps.
+// Sparse noisy remap for the ground media: raw drift noise is dense and
+// smooth, so threshold it with clear gaps. Dust concentrates into billowing
+// walls, snow into thin wind-blown wisps and water mist into ragged streamers.
 float bf_weather_drift_density_noise(float noise, bool sand) {
-    if (sand) return smoothstep(0.25, 1.55, noise) * 1.55;
+    if (sand) return smoothstep(0.50, 1.55, noise) * 1.55;
     return smoothstep(0.52, 1.55, noise) * 1.45;
+}
+
+float bf_weather_mist_density_noise(float noise) {
+    return smoothstep(0.55, 1.55, noise) * 1.45;
+}
+
+// Gust lift 0..1 from medium amount and wind strength: denser drifting snow,
+// sand, squall or rain spray and stronger wind raise the gust layer and its
+// amplitude.
+float bf_weather_gust_lift(float amount, float windSpeed) {
+    float windEnergy = clamp(windSpeed / 16.0, 0.0, 1.0);
+    return clamp(clamp(amount, 0.0, 1.0) * (0.35 + 0.65 * windEnergy), 0.0, 1.0);
 }
 
 // Gust activity for a blowing weather medium at a world position. Combines the
 // shared stateless wind gust train (the same pulses foliage and precipitation
 // feel) with advected large-scale gust sheets so dust, snow and rain mist pass
 // through in bursts with clear gaps instead of blanketing the whole scene.
-float bf_weather_gust_activity(vec3 worldPos, vec2 meanWind, float time, float seedOffset) {
+// `groundY` makes the vertical noise relative to the terrain; `lift` raises
+// and strengthens gusts as the medium amount and wind grow.
+float bf_weather_gust_activity(
+    vec3 worldPos, float groundY, vec2 meanWind, float time, float seedOffset, float lift
+) {
     float speed = length(meanWind);
     vec2 dir = speed > 1e-4 ? meanWind / speed : vec2(1.0, 0.0);
     vec2 across = vec2(-dir.y, dir.x);
@@ -242,7 +346,7 @@ float bf_weather_gust_activity(vec3 worldPos, vec2 meanWind, float time, float s
     // Gust sheets run long downwind and break up across and with height; laces
     // and vanes add finer wind-aligned streamers so the layer reads as passing
     // gust wisps rather than a smooth fog bank or vertical columns.
-    float yv = worldPos.y;
+    float yv = max(worldPos.y - groundY, 0.0) * mix(1.0, 0.72, lift);
     float sheet = bf_weather_value_noise(
         vec2(lac.x / 64.0 - time * 0.16, (lac.y + yv * 0.35) / 38.0) + vec2(seedOffset, 4.3), 401);
     float lace = bf_weather_value_noise(
@@ -256,28 +360,50 @@ float bf_weather_gust_activity(vec3 worldPos, vec2 meanWind, float time, float s
     float gustTime = time * pow(max(energy / 0.6, 1.0), 0.6);
     float pulse = bf_wind_gust(1.0, worldPos, gustTime, int(seedOffset * 13.0), coherence);
     float burst = clamp(pulse / 0.90, 0.0, 1.8);
-    return clamp(sheetEnv * eventEnv * burst * 3.4, 0.0, 3.2);
+    float amp = 3.2 + 2.4 * lift;
+    return clamp(sheetEnv * eventEnv * burst * amp, 0.0, amp + 0.2);
 }
 
-// Vertical density profile of the near-ground drift layer above its sampled
-// terrain height. Sand gets a ragged, billowing top edge; snow stays a soft
-// exponential streamer layer.
-float bf_weather_drift_profile(
+// Vertical shape of the near-ground drift layer above its ground height: top
+// cutoff, ragged height-varying noise and a raised billow band whose centre
+// climbs with gust lift. Keep separate from the exponential falloff so the
+// analytic optical-depth integral and the froxel per-cell density stay aligned.
+float bf_weather_drift_shape(
     vec3 worldPos, float groundY, vec2 wind, float time,
-    float height, float falloff, bool sand
+    float height, bool sand, float lift
 ) {
     float yAbove = max(worldPos.y - groundY, 0.0);
-    float h = max(height, 0.1);
-    float profile = exp(-max(falloff, 0.0) * yAbove);
-    profile *= 1.0 - smoothstep(h * 0.75, h * 1.35, yAbove);
-    if (sand) {
-        float speed = length(wind);
-        vec2 dir = speed > 1e-4 ? wind / speed : vec2(1.0, 0.0);
-        vec2 adv = worldPos.xz - dir * (time * max(speed * 0.55, 0.8));
-        float top = bf_weather_value_noise(adv * (1.0 / max(h, 1.0)) + vec2(3.7, 9.1), 311);
-        profile *= mix(0.55, 1.30, smoothstep(0.15, 0.85, top));
-    }
-    return max(profile, 0.0);
+    float h = max(height, 0.1) * mix(1.0, 1.45, lift);
+    float shape = 1.0 - smoothstep(h * 0.75, h * 1.35, yAbove);
+    float speed = length(wind);
+    vec2 dir = speed > 1e-4 ? wind / speed : vec2(1.0, 0.0);
+    float hf = 1.0 / max(h, 1.0);
+    vec2 adv = worldPos.xz - dir * (time * max(speed * 0.55, 0.8));
+    float hn = bf_weather_value_noise(
+        vec2(adv.x * hf + 3.7, (adv.y + yAbove * 2.0) * hf + 9.1), 311);
+    float ragged = mix(0.58, 1.34, smoothstep(0.15, 0.85, hn));
+    shape *= mix(1.0, ragged, sand ? 0.80 : 0.60);
+    float centre = h * (sand ? 0.45 : 0.60) * (0.45 + 0.55 * lift);
+    float spread = max(h * 0.60, 0.4);
+    float band = exp(-pow((yAbove - centre) / spread, 2.0));
+    shape += band * lift * (sand ? 0.38 : 0.32);
+    return max(shape, 0.0);
+}
+
+float bf_weather_drift_falloff(float falloff, float lift) {
+    return max(falloff, 0.0) / mix(1.0, 1.40, lift);
+}
+
+// Vertical density profile of the drift layer including its exponential
+// falloff, for per-cell froxel injection. The analytic path uses the shape plus
+// bf_fog_optical_depth with the same effective falloff.
+float bf_weather_drift_profile(
+    vec3 worldPos, float groundY, vec2 wind, float time,
+    float height, float falloff, bool sand, float lift
+) {
+    float yAbove = max(worldPos.y - groundY, 0.0);
+    float shape = bf_weather_drift_shape(worldPos, groundY, wind, time, height, sand, lift);
+    return max(exp(-max(falloff, 0.0) * yAbove) * shape, 0.0);
 }
 
 // In-scatter radiance of a weather medium lit by the procedural sky. The sky
@@ -357,9 +483,11 @@ float bf_weather_precip_modulation(FrameGlobalContext w, vec2 worldXZ, float tim
     vec2 wind = vec2(w.skyWindX, w.skyWindZ);
     float front = bf_weather_front(worldXZ, wind, time);
     float cell = bf_weather_storm_cell(worldXZ, wind, time);
+    // Gentle continuous modulation: fronts vary density by ~20% instead of
+    // cutting wide dry slabs, while storms add cell-driven bursts.
     return clamp(
-        0.65 + 0.55 * front + 0.45 * cell * clamp(w.weatherStorm, 0.0, 1.0),
-        0.25, 1.35);
+        0.80 + 0.20 * front + 0.30 * cell * clamp(w.weatherStorm, 0.0, 1.0),
+        0.72, 1.32);
 }
 
 // Squall front wall profile (0..1) used by the froxel and analytic fog paths.

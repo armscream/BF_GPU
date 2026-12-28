@@ -62,6 +62,15 @@ struct FogVolume {
 };
 layout(buffer_reference, std430) readonly buffer FogVolumeBuffer { FogVolume data[]; };
 
+// Weather shelter AABBs (Weather_Shelter_GPU in Fog.odin). Entry 0 is the
+// combined bounds of every shelter, entries 1..count are individual boxes.
+// Indoor/covered regions skip precipitation, weather media and surface cover.
+struct WeatherShelter {
+    vec4 boxMin;   // xyz = world AABB min, w unused
+    vec4 boxMax;   // xyz = world AABB max, w unused
+};
+layout(buffer_reference, std430) readonly buffer WeatherShelterBuffer { WeatherShelter data[]; };
+
 // Whole-world flat terrain heightfield for per-cell fog/drift ground sampling.
 // Row-major (cells+1)^2 world-Y samples; mirrors Gpu_Frame_Global_Context.
 layout(buffer_reference, std430) readonly buffer WeatherTerrainHeightBuffer { float data[]; };
@@ -485,7 +494,7 @@ struct FrameGlobalContext {
 	    float weatherAerosolR;
 	    float weatherAerosolG;
 	    float weatherAerosolB;
-	    uint weatherPad;
+	    float weatherPuddles;
 	    float weatherWetness;
 	    float weatherSnowCover;
 	    float weatherDriftIntensity;
@@ -512,6 +521,10 @@ struct FrameGlobalContext {
 	    uint terrainHeightCells;
 	    uint terrainHeightValid;
 	    uint terrainHeightPad;
+	    // Authored weather-shelter AABB list (fog volumes flagged block_weather).
+	    WeatherShelterBuffer weatherShelterBufferAddr;
+	    uint weatherShelterCount;
+	    uint weatherShelterPad;
 	};
 
 #ifndef __cplusplus

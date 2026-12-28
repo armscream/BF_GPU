@@ -419,6 +419,10 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 		vulkan_backend_destroy_buffer(BF_GPU_STATE.module.fog_volume_handle)
 		BF_GPU_STATE.module.fog_volume_handle = 0
 	}
+	if BF_GPU_STATE.module.weather_shelter_handle != 0 {
+		vulkan_backend_destroy_buffer(BF_GPU_STATE.module.weather_shelter_handle)
+		BF_GPU_STATE.module.weather_shelter_handle = 0
+	}
 	vulkan_culling_stats_shutdown()
 	vulkan_vt_feedback_shutdown()
 	vulkan_vt_stream_shutdown()

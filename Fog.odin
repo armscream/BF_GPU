@@ -14,6 +14,7 @@ import mth "../../Core/BF_Math"
 import vk "vendor:vulkan"
 
 FOG_VOLUME_MAX :: 64
+WEATHER_SHELTER_MAX :: 16
 
 // Mirrors Shaders/Includes/Common/FrameGlobalContext.glsl::FogVolume.
 Fog_Volume_GPU :: struct {
@@ -24,6 +25,16 @@ Fog_Volume_GPU :: struct {
 }
 
 #assert(size_of(Fog_Volume_GPU) == 64)
+
+// Mirrors Shaders/Includes/Common/FrameGlobalContext.glsl::WeatherShelter.
+// Slot 0 holds the combined bounds of every shelter; entries 1..count are the
+// individual boxes flagged block_weather.
+Weather_Shelter_GPU :: struct {
+	box_min: [4]f32,
+	box_max: [4]f32,
+}
+
+#assert(size_of(Weather_Shelter_GPU) == 32)
 
 // Henyey-Greenstein phase normalisation. g = 0 reduces to the isotropic
 // 1 / (4π) value.
@@ -103,17 +114,23 @@ fog_field_vec3 :: proc(
 
 // renderer_extract_fog_volumes reads authored `fog_volume` components from the
 // ECS world and stages their world AABBs into the GPU buffer read by Froxel.comp.
+// Volumes flagged `block_weather` also fill the compact weather-shelter list so
+// indoor/covered regions skip precipitation, ground media and surface cover.
 // The editor volume defaults to a 2 x 1 x 2 box (matching the hierarchy-add
 // physics shape); entity scale and rotation are honoured through the world matrix.
 renderer_extract_fog_volumes :: proc(s: ^Module_State) {
 	if s == nil do return
 	s.fog_volume_count = 0
+	s.weather_shelter_count = 0
 	if s.world == nil do return
 
 	entities: [FOG_VOLUME_MAX]ECS.Entity
 	total := ECS.world_authored_collect_component_entities(s.world, "fog_volume", entities[:])
 	n := min(total, FOG_VOLUME_MAX)
 	count: u32 = 0
+	shelter_total := 0
+	shelter_lo := [3]f32{1e30, 1e30, 1e30}
+	shelter_hi := [3]f32{-1e30, -1e30, -1e30}
 	for i in 0 ..< n {
 		entity := entities[i]
 		fields, has := ECS.world_authored_component_get(s.world, entity, "fog_volume", "")
@@ -121,7 +138,9 @@ renderer_extract_fog_volumes :: proc(s: ^Module_State) {
 		if !fog_field_bool(fields, "enabled", true) do continue
 
 		density := fog_field_f32(fields, "density", 0.1)
-		if !(density > 0.0) do continue
+		block_weather := fog_field_bool(fields, "block_weather", false)
+		if !(density > 0.0) && !block_weather do continue
+		if !(density > 0.0) do density = 0.0
 		height_falloff := max(fog_field_f32(fields, "height_falloff", 1.0), 0.0)
 		color := fog_field_vec3(fields, "color", {0.5, 0.5, 0.5})
 
@@ -140,52 +159,124 @@ renderer_extract_fog_volumes :: proc(s: ^Module_State) {
 			lo[0] = min(lo[0], wp.x); lo[1] = min(lo[1], wp.y); lo[2] = min(lo[2], wp.z)
 			hi[0] = max(hi[0], wp.x); hi[1] = max(hi[1], wp.y); hi[2] = max(hi[2], wp.z)
 		}
-		ext := mth.Vec3{hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]}
-		radius := 0.5 * mth.vec3_len(ext)
-		s.fog_volume_cache[count] = Fog_Volume_GPU {
-			box_min_radius  = {lo[0], lo[1], lo[2], radius},
-			box_max_density = {hi[0], hi[1], hi[2], density},
-			color_falloff   = {color.x, color.y, color.z, height_falloff},
-			params          = {1.0, 0, 0, 0},
+		if density > 0.0 && count < FOG_VOLUME_MAX {
+			ext := mth.Vec3{hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]}
+			radius := 0.5 * mth.vec3_len(ext)
+			s.fog_volume_cache[count] = Fog_Volume_GPU {
+				box_min_radius  = {lo[0], lo[1], lo[2], radius},
+				box_max_density = {hi[0], hi[1], hi[2], density},
+				color_falloff   = {color.x, color.y, color.z, height_falloff},
+				params          = {1.0, 0, 0, 0},
+			}
+			count += 1
 		}
-		count += 1
+		if block_weather && shelter_total < WEATHER_SHELTER_MAX {
+			s.weather_shelter_cache[shelter_total + 1] = Weather_Shelter_GPU {
+				box_min = {lo[0], lo[1], lo[2], 0.0},
+				box_max = {hi[0], hi[1], hi[2], 0.0},
+			}
+			shelter_lo[0] = min(shelter_lo[0], lo[0])
+			shelter_lo[1] = min(shelter_lo[1], lo[1])
+			shelter_lo[2] = min(shelter_lo[2], lo[2])
+			shelter_hi[0] = max(shelter_hi[0], hi[0])
+			shelter_hi[1] = max(shelter_hi[1], hi[1])
+			shelter_hi[2] = max(shelter_hi[2], hi[2])
+			shelter_total += 1
+		}
 	}
 	s.fog_volume_count = count
-	if count == 0 do return
-
-	if s.fog_volume_handle == 0 {
-		if BF_GPU_STATE.vulkan.device == nil do return
-		size := vk.DeviceSize(FOG_VOLUME_MAX) * vk.DeviceSize(size_of(Fog_Volume_GPU))
-		vbuf, ok := vulkan_create_buffer(size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY)
-		if !ok {
-			log.warn("[BF_GPU] fog volumes: buffer allocation failed")
-			s.fog_volume_count = 0
-			return
+	s.weather_shelter_count = u32(shelter_total)
+	if shelter_total > 0 {
+		s.weather_shelter_cache[0] = Weather_Shelter_GPU {
+			box_min = {shelter_lo[0], shelter_lo[1], shelter_lo[2], 0.0},
+			box_max = {shelter_hi[0], shelter_hi[1], shelter_hi[2], 0.0},
 		}
-		entry := new(Vulkan_Buffer)
-		entry^ = vbuf
-		s.fog_volume_handle = vulkan_register_buffer_entry(entry)
-		s.fog_volume_buffer = vbuf
-		s.fog_volume_addr = u64(vbuf.device_address)
-		s.fog_volume_uploaded = false
 	}
 
-	changed := !s.fog_volume_uploaded || s.fog_volume_cached_n != count
-	if !changed {
-		changed = !fog_volume_cache_equal(&s.fog_volume_cache, &s.fog_volume_last_uploaded, count)
+	if count > 0 {
+		if s.fog_volume_handle == 0 {
+			if BF_GPU_STATE.vulkan.device == nil do return
+			size := vk.DeviceSize(FOG_VOLUME_MAX) * vk.DeviceSize(size_of(Fog_Volume_GPU))
+			vbuf, ok := vulkan_create_buffer(size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY)
+			if !ok {
+				log.warn("[BF_GPU] fog volumes: buffer allocation failed")
+				s.fog_volume_count = 0
+			} else {
+				entry := new(Vulkan_Buffer)
+				entry^ = vbuf
+				s.fog_volume_handle = vulkan_register_buffer_entry(entry)
+				s.fog_volume_buffer = vbuf
+				s.fog_volume_addr = u64(vbuf.device_address)
+				s.fog_volume_uploaded = false
+			}
+		}
+		if s.fog_volume_handle != 0 {
+			changed := !s.fog_volume_uploaded || s.fog_volume_cached_n != count
+			if !changed {
+				changed = !fog_volume_cache_equal(&s.fog_volume_cache, &s.fog_volume_last_uploaded, count)
+			}
+			if changed && s.backend != nil && s.backend.upload_buffer_immediate != nil {
+				bytes := u64(count) * u64(size_of(Fog_Volume_GPU))
+				if s.backend.upload_buffer_immediate(s.fog_volume_handle, raw_data(s.fog_volume_cache[:]), bytes) {
+					s.fog_volume_last_uploaded = s.fog_volume_cache
+					s.fog_volume_cached_n = count
+					s.fog_volume_uploaded = true
+				}
+			}
+		}
 	}
-	if changed && s.backend != nil && s.backend.upload_buffer_immediate != nil {
-		bytes := u64(count) * u64(size_of(Fog_Volume_GPU))
-		if s.backend.upload_buffer_immediate(s.fog_volume_handle, raw_data(s.fog_volume_cache[:]), bytes) {
-			s.fog_volume_last_uploaded = s.fog_volume_cache
-			s.fog_volume_cached_n = count
-			s.fog_volume_uploaded = true
+
+	if shelter_total > 0 {
+		if s.weather_shelter_handle == 0 {
+			if BF_GPU_STATE.vulkan.device == nil {
+				s.weather_shelter_count = 0
+				return
+			}
+			size := vk.DeviceSize(WEATHER_SHELTER_MAX + 1) * vk.DeviceSize(size_of(Weather_Shelter_GPU))
+			vbuf, ok := vulkan_create_buffer(size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY)
+			if !ok {
+				log.warn("[BF_GPU] weather shelters: buffer allocation failed")
+				s.weather_shelter_count = 0
+				return
+			}
+			entry := new(Vulkan_Buffer)
+			entry^ = vbuf
+			s.weather_shelter_handle = vulkan_register_buffer_entry(entry)
+			s.weather_shelter_buffer = vbuf
+			s.weather_shelter_addr = u64(vbuf.device_address)
+			s.weather_shelter_uploaded = false
+		}
+		total_entries := u32(shelter_total + 1)
+		changed := !s.weather_shelter_uploaded || s.weather_shelter_cached_n != total_entries
+		if !changed {
+			changed = !weather_shelter_cache_equal(
+				&s.weather_shelter_cache, &s.weather_shelter_last_uploaded, total_entries)
+		}
+		if changed && s.backend != nil && s.backend.upload_buffer_immediate != nil {
+			bytes := u64(total_entries) * u64(size_of(Weather_Shelter_GPU))
+			if s.backend.upload_buffer_immediate(
+				s.weather_shelter_handle, raw_data(s.weather_shelter_cache[:]), bytes) {
+				s.weather_shelter_last_uploaded = s.weather_shelter_cache
+				s.weather_shelter_cached_n = total_entries
+				s.weather_shelter_uploaded = true
+			}
 		}
 	}
 }
 
 @(private)
 fog_volume_cache_equal :: proc(a, b: ^[FOG_VOLUME_MAX]Fog_Volume_GPU, count: u32) -> bool {
+	for i in 0 ..< int(count) {
+		if a[i] != b[i] do return false
+	}
+	return true
+}
+
+@(private)
+weather_shelter_cache_equal :: proc(
+	a, b: ^[WEATHER_SHELTER_MAX + 1]Weather_Shelter_GPU,
+	count: u32,
+) -> bool {
 	for i in 0 ..< int(count) {
 		if a[i] != b[i] do return false
 	}

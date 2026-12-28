@@ -125,6 +125,15 @@ Module_State :: struct {
 	fog_volume_last_uploaded: [FOG_VOLUME_MAX]Fog_Volume_GPU,
 	fog_volume_cached_n:      u32,
 	fog_volume_uploaded:      bool,
+	// Weather shelter AABBs extracted from fog volumes flagged block_weather.
+	weather_shelter_buffer:        Vulkan_Buffer,
+	weather_shelter_handle:        Gpu_Buffer_Handle,
+	weather_shelter_addr:          u64,
+	weather_shelter_count:         u32,
+	weather_shelter_cache:         [WEATHER_SHELTER_MAX + 1]Weather_Shelter_GPU,
+	weather_shelter_last_uploaded: [WEATHER_SHELTER_MAX + 1]Weather_Shelter_GPU,
+	weather_shelter_cached_n:      u32,
+	weather_shelter_uploaded:      bool,
 	// Set by the scene-mirror node; the frame-mirror node skips its work when
 	// the GPU scene update failed this frame.
 	upload_scene_ok: bool,
@@ -1222,6 +1231,9 @@ renderer_weather_sync :: proc(s: ^Module_State) {
 	if env := os.get_env_alloc("BF_GPU_WEATHER_WIND", context.temp_allocator); len(env) > 0 {
 		if value, ok := strconv.parse_f32(env); ok do s.weather.wind_speed = max(value, 0.0)
 	}
+	if env := os.get_env_alloc("BF_GPU_WEATHER_WIND_DIRECTION", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do s.weather.wind_direction = value
+	}
 	phase_override := false
 	if env := os.get_env_alloc("BF_GPU_WEATHER_DUST", context.temp_allocator); len(env) > 0 {
 		if value, ok := strconv.parse_f32(env); ok {
@@ -1568,6 +1580,11 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 			s.weather_surface.dust_cover = clamp(value, 0.0, 1.0)
 		}
 	}
+	if env := os.get_env_alloc("BF_GPU_WEATHER_PUDDLES", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok {
+			s.weather_surface.puddles = clamp(value, 0.0, 1.0)
+		}
+	}
 	s.weather_drift = Core.weather_drift_at(weather, s.weather_surface.snow_cover)
 	sky_ambient := [3]f32{0, 0, 0}
 	if proc_mode {
@@ -1708,6 +1725,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.weather_aerosol_g = weather.aerosol_tint[1]
 	fc.weather_aerosol_b = weather.aerosol_tint[2]
 	fc.weather_wetness = s.weather_surface.wetness
+	fc.weather_puddles = s.weather_surface.puddles
 	fc.weather_snow_cover = s.weather_surface.snow_cover
 	fc.weather_dust_cover = s.weather_surface.dust_cover
 	drift := s.weather_drift
@@ -1775,6 +1793,13 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	} else {
 		fc.fog_volume_buffer_addr = 0
 		fc.fog_volume_count = 0
+	}
+	if s.weather_shelter_count > 0 && s.weather_shelter_addr != 0 {
+		fc.weather_shelter_buffer_addr = s.weather_shelter_addr
+		fc.weather_shelter_count = s.weather_shelter_count
+	} else {
+		fc.weather_shelter_buffer_addr = 0
+		fc.weather_shelter_count = 0
 	}
 
 	// Expose the GPU froxel grid only when the high-tier compute pass is active.

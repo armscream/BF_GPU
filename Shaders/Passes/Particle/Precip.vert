@@ -77,8 +77,12 @@ void main() {
         vec2 offs = vec2(
             (precip_unit(spawnSeed, 1u) - 0.5) * 2.0 * radius,
             (precip_unit(spawnSeed, 2u) - 0.5) * 2.0 * radius);
-        		vec2 splashXZ = eye.xz + offs;
-        		vec3 center = vec3(splashXZ.x, bf_weather_ground_height(ctx.data, splashXZ) + 0.02, splashXZ.y);
+        vec2 splashXZ = eye.xz + offs;
+        vec3 center = vec3(splashXZ.x, bf_weather_ground_height(ctx.data, splashXZ) + 0.02, splashXZ.y);
+        if (bf_weather_sheltered(ctx.data, center)) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+        }
         float mod = clamp(
             intensity * bf_weather_precip_modulation(ctx.data, center.xz, time), 0.0, 1.0);
         float size = mix(0.05, 0.26, phase);
@@ -111,15 +115,15 @@ void main() {
 
     bool isSnow = precipType == BF_PRECIP_SNOW;
     bool isSleet = precipType == BF_PRECIP_SLEET;
-    vec3 box = vec3(24.0, 16.0, 24.0);
+    vec3 box = vec3(28.0, 20.0, 28.0);
     float fallSpeed = 9.5;
     float windDrag = 0.65;
     float streakShutter = 0.030;
     float baseSize = 0.014;
     vec3 baseColor = vec3(0.56, 0.68, 0.86);
-    float baseAlpha = 0.34;
+    float baseAlpha = 0.40;
     if (isSnow) {
-        box = vec3(32.0, 20.0, 32.0);
+        box = vec3(36.0, 24.0, 36.0);
         fallSpeed = 1.35;
         windDrag = 0.90;
         streakShutter = 0.022;
@@ -127,13 +131,13 @@ void main() {
         baseColor = vec3(0.84, 0.90, 1.00);
         baseAlpha = 0.62;
     } else if (isSleet) {
-        box = vec3(26.0, 18.0, 26.0);
+        box = vec3(30.0, 22.0, 30.0);
         fallSpeed = 5.8;
         windDrag = 0.72;
         streakShutter = 0.020;
         baseSize = 0.024;
         baseColor = vec3(0.72, 0.80, 0.92);
-        baseAlpha = 0.44;
+        baseAlpha = 0.46;
     }
 
     uint idx = gl_InstanceIndex;
@@ -164,6 +168,10 @@ void main() {
     vec3 rel = p - center;
     rel = mod(rel + box * 0.5, box) - box * 0.5;
     vec3 world = center + rel;
+    if (bf_weather_sheltered(ctx.data, world)) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
     float ground = bf_weather_ground_height(ctx.data, world.xz);
     float groundFade = smoothstep(ground, ground + 0.10, world.y);
 
@@ -175,7 +183,7 @@ void main() {
     float nearFade = smoothstep(0.35, 1.3, dist);
     vec3 absRel = abs(rel);
     float edge = max(absRel.x / box.x, max(absRel.y / box.y, absRel.z / box.z));
-    float wrapFade = 1.0 - smoothstep(0.40, 0.50, edge);
+    float wrapFade = 1.0 - smoothstep(0.44, 0.50, edge);
     float fade = nearFade * wrapFade * groundFade;
 
     vec2 corner = PRECIP_CORNERS[gl_VertexIndex % 6u];

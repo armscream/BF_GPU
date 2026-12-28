@@ -160,6 +160,7 @@ vec4 bf_height_fog_term(
     bool sand = (weatherFlags & WEATHER_FLAG_SANDSTORM) != 0u;
     vec2 weatherWind = vec2(ctx.data.skyWindX, ctx.data.skyWindZ);
     float weatherTime = ctx.data.weatherTime;
+    float weatherSpeed = length(weatherWind);
     float driftDensity = 0.0;
     float squallDensity = 0.0;
     float sprayDensity = 0.0;
@@ -170,8 +171,17 @@ vec4 bf_height_fog_term(
     if ((ctx.data.weatherPrecipType == BF_PRECIP_RAIN || ctx.data.weatherPrecipType == BF_PRECIP_SLEET) &&
         ctx.data.weatherPrecipIntensity > 0.001) {
         rainSpray = clamp(ctx.data.weatherPrecipIntensity, 0.0, 1.0) *
-            smoothstep(2.0, 11.0, length(weatherWind));
+            smoothstep(2.0, 11.0, weatherSpeed);
     }
+    float driftLift = bf_weather_gust_lift(driftIntensity, weatherSpeed);
+    float squallLift = bf_weather_gust_lift(squallIntensity, weatherSpeed);
+    float sprayLift = bf_weather_gust_lift(rainSpray, weatherSpeed);
+    float driftFalloff = bf_weather_drift_falloff(ctx.data.weatherDriftFalloff, driftLift);
+    float squallHeight = BF_WEATHER_SQUALL_HEIGHT * (0.72 + 0.55 * squallLift);
+    float squallFalloff = max(
+        ctx.data.weatherDriftFalloff * 0.20 / (1.0 + 0.60 * squallLift), 0.004);
+    float sprayHeight = (1.4 + 3.2 * rainSpray) * (1.0 + 0.80 * sprayLift);
+    float sprayFalloff = max(2.5 / max(sprayHeight, 0.1), 0.02);
     float rayStart = max(ctx.data.fogStart, 0.0);
     float rayEnd = fogMax > 0.0 ? min(distance, fogMax) : distance;
     if ((driftIntensity > 0.001 || squallIntensity > 0.001 || rainSpray > 0.001) && rayEnd > rayStart) {
@@ -185,49 +195,49 @@ vec4 bf_height_fog_term(
             float s0 = rayStart + span * float(i);
             float s1 = (i == WEATHER_SAMPLES - 1) ? rayEnd : s0 + span;
             vec3 samplePos = cam.eye.xyz + dir * (0.5 * (s0 + s1));
+            if (bf_weather_sheltered(ctx.data, samplePos)) continue;
             float ground = bf_weather_ground_height(ctx.data, samplePos.xz);
             if (driftIntensity > 0.001) {
                 float noise = bf_weather_drift_density_noise(
                     bf_weather_drift_noise(samplePos.xz, weatherWind, weatherTime, driftHeight), sand);
                 float gust = bf_weather_gust_activity(
-                    samplePos, weatherWind, weatherTime, sand ? 11.0 : 23.0);
-                float profile = bf_weather_drift_profile(
                     samplePos, ground, weatherWind, weatherTime,
-                    driftHeight, ctx.data.weatherDriftFalloff, sand);
-                float baseProfile = exp(-max(ctx.data.weatherDriftFalloff, 0.0) *
-                    max(samplePos.y - ground, 0.0));
-                float topMod = baseProfile > 1e-4 ? clamp(profile / baseProfile, 0.0, 2.0) : 1.0;
+                    sand ? 11.0 : 23.0, driftLift);
+                float shape = bf_weather_drift_shape(
+                    samplePos, ground, weatherWind, weatherTime,
+                    driftHeight, sand, driftLift);
                 float densityScale = sand ? BF_WEATHER_DRIFT_DUST_DENSITY : BF_WEATHER_DRIFT_SNOW_DENSITY;
-                float d = densityScale * driftIntensity * noise * topMod * gust * 0.85;
+                float d = densityScale * driftIntensity * noise * shape * gust * 0.85;
                 driftSum += d;
                 driftOd += bf_fog_optical_depth(
-                    cam.eye.y, dir.y, s1, d, ctx.data.weatherDriftFalloff,
+                    cam.eye.y, dir.y, s1, d, driftFalloff,
                     ground, s0, s1);
             }
             if (squallIntensity > 0.001) {
                 float front = bf_weather_front(samplePos.xz, weatherWind, weatherTime);
                 float wall = bf_weather_squall_wall(front, squallIntensity);
-                float squallGust = bf_weather_gust_activity(samplePos, weatherWind, weatherTime, 37.0);
-                float squallMod = 0.20 + 0.80 * clamp(squallGust, 0.0, 1.6);
-                float q = BF_WEATHER_SQUALL_DENSITY * wall * squallMod * 0.85;
+                float squallGust = bf_weather_gust_activity(
+                    samplePos, ground, weatherWind, weatherTime, 37.0, squallLift);
+                float squallMod = 0.16 + 0.84 * clamp(squallGust, 0.0, 2.0);
+                float squallMist = bf_weather_mist_density_noise(bf_weather_drift_noise(
+                    samplePos.xz + vec2(-13.0, 7.0), weatherWind, weatherTime,
+                    12.0 + 14.0 * squallLift));
+                float yAbove = max(samplePos.y - ground, 0.0);
+                float squallShape = 1.0 - smoothstep(squallHeight * 0.6, squallHeight, yAbove);
+                float q = BF_WEATHER_SQUALL_DENSITY * wall * squallShape * squallMod * squallMist * 0.85;
                 squallSum += q;
                 squallOd += bf_fog_optical_depth(
-                    cam.eye.y, dir.y, s1, q,
-                    max(ctx.data.weatherDriftFalloff * 0.20, 0.006),
-                    ground, s0, s1);
+                    cam.eye.y, dir.y, s1, q, squallFalloff, ground, s0, s1);
             }
             if (rainSpray > 0.001) {
-                float sprayHeight = 1.4 + 3.2 * rainSpray;
-                float sprayFalloff = max(2.5 / sprayHeight, 0.02);
-                float profile = bf_weather_drift_profile(
+                float shape = bf_weather_drift_shape(
                     samplePos, ground, weatherWind, weatherTime,
-                    sprayHeight, sprayFalloff, false);
-                float baseProfile = exp(-sprayFalloff * max(samplePos.y - ground, 0.0));
-                float topMod = baseProfile > 1e-4 ? clamp(profile / baseProfile, 0.0, 2.0) : 1.0;
-                float noise = bf_weather_drift_noise(
-                    samplePos.xz + vec2(17.0, -9.0), weatherWind, weatherTime, sprayHeight);
-                float gust = bf_weather_gust_activity(samplePos, weatherWind, weatherTime, 53.0);
-                float d = BF_WEATHER_RAIN_SPRAY_DENSITY * rainSpray * noise * topMod * gust * 0.85;
+                    sprayHeight, false, sprayLift);
+                float noise = bf_weather_mist_density_noise(bf_weather_drift_noise(
+                    samplePos.xz + vec2(17.0, -9.0), weatherWind, weatherTime, sprayHeight));
+                float gust = bf_weather_gust_activity(
+                    samplePos, ground, weatherWind, weatherTime, 53.0, sprayLift);
+                float d = BF_WEATHER_RAIN_SPRAY_DENSITY * rainSpray * noise * shape * gust * 0.85;
                 spraySum += d;
                 sprayOd += bf_fog_optical_depth(
                     cam.eye.y, dir.y, s1, d, sprayFalloff, ground, s0, s1);
