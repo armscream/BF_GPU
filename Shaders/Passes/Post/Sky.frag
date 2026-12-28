@@ -11,6 +11,7 @@
 #include "../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../Includes/Common/Camera.glsl"
 #include "../../Includes/Common/Atmosphere.glsl"
+#include "../../Includes/Common/Weather.glsl"
 #include "../../Includes/Utils/Color.glsl"
 #include "../../Includes/PushConstants/PostPassPC.glsl"
 
@@ -91,6 +92,7 @@ void main() {
     vec3 sunRadiance = bf_atmo_scaled_sun_radiance(atmo);
     vec3 solarRadiance = bf_atmo_solar_radiance(atmo);
     float overcast = bf_atmo_overcast(atmo);
+    vec3 lightningFlash = bf_weather_lightning_flash(ctx.data.weatherLightning, ctx.data.weatherLightningSeed);
 
     // Transmittance from the camera to the sun, used for the solar disc and to
     // tint the cloud deck.
@@ -108,6 +110,7 @@ void main() {
     float cloudNight = bf_atmo_night_factor(atmo);
     cloudSun += bf_atmo_moon_radiance(atmo) * BF_ATMO_MOON_CLOUD_SCALE *
                 cloudNight * bf_atmo_cloud_attenuation(atmo);
+    cloudSun += lightningFlash * 6.0;
 
     vec3 sky;
     if (mode == 2u) {
@@ -245,6 +248,7 @@ void main() {
 
     // Guard against a stale/foreign environment cube containing non-finite
     // HDR texels: inf/inf in tonemap and bloom otherwise renders black spots.
+    sky += lightningFlash * 2.5;
     sky = clamp(sky, vec3(0.0), vec3(60000.0));
     outColor = vec4(sky * ambient, 1.0);
 }

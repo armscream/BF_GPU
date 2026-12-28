@@ -17,6 +17,7 @@ const uint WEATHER_FLAG_DRIFT_ACTIVE = 16u;
 const uint WEATHER_FLAG_SNOW_DRIFT = 32u;
 const uint WEATHER_FLAG_SANDSTORM = 64u;
 const uint WEATHER_FLAG_SQUALL = 128u;
+const uint WEATHER_FLAG_LIGHTNING = 256u;
 
 // Mirrors Core/atmosphere.odin WEATHER_DRIFT_* / WEATHER_SQUALL_* constants.
 const float BF_WEATHER_DRIFT_DUST_DENSITY = 0.085;
@@ -195,6 +196,19 @@ float bf_weather_precip_modulation(FrameGlobalContext w, vec2 worldXZ, float tim
 float bf_weather_squall_wall(float front, float intensity) {
     float wall = smoothstep(0.56, 0.68, front) * (1.0 - smoothstep(0.80, 0.94, front));
     return wall * clamp(intensity, 0.0, 1.0);
+}
+
+// Lightning flash colour and radiance from the per-frame CPU schedule. The seed
+// varies the blue-white tint and a subtle directional bias per strike.
+vec3 bf_weather_lightning_colour(uint seed) {
+    float v = float(seed & 255u) / 255.0;
+    return mix(vec3(0.72, 0.80, 1.00), vec3(0.95, 0.92, 1.00), v);
+}
+
+vec3 bf_weather_lightning_flash(float intensity, uint seed) {
+    float i = clamp(intensity, 0.0, 1.0);
+    if (i <= 0.0) return vec3(0.0);
+    return bf_weather_lightning_colour(seed) * i;
 }
 
 #endif

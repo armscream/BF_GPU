@@ -371,6 +371,7 @@ Post_Chain_State :: struct {
 	pipeline_froxel_filter:      rawptr,
 	pipeline_froxel_integrate:   rawptr,
 	pipeline_precip:             rawptr,
+	pipeline_godrays:            rawptr,
 
 	post_vertex_shader:    rawptr,
 	post_sky_shader:       rawptr,
@@ -388,6 +389,7 @@ Post_Chain_State :: struct {
 	post_froxel_integrate_shader:   rawptr,
 	post_precip_vert_shader:        rawptr,
 	post_precip_frag_shader:        rawptr,
+	post_godrays_shader:            rawptr,
 
 	// HDR and bloom are bindless; AO, AO raw, LDR, Hi-Z and shadow are sampled
 	// through the chain's static descriptor set.
@@ -396,6 +398,9 @@ Post_Chain_State :: struct {
 	ao:       Post_Target,
 	ao_raw:   Post_Target,
 	ldr:      Post_Target,
+	// Half-res screen-space god rays: mask target and radial-blurred result.
+	godray_mask: Post_Target,
+	godray:      Post_Target,
 	// Empty when anti-aliasing is not an Msaa* mode or sample count is unsupported.
 	// Traditional pass renders into it and resolves into `hdr`.
 	hdr_msaa: Post_Target,
@@ -412,7 +417,8 @@ Post_Chain_State :: struct {
 	// One static combined-sampler set per frame in flight. Bindings:
 	//   0 HDR, 1 bloom, 2 environment sky, 3 scene depth, 4 AO, 5 LDR, 6 raw AO,
 	//   7 Hi-Z pyramid, 8 shadow map, 9 overdraw, 10 transmittance LUT,
-	//   11 multiscatter LUT, 12 sky-view LUT, 13 aerial-perspective volume.
+	//   11 multiscatter LUT, 12 sky-view LUT, 13 aerial-perspective volume,
+	//   14 dynamic shadow map, 15 god-ray colour, 16 god-ray mask.
 	post_static_layout: vk.DescriptorSetLayout,
 	post_static_pool:   vk.DescriptorPool,
 	post_sets:          [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet,
@@ -422,11 +428,28 @@ Post_Chain_State :: struct {
 	exposure_seeded:    bool,
 
 	// Volumetric fog grids: Froxel.comp writes the raw grid, FroxelFilter.comp
-	// writes the filtered grid sampled by Composite.
+	// writes the filtered grid sampled by Composite and a history copy for
+	// temporal reprojection, and FroxelIntegrate integrates the filtered grid in
+	// place.
 	froxel_grid:          Vulkan_Buffer,
 	froxel_grid_addr:     u64,
 	froxel_filtered:      Vulkan_Buffer,
 	froxel_filtered_addr: u64,
+	froxel_history_a:     Vulkan_Buffer,
+	froxel_history_a_addr: u64,
+	froxel_history_b:     Vulkan_Buffer,
+	froxel_history_b_addr: u64,
+	// Index of the history buffer written this frame; the other is the previous
+	// frame's filtered grid. Flipped after each filter dispatch.
+	froxel_history_write_b: bool,
+	froxel_history_valid:   bool,
+	have_prev_camera:       bool,
+	prev_view_proj:         [16]f32,
+	prev_near:              f32,
+	prev_far:               f32,
+	prev_cam_eye:           [3]f32,
+	prev_cam_proj0:         f32,
+	prev_cam_proj1:         f32,
 
 	// Hillaire atmosphere LUTs + compute bakes (Atmosphere.odin).
 	atmosphere:         Atmosphere_State,
@@ -442,10 +465,11 @@ Post_Chain_State :: struct {
 }
 
 POST_STATIC_SET_COUNT :: MAX_FRAMES_IN_FLIGHT
-// Bindings 0..14: scene targets, environment, depth, AO, LDR, Hi-Z, static
-// shadow, overdraw, the four atmosphere LUTs and the dynamic shadow map.
-// Extension post effects sample their own targets through bindless.
-POST_STATIC_BINDING_COUNT :: 15
+// Bindings 0..16: scene targets, environment, depth, AO, LDR, Hi-Z, static
+// shadow, overdraw, the four atmosphere LUTs, the dynamic shadow map and the
+// two half-res god-ray targets. Extension post effects sample their own
+// targets through bindless.
+POST_STATIC_BINDING_COUNT :: 17
 
 // Froxel grid dimensions. The buffer is 128 * 72 * 64 * RGBA16F (~9 MiB).
 FROXEL_GRID_WIDTH  :: u32(128)
@@ -511,19 +535,25 @@ PC_Froxel :: struct {
 
 #assert(size_of(PC_Froxel) == 48)
 
-// Spatial froxel filter push constants.
+// Spatial + temporal froxel filter push constants. Prev camera view-projection
+// reprojects the previous filtered grid into the current froxel; matches the
+// std430 layout in FroxelFilter.comp.
 PC_FroxelFilter :: struct {
-	src_addr: u64,
-	dst_addr: u64,
-	width:    u32,
-	height:   u32,
-	slices:   u32,
-	strength: f32,
-	pad0:     f32,
-	pad1:     f32,
+	prev_view_proj:                   [16]f32,
+	src_addr:                         u64,
+	dst_addr:                         u64,
+	history_prev_addr:                u64,
+	history_next_addr:                u64,
+	frame_global_context_buffer_addr: u64,
+	prev_near:                        f32,
+	prev_far:                         f32,
+	strength:                         f32,
+	temporal_weight:                  f32,
+	history_valid:                    u32,
+	_pad:                             u32,
 }
 
-#assert(size_of(PC_FroxelFilter) == 40)
+#assert(size_of(PC_FroxelFilter) == 128)
 
 // Front-to-back froxel column integration push constants.
 PC_FroxelIntegrate :: struct {
@@ -556,6 +586,7 @@ POST_FLAG_AO_ACTIVE     :: u32(1 << 2)
 POST_FLAG_BLOOM_ACTIVE  :: u32(1 << 3)
 POST_FLAG_FXAA_LOW      :: u32(1 << 4)
 POST_FLAG_FXAA_SHARPEN_ONLY :: u32(1 << 5)
+POST_FLAG_GODRAYS_ACTIVE :: u32(1 << 6)
 
 // Precip instanced billboard budgets (rain/sleet/snow share the budget; snow
 // uses fewer, larger flakes).
@@ -622,6 +653,14 @@ vulkan_post_chain_init :: proc() -> bool {
 		st.froxel_filtered = filtered
 		st.froxel_filtered_addr = u64(filtered.device_address)
 	}
+	if history_a, history_a_ok := vulkan_create_buffer(froxel_size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY); history_a_ok {
+		st.froxel_history_a = history_a
+		st.froxel_history_a_addr = u64(history_a.device_address)
+	}
+	if history_b, history_b_ok := vulkan_create_buffer(froxel_size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY); history_b_ok {
+		st.froxel_history_b = history_b
+		st.froxel_history_b_addr = u64(history_b.device_address)
+	}
 	if !vulkan_atmosphere_init() {
 		log.warn("[BF_GPU/Vulkan] post chain: atmosphere LUTs unavailable; procedural sky disabled")
 	}
@@ -663,6 +702,8 @@ vulkan_post_chain_shutdown :: proc() {
 	vulkan_atmosphere_shutdown()
 	if st.froxel_grid.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_grid)
 	if st.froxel_filtered.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_filtered)
+	if st.froxel_history_a.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_history_a)
+	if st.froxel_history_b.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_history_b)
 	st^ = {}
 }
 
@@ -810,6 +851,19 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		log.warn("[BF_GPU/Vulkan] post chain: GTAO raw target unavailable; GTAO disabled")
 	}
 
+	// Half-res screen-space god-ray mask and blurred result (optional).
+	godray_mask, godray_mask_ok := post_chain_create_target(
+		hdr_format, ao_extent, {.Color_Attachment, .Sampled})
+	godray, godray_ok := post_chain_create_target(
+		hdr_format, ao_extent, {.Color_Attachment, .Sampled})
+	if !godray_mask_ok || !godray_ok {
+		log.warn("[BF_GPU/Vulkan] post chain: god-ray targets unavailable; god rays disabled")
+		post_chain_destroy_target(&godray_mask)
+		post_chain_destroy_target(&godray)
+		godray_mask = {}
+		godray = {}
+	}
+
 	ldr_format := vk_to_image_format(BF_GPU_STATE.vulkan.swapchain.format)
 	ldr, ldr_ok := Post_Target{}, false
 	if ldr_format != .Undefined {
@@ -865,6 +919,8 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	if sampler == GPU_SAMPLER_INVALID || sampler == Gpu_Sampler_Handle(0) {
 		sampler = vulkan_backend_create_sampler(sampler_desc)
 		if sampler == GPU_SAMPLER_INVALID {
+			post_chain_destroy_target(&godray)
+			post_chain_destroy_target(&godray_mask)
 			post_chain_destroy_target(&overdraw)
 			post_chain_destroy_target(&ldr)
 			post_chain_destroy_target(&ao_raw)
@@ -885,6 +941,8 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	st.ldr = ldr
 	st.hdr_msaa = hdr_msaa
 	st.overdraw = overdraw
+	st.godray_mask = godray_mask
+	st.godray = godray
 	st.render_extent = vk.Extent2D{width = extent.width, height = extent.height}
 	st.post_sampler = sampler
 
@@ -899,6 +957,8 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		depth_sampler_desc.max_lod = 0.0
 		depth_sampler := vulkan_backend_create_sampler(depth_sampler_desc)
 		if depth_sampler == GPU_SAMPLER_INVALID {
+			post_chain_destroy_target(&godray)
+			post_chain_destroy_target(&godray_mask)
 			post_chain_destroy_target(&overdraw)
 			post_chain_destroy_target(&ldr)
 			post_chain_destroy_target(&ao_raw)
@@ -993,6 +1053,8 @@ post_chain_destroy_targets :: proc(keep_bindless: bool) {
 	post_chain_destroy_target(&st.overdraw)
 	post_chain_destroy_target(&st.hdr_msaa)
 	post_chain_destroy_target(&st.ldr)
+	post_chain_destroy_target(&st.godray)
+	post_chain_destroy_target(&st.godray_mask)
 	post_chain_destroy_target(&st.ao_raw)
 	post_chain_destroy_target(&st.ao)
 	post_chain_destroy_target(&st.bloom)
@@ -1157,6 +1219,10 @@ post_chain_write_sets :: proc(slot: int) {
 	}
 	overdraw_view := st.overdraw.view
 	if overdraw_view == {} do overdraw_view = st.hdr.view
+	godray_view := st.godray.view
+	if godray_view == {} do godray_view = st.hdr.view
+	godray_mask_view := st.godray_mask.view
+	if godray_mask_view == {} do godray_mask_view = st.hdr.view
 
 	infos := [POST_STATIC_BINDING_COUNT]vk.DescriptorImageInfo {
 		{sampler = sampler, imageView = st.hdr.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
@@ -1174,6 +1240,8 @@ post_chain_write_sets :: proc(slot: int) {
 		{sampler = sampler, imageView = vulkan_atmosphere_view_sky(), imageLayout = .GENERAL},
 		{sampler = sampler, imageView = vulkan_atmosphere_view_aerial(), imageLayout = .GENERAL},
 		{sampler = shadow_dynamic_sampler, imageView = shadow_dynamic_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = godray_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = godray_mask_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
 	if !st.set_cache_valid[slot] {
@@ -1451,6 +1519,26 @@ post_chain_build_pipelines :: proc() -> bool {
 	st.pipeline_fxaa = fxaa_pipeline
 	st.pipeline_precip = precip_pipeline
 
+	// Optional half-res screen-space god-ray pass; a failure disables just the
+	// god-ray overlay.
+	if godray_shader := vulkan_backend_compile_shader_impl(
+		cstring_source("Passes/Post/GodRays.frag"), cstring_source("fragment"),
+	); godray_shader != nil {
+		godray_desc := common
+		godray_desc.name = "BF_GPU.Post.GodRays"
+		godray_desc.fragment_shader = godray_shader
+		godray_formats := [1]vk.Format{hdr_format}
+		godray_desc.color_formats = godray_formats[:]
+		godray_desc.depth_format = .UNDEFINED
+		if godray_pipeline := vulkan_create_graphics_pipeline(&godray_desc); godray_pipeline != nil {
+			st.post_godrays_shader = godray_shader
+			st.pipeline_godrays = godray_pipeline
+		} else {
+			vulkan_backend_destroy_shader_impl(godray_shader)
+			log.warn("[BF_GPU/Vulkan] post chain: god-ray pipeline unavailable")
+		}
+	}
+
 	// Sample HDR through the bindless set	// Sample HDR through the bindless set, so they need the full layout triple.
 	compute_layouts := vulkan_descriptor_pipeline_layouts()
 	histogram_shader := vulkan_backend_compile_shader_impl(
@@ -1580,6 +1668,7 @@ post_chain_destroy_pipelines :: proc() {
 		st.pipeline_ssao, st.pipeline_gtao, st.pipeline_gtao_denoise, st.pipeline_fxaa,
 		st.pipeline_exposure_histogram, st.pipeline_exposure_adapt, st.pipeline_froxel,
 		st.pipeline_froxel_filter, st.pipeline_froxel_integrate, st.pipeline_precip,
+		st.pipeline_godrays,
 	}) {
 		if p != nil do vulkan_backend_destroy_pipeline_impl(p)
 	}
@@ -1589,7 +1678,7 @@ post_chain_destroy_pipelines :: proc() {
 		st.post_gtao_shader, st.post_gtao_denoise_shader, st.post_fxaa_shader,
 		st.post_exposure_histogram_shader, st.post_exposure_adapt_shader, st.post_froxel_shader,
 		st.post_froxel_filter_shader, st.post_froxel_integrate_shader,
-		st.post_precip_vert_shader, st.post_precip_frag_shader,
+		st.post_precip_vert_shader, st.post_precip_frag_shader, st.post_godrays_shader,
 	}) {
 		if s != nil do vulkan_backend_destroy_shader_impl(s)
 	}
@@ -1713,6 +1802,54 @@ post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame
 	st.hdr.layout = .SHADER_READ_ONLY_OPTIMAL
 }
 
+// Half-res screen-space god rays: build the sky sun-visibility mask from the
+// baked cloud-shadow grids and blur it toward the sun. Runs only on the high
+// tier with the procedural/hybrid cloud deck active and the sun up.
+@(private)
+post_chain_record_godrays :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_State) -> bool {
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if st.pipeline_godrays == nil || st.godray.image == {} || st.godray_mask.image == {} {
+		return false
+	}
+	if gpu_low_tier() do return false
+	fc := &frame_ctx.frame_ctx
+	if (fc.sky_flags & 4) == 0 do return false
+	if fc.sun_dir_y <= 0.005 do return false
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
+	if slot < 0 || slot >= POST_STATIC_SET_COUNT do return false
+	if st.post_sets[slot] == {} do return false
+	pipeline, layout := vulkan_pipeline_vk(st.pipeline_godrays)
+	if pipeline == {} || layout == {} do return false
+	frame_addr := frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
+
+	post_chain_transition_color(cmd, st.godray_mask.image, st.godray_mask.layout, .COLOR_ATTACHMENT_OPTIMAL)
+	st.godray_mask.layout = .COLOR_ATTACHMENT_OPTIMAL
+	post_chain_begin_rendering(cmd, st.godray_mask.view, .COLOR_ATTACHMENT_OPTIMAL, st.godray_mask.extent, {0, 0, 0, 0})
+	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	post_chain_set_viewport(cmd, st.godray_mask.extent)
+	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
+		frame_global_context_buffer_addr = frame_addr,
+		param                            = 0.0,
+	})
+	vk.CmdEndRendering(cmd)
+	post_chain_transition_color(cmd, st.godray_mask.image, st.godray_mask.layout, .SHADER_READ_ONLY_OPTIMAL)
+	st.godray_mask.layout = .SHADER_READ_ONLY_OPTIMAL
+
+	post_chain_transition_color(cmd, st.godray.image, st.godray.layout, .COLOR_ATTACHMENT_OPTIMAL)
+	st.godray.layout = .COLOR_ATTACHMENT_OPTIMAL
+	post_chain_begin_rendering(cmd, st.godray.view, .COLOR_ATTACHMENT_OPTIMAL, st.godray.extent, {0, 0, 0, 0})
+	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	post_chain_set_viewport(cmd, st.godray.extent)
+	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
+		frame_global_context_buffer_addr = frame_addr,
+		param                            = 1.0,
+	})
+	vk.CmdEndRendering(cmd)
+	post_chain_transition_color(cmd, st.godray.image, st.godray.layout, .SHADER_READ_ONLY_OPTIMAL)
+	st.godray.layout = .SHADER_READ_ONLY_OPTIMAL
+	return true
+}
+
 // Called once per frame after geometry; false only for a fatal recording error.
 post_chain_record :: proc(
 	cmd: vk.CommandBuffer,
@@ -1784,6 +1921,10 @@ post_chain_record :: proc(
 	}
 
 	if !debug_raw do post_chain_record_precipitation(cmd, frame_ctx)
+	godray_active := false
+	if !debug_raw {
+		godray_active = post_chain_record_godrays(cmd, frame_ctx)
+	}
 
 	bloom_available := !debug_raw && (settings.bloom || (debug_flags & POST_FLAG_DEBUG_BLOOM) != 0) &&
 	                   st.bloom.image != {} && st.pipeline_bloom != nil
@@ -1855,6 +1996,7 @@ post_chain_record :: proc(
 	flags := debug_flags
 	if ao_active do flags |= POST_FLAG_AO_ACTIVE
 	if bloom_available do flags |= POST_FLAG_BLOOM_ACTIVE
+	if godray_active do flags |= POST_FLAG_GODRAYS_ACTIVE
 	diag_record_post_state(settings, settings.exposure_mode == .Auto ? 0.0 : exposure)
 
 	info := extension_frame_info_fill(cmd, exposure, exposure_state_addr, debug_view_ordinal())
@@ -2264,18 +2406,25 @@ post_chain_record_exposure :: proc(
 EXPOSURE_HISTOGRAM_GROUPS :: u32(8)
 
 // Dispatches the froxel fog injection pass. The grid is built every frame from
-// the clustered forward+ light ranges and the directional shadow map; there is
-// no temporal history. Low-tier devices keep the analytic height-fog fallback.
+// the clustered forward+ light ranges and the directional shadow map; the
+// filter reprojects last frame's filtered grid for temporal smoothing, with a
+// spatial-only fallback on camera cuts or the first frame. Low-tier devices
+// keep the analytic height-fog fallback.
 @(private)
 post_chain_record_froxel :: proc(
 	cmd: vk.CommandBuffer,
 	frame_ctx: ^Frame_Context_State,
 ) -> bool {
 	st := &BF_GPU_STATE.vulkan.post_chain
+	// Any early-out leaves no fresh history for the next frame.
+	had_history := st.froxel_history_valid
+	st.froxel_history_valid = false
 	if st.pipeline_froxel == nil || st.pipeline_froxel_filter == nil ||
 	   st.pipeline_froxel_integrate == nil ||
 	   st.froxel_grid.buffer == {} || st.froxel_grid_addr == 0 ||
-	   st.froxel_filtered.buffer == {} || st.froxel_filtered_addr == 0 {
+	   st.froxel_filtered.buffer == {} || st.froxel_filtered_addr == 0 ||
+	   st.froxel_history_a.buffer == {} || st.froxel_history_a_addr == 0 ||
+	   st.froxel_history_b.buffer == {} || st.froxel_history_b_addr == 0 {
 		return false
 	}
 	if gpu_low_tier() do return false
@@ -2318,15 +2467,41 @@ post_chain_record_froxel :: proc(
 	)
 	post_chain_compute_barrier(cmd)
 
+	cam_idx := int(BF_GPU_STATE.module.gpu.frame_active_camera)
+	cam_valid := cam_idx >= 0 && cam_idx < len(BF_GPU_STATE.module.gpu.cameras.data)
+	history_valid := cam_valid && had_history && st.have_prev_camera
+	if !cam_valid {
+		st.have_prev_camera = false
+	} else if history_valid {
+		camera := &BF_GPU_STATE.module.gpu.cameras.data[cam_idx]
+		dx := camera.eye[0] - st.prev_cam_eye[0]
+		dy := camera.eye[1] - st.prev_cam_eye[1]
+		dz := camera.eye[2] - st.prev_cam_eye[2]
+		if dx*dx + dy*dy + dz*dz > 64.0 * 64.0 ||
+		   abs(camera.proj_vulkan[0] - st.prev_cam_proj0) > 1e-4 ||
+		   abs(camera.proj_vulkan[5] - st.prev_cam_proj1) > 1e-4 ||
+		   abs(camera.params[0] - st.prev_near) > 1e-4 ||
+		   abs(camera.params[1] - st.prev_far) > 1e-4 {
+			history_valid = false
+		}
+	}
+	history_prev := st.froxel_history_a_addr if !st.froxel_history_write_b else st.froxel_history_b_addr
+	history_next := st.froxel_history_b_addr if !st.froxel_history_write_b else st.froxel_history_a_addr
+
 	filter_pipeline, filter_layout := vulkan_pipeline_vk(st.pipeline_froxel_filter)
 	if filter_pipeline != {} && filter_layout != {} {
 		fpc := PC_FroxelFilter {
-			src_addr = st.froxel_grid_addr,
-			dst_addr = st.froxel_filtered_addr,
-			width    = FROXEL_GRID_WIDTH,
-			height   = FROXEL_GRID_HEIGHT,
-			slices   = FROXEL_GRID_SLICES,
-			strength = clamp(vfog.filter_strength, 0.0, 1.0),
+			prev_view_proj                   = st.prev_view_proj,
+			src_addr                         = st.froxel_grid_addr,
+			dst_addr                         = st.froxel_filtered_addr,
+			history_prev_addr                = history_prev,
+			history_next_addr                = history_next,
+			frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+			prev_near                        = st.prev_near,
+			prev_far                         = st.prev_far,
+			strength                         = clamp(vfog.filter_strength, 0.0, 1.0),
+			temporal_weight                  = 0.82,
+			history_valid                    = history_valid ? 1 : 0,
 		}
 		vk.CmdBindPipeline(cmd, .COMPUTE, filter_pipeline)
 		vk.CmdPushConstants(cmd, filter_layout, {.COMPUTE}, 0, u32(size_of(PC_FroxelFilter)), transmute([^]u8)&fpc)
@@ -2338,6 +2513,19 @@ post_chain_record_froxel :: proc(
 		)
 	}
 	post_chain_compute_barrier(cmd)
+	if cam_valid {
+		camera := &BF_GPU_STATE.module.gpu.cameras.data[cam_idx]
+		st.prev_view_proj = camera.view_proj_vulkan
+		st.prev_near = camera.params[0]
+		st.prev_far = camera.params[1]
+		st.prev_cam_eye = {camera.eye[0], camera.eye[1], camera.eye[2]}
+		st.prev_cam_proj0 = camera.proj_vulkan[0]
+		st.prev_cam_proj1 = camera.proj_vulkan[5]
+		st.have_prev_camera = true
+	}
+	st.froxel_history_write_b = !st.froxel_history_write_b
+	st.froxel_history_valid = cam_valid
+
 	if integrate_pipeline, integrate_layout := vulkan_pipeline_vk(st.pipeline_froxel_integrate);
 	   integrate_pipeline != {} && integrate_layout != {} {
 		ipc := PC_FroxelIntegrate {

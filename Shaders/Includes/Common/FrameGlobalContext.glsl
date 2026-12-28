@@ -490,6 +490,16 @@ struct FrameGlobalContext {
 	    float weatherDriftFalloff;
 	    float weatherSquall;
 	    uint weatherPad0;
+	    // Near cloud-shadow bake (2 km window, 256^2) and lightning flash state.
+	    CloudShadowBuffer cloudShadowNearBufferAddr;
+	    float cloudShadowNearOriginX;
+	    float cloudShadowNearOriginZ;
+	    float cloudShadowNearExtent;
+	    uint cloudShadowNearSize;
+	    uint cloudShadowNearValid;
+	    uint cloudShadowNearPad;
+	    float weatherLightning;
+	    uint weatherLightningSeed;
 	};
 
 #ifndef __cplusplus

@@ -34,6 +34,7 @@ ATMO_AERIAL_LOW_H      :: u32(16)
 ATMO_AERIAL_LOW_DEPTH  :: u32(16)
 
 ATMO_FLAG_LOW_TIER :: u32(1 << 0)
+ATMO_FLAG_CLOUD_SHADOW_NEAR :: u32(1 << 1)
 
 // Mirrors Shaders/Includes/PushConstants/AtmospherePC.glsl.
 PC_Atmosphere :: struct {
@@ -840,29 +841,52 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 		}
 	}
 
-	// Cloud-shadow grid: rebaked every 4th frame the procedural deck is active
+	// Cloud-shadow grids: rebaked every 4th frame the procedural deck is active
 	// so drifting clouds project moving shadows without a full FBM bake each
-	// frame.
+	// frame. The far 8 km window covers the camera surroundings; the near 2 km
+	// window resolves gap detail for shafts and crepuscular rays.
 	if st.pipeline_cloud_shadow != nil &&
 	   (frame_ctx.frame_idx % 4) == 0 &&
-	   (fc.sky_flags & 4) != 0 &&
-	   fc.cloud_shadow_valid != 0 &&
-	   fc.cloud_shadow_buffer_addr != 0 &&
-	   fc.cloud_shadow_size > 0 {
-		pc := PC_Atmosphere {
-			frame_global_context_buffer_addr = frame_addr,
-			width  = fc.cloud_shadow_size,
-			height = fc.cloud_shadow_size,
-			depth  = 1,
-			flags  = flags,
-			pad0   = fc.cloud_shadow_origin_x,
-			pad1   = fc.cloud_shadow_origin_z,
-			pad2   = fc.cloud_shadow_extent,
+	   (fc.sky_flags & 4) != 0 {
+		far_ready := fc.cloud_shadow_valid != 0 &&
+			fc.cloud_shadow_buffer_addr != 0 &&
+			fc.cloud_shadow_size > 0
+		if far_ready {
+			pc := PC_Atmosphere {
+				frame_global_context_buffer_addr = frame_addr,
+				width  = fc.cloud_shadow_size,
+				height = fc.cloud_shadow_size,
+				depth  = 1,
+				flags  = flags,
+				pad0   = fc.cloud_shadow_origin_x,
+				pad1   = fc.cloud_shadow_origin_z,
+				pad2   = fc.cloud_shadow_extent,
+			}
+			groups := (fc.cloud_shadow_size + 7) / 8
+			cloud_shadow_dispatch(cmd, st.pipeline_cloud_shadow, pc, groups, groups)
+			dispatched = true
 		}
-		groups := (fc.cloud_shadow_size + 7) / 8
-		cloud_shadow_dispatch(cmd, st.pipeline_cloud_shadow, pc, groups, groups)
-		post_chain_compute_barrier(cmd)
-		dispatched = true
+		near_ready := fc.cloud_shadow_near_valid != 0 &&
+			fc.cloud_shadow_near_buffer_addr != 0 &&
+			fc.cloud_shadow_near_size > 0
+		if near_ready {
+			pc := PC_Atmosphere {
+				frame_global_context_buffer_addr = frame_addr,
+				width  = fc.cloud_shadow_near_size,
+				height = fc.cloud_shadow_near_size,
+				depth  = 1,
+				flags  = flags | ATMO_FLAG_CLOUD_SHADOW_NEAR,
+				pad0   = fc.cloud_shadow_near_origin_x,
+				pad1   = fc.cloud_shadow_near_origin_z,
+				pad2   = fc.cloud_shadow_near_extent,
+			}
+			groups := (fc.cloud_shadow_near_size + 7) / 8
+			cloud_shadow_dispatch(cmd, st.pipeline_cloud_shadow, pc, groups, groups)
+			dispatched = true
+		}
+		if far_ready || near_ready {
+			post_chain_compute_barrier(cmd)
+		}
 	}
 
 	if dispatched {

@@ -37,6 +37,8 @@ layout(buffer_reference, std430) buffer FroxelGridBuffer {
 #define BF_POST_FLAG_FXAA_LOW    (1u << 4)
 // Skips the FXAA edge pass and only applies the upscale unsharp mask.
 #define BF_POST_FLAG_FXAA_SHARPEN_ONLY (1u << 5)
+// Screen-space god-ray overlay is active for the composite.
+#define BF_POST_FLAG_GODRAYS_ACTIVE (1u << 6)
 
 
 #endif

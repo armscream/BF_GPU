@@ -2,10 +2,11 @@
 #extension GL_GOOGLE_include_directive : require
 
 // Bakes the world-space cloud-shadow transmittance grid. Each texel maps to a
-// ground point in the camera-centred square carried by the push constants; the
-// dominant cloud layer is projected along the sun direction with the same
-// analytic visibility used as the sampling fallback. Rebaking per frame lets
-// drifting clouds cast moving shadows while receivers only do a bilinear fetch.
+// ground point in the camera-centred square carried by the push constants; all
+// cloud layers are composited along the sun direction with the analytic
+// visibility used as the sampling fallback. Rebaking per frame lets drifting
+// clouds cast moving shadows while receivers only do a bilinear fetch. Flags
+// bit 1 selects the near 2 km window buffer.
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
@@ -22,8 +23,11 @@ void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= pc.width || gid.y >= pc.height) return;
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
-    if (!BF_BUFFER_PRESENT(ctx.data.cloudShadowBufferAddr)) return;
-    CloudShadowBuffer outBuf = ctx.data.cloudShadowBufferAddr;
+    bool nearWindow = (pc.flags & 2u) != 0u;
+    CloudShadowBuffer outBuf = nearWindow
+        ? ctx.data.cloudShadowNearBufferAddr
+        : ctx.data.cloudShadowBufferAddr;
+    if (!BF_BUFFER_PRESENT(outBuf)) return;
     Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
     float extent = max(pc.pad2, 1.0);
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.width), float(pc.height));

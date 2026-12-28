@@ -1317,9 +1317,22 @@ Gpu_Frame_Global_Context :: struct {
 	weather_drift_falloff:        f32,
 	weather_squall:               f32,
 	_weather_pad0:                u32,
+
+	// Near cloud-shadow bake (2 km window, 256^2) for gap detail, plus the
+	// per-frame lightning flash intensity and seed. Mirrored in
+	// FrameGlobalContext.glsl.
+	cloud_shadow_near_buffer_addr: u64,
+	cloud_shadow_near_origin_x:    f32,
+	cloud_shadow_near_origin_z:    f32,
+	cloud_shadow_near_extent:      f32,
+	cloud_shadow_near_size:        u32,
+	cloud_shadow_near_valid:       u32,
+	_cloud_shadow_near_pad:        u32,
+	weather_lightning:             f32,
+	weather_lightning_seed:        u32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 1968)
+#assert(size_of(Gpu_Frame_Global_Context) == 2008)
 #assert(offset_of(Gpu_Frame_Global_Context, forward_plus_full_pool) == 1872)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_time) == 1880)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_ambient_temp_c) == 1884)
@@ -1343,6 +1356,12 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, weather_drift_falloff) == 1956)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_squall) == 1960)
 #assert(offset_of(Gpu_Frame_Global_Context, _weather_pad0) == 1964)
+#assert(offset_of(Gpu_Frame_Global_Context, cloud_shadow_near_buffer_addr) == 1968)
+#assert(offset_of(Gpu_Frame_Global_Context, cloud_shadow_near_extent) == 1984)
+#assert(offset_of(Gpu_Frame_Global_Context, cloud_shadow_near_size) == 1988)
+#assert(offset_of(Gpu_Frame_Global_Context, cloud_shadow_near_valid) == 1992)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_lightning) == 2000)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_lightning_seed) == 2004)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_buffer_addr) == 1840)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_origin_x) == 1848)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_size) == 1860)

@@ -58,7 +58,8 @@ Module_State :: struct {
 	weather_surface_valid: bool,
 	// Ground-hugging drift layer and squall front derived from the day weather
 	// and the live snow cover.
-	weather_drift: Core.Weather_Drift,
+	weather_drift:     Core.Weather_Drift,
+	weather_lightning: Core.Weather_Lightning,
 	effective_atmosphere: Core.Atmosphere_Settings,
 	// Resolved per-frame key light (ambient-scaled, matching the frame context)
 	// and procedural-sky ambient, shared by terrain/shadows/shading.
@@ -1612,6 +1613,12 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		}
 		wind_field_sync(fc, atmo, eye, have_eye)
 		cloud_shadow_sync(fc, eye, have_eye)
+		s.weather_lightning = Core.weather_lightning_at(weather, eye, fc.weather_time)
+		fc.weather_lightning = s.weather_lightning.intensity
+		fc.weather_lightning_seed = s.weather_lightning.seed
+		if s.weather_lightning.intensity > 0.0 {
+			fc.weather_flags |= Core.WEATHER_FLAG_LIGHTNING
+		}
 	}
 
 	// Per-map volumetric fog tuning folded with the day's fog sample.

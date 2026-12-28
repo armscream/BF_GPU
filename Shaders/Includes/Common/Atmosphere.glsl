@@ -824,32 +824,17 @@ vec4 bf_cloud_layer(
     return vec4(sunColor * lit, alpha);
 }
 
-// Cheap directional cloud shadow at a world position: projects the ray along
-// `lightDir` onto the dominant cloud layer and evaluates the same weather gate,
-// domain warp and density threshold as bf_cloud_layer. Returns the fraction of
-// light that reaches the surface (1 = unshadowed). Intended for sun/moon
-// directional lights; point and spot lights skip it.
-float bf_atmo_cloud_shadow_visibility(vec3 worldPos, vec3 lightDir, Bf_Atmosphere a) {
-    if ((a.flags & 4u) == 0u) return 1.0;
-    if (lightDir.y <= 0.01) return 1.0;
-    bool lowTier = (a.flags & 1u) != 0u;
-    float oc = bf_atmo_overcast(a);
-
-    vec4 la = a.cloudA[0];
-    vec4 lb = a.cloudB[0];
-    float best = -1.0;
-    for (int i = 0; i < 3; ++i) {
-        float weight = clamp(a.cloudA[i].x, 0.0, 1.0) * max(a.cloudA[i].y, 0.0);
-        if (weight > best) {
-            best = weight;
-            la = a.cloudA[i];
-            lb = a.cloudB[i];
-        }
-    }
-    if (best <= 0.0001) return 1.0;
-
+// Cheap directional cloud shadow for one cloud layer at a world position:
+// projects the ray along `lightDir` onto the layer and evaluates the same
+// weather gate, domain warp and density threshold as bf_cloud_layer. Returns
+// the fraction of light that layer transmits (1 = clear).
+float bf_atmo_cloud_layer_shadow(
+    vec3 worldPos, vec3 lightDir, Bf_Atmosphere a,
+    vec4 la, vec4 lb, float oc, bool lowTier
+) {
     float coverage = clamp(la.x, 0.0, 1.0);
     float density = max(la.y, 0.0);
+    if (coverage <= 0.0001 || density <= 0.0001) return 1.0;
     float altitude = max(la.z, 10.0);
     float speed = max(la.w, 0.0);
     float t = (altitude - worldPos.y) / lightDir.y;
@@ -896,6 +881,23 @@ float bf_atmo_cloud_shadow_visibility(vec3 worldPos, vec3 lightDir, Bf_Atmospher
     float optical = edge * (0.35 + 0.9 * thickness) * d * 1.6;
     float alpha = clamp(1.0 - exp(-optical), 0.0, 1.0) * alphaMul;
     return 1.0 - clamp(alpha * 0.85, 0.0, 0.92);
+}
+
+// Composite cloud shadow across all layers so multi-deck gaps reach the surface
+// and feed the froxel/god-ray shafts. Returns the fraction of light that
+// reaches the surface (1 = unshadowed). Intended for sun/moon directional
+// lights; point and spot lights skip it.
+float bf_atmo_cloud_shadow_visibility(vec3 worldPos, vec3 lightDir, Bf_Atmosphere a) {
+    if ((a.flags & 4u) == 0u) return 1.0;
+    if (lightDir.y <= 0.01) return 1.0;
+    bool lowTier = (a.flags & 1u) != 0u;
+    float oc = bf_atmo_overcast(a);
+    float visibility = 1.0;
+    for (int i = 0; i < 3; ++i) {
+        visibility *= bf_atmo_cloud_layer_shadow(
+            worldPos, lightDir, a, a.cloudA[i], a.cloudB[i], oc, lowTier);
+    }
+    return clamp(visibility, 0.04, 1.0);
 }
 
 vec4 bf_atmo_clouds(vec3 dir, vec3 eye, Bf_Atmosphere a, vec3 sunColor, out float transmittance) {

@@ -300,6 +300,7 @@ void main() {
         }
     }
 
+    source += bf_weather_lightning_flash(ctx.data.weatherLightning, ctx.data.weatherLightningSeed) * 2.0;
     result = vec4(source * absorbed, transmittance);
     pc.froxelBufferAddr.cells[idx] = result;
 }

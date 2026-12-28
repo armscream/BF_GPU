@@ -46,6 +46,7 @@ layout(set = 0, binding = 8) uniform sampler2DArray compositeShadow;
 layout(set = 0, binding = 14) uniform sampler2DArray compositeShadowDynamic;
 layout(set = 0, binding = 9) uniform sampler2D compositeOverdraw;
 layout(set = 0, binding = 13) uniform sampler3D compositeAerial;
+layout(set = 0, binding = 15) uniform sampler2D compositeGodrays;
 
 layout(location = 0) in vec2 outUV;
 layout(location = 0) out vec4 outColor;
@@ -634,6 +635,25 @@ void main() {
         scene = bf_height_fog(scene, sampleUV, sceneDepth, fogCtx, 1.0);
     } else if (fogCtx.data.fogHeightFogBlend > 0.0) {
         scene = bf_height_fog(scene, sampleUV, sceneDepth, fogCtx, fogCtx.data.fogHeightFogBlend);
+    }
+    scene += bf_weather_lightning_flash(fogCtx.data.weatherLightning, fogCtx.data.weatherLightningSeed) * 1.2;
+    if ((pc.flags & BF_POST_FLAG_GODRAYS_ACTIVE) != 0u) {
+        float god = texture(compositeGodrays, outUV).r;
+        if (god > 0.0) {
+            float depthGate = 1.0;
+            if (sceneDepth < 1.0) {
+                uint godCamDense = GET_SPARSE_INDEX(fogCtx.data.cameraSparseMapBufferAddr, fogCtx.data.activeCameraEntity);
+                if (godCamDense != INVALID_INDEX) {
+                    CameraComponent godCam = GET_CAMERA(fogCtx.data.cameraBufferAddr, godCamDense);
+                    vec3 godPos = ReconstructWorldPosition(sampleUV, sceneDepth, godCam.viewProjVulkanInv);
+                    float godDist = length(godPos - godCam.eye.xyz);
+                    depthGate = mix(0.25, 1.0, smoothstep(8.0, 120.0, godDist));
+                } else {
+                    depthGate = 0.35;
+                }
+            }
+            scene += vec3(1.0, 0.87, 0.68) * (god * depthGate * 0.8);
+        }
     }
     vec3 sceneLinear = (scene + bloom * pc.param) * exposure;
     if ((fogCtx.data.skyFlags & 1u) == 0u &&
