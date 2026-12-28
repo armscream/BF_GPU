@@ -321,6 +321,7 @@ vulkan_traditional_shutdown :: proc() {
 	vulkan_shadow_shutdown()
 	vulkan_wind_field_shutdown()
 	vulkan_terrain_height_field_shutdown()
+	vulkan_weather_roof_shutdown()
 	vulkan_traditional_destroy_pipelines()
 
 	vulkan_traditional_destroy_msaa_resolve()

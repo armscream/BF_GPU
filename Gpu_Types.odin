@@ -1343,13 +1343,27 @@ Gpu_Frame_Global_Context :: struct {
 	_terrain_height_pad:           u32,
 
 	// Authored weather-shelter AABBs (fog volumes flagged block_weather). Entry 0
-	// holds the combined bounds; entries 1..count hold individual boxes.
+	// holds the combined bounds; entries 1..count hold individual boxes. Kept as
+	// an optional override over the automatic roof map.
 	weather_shelter_buffer_addr:   u64,
 	weather_shelter_count:         u32,
 	_weather_shelter_pad:          u32,
+
+	// Sheared roof heightfield (cells^2 floats, row-major max world Y). Roofs
+	// are rasterised with q = worldXZ + slope * (y - refY); a point is sheltered
+	// when the map height at its q is above its own Y.
+	weather_roof_buffer_addr:      u64,
+	weather_roof_origin_x:         f32,
+	weather_roof_origin_z:         f32,
+	weather_roof_cell_size:        f32,
+	weather_roof_cells:            u32,
+	weather_roof_valid:            u32,
+	weather_roof_slope_x:          f32,
+	weather_roof_slope_z:          f32,
+	weather_roof_ref_y:            f32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 2056)
+#assert(size_of(Gpu_Frame_Global_Context) == 2096)
 #assert(offset_of(Gpu_Frame_Global_Context, forward_plus_full_pool) == 1872)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_time) == 1880)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_ambient_temp_c) == 1884)
@@ -1389,6 +1403,15 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, weather_shelter_buffer_addr) == 2040)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_shelter_count) == 2048)
 #assert(offset_of(Gpu_Frame_Global_Context, _weather_shelter_pad) == 2052)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_roof_buffer_addr) == 2056)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_roof_origin_x) == 2064)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_roof_origin_z) == 2068)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_roof_cell_size) == 2072)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_roof_cells) == 2076)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_roof_valid) == 2080)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_roof_slope_x) == 2084)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_roof_slope_z) == 2088)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_roof_ref_y) == 2092)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_buffer_addr) == 1840)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_origin_x) == 1848)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_size) == 1860)

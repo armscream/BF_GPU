@@ -145,11 +145,12 @@ void main() {
     vec3 rnd = vec3(precip_unit(seed, 0u), precip_unit(seed, 1u), precip_unit(seed, 2u));
     vec3 base = vec3(rnd.x * box.x, rnd.y * box.y, rnd.z * box.z);
 
-    // Shared wind at the stream's approximate world cell.
+    // Shared wind at the stream's approximate world cell. bf_wind_field_sample
+    // returns (windX, windZ, gust); use xy for the horizontal wind vector.
     vec2 probeXZ = eye.xz + base.xz - box.xz * 0.5;
     float gust;
     vec3 field = bf_wind_field_sample(ctx, probeXZ, gust);
-    vec3 velocity = vec3(field.x * windDrag, -fallSpeed, field.z * windDrag);
+    vec3 velocity = vec3(field.x * windDrag, -fallSpeed, field.y * windDrag);
     vec3 p = base + velocity * time;
     if (isSnow) {
         float phase = rnd.x * 6.2831853;

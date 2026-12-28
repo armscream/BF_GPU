@@ -1763,6 +1763,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		wind_field_sync(fc, atmo, eye, have_eye)
 		cloud_shadow_sync(fc, eye, have_eye)
 		terrain_height_field_sync(fc)
+		weather_roof_field_sync(fc, s, eye, have_eye)
 		s.weather_lightning = Core.weather_lightning_at(weather, eye, fc.weather_time)
 		if env := os.get_env_alloc("BF_GPU_WEATHER_LIGHTNING", context.temp_allocator); len(env) > 0 {
 			if value, ok := strconv.parse_f32(env); ok && value > 0 {

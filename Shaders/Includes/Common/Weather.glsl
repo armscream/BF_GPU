@@ -222,10 +222,27 @@ void bf_weather_surface_response(
     }
 }
 
-// True when the world position lies inside an authored weather shelter (a fog
-// volume flagged block_weather). Sheltered regions skip precipitation, ground
-// media and surface wetness/snow/dust/puddles.
+// True when the world position is sheltered by the automatic sheared roof
+// heightfield or an optional authored weather-shelter box (fog volume flagged
+// block_weather). The roof query is one cell read at the wind-sheared sample
+// point q = worldXZ + slope * (worldY - refY): the stored roof height at q is
+// compared against the point's own height. Sheltered regions skip
+// precipitation, ground media and surface wetness/snow/dust/puddles.
 bool bf_weather_sheltered(FrameGlobalContext w, vec3 worldPos) {
+    if (w.weatherRoofValid != 0u && BF_BUFFER_PRESENT(w.weatherRoofBufferAddr)) {
+        vec2 q = worldPos.xz + vec2(w.weatherRoofSlopeX, w.weatherRoofSlopeZ) *
+            (worldPos.y - w.weatherRoofRefY);
+        vec2 cell = (q - vec2(w.weatherRoofOriginX, w.weatherRoofOriginZ)) /
+            max(w.weatherRoofCellSize, 1e-4);
+        float extent = float(w.weatherRoofCells);
+        if (cell.x >= 0.0 && cell.y >= 0.0 && cell.x < extent && cell.y < extent) {
+            int n = int(w.weatherRoofCells);
+            int ix = int(cell.x);
+            int iz = int(cell.y);
+            WeatherRoofBuffer roof = w.weatherRoofBufferAddr;
+            if (roof.data[iz * n + ix] > worldPos.y + 0.02) return true;
+        }
+    }
     if (w.weatherShelterCount == 0u || !BF_BUFFER_PRESENT(w.weatherShelterBufferAddr)) return false;
     WeatherShelterBuffer shelters = w.weatherShelterBufferAddr;
     WeatherShelter bounds = shelters.data[0];

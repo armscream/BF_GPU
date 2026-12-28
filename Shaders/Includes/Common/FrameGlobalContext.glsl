@@ -75,6 +75,10 @@ layout(buffer_reference, std430) readonly buffer WeatherShelterBuffer { WeatherS
 // Row-major (cells+1)^2 world-Y samples; mirrors Gpu_Frame_Global_Context.
 layout(buffer_reference, std430) readonly buffer WeatherTerrainHeightBuffer { float data[]; };
 
+// Sheared roof heightfield: cells^2 world-Y samples, row-major. Mirrors the
+// mapped buffer in Weather_Roof_Field.odin.
+layout(buffer_reference, std430) readonly buffer WeatherRoofBuffer { float data[]; };
+
 // NVG_AutogateBuffer and per-extension parameters are declared by extensions.
 
 struct FrameGlobalContext {
@@ -525,6 +529,16 @@ struct FrameGlobalContext {
 	    WeatherShelterBuffer weatherShelterBufferAddr;
 	    uint weatherShelterCount;
 	    uint weatherShelterPad;
+	    // Sheared roof heightfield window and shear.
+	    WeatherRoofBuffer weatherRoofBufferAddr;
+	    float weatherRoofOriginX;
+	    float weatherRoofOriginZ;
+	    float weatherRoofCellSize;
+	    uint weatherRoofCells;
+	    uint weatherRoofValid;
+	    float weatherRoofSlopeX;
+	    float weatherRoofSlopeZ;
+	    float weatherRoofRefY;
 	};
 
 #ifndef __cplusplus
