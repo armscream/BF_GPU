@@ -112,10 +112,15 @@ void main() {
     }
 
     // Tile the spawn volume around the camera so it follows without clustering
-    // or sparser density when the view moves.
-    vec3 rel = p - eye;
+    // or sparser density when the view moves. Near the ground the volume base is
+    // raised to the camera's ground plane so precipitation stops at the surface
+    // instead of falling through it.
+    float ground = ctx.data.weatherDriftBase;
+    vec3 center = vec3(eye.x, max(eye.y, ground + box.y * 0.5), eye.z);
+    vec3 rel = p - center;
     rel = mod(rel + box * 0.5, box) - box * 0.5;
-    vec3 world = eye + rel;
+    vec3 world = center + rel;
+    float groundFade = smoothstep(ground, ground + 0.10, world.y);
 
     // Sub-day fronts and storm cells modulate the local intensity so squalls
     // and lulls pass over the player without changing the instance budget.
@@ -126,7 +131,7 @@ void main() {
     vec3 absRel = abs(rel);
     float edge = max(absRel.x / box.x, max(absRel.y / box.y, absRel.z / box.z));
     float wrapFade = 1.0 - smoothstep(0.40, 0.50, edge);
-    float fade = nearFade * wrapFade;
+    float fade = nearFade * wrapFade * groundFade;
 
     vec2 corner = PRECIP_CORNERS[gl_VertexIndex % 6u];
     float speed = max(length(velocity), 0.05);

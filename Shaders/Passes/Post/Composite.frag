@@ -312,28 +312,51 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
     	}
     	if (depth >= 1.0) distance = fogMax;
 
-	// Weather drift medium: the analytic path samples the advected drift noise
-	// and squall wall at the mid-distance point instead of integrating the
-	// 3D noise along the ray. The froxel path integrates it per cell.
+	// Weather drift medium: the analytic path integrates the advected drift
+	// noise and squall wall over a few ray segments instead of a single
+	// mid-point sample. The froxel path integrates it per cell.
 	uint weatherFlags = ctx.data.weatherFlags;
 	vec2 weatherWind = vec2(ctx.data.skyWindX, ctx.data.skyWindZ);
 	float weatherTime = ctx.data.weatherTime;
 	float driftDensity = 0.0;
 	float squallDensity = 0.0;
-	if (driftIntensity > 0.001 || squallIntensity > 0.001) {
-		vec3 midPos = cam.eye.xyz + dir * min(distance, fogMax) * 0.5;
-		if (driftIntensity > 0.001) {
-			float noise = bf_weather_drift_noise(
-				midPos.xz, weatherWind, weatherTime, max(ctx.data.weatherDriftHeight, 0.1));
-			bool sand = (weatherFlags & WEATHER_FLAG_SANDSTORM) != 0u;
-			float densityScale = sand ? BF_WEATHER_DRIFT_DUST_DENSITY : BF_WEATHER_DRIFT_SNOW_DENSITY;
-			driftDensity = densityScale * driftIntensity * noise * 0.85;
+	float driftOd = 0.0;
+	float squallOd = 0.0;
+	float rayStart = max(ctx.data.fogStart, 0.0);
+	float rayEnd = fogMax > 0.0 ? min(distance, fogMax) : distance;
+	if ((driftIntensity > 0.001 || squallIntensity > 0.001) && rayEnd > rayStart) {
+		const int WEATHER_SAMPLES = 3;
+		float span = (rayEnd - rayStart) / float(WEATHER_SAMPLES);
+		float driftSum = 0.0;
+		float squallSum = 0.0;
+		for (int i = 0; i < WEATHER_SAMPLES; ++i) {
+			float s0 = rayStart + span * float(i);
+			float s1 = (i == WEATHER_SAMPLES - 1) ? rayEnd : s0 + span;
+			vec3 samplePos = cam.eye.xyz + dir * (0.5 * (s0 + s1));
+			if (driftIntensity > 0.001) {
+				float noise = bf_weather_drift_noise(
+					samplePos.xz, weatherWind, weatherTime, max(ctx.data.weatherDriftHeight, 0.1));
+				bool sand = (weatherFlags & WEATHER_FLAG_SANDSTORM) != 0u;
+				float densityScale = sand ? BF_WEATHER_DRIFT_DUST_DENSITY : BF_WEATHER_DRIFT_SNOW_DENSITY;
+				float d = densityScale * driftIntensity * noise * 0.85;
+				driftSum += d;
+				driftOd += bf_fog_optical_depth(
+					cam.eye.y, dir.y, s1, d, ctx.data.weatherDriftFalloff,
+					ctx.data.weatherDriftBase, s0, s1);
+			}
+			if (squallIntensity > 0.001) {
+				float front = bf_weather_front(samplePos.xz, weatherWind, weatherTime);
+				float wall = bf_weather_squall_wall(front, squallIntensity);
+				float q = BF_WEATHER_SQUALL_DENSITY * wall * 0.85;
+				squallSum += q;
+				squallOd += bf_fog_optical_depth(
+					cam.eye.y, dir.y, s1, q,
+					max(ctx.data.weatherDriftFalloff * 0.20, 0.006),
+					ctx.data.weatherDriftBase, s0, s1);
+			}
 		}
-		if (squallIntensity > 0.001) {
-			float front = bf_weather_front(midPos.xz, weatherWind, weatherTime);
-			float wall = bf_weather_squall_wall(front, squallIntensity);
-			squallDensity = BF_WEATHER_SQUALL_DENSITY * wall * 0.85;
-		}
+		driftDensity = driftSum / float(WEATHER_SAMPLES);
+		squallDensity = squallSum / float(WEATHER_SAMPLES);
 	}
 	float weatherDensity = driftDensity + squallDensity;
 
@@ -347,18 +370,7 @@ vec3 bf_height_fog(vec3 scene, vec2 uv, float depth, FrameContextBuffer ctx, flo
 			aerosolDensity, BF_ATMO_AEROSOL_SHAFT_FALLOFF, ctx.data.fogBaseHeight,
 			ctx.data.fogStart, fogMax);
 	}
-	if (driftDensity > 0.0) {
-		od += bf_fog_optical_depth(
-			cam.eye.y, dir.y, distance,
-			driftDensity, ctx.data.weatherDriftFalloff, ctx.data.weatherDriftBase,
-			ctx.data.fogStart, fogMax);
-	}
-	if (squallDensity > 0.0) {
-		od += bf_fog_optical_depth(
-			cam.eye.y, dir.y, distance,
-			squallDensity, max(ctx.data.weatherDriftFalloff * 0.20, 0.006), ctx.data.weatherDriftBase,
-			ctx.data.fogStart, fogMax);
-	}
+	od += driftOd + squallOd;
 	float localOd = 0.0;
 	vec3 localColourWeighted = vec3(0.0);
 	if (localFallback) {

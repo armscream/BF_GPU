@@ -1579,6 +1579,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.weather_aerosol_b = weather.aerosol_tint[2]
 	fc.weather_wetness = s.weather_surface.wetness
 	fc.weather_snow_cover = s.weather_surface.snow_cover
+	fc.weather_dust_cover = s.weather_surface.dust_cover
 	drift := s.weather_drift
 	fc.weather_drift_intensity = drift.intensity
 	fc.weather_drift_base = drift_base

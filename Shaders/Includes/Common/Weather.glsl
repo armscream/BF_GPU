@@ -62,6 +62,7 @@ float bf_weather_thermal_surface(
     float chill = bf_weather_temp_norm(w.weatherWindChillC);
     float wet = clamp(w.weatherWetness, 0.0, 1.0);
     float snowCover = clamp(w.weatherSnowCover, 0.0, 1.0) * clamp(n.y, 0.0, 1.0);
+    float dustCover = clamp(w.weatherDustCover, 0.0, 1.0) * clamp(n.y, 0.0, 1.0);
 
     vec3 wn = vec3(w.skyWindX, 0.0, w.skyWindZ);
     float wl = length(wn);
@@ -86,6 +87,7 @@ float bf_weather_thermal_surface(
         : 0.0;
     float facing = max(dot(n, sunDir), 0.0);
     float effectiveAlbedo = mix(clamp(albedoLum, 0.0, 1.0), 0.85, snowCover);
+    effectiveAlbedo = mix(effectiveAlbedo, 0.34, dustCover * (1.0 - snowCover));
     float absorbed = (1.0 - 0.65 * effectiveAlbedo) *
         mix(1.0, 0.55, clamp(roughness, 0.0, 1.0));
     absorbed *= 1.0 - 0.45 * clamp(metalness, 0.0, 1.0);
@@ -112,6 +114,13 @@ void bf_weather_surface_response(
         float puddle = wet * (0.55 + 0.45 * up);
         albedo *= mix(1.0, 0.66, puddle);
         roughness = clamp(mix(roughness, min(roughness * 0.45, 0.16), puddle), 0.045, 1.0);
+    }
+    float dust = clamp(w.weatherDustCover, 0.0, 1.0) * smoothstep(0.15, 0.70, n.y);
+    if (dust > 0.0) {
+        vec3 dustColour = BF_WEATHER_DRIFT_DUST_COLOUR * mix(1.0, 0.62, wet);
+        albedo = mix(albedo, dustColour, dust * 0.80);
+        roughness = mix(roughness, 0.88, dust);
+        metallic = mix(metallic, 0.0, dust);
     }
     float snow = clamp(w.weatherSnowCover, 0.0, 1.0) * smoothstep(0.15, 0.70, n.y);
     if (snow > 0.0) {

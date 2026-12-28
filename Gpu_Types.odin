@@ -1316,7 +1316,7 @@ Gpu_Frame_Global_Context :: struct {
 	weather_drift_height:         f32,
 	weather_drift_falloff:        f32,
 	weather_squall:               f32,
-	_weather_pad0:                u32,
+	weather_dust_cover:           f32,
 
 	// Near cloud-shadow bake (2 km window, 256^2) for gap detail, plus the
 	// per-frame lightning flash intensity and seed. Mirrored in
@@ -1355,7 +1355,7 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, weather_drift_height) == 1952)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_drift_falloff) == 1956)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_squall) == 1960)
-#assert(offset_of(Gpu_Frame_Global_Context, _weather_pad0) == 1964)
+#assert(offset_of(Gpu_Frame_Global_Context, weather_dust_cover) == 1964)
 #assert(offset_of(Gpu_Frame_Global_Context, cloud_shadow_near_buffer_addr) == 1968)
 #assert(offset_of(Gpu_Frame_Global_Context, cloud_shadow_near_extent) == 1984)
 #assert(offset_of(Gpu_Frame_Global_Context, cloud_shadow_near_size) == 1988)
