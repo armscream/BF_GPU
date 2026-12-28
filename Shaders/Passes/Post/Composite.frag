@@ -352,33 +352,41 @@ void main() {
     // already evaluated the full atmosphere in the sky pass.
     bool froxel_active = fogCtx.data.froxelWidth > 0u && fogCtx.data.froxelHeight > 0u &&
                          fogCtx.data.froxelSlices > 0u && BF_BUFFER_PRESENT(fogCtx.data.froxelGridBufferAddr);
-    if ((fogCtx.data.skyMode >= 1u || froxel_active) && sceneDepth < 1.0) {
-        uint dense = GET_SPARSE_INDEX(fogCtx.data.cameraSparseMapBufferAddr, fogCtx.data.activeCameraEntity);
+    bool godrays_active = (pc.flags & BF_POST_FLAG_GODRAYS_ACTIVE) != 0u;
+    bool need_camera = sceneDepth < 1.0 &&
+        (fogCtx.data.skyMode >= 1u || froxel_active || godrays_active);
+    uint dense = INVALID_INDEX;
+    CameraComponent cam;
+    vec3 worldPos = vec3(0.0);
+    if (need_camera) {
+        dense = GET_SPARSE_INDEX(fogCtx.data.cameraSparseMapBufferAddr, fogCtx.data.activeCameraEntity);
         if (dense != INVALID_INDEX) {
-            CameraComponent cam = GET_CAMERA(fogCtx.data.cameraBufferAddr, dense);
-            vec3 worldPos = ReconstructWorldPosition(sampleUV, sceneDepth, cam.viewProjVulkanInv);
-            if (fogCtx.data.skyMode >= 1u) {
-                // Aerial perspective from the per-frame camera volume. Slice z is
-                // distributed by sqrt(distance / (slices * sliceMeters)).
-                float distance = length(worldPos - cam.eye.xyz);
-                float slices = max(float(textureSize(compositeAerial, 0).z), 1.0);
-                float slice = distance / BF_AERIAL_SLICE_METERS;
-                float weight = 1.0;
-                if (slice < 0.5) {
-                    weight = clamp(slice * 2.0, 0.0, 1.0);
-                    slice = 0.5;
-                }
-                float w = sqrt(clamp(slice / slices, 0.0, 1.0));
-                vec4 ap = textureLod(compositeAerial, vec3(sampleUV, w), 0.0);
-                ap.rgb *= weight;
-                ap.a = mix(1.0, ap.a, weight);
-                scene = scene * ap.a + ap.rgb;
+            cam = GET_CAMERA(fogCtx.data.cameraBufferAddr, dense);
+            worldPos = ReconstructWorldPosition(sampleUV, sceneDepth, cam.viewProjVulkanInv);
+        }
+    }
+    if (dense != INVALID_INDEX) {
+        if (fogCtx.data.skyMode >= 1u) {
+            // Aerial perspective from the per-frame camera volume. Slice z is
+            // distributed by sqrt(distance / (slices * sliceMeters)).
+            float distance = length(worldPos - cam.eye.xyz);
+            float slices = max(float(textureSize(compositeAerial, 0).z), 1.0);
+            float slice = distance / BF_AERIAL_SLICE_METERS;
+            float weight = 1.0;
+            if (slice < 0.5) {
+                weight = clamp(slice * 2.0, 0.0, 1.0);
+                slice = 0.5;
             }
-            if (froxel_active) {
-                float viewDepth = ConvertDepthToLinear(sceneDepth, cam.params.x, cam.params.y);
-                vec4 froxel = bf_froxel_sample(fogCtx, sampleUV, viewDepth, cam.params.x, cam.params.y);
-                scene = scene * froxel.a + froxel.rgb;
-            }
+            float w = sqrt(clamp(slice / slices, 0.0, 1.0));
+            vec4 ap = textureLod(compositeAerial, vec3(sampleUV, w), 0.0);
+            ap.rgb *= weight;
+            ap.a = mix(1.0, ap.a, weight);
+            scene = scene * ap.a + ap.rgb;
+        }
+        if (froxel_active) {
+            float viewDepth = ConvertDepthToLinear(sceneDepth, cam.params.x, cam.params.y);
+            vec4 froxel = bf_froxel_sample(fogCtx, sampleUV, viewDepth, cam.params.x, cam.params.y);
+            scene = scene * froxel.a + froxel.rgb;
         }
     }
     // Froxel fog owns the height medium when active; the analytic path is the
@@ -402,16 +410,13 @@ void main() {
         scene = scene * fog.a + fog.rgb;
     }
     scene += bf_weather_lightning_flash(fogCtx.data.weatherLightning, fogCtx.data.weatherLightningSeed) * 1.2;
-    if ((pc.flags & BF_POST_FLAG_GODRAYS_ACTIVE) != 0u) {
+    if (godrays_active) {
         float god = texture(compositeGodrays, outUV).r;
         if (god > 0.0) {
             float depthGate = 1.0;
             if (sceneDepth < 1.0) {
-                uint godCamDense = GET_SPARSE_INDEX(fogCtx.data.cameraSparseMapBufferAddr, fogCtx.data.activeCameraEntity);
-                if (godCamDense != INVALID_INDEX) {
-                    CameraComponent godCam = GET_CAMERA(fogCtx.data.cameraBufferAddr, godCamDense);
-                    vec3 godPos = ReconstructWorldPosition(sampleUV, sceneDepth, godCam.viewProjVulkanInv);
-                    float godDist = length(godPos - godCam.eye.xyz);
+                if (dense != INVALID_INDEX) {
+                    float godDist = length(worldPos - cam.eye.xyz);
                     depthGate = mix(0.25, 1.0, smoothstep(8.0, 120.0, godDist));
                 } else {
                     depthGate = 0.35;

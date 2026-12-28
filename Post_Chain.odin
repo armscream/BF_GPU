@@ -453,28 +453,12 @@ Post_Chain_State :: struct {
 	exposure_seeded:    bool,
 
 	// Volumetric fog grids: Froxel.comp writes the raw grid, FroxelFilter.comp
-	// writes the filtered grid sampled by Composite and a history copy for
-	// temporal reprojection, and FroxelIntegrate integrates the filtered grid in
-	// place.
+	// writes the spatially filtered grid sampled by Composite, and
+	// FroxelIntegrate integrates the filtered grid in place.
 	froxel_grid:          Vulkan_Buffer,
 	froxel_grid_addr:     u64,
 	froxel_filtered:      Vulkan_Buffer,
 	froxel_filtered_addr: u64,
-	froxel_history_a:     Vulkan_Buffer,
-	froxel_history_a_addr: u64,
-	froxel_history_b:     Vulkan_Buffer,
-	froxel_history_b_addr: u64,
-	// Index of the history buffer written this frame; the other is the previous
-	// frame's filtered grid. Flipped after each filter dispatch.
-	froxel_history_write_b: bool,
-	froxel_history_valid:   bool,
-	have_prev_camera:       bool,
-	prev_view_proj:         [16]f32,
-	prev_near:              f32,
-	prev_far:               f32,
-	prev_cam_eye:           [3]f32,
-	prev_cam_proj0:         f32,
-	prev_cam_proj1:         f32,
 
 	// Hillaire atmosphere LUTs + compute bakes (Atmosphere.odin).
 	atmosphere:         Atmosphere_State,
@@ -566,25 +550,15 @@ PC_Froxel :: struct {
 
 #assert(size_of(PC_Froxel) == 48)
 
-// Spatial + temporal froxel filter push constants. Prev camera view-projection
-// reprojects the previous filtered grid into the current froxel; matches the
-// std430 layout in FroxelFilter.comp.
+// Spatial froxel filter push constants; matches FroxelFilter.comp.
 PC_FroxelFilter :: struct {
-	prev_view_proj:                   [16]f32,
-	src_addr:                         u64,
-	dst_addr:                         u64,
-	history_prev_addr:                u64,
-	history_next_addr:                u64,
-	frame_global_context_buffer_addr: u64,
-	prev_near:                        f32,
-	prev_far:                         f32,
-	strength:                         f32,
-	temporal_weight:                  f32,
-	history_valid:                    u32,
-	advect_dt:                        f32,
+	src_addr: u64,
+	dst_addr: u64,
+	strength: f32,
+	_pad:     u32,
 }
 
-#assert(size_of(PC_FroxelFilter) == 128)
+#assert(size_of(PC_FroxelFilter) == 24)
 
 // Precipitation billboard push constants: mode 0 draws the camera-wrapped
 // rain/snow volume, mode 1 draws ground splash ripples. Matches Precip.vert/frag.
@@ -721,14 +695,6 @@ vulkan_post_chain_init :: proc() -> bool {
 		st.froxel_filtered = filtered
 		st.froxel_filtered_addr = u64(filtered.device_address)
 	}
-	if history_a, history_a_ok := vulkan_create_buffer(froxel_size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY); history_a_ok {
-		st.froxel_history_a = history_a
-		st.froxel_history_a_addr = u64(history_a.device_address)
-	}
-	if history_b, history_b_ok := vulkan_create_buffer(froxel_size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY); history_b_ok {
-		st.froxel_history_b = history_b
-		st.froxel_history_b_addr = u64(history_b.device_address)
-	}
 	for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		buf, buf_ok := vulkan_create_buffer(
 			vk.DeviceSize(16 * size_of(f32)),
@@ -787,8 +753,6 @@ vulkan_post_chain_shutdown :: proc() {
 	vulkan_atmosphere_shutdown()
 	if st.froxel_grid.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_grid)
 	if st.froxel_filtered.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_filtered)
-	if st.froxel_history_a.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_history_a)
-	if st.froxel_history_b.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_history_b)
 	for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
 		if st.fog_prev_mapped[slot] != nil && BF_GPU_STATE.vulkan.allocator != nil {
 			vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.fog_prev_buffers[slot].allocation)
@@ -1078,22 +1042,19 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		st.post_depth_sampler = depth_sampler
 	}
 
-	// Half-res analytic height-fog history targets; Composite upsamples with the
-	// linear sampler, and the shadow/medium evaluation cost is quartered. A
-	// failure keeps the inline Composite height-fog path.
-	fog_half := Image_Extent_2D{
-		width  = max(1, (extent.width + 1) / 2),
-		height = max(1, (extent.height + 1) / 2),
-	}
+	// Full-res analytic height-fog history targets. Keeping them at render
+	// resolution avoids half-res depth/silhouette mismatches that bleed ground fog
+	// into sky pixels at terrain edges. A failure keeps the inline Composite path.
+	fog_extent := Image_Extent_2D{width = extent.width, height = extent.height}
 	fog_a, fog_b := Post_Target{}, Post_Target{}
 	if created_a, ok_a := post_chain_create_target(
 		.R16G16B16A16_Sfloat,
-		fog_half,
+		fog_extent,
 		{.Color_Attachment, .Sampled},
 	); ok_a {
 		if created_b, ok_b := post_chain_create_target(
 			.R16G16B16A16_Sfloat,
-			fog_half,
+			fog_extent,
 			{.Color_Attachment, .Sampled},
 		); ok_b {
 			fog_a = created_a
@@ -2646,25 +2607,20 @@ post_chain_froxel_wanted :: proc(
 }
 
 // Dispatches the froxel fog injection pass. The grid is built every frame from
-// the clustered forward+ light ranges and the directional shadow map; the
-// filter reprojects last frame's filtered grid for temporal smoothing, with a
-// spatial-only fallback on camera cuts or the first frame. Low-tier devices
-// keep the analytic height-fog fallback.
+// the clustered forward+ light ranges and the directional shadow map, then
+// spatially filtered and integrated with no temporal history so moving shadows
+// and occluders do not smear between frames. Low-tier devices keep the analytic
+// height-fog fallback.
 @(private)
 post_chain_record_froxel :: proc(
 	cmd: vk.CommandBuffer,
 	frame_ctx: ^Frame_Context_State,
 ) -> bool {
 	st := &BF_GPU_STATE.vulkan.post_chain
-	// Any early-out leaves no fresh history for the next frame.
-	had_history := st.froxel_history_valid
-	st.froxel_history_valid = false
 	if st.pipeline_froxel == nil || st.pipeline_froxel_filter == nil ||
 	   st.pipeline_froxel_integrate == nil ||
 	   st.froxel_grid.buffer == {} || st.froxel_grid_addr == 0 ||
-	   st.froxel_filtered.buffer == {} || st.froxel_filtered_addr == 0 ||
-	   st.froxel_history_a.buffer == {} || st.froxel_history_a_addr == 0 ||
-	   st.froxel_history_b.buffer == {} || st.froxel_history_b_addr == 0 {
+	   st.froxel_filtered.buffer == {} || st.froxel_filtered_addr == 0 {
 		return false
 	}
 	vfog := BF_GPU_STATE.module.volumetric_fog
@@ -2703,42 +2659,12 @@ post_chain_record_froxel :: proc(
 	)
 	post_chain_compute_barrier(cmd)
 
-	cam_idx := int(BF_GPU_STATE.module.gpu.frame_active_camera)
-	cam_valid := cam_idx >= 0 && cam_idx < len(BF_GPU_STATE.module.gpu.cameras.data)
-	history_valid := cam_valid && had_history && st.have_prev_camera
-	if !cam_valid {
-		st.have_prev_camera = false
-	} else if history_valid {
-		camera := &BF_GPU_STATE.module.gpu.cameras.data[cam_idx]
-		dx := camera.eye[0] - st.prev_cam_eye[0]
-		dy := camera.eye[1] - st.prev_cam_eye[1]
-		dz := camera.eye[2] - st.prev_cam_eye[2]
-		if dx*dx + dy*dy + dz*dz > 64.0 * 64.0 ||
-		   abs(camera.proj_vulkan[0] - st.prev_cam_proj0) > 1e-4 ||
-		   abs(camera.proj_vulkan[5] - st.prev_cam_proj1) > 1e-4 ||
-		   abs(camera.params[0] - st.prev_near) > 1e-4 ||
-		   abs(camera.params[1] - st.prev_far) > 1e-4 {
-			history_valid = false
-		}
-	}
-	history_prev := st.froxel_history_a_addr if !st.froxel_history_write_b else st.froxel_history_b_addr
-	history_next := st.froxel_history_b_addr if !st.froxel_history_write_b else st.froxel_history_a_addr
-
 	filter_pipeline, filter_layout := vulkan_pipeline_vk(st.pipeline_froxel_filter)
 	if filter_pipeline != {} && filter_layout != {} {
 		fpc := PC_FroxelFilter {
-			prev_view_proj                   = st.prev_view_proj,
-			src_addr                         = st.froxel_grid_addr,
-			dst_addr                         = st.froxel_filtered_addr,
-			history_prev_addr                = history_prev,
-			history_next_addr                = history_next,
-			frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
-			prev_near                        = st.prev_near,
-			prev_far                         = st.prev_far,
-			strength                         = clamp(vfog.filter_strength, 0.0, 1.0),
-			temporal_weight                  = 0.82,
-			history_valid                    = history_valid ? 1 : 0,
-			advect_dt                        = history_valid ? clamp(f32(BF_GPU_STATE.module.frame_dt), 0.0, 0.1) : 0,
+			src_addr = st.froxel_grid_addr,
+			dst_addr = st.froxel_filtered_addr,
+			strength = clamp(vfog.filter_strength, 0.0, 1.0),
 		}
 		vk.CmdBindPipeline(cmd, .COMPUTE, filter_pipeline)
 		vk.CmdPushConstants(cmd, filter_layout, {.COMPUTE}, 0, u32(size_of(PC_FroxelFilter)), transmute([^]u8)&fpc)
@@ -2750,18 +2676,6 @@ post_chain_record_froxel :: proc(
 		)
 	}
 	post_chain_compute_barrier(cmd)
-	if cam_valid {
-		camera := &BF_GPU_STATE.module.gpu.cameras.data[cam_idx]
-		st.prev_view_proj = camera.view_proj_vulkan
-		st.prev_near = camera.params[0]
-		st.prev_far = camera.params[1]
-		st.prev_cam_eye = {camera.eye[0], camera.eye[1], camera.eye[2]}
-		st.prev_cam_proj0 = camera.proj_vulkan[0]
-		st.prev_cam_proj1 = camera.proj_vulkan[5]
-		st.have_prev_camera = true
-	}
-	st.froxel_history_write_b = !st.froxel_history_write_b
-	st.froxel_history_valid = cam_valid
 
 	if integrate_pipeline, integrate_layout := vulkan_pipeline_vk(st.pipeline_froxel_integrate);
 	   integrate_pipeline != {} && integrate_layout != {} {

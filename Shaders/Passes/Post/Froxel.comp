@@ -92,13 +92,13 @@ void main() {
     vec2 ndc = uv * 2.0 - 1.0;
     vec4 vp = cam.projVulkanInv * vec4(ndc, 1.0, 1.0);
     vec3 viewDir = normalize(vp.xyz / max(abs(vp.w), 1e-6));
-    float depth = sliceNear * pow(sliceFar / sliceNear, (float(cell.z) + 0.5) / float(pc.slices));
+    float logRatio = log(sliceFar / sliceNear) / float(pc.slices);
+    float depth = sliceNear * exp(logRatio * (float(cell.z) + 0.5));
     float scale = depth / max(-viewDir.z, 1e-4);
     vec3 viewPos = viewDir * scale;
     vec3 worldPos = (cam.viewInv * vec4(viewPos, 1.0)).xyz;
     vec3 rayDir = normalize(worldPos - cam.eye.xyz);
 
-    float logRatio = log(sliceFar / sliceNear) / float(pc.slices);
     float sliceLength = max(depth * (exp(logRatio) - 1.0), 0.02);
 
     // Exponential height medium. heightFogBlend lets an authored map leave part
@@ -106,7 +106,7 @@ void main() {
     float densityScale = max(ctx.data.fogDensityScale, 0.0);
     float heightBlend = clamp(ctx.data.fogHeightFogBlend, 0.0, 1.0);
     float baseDensity = 0.0;
-    if (ctx.data.fogDensity > 0.0) {
+    if (ctx.data.fogDensity > 0.0 && heightBlend < 1.0) {
         baseDensity = ctx.data.fogDensity * densityScale *
             exp(-ctx.data.fogFalloff * max(worldPos.y - ctx.data.fogBaseHeight, 0.0)) *
             (1.0 - heightBlend);
@@ -120,8 +120,7 @@ void main() {
     uint volumeCount = min(ctx.data.fogVolumeCount, 64u);
     if (volumeCount > 0u && BF_BUFFER_PRESENT(ctx.data.fogVolumeBufferAddr)) {
         FogVolumeBuffer volumes = ctx.data.fogVolumeBufferAddr;
-        for (uint vi = 0u; vi < 64u; ++vi) {
-            if (vi >= volumeCount) break;
+        for (uint vi = 0u; vi < volumeCount; ++vi) {
             FogVolume v = volumes.data[vi];
             if (v.params.x <= 0.5) continue;
             vec3 bmin = v.boxMinRadius.xyz;
@@ -201,18 +200,20 @@ void main() {
         if (squallIntensity > 0.001 && yAbove < squallHeight) {
             float front = bf_weather_front(worldPos.xz, weatherWind, weatherTime);
             float wall = bf_weather_squall_wall(front, squallIntensity);
-            float squallFalloff = max(
-                ctx.data.weatherDriftFalloff * 0.20 / (1.0 + 0.60 * squallLift), 0.004);
-            float wallProfile = exp(-squallFalloff * yAbove) *
-                (1.0 - smoothstep(squallHeight * 0.6, squallHeight, yAbove));
-            float squallGust = bf_weather_gust_activity(
-                worldPos, ground, weatherWind, weatherTime, 37.0, squallLift);
-            float squallMod = 0.16 + 0.84 * clamp(squallGust, 0.0, 2.0);
-            float squallMist = bf_weather_mist_density_noise(bf_weather_drift_noise(
-                worldPos.xz + vec2(-13.0, 7.0), weatherWind, weatherTime,
-                12.0 + 14.0 * squallLift));
-            squallDensity = BF_WEATHER_SQUALL_DENSITY * wall * wallProfile * squallMod * squallMist;
-            weatherColourWeighted += BF_WEATHER_SQUALL_COLOUR * squallDensity;
+            if (wall > 0.0) {
+                float squallFalloff = max(
+                    ctx.data.weatherDriftFalloff * 0.20 / (1.0 + 0.60 * squallLift), 0.004);
+                float wallProfile = exp(-squallFalloff * yAbove) *
+                    (1.0 - smoothstep(squallHeight * 0.6, squallHeight, yAbove));
+                float squallGust = bf_weather_gust_activity(
+                    worldPos, ground, weatherWind, weatherTime, 37.0, squallLift);
+                float squallMod = 0.16 + 0.84 * clamp(squallGust, 0.0, 2.0);
+                float squallMist = bf_weather_mist_density_noise(bf_weather_drift_noise(
+                    worldPos.xz + vec2(-13.0, 7.0), weatherWind, weatherTime,
+                    12.0 + 14.0 * squallLift));
+                squallDensity = BF_WEATHER_SQUALL_DENSITY * wall * wallProfile * squallMod * squallMist;
+                weatherColourWeighted += BF_WEATHER_SQUALL_COLOUR * squallDensity;
+            }
         }
         // Wind-driven rain spray: a low, gusty ground-hugging veil of blown water
         // that reads differently from the tall squall wall and clears in lulls.

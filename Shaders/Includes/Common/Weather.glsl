@@ -501,7 +501,7 @@ void bf_weather_sun_response(
 }
 
 // Advected drift flow (mean drift plus curl noise) in m/s. Mirrors
-// Core.weather_flow_at and drives the froxel temporal reprojection.
+// Core.weather_flow_at.
 const float BF_WEATHER_CURL_SPEED = 1.5;
 const float BF_WEATHER_CURL_FEATURE_M = 48.0;
 const int BF_WEATHER_CURL_SEED = 131;
@@ -575,17 +575,20 @@ vec3 bf_weather_lightning_flash(float intensity, uint seed) {
 }
 
 // Terrain ground height under a world XZ position for per-cell drift/squall and
-// precipitation ground contact. Bilinearly samples the whole-world flat height
-// source; falls back to the frame's weather drift base when unavailable (tiled
-// maps, out of bounds) so the medium still hugs a plausible ground plane.
+// precipitation ground contact. Bilinearly samples the heightfield and clamps
+// to its edge so the medium stays continuous at terrain/window edges; falls
+// back to the frame's weather drift base only when no heightfield is available.
 float bf_weather_ground_height(FrameGlobalContext w, vec2 worldXZ) {
     float fallback = w.weatherDriftBase;
     if (w.terrainHeightValid == 0u) return fallback;
     float cellSize = max(w.terrainHeightCellSize, 1e-4);
-    float fx = (worldXZ.x - w.terrainHeightOriginX) / cellSize;
-    float fz = (worldXZ.y - w.terrainHeightOriginZ) / cellSize;
     float cells = float(w.terrainHeightCells);
-    if (fx < 0.0 || fz < 0.0 || fx > cells || fz > cells) return fallback;
+    if (cells <= 0.0) return fallback;
+    // Clamp to the heightfield edge rather than snapping to the camera-plane
+    // fallback: a discontinuous ground sample made ground-hugging fog jump up
+    // into the air at the edge of the heightfield window and terrain.
+    float fx = clamp((worldXZ.x - w.terrainHeightOriginX) / cellSize, 0.0, cells);
+    float fz = clamp((worldXZ.y - w.terrainHeightOriginZ) / cellSize, 0.0, cells);
     int width = int(w.terrainHeightCells) + 1;
     int x0 = int(floor(fx));
     int z0 = int(floor(fz));

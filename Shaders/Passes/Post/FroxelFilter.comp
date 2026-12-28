@@ -1,18 +1,14 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// Spatial 3x3x3 bilateral filter over the froxel grid with temporal
-// reprojection. Transmittance is the edge-stopping signal so dense local fog
-// volumes stay crisp while sparse light/shadow sampling noise is smoothed. The
-// previous frame's filtered grid is reprojected into the current cell using the
-// previous camera view-projection, clamped to the current spatial neighborhood,
-// and blended when history is valid (falls back to spatial-only on camera cuts
-// or the first frame).
+// Spatial 3x3x3 bilateral filter over the froxel grid. Transmittance is the
+// edge-stopping signal so dense local fog volumes stay crisp while sparse
+// light/shadow sampling noise is smoothed. Deliberately spatial-only: temporal
+// history smeared moving occluders and shadows (hands, characters) through the
+// volumetric fog.
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
-#include "../../Includes/Common/Camera.glsl"
-#include "../../Includes/Common/Weather.glsl"
 
 // Mirrors FROXEL_GRID_* in Post_Chain.odin.
 const uint FROXEL_FILTER_WIDTH = 128u;
@@ -24,18 +20,10 @@ const uint FROXEL_TILE_HALO = FROXEL_TILE + 2u;
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 layout(push_constant) uniform PushConstants {
-    mat4 prevViewProj;
     FroxelGridBuffer srcAddr;
     FroxelGridBuffer dstAddr;
-    FroxelGridBuffer historyPrevAddr;
-    FroxelGridBuffer historyNextAddr;
-    FrameContextBuffer frameGlobalContextBufferAddr;
-    float prevNear;
-    float prevFar;
     float strength;
-    float temporalWeight;
-    uint historyValid;
-    float advectDt;
+    float pad;
 } pc;
 
 shared vec4 s_tile[6][6][6];
@@ -45,34 +33,6 @@ vec4 fetch(in FroxelGridBuffer grid, int x, int y, int z) {
     y = clamp(y, 0, int(FROXEL_FILTER_HEIGHT) - 1);
     z = clamp(z, 0, int(FROXEL_FILTER_SLICES) - 1);
     return grid.cells[(uint(z) * FROXEL_FILTER_HEIGHT + uint(y)) * FROXEL_FILTER_WIDTH + uint(x)];
-}
-
-vec4 history_sample(vec2 uv, float sliceF) {
-    float fx = clamp(uv.x * float(FROXEL_FILTER_WIDTH) - 0.5, 0.0, float(FROXEL_FILTER_WIDTH) - 1.001);
-    float fy = clamp(uv.y * float(FROXEL_FILTER_HEIGHT) - 0.5, 0.0, float(FROXEL_FILTER_HEIGHT) - 1.001);
-    float fz = clamp(sliceF, 0.0, float(FROXEL_FILTER_SLICES) - 1.001);
-    int x0 = int(floor(fx));
-    int y0 = int(floor(fy));
-    int z0 = int(floor(fz));
-    float tx = fx - float(x0);
-    float ty = fy - float(y0);
-    float tz = fz - float(z0);
-    int x1 = min(x0 + 1, int(FROXEL_FILTER_WIDTH) - 1);
-    int y1 = min(y0 + 1, int(FROXEL_FILTER_HEIGHT) - 1);
-    int z1 = min(z0 + 1, int(FROXEL_FILTER_SLICES) - 1);
-    vec4 c000 = fetch(pc.historyPrevAddr, x0, y0, z0);
-    vec4 c100 = fetch(pc.historyPrevAddr, x1, y0, z0);
-    vec4 c010 = fetch(pc.historyPrevAddr, x0, y1, z0);
-    vec4 c110 = fetch(pc.historyPrevAddr, x1, y1, z0);
-    vec4 c001 = fetch(pc.historyPrevAddr, x0, y0, z1);
-    vec4 c101 = fetch(pc.historyPrevAddr, x1, y0, z1);
-    vec4 c011 = fetch(pc.historyPrevAddr, x0, y1, z1);
-    vec4 c111 = fetch(pc.historyPrevAddr, x1, y1, z1);
-    vec4 c00 = mix(c000, c100, tx);
-    vec4 c10 = mix(c010, c110, tx);
-    vec4 c01 = mix(c001, c101, tx);
-    vec4 c11 = mix(c011, c111, tx);
-    return mix(mix(c00, c10, ty), mix(c01, c11, ty), tz);
 }
 
 void main() {
@@ -99,20 +59,15 @@ void main() {
     ivec3 loc = ivec3(gl_LocalInvocationID) + 1;
     vec4 center = s_tile[loc.x][loc.y][loc.z];
     float strength = clamp(pc.strength, 0.0, 1.0);
-    vec4 spatial = center;
-    vec4 minC = center;
-    vec4 maxC = center;
 
-    // Empty cells stay empty through spatial clamping and temporal clamping; skip
-    // the history fetch and hyperboloid weights entirely.
+    // Empty cells stay empty through spatial clamping; skip the weights and
+    // neighbor loop entirely.
     if (center.a >= 0.999 && max(center.r, max(center.g, center.b)) <= 1.0e-6) {
         pc.dstAddr.cells[idx] = center;
-        pc.historyNextAddr.cells[idx] = center;
         return;
     }
-    if (strength <= 0.0 && pc.historyValid == 0u) {
+    if (strength <= 0.0) {
         pc.dstAddr.cells[idx] = center;
-        pc.historyNextAddr.cells[idx] = center;
         return;
     }
 
@@ -127,80 +82,16 @@ void main() {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0 && dz == 0) continue;
                 vec4 s = s_tile[loc.x + dx][loc.y + dy][loc.z + dz];
-                minC = min(minC, s);
-                maxC = max(maxC, s);
-                if (strength > 0.0) {
-                    int d2 = dx * dx + dy * dy + dz * dz;
-                    float spatialW = d2 <= 1 ? w1 : (d2 <= 2 ? w2 : w3);
-                    float transDiff = abs(s.a - center.a);
-                    float edge = exp(-transDiff * 14.0 * strength);
-                    float w = spatialW * edge;
-                    sum += s * w;
-                    weightSum += w;
-                }
-            }
-        }
-    }
-    if (strength > 0.0) spatial = sum / weightSum;
-
-    vec4 result = spatial;
-    if (pc.historyValid != 0u) {
-        FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
-        uint camDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
-        if (camDense != INVALID_INDEX) {
-            CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, camDense);
-            float sliceNear = max(cam.params.x, 1e-4);
-            float sliceFar = max(cam.params.y, sliceNear + 1.0);
-            vec2 uv = (vec2(cell.xy) + 0.5) / vec2(float(FROXEL_FILTER_WIDTH), float(FROXEL_FILTER_HEIGHT));
-            vec2 ndc = uv * 2.0 - 1.0;
-            vec4 vp = cam.projVulkanInv * vec4(ndc, 1.0, 1.0);
-            vec3 viewDir = normalize(vp.xyz / max(abs(vp.w), 1e-6));
-            float depth = sliceNear * pow(sliceFar / sliceNear, (float(cell.z) + 0.5) / float(FROXEL_FILTER_SLICES));
-            float scale = depth / max(-viewDir.z, 1e-4);
-            vec3 viewPos = viewDir * scale;
-            vec3 worldPos = (cam.viewInv * vec4(viewPos, 1.0)).xyz;
-
-            // Drifting fog history follows the wind instead of smearing: rewinding
-            // the sample position by the advected flow (mean + curl) makes a fog
-            // parcel reproject onto where it was last frame.
-            if (pc.advectDt > 0.0) {
-                float advect = clamp(
-                    ctx.data.weatherDriftIntensity + ctx.data.weatherSquall, 0.0, 1.0);
-                if (advect > 0.001) {
-                    vec2 flow = bf_weather_flow(
-                        worldPos.xz, vec2(ctx.data.skyWindX, ctx.data.skyWindZ), ctx.data.weatherTime);
-                    worldPos.xz -= flow * (pc.advectDt * advect);
-                }
-            }
-
-            vec4 prevClip = pc.prevViewProj * vec4(worldPos, 1.0);
-            float prevNear = max(pc.prevNear, 1e-4);
-            float prevFar = max(pc.prevFar, prevNear + 1.0);
-            // Standard Vulkan perspective has w_clip = -view_z, so prevClip.w is
-            // the previous-frame linear view depth.
-            float prevDepth = prevClip.w;
-            if (prevDepth > prevNear && prevDepth < prevFar) {
-                vec3 prevNdc = prevClip.xyz / prevDepth;
-                vec2 prevUv = prevNdc.xy * 0.5 + 0.5;
-                if (prevNdc.z >= 0.0 && prevNdc.z <= 1.0 &&
-                    prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0) {
-                    float sliceF = log(prevDepth / prevNear) / log(prevFar / prevNear) *
-                        float(FROXEL_FILTER_SLICES) - 0.5;
-                    vec4 history = history_sample(prevUv, sliceF);
-                    // Neighborhood clamp stops ghosting when geometry cuts or the
-                    // fog density changes abruptly between frames.
-                    history = clamp(history, minC, maxC);
-                    float weight = clamp(pc.temporalWeight, 0.0, 0.95);
-                    // Weaker blend when the history disagrees with the spatial
-                    // result (rapid change) so transients do not smear.
-                    float delta = abs(history.a - spatial.a) + length(history.rgb - spatial.rgb);
-                    weight *= exp(-delta * 6.0);
-                    result = mix(spatial, history, weight);
-                }
+                int d2 = dx * dx + dy * dy + dz * dz;
+                float spatialW = d2 <= 1 ? w1 : (d2 <= 2 ? w2 : w3);
+                float transDiff = abs(s.a - center.a);
+                float edge = exp(-transDiff * 14.0 * strength);
+                float w = spatialW * edge;
+                sum += s * w;
+                weightSum += w;
             }
         }
     }
 
-    pc.dstAddr.cells[idx] = result;
-    pc.historyNextAddr.cells[idx] = result;
+    pc.dstAddr.cells[idx] = sum / weightSum;
 }
