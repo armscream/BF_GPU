@@ -9,6 +9,7 @@
 package BF_GPU
 
 import "core:log"
+import "core:time"
 import vk "vendor:vulkan"
 
 // FRAME_RECORDER_MAX_PASSES bounds the fixed pass table.
@@ -114,6 +115,8 @@ Frame_Pass_Desc :: struct {
 	timer_valid: bool,
 	// view_index selects the split-view pane for per-pane pass bodies.
 	view_index:  u32,
+	// record_ns is the CPU time of the pass record body on its last run.
+	record_ns:   u64,
 }
 
 frame_pass_read :: proc(pass: ^Frame_Pass_Desc, ref: Frame_Resource_Ref) {
@@ -160,6 +163,10 @@ Frame_Recorder :: struct {
 	// barriers (see render_record_upload).
 	recording_compute: bool,
 	current_view_index: u32,
+	// passes_recorded counts the pass bodies run this frame; record_total_ns
+	// sums their CPU record time (diagnostics snapshot in diag_record_record_passes).
+	passes_recorded:    int,
+	record_total_ns:    u64,
 }
 
 // FRAME_RECORDER is the single per-frame recorder. It is package state (not
@@ -190,6 +197,8 @@ frame_recorder_begin :: proc(
 	recorder.compute_segment_open = compute_cmd != {}
 	recorder.compute_used = false
 	recorder.recording_compute = false
+	recorder.passes_recorded = 0
+	recorder.record_total_ns = 0
 
 	vulkan_diag_begin_frame_label(cmd, "BF_GPU.Frame")
 	vulkan_diag_write_timestamp(cmd, .Begin)
@@ -214,6 +223,7 @@ frame_recorder_add_pass :: proc(recorder: ^Frame_Recorder, pass_desc: Frame_Pass
 	if !recorder.begun do return false
 
 	pass := pass_desc
+	pass.record_ns = 0
 	resolved := frame_recorder_resolve_queue(
 		pass.queue,
 		recorder.compute_cmd != {},
@@ -310,7 +320,11 @@ frame_recorder_run_pass :: proc(recorder: ^Frame_Recorder, pass: ^Frame_Pass_Des
 
 	ok := true
 	if pass.record != nil {
+		record_begin := time.tick_now()
 		ok = pass.record(recorder)
+		pass.record_ns = u64(time.duration_nanoseconds(time.tick_since(record_begin)))
+		recorder.record_total_ns += pass.record_ns
+		recorder.passes_recorded += 1
 	}
 	if ok {
 		// Cross-queue edges are carried by the compute submission's timeline

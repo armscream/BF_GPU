@@ -524,7 +524,7 @@ struct FrameGlobalContext {
 	    float terrainHeightCellSize;
 	    uint terrainHeightCells;
 	    uint terrainHeightValid;
-	    uint terrainHeightPad;
+	    uint terrainHeightWindow;
 	    // Authored weather-shelter AABB list (fog volumes flagged block_weather).
 	    WeatherShelterBuffer weatherShelterBufferAddr;
 	    uint weatherShelterCount;

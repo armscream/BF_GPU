@@ -70,6 +70,12 @@ Stage_Timing :: struct {
 	filled:u32, // total frames written; saturates
 }
 
+// Record_Pass_Timing is one recorded pass's CPU cost for the last frame.
+Record_Pass_Timing :: struct {
+	name: cstring,
+	ns:   u64,
+}
+
 // GPU_Timestamp_Profile owns the GPU timestamp query pool, one slice per
 // MAX_FRAMES_IN_FLIGHT frame so the host can read MAX back without trampling
 // in-flight queries.
@@ -156,6 +162,17 @@ Renderer_Diagnostics :: struct {
 		frame_present:Stage_Timing,
 		total_frame:  Stage_Timing,
 		gpu_wait:     Stage_Timing,
+		// Render-submit CPU split (vulkan_frame): slot wait is gpu_wait above.
+		acquire:      Stage_Timing,
+		record:       Stage_Timing,
+		end_cmd:      Stage_Timing,
+		queue_submit: Stage_Timing,
+		present:      Stage_Timing,
+	},
+	// Last submitted frame's recorded passes (name + CPU ns), from the recorder.
+	record_passes: struct {
+		count:  u32,
+		passes: [FRAME_RECORDER_MAX_PASSES]Record_Pass_Timing,
 	},
 	// Scene-update cost and change shape. `static_frame` is 1 when the change
 	// sets are empty (the steady state the draw-group cache targets);
@@ -449,6 +466,10 @@ Renderer_Diagnostics :: struct {
 		gpu_mb_pct:    f32,
 		upload_mb:     f32,
 		upload_mb_pct: f32,
+		record_ms:     f32,
+		record_ms_pct: f32,
+		gpu_wait_ms:   f32,
+		gpu_wait_ms_pct:f32,
 	},
 	// Per-arena snapshot, one entry per GPU_Resource_Class; `arena_count` is the
 	// number of currently-initialised arenas.
@@ -592,6 +613,40 @@ diag_take_gpu_wait_ns :: proc(frame_index: u64, wait_ns: u64) {
 			u32(frame_index + 1),
 			u32(DIAG_FRAME_HISTORY),
 		)
+	}
+}
+
+// diag_record_frame_split folds the render-submit CPU split into the cpu
+// rings: acquire, pass recording, command-buffer end, queue submit, present.
+// Slot wait is recorded separately by diag_take_gpu_wait_ns.
+diag_record_frame_split :: proc(
+	frame_index: u64,
+	acquire_ns, record_ns, end_cmd_ns, queue_submit_ns, present_ns: u64,
+) {
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
+	diag_record_scalar(&d.cpu.acquire,      frame_index, acquire_ns)
+	diag_record_scalar(&d.cpu.record,       frame_index, record_ns)
+	diag_record_scalar(&d.cpu.end_cmd,      frame_index, end_cmd_ns)
+	diag_record_scalar(&d.cpu.queue_submit, frame_index, queue_submit_ns)
+	diag_record_scalar(&d.cpu.present,      frame_index, present_ns)
+}
+
+// diag_record_record_passes snapshots the recorder's pass count and per-pass
+// CPU record times. Called on the record thread after the frame is recorded.
+diag_record_record_passes :: proc(recorder: ^Frame_Recorder) {
+	if !BF_GPU_STATE.diagnostics.initialized do return
+	if recorder == nil do return
+	sync.recursive_mutex_lock(&BF_GPU_STATE.diagnostics_mutex)
+	defer sync.recursive_mutex_unlock(&BF_GPU_STATE.diagnostics_mutex)
+	d := &BF_GPU_STATE.diagnostics
+	n := min(recorder.pass_count, FRAME_RECORDER_MAX_PASSES)
+	d.record_passes.count = u32(n)
+	for i in 0 ..< n {
+		pass := &recorder.passes[i]
+		d.record_passes.passes[i] = Record_Pass_Timing{name = pass.name, ns = pass.record_ns}
 	}
 }
 
@@ -1282,12 +1337,14 @@ renderer_diagnostics_json_string :: proc(allocator := context.allocator) -> stri
 		d.debug.hiz_mip_count, d.debug.hiz_camera_cuts, int(d.debug.hiz_camera_cut_last), int(d.debug.temporal_cull), d.debug.descriptor_backend,
 		d.debug.acquire_skips, d.debug.swapchain_recreates)
 	strings.write_string(&sb, "\"cpu\":")
-	wf(&sb, "{\"extract_ns\":%d,\"walk_ns\":%d,\"entities_ns\":%d,\"sweep_ns\":%d,\"gpu_update_ns\":%d,\"draw_groups_ns\":%d,\"upload_ns\":%d,\"submit_ns\":%d,\"present_ns\":%d,\"total_ns\":%d,\"gpu_wait_ns\":%d},",
+	wf(&sb, "{\"extract_ns\":%d,\"walk_ns\":%d,\"entities_ns\":%d,\"sweep_ns\":%d,\"gpu_update_ns\":%d,\"draw_groups_ns\":%d,\"upload_ns\":%d,\"submit_ns\":%d,\"present_ns\":%d,\"total_ns\":%d,\"gpu_wait_ns\":%d,\"acquire_ns\":%d,\"record_ns\":%d,\"end_cmd_ns\":%d,\"queue_submit_ns\":%d,\"present_call_ns\":%d,\"record_passes\":%d},",
 		val_at(d.cpu.scene_extract), val_at(d.cpu.scene_chunk_walk),
 		val_at(d.cpu.scene_entity_extract), val_at(d.cpu.scene_sweep),
 		val_at(d.cpu.gpu_scene_update), val_at(d.cpu.draw_group_build),
 		val_at(d.cpu.upload), val_at(d.cpu.submit),
-		val_at(d.cpu.frame_present), val_at(d.cpu.total_frame), val_at(d.cpu.gpu_wait))
+		val_at(d.cpu.frame_present), val_at(d.cpu.total_frame), val_at(d.cpu.gpu_wait),
+		val_at(d.cpu.acquire), val_at(d.cpu.record), val_at(d.cpu.end_cmd),
+		val_at(d.cpu.queue_submit), val_at(d.cpu.present), d.record_passes.count)
 	strings.write_string(&sb, "\"scene_cost\":")
 	sc := d.scene_cost
 	wf(&sb, "{\"added\":%d,\"updated\":%d,\"removed\":%d,\"static\":%d,\"draw_groups_cached\":%d," +
@@ -1400,10 +1457,12 @@ strings.write_string(&sb, "\"cpu_bridge\":")
 	b := d.baseline
 	wf(&sb, "{\"configured\":%v,\"write_mode\":%v,\"valid\":%v,\"regressed\":%v,\"threshold_pct\":%.2f," +
 		"\"frame_ms\":%.4f,\"frame_ms_pct\":%.2f,\"draw_calls\":%.2f,\"draw_calls_pct\":%.2f," +
-		"\"gpu_mb\":%.4f,\"gpu_mb_pct\":%.2f,\"upload_mb\":%.4f,\"upload_mb_pct\":%.2f},",
+		"\"gpu_mb\":%.4f,\"gpu_mb_pct\":%.2f,\"upload_mb\":%.4f,\"upload_mb_pct\":%.2f," +
+		"\"record_ms\":%.4f,\"record_ms_pct\":%.2f,\"gpu_wait_ms\":%.4f,\"gpu_wait_ms_pct\":%.2f},",
 		b.configured, b.write_mode, b.valid, b.regressed, f64(b.threshold_pct),
 		f64(b.frame_ms), f64(b.frame_ms_pct), f64(b.draw_calls), f64(b.draw_calls_pct),
-		f64(b.gpu_mb), f64(b.gpu_mb_pct), f64(b.upload_mb), f64(b.upload_mb_pct))
+		f64(b.gpu_mb), f64(b.gpu_mb_pct), f64(b.upload_mb), f64(b.upload_mb_pct),
+		f64(b.record_ms), f64(b.record_ms_pct), f64(b.gpu_wait_ms), f64(b.gpu_wait_ms_pct))
 	strings.write_string(&sb, "\"upload\":")
 	wf(&sb, "{\"bytes\":%d,\"uploads\":%d,\"asset_buffers\":%d,\"by_domain\":{",
 		val_at(d.upload.bytes_submitted), val_at(d.upload.uploads), val_at(d.upload.asset_buffers))
@@ -1779,7 +1838,26 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 	append_stats(&sb, "total",   ms_at(d.cpu.total_frame),    ring_stats(d.cpu.total_frame))
 	strings.write_string(&sb, "\n  ")
 	append_stats(&sb, "gpu_wait",ms_at(d.cpu.gpu_wait),       ring_stats(d.cpu.gpu_wait))
+	strings.write_string(&sb, "\n  ")
+	append_stats(&sb, "acquire", ms_at(d.cpu.acquire),        ring_stats(d.cpu.acquire))
+	strings.write_string(&sb, "\n  ")
+	append_stats(&sb, "record",  ms_at(d.cpu.record),         ring_stats(d.cpu.record))
+	strings.write_string(&sb, "\n  ")
+	append_stats(&sb, "end_cmd", ms_at(d.cpu.end_cmd),        ring_stats(d.cpu.end_cmd))
+	strings.write_string(&sb, "\n  ")
+	append_stats(&sb, "qsubmit", ms_at(d.cpu.queue_submit),   ring_stats(d.cpu.queue_submit))
+	strings.write_string(&sb, "\n  ")
+	append_stats(&sb, "vk_present", ms_at(d.cpu.present),        ring_stats(d.cpu.present))
 	strings.write_string(&sb, "\n")
+
+	if d.record_passes.count > 0 {
+		strings.write_string(&sb, "Record passes (ms, CPU, last frame)\n")
+		for i in 0 ..< int(d.record_passes.count) {
+			p := d.record_passes.passes[i]
+			name := p.name != nil ? string(p.name) : "<unnamed>"
+			appendf(&sb, "  %-28s %.3f\n", name, f64(p.ns) / 1_000_000.0)
+		}
+	}
 
 	fps := latest_cpu_fps(d.cpu.total_frame)
 	// The latest frame alone is meaningless when frames are skipped; the
@@ -1993,8 +2071,10 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 			appendf(&sb, "Baseline - mode=write path=%s\n", BASELINE_PATH)
 		} else if b.valid {
 			appendf(&sb,
-				"Baseline - threshold=%.1f%% frame=%.2fms (%+.1f%%) draws=%.0f (%+.1f%%) gpu=%.1fMB (%+.1f%%) upload=%.1fMB (%+.1f%%) status=%s\n",
+				"Baseline - threshold=%.1f%% frame=%.2fms (%+.1f%%) record=%.2fms (%+.1f%%) gpu_wait=%.2fms (%+.1f%%) draws=%.0f (%+.1f%%) gpu=%.1fMB (%+.1f%%) upload=%.1fMB (%+.1f%%) status=%s\n",
 				f64(b.threshold_pct), f64(b.frame_ms), f64(b.frame_ms_pct),
+				f64(b.record_ms), f64(b.record_ms_pct),
+				f64(b.gpu_wait_ms), f64(b.gpu_wait_ms_pct),
 				f64(b.draw_calls), f64(b.draw_calls_pct),
 				f64(b.gpu_mb), f64(b.gpu_mb_pct),
 				f64(b.upload_mb), f64(b.upload_mb_pct),
@@ -3092,6 +3172,8 @@ Baseline_Metrics :: struct {
 	upload_mb:        f32,
 	model_candidates: f32,
 	model_visible:    f32,
+	record_ms:        f32,
+	gpu_wait_ms:      f32,
 }
 
 @(private)
@@ -3162,6 +3244,8 @@ diag_baseline_metrics :: proc(d: ^Renderer_Diagnostics) -> Baseline_Metrics {
 	m.upload_mb = f32(f64(val_at(d.upload.bytes_submitted)) / (1024.0 * 1024.0))
 	m.model_candidates = f32(val_at(d.culling.model_candidates))
 	m.model_visible = f32(val_at(d.culling.model_visible))
+	m.record_ms = f32(ms_at(d.cpu.record))
+	m.gpu_wait_ms = f32(ms_at(d.cpu.gpu_wait))
 	return m
 }
 
@@ -3185,6 +3269,8 @@ diag_baseline_parse :: proc(data: []u8) -> (Baseline_Metrics, bool) {
 		case "upload_mb":        m.upload_mb = f
 		case "model_candidates": m.model_candidates = f
 		case "model_visible":    m.model_visible = f
+		case "record_ms":        m.record_ms = f
+		case "gpu_wait_ms":      m.gpu_wait_ms = f
 		}
 	}
 	return m, m.frame_ms > 0 || m.draw_calls > 0 || m.gpu_mb > 0
@@ -3194,9 +3280,9 @@ diag_baseline_parse :: proc(data: []u8) -> (Baseline_Metrics, bool) {
 diag_baseline_write :: proc(path: string, m: Baseline_Metrics) {
 	text := fmt.aprintf(
 		"# BF_GPU baseline (generated by BF_GPU_BASELINE_WRITE=1)\n" +
-		"frame_ms=%.4f\ndraw_calls=%.2f\ngpu_mb=%.4f\nupload_mb=%.4f\nmodel_candidates=%.2f\nmodel_visible=%.2f\n",
+		"frame_ms=%.4f\ndraw_calls=%.2f\ngpu_mb=%.4f\nupload_mb=%.4f\nmodel_candidates=%.2f\nmodel_visible=%.2f\nrecord_ms=%.4f\ngpu_wait_ms=%.4f\n",
 		f64(m.frame_ms), f64(m.draw_calls), f64(m.gpu_mb), f64(m.upload_mb),
-		f64(m.model_candidates), f64(m.model_visible),
+		f64(m.model_candidates), f64(m.model_visible), f64(m.record_ms), f64(m.gpu_wait_ms),
 	)
 	defer delete(text)
 	if err := os.write_entire_file(path, transmute([]u8)text); err != nil {
@@ -3254,24 +3340,31 @@ diag_baseline_update :: proc() {
 	d.baseline.draw_calls = b.draw_calls
 	d.baseline.gpu_mb = b.gpu_mb
 	d.baseline.upload_mb = b.upload_mb
+	d.baseline.record_ms = b.record_ms
+	d.baseline.gpu_wait_ms = b.gpu_wait_ms
 	d.baseline.frame_ms_pct = diag_baseline_delta_pct(current.frame_ms, b.frame_ms)
 	d.baseline.draw_calls_pct = diag_baseline_delta_pct(current.draw_calls, b.draw_calls)
 	d.baseline.gpu_mb_pct = diag_baseline_delta_pct(current.gpu_mb, b.gpu_mb)
 	d.baseline.upload_mb_pct = diag_baseline_delta_pct(current.upload_mb, b.upload_mb)
+	d.baseline.record_ms_pct = diag_baseline_delta_pct(current.record_ms, b.record_ms)
+	d.baseline.gpu_wait_ms_pct = diag_baseline_delta_pct(current.gpu_wait_ms, b.gpu_wait_ms)
 
 	regressed :=
 		d.baseline.frame_ms_pct > BASELINE_THRESHOLD ||
 		d.baseline.draw_calls_pct > BASELINE_THRESHOLD ||
 		d.baseline.gpu_mb_pct > BASELINE_THRESHOLD ||
-		d.baseline.upload_mb_pct > BASELINE_THRESHOLD
+		d.baseline.upload_mb_pct > BASELINE_THRESHOLD ||
+		d.baseline.record_ms_pct > BASELINE_THRESHOLD ||
+		d.baseline.gpu_wait_ms_pct > BASELINE_THRESHOLD
 	d.baseline.regressed = regressed
 
 	if regressed && !BASELINE_LOGGED_REGRESSION {
 		BASELINE_LOGGED_REGRESSION = true
 		fmt.printfln(
-			"[BF_GPU] baseline regression (>%.1f%%): frame=%.2f%% draws=%.2f%% gpu=%.2f%% upload=%.2f%%",
+			"[BF_GPU] baseline regression (>%.1f%%): frame=%.2f%% record=%.2f%% gpu_wait=%.2f%% draws=%.2f%% gpu=%.2f%% upload=%.2f%%",
 			f64(BASELINE_THRESHOLD),
-			f64(d.baseline.frame_ms_pct), f64(d.baseline.draw_calls_pct),
+			f64(d.baseline.frame_ms_pct), f64(d.baseline.record_ms_pct),
+			f64(d.baseline.gpu_wait_ms_pct), f64(d.baseline.draw_calls_pct),
 			f64(d.baseline.gpu_mb_pct), f64(d.baseline.upload_mb_pct),
 		)
 	}

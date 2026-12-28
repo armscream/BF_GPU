@@ -107,6 +107,7 @@ float bf_weather_thermal_surface(
 // never reads as a uniform blanket.
 float bf_weather_value_noise(vec2 p, int seed);
 float bf_weather_ground_height(FrameGlobalContext w, vec2 worldXZ);
+float bf_weather_ground_coverage(FrameGlobalContext w, vec2 worldXZ);
 bool bf_weather_sheltered(FrameGlobalContext w, vec3 worldPos);
 
 // Wind-aligned two-octave ground noise: long drifts along the wind broken up
@@ -575,11 +576,10 @@ vec3 bf_weather_lightning_flash(float intensity, uint seed) {
 }
 
 // Terrain ground height under a world XZ position for per-cell drift/squall and
-// precipitation ground contact. Bilinearly samples the heightfield; outside
-// its bounds the edge sample fades smoothly into the frame's weather drift base
-// so the fog floor is continuous at terrain/window edges without staying lifted
-// to an elevated boundary height.
-const float BF_WEATHER_GROUND_EDGE_BLEND_M = 64.0;
+// precipitation ground contact. Bilinearly samples the heightfield and clamps
+// to the boundary height outside its footprint. Never blends to the camera's
+// ground scalar: an elevated camera/fringe terrain would lift the fog floor into
+// the air beyond the map edge.
 float bf_weather_ground_height(FrameGlobalContext w, vec2 worldXZ) {
     float fallback = w.weatherDriftBase;
     if (w.terrainHeightValid == 0u) return fallback;
@@ -602,13 +602,45 @@ float bf_weather_ground_height(FrameGlobalContext w, vec2 worldXZ) {
     float h10 = heights.data[z0 * width + x1];
     float h01 = heights.data[z1 * width + x0];
     float h11 = heights.data[z1 * width + x1];
-    float height = mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
-    float outsideCells = max(max(max(-sx, sx - cells), max(-sz, sz - cells)), 0.0);
-    if (outsideCells > 0.0) {
-        float outsideM = outsideCells * cellSize;
-        return mix(height, fallback, smoothstep(0.0, BF_WEATHER_GROUND_EDGE_BLEND_M, outsideM));
+    return mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
+}
+
+// 0..1 terrain-footprint coverage for the ground weather medium. Flat maps own
+// the whole authored terrain array, so drift/squall/spray density fades to zero
+// at the map edge instead of forming a floating slab over empty air. Tiled maps
+// upload a camera-centred window (terrainHeightWindow != 0) with terrain still
+// continuing outside it, so their coverage stays full.
+const float BF_WEATHER_GROUND_EDGE_FADE_M = 24.0;
+float bf_weather_ground_coverage(FrameGlobalContext w, vec2 worldXZ) {
+    if (w.terrainHeightValid == 0u) return 1.0;
+    if (w.terrainHeightWindow != 0u) return 1.0;
+    float cellSize = max(w.terrainHeightCellSize, 1e-4);
+    float cells = float(w.terrainHeightCells);
+    if (cells <= 0.0) return 1.0;
+    float sx = (worldXZ.x - w.terrainHeightOriginX) / cellSize;
+    float sz = (worldXZ.y - w.terrainHeightOriginZ) / cellSize;
+    // Signed metres inside the terrain footprint (positive inside, negative
+    // beyond the border). Reaching zero at the border means no fog/weather
+    // medium can ever extend past the terrain edge.
+    float edgeDist = min(min(sx, cells - sx), min(sz, cells - sz)) * cellSize;
+    return smoothstep(0.0, BF_WEATHER_GROUND_EDGE_FADE_M, edgeDist);
+}
+
+// Ray-averaged terrain coverage for the analytic base height fog layer. Flat
+// maps fade the lifted ground-fog base out past the terrain footprint; tiled
+// and terrain-less maps stay full.
+float bf_weather_ray_coverage(
+    FrameGlobalContext w, vec3 origin, vec3 dir, float start, float end
+) {
+    if (w.terrainHeightValid == 0u || w.terrainHeightWindow != 0u) return 1.0;
+    float span = end - start;
+    if (span <= 1e-4) return bf_weather_ground_coverage(w, origin.xz + dir.xz * start);
+    float acc = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        float t = start + span * (float(i) + 0.5) / 3.0;
+        acc += bf_weather_ground_coverage(w, origin.xz + dir.xz * t);
     }
-    return height;
+    return acc / 3.0;
 }
 
 #endif

@@ -10,6 +10,7 @@
 #include "../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../Includes/Common/Camera.glsl"
 #include "../../Includes/Common/Wind.glsl"
+#include "../../Includes/Common/Atmosphere.glsl"
 #include "../../Includes/Common/Weather.glsl"
 
 layout(push_constant) uniform PushConstants {
@@ -81,6 +82,11 @@ void main() {
             (precip_unit(spawnSeed, 1u) - 0.5) * 2.0 * radius,
             (precip_unit(spawnSeed, 2u) - 0.5) * 2.0 * radius);
         vec2 splashXZ = eye.xz + offs;
+        float coverage = bf_weather_ground_coverage(ctx.data, splashXZ);
+        if (coverage <= 0.0) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+        }
         vec3 center = vec3(splashXZ.x, bf_weather_ground_height(ctx.data, splashXZ) + 0.02, splashXZ.y);
         if (bf_weather_sheltered(ctx.data, center)) {
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -96,12 +102,9 @@ void main() {
         float edge = max(abs(offs.x) / radius, abs(offs.y) / radius);
         float edgeFade = 1.0 - smoothstep(0.70, 1.0, edge);
         float lifeFade = smoothstep(0.0, 0.10, phase) * (1.0 - smoothstep(0.72, 1.0, phase));
-        float fade = nearFade * edgeFade * lifeFade * clamp(0.35 + 0.65 * mod, 0.0, 1.0);
+        float fade = nearFade * edgeFade * lifeFade * coverage * clamp(0.35 + 0.65 * mod, 0.0, 1.0);
 
-        vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
-        vec3 sunRad = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
-        float lightLum = dot(skyAmbient * 0.55 + sunRad * 0.12, vec3(0.2126, 0.7152, 0.0722));
-        float daylight = clamp(lightLum * 0.75, 0.28, 1.35);
+        float daylight = bf_atmo_precip_light_scale(ctx);
         outUV = corner;
         vec3 splashColour = precipType == BF_PRECIP_HAIL
             ? vec3(0.80, 0.88, 0.96)
@@ -210,6 +213,11 @@ void main() {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;
     }
+    float coverage = bf_weather_ground_coverage(ctx.data, world.xz);
+    if (coverage <= 0.0) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
     float ground = bf_weather_ground_height(ctx.data, world.xz);
     float groundFade = smoothstep(ground, ground + 0.10, world.y);
 
@@ -222,7 +230,7 @@ void main() {
     vec3 absRel = abs(rel);
     float edge = max(absRel.x / box.x, max(absRel.y / box.y, absRel.z / box.z));
     float wrapFade = 1.0 - smoothstep(0.44, 0.50, edge);
-    float fade = nearFade * wrapFade * groundFade;
+    float fade = nearFade * wrapFade * groundFade * coverage;
 
     vec2 corner = PRECIP_CORNERS[gl_VertexIndex % 6u];
     float speed = max(length(velocity), 0.05);
@@ -244,11 +252,9 @@ void main() {
         + dir * (corner.y * streakLen * 0.5)
         + side * (corner.x * width * 0.5);
 
-    // Match the sky daylight so precipitation dims at night / overcast.
-    vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
-    vec3 sunRad = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
-    float lightLum = dot(skyAmbient * 0.55 + sunRad * 0.12, vec3(0.2126, 0.7152, 0.0722));
-    float daylight = clamp(lightLum * 0.75, 0.28, 1.35);
+    // Match the shared scene illumination so precipitation dims at night and
+    // under overcast instead of staying an emissive overlay.
+    float daylight = bf_atmo_precip_light_scale(ctx);
 
     outUV = corner;
     outColor = vec4(baseColor * daylight, baseAlpha * fade * clamp(0.55 + 0.45 * intensity, 0.0, 1.0));

@@ -1453,7 +1453,6 @@ render_upload_scene_step :: proc(raw_ctx: rawptr) {
 // Mirrors GPU_Scene counters/addresses into Frame_Context; reads what
 // render_upload_scene_step wrote.
 render_upload_frame_step :: proc(raw_ctx: rawptr) {
-	_ = raw_ctx
 	s := &BF_GPU_STATE.module
 	if !s.initialized do return
 	renderer_weather_sync(s)
@@ -1728,7 +1727,9 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 
 	fc := &s.frame_ctx.frame_ctx
 	post := s.settings.post
-	fog_scale := environment_light_scale(&s.environment) * light_ambient
+	// Procedural skies own their key/sky units, so fog must not inherit the
+	// map's HDRI environment exposure (a dark night HDRI would dim daylight fog).
+	fog_scale := (proc_mode ? 1.0 : environment_light_scale(&s.environment)) * light_ambient
 	fc.fog_density      = post.fog_density * weather.fog_density_scale + weather.fog_density_add
 	fc.fog_falloff      = clamp(post.fog_falloff * weather.fog_falloff_scale, 0.0, 1.0)
 	fc.fog_base_height  = post.fog_base_height + weather.fog_base_height_add
@@ -1929,6 +1930,18 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		fc.froxel_width = 0
 		fc.froxel_height = 0
 		fc.froxel_slices = 0
+	}
+
+	// Shadow cascade fitting and scene-change hashing run here as frame prep,
+	// keeping the record pass to Vulkan calls. Split-view panes refit inline in
+	// vulkan_shadow_record per pane camera.
+	if scene_visible() && vulkan_traditional_geometry_ready() && !render_probe_skip_shadow() &&
+	   view_panes_frame_count() == 0 {
+		worker_id := -1
+		if system_ctx := cast(^Core.Scheduler_System_Context) raw_ctx; system_ctx != nil {
+			worker_id = system_ctx.worker_id
+		}
+		vulkan_shadow_prepare(worker_id)
 	}
 
 	diag_record_gpu_scene(s.frame_ctx.frame_idx, &s.gpu)

@@ -422,7 +422,7 @@ void main() {
             scene += vec3(1.0, 0.87, 0.68) * (god * depthGate * 0.8);
         }
     }
-    vec3 sceneLinear = (scene + bloom * pc.param) * exposure;
+    vec3 precipStreaks = vec3(0.0);
     uint precipType = fogCtx.data.weatherPrecipType;
     float precipIntensity = fogCtx.data.weatherPrecipIntensity;
     bool precipVisible = precipType == BF_PRECIP_RAIN ||
@@ -491,8 +491,15 @@ void main() {
         }
         float streak = bf_precip_streaks(
             outUV, precipDir, aspect, fogCtx.data.weatherTime, streakDensity, cellScale);
-        sceneLinear += streakColour * (streak * streakAmount * amountGain);
+        // Scene-referred additive streak radiance (before exposure): calibrated
+        // from the previous post-exposure overlay on a dim rainy day so exposure
+        // and night/overcast lighting now scale streaks consistently with the
+        // particle pass and lit geometry.
+        float precipLight = bf_atmo_precip_light_scale(fogCtx);
+        precipStreaks = streakColour * (streak * streakAmount * amountGain * 6.0 * precipLight);
     }
+    scene += precipStreaks;
+    vec3 sceneLinear = (scene + bloom * pc.param) * exposure;
     vec3 color = bf_tonemap(sceneLinear, pc.tonemap);
 
     // Display-referred colour grading. The neutral values take the same path as

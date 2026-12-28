@@ -104,11 +104,15 @@ void main() {
     // of the height fog on the analytic path instead of the grid.
     float densityScale = max(ctx.data.fogDensityScale, 0.0);
     float heightBlend = clamp(ctx.data.fogHeightFogBlend, 0.0, 1.0);
+    // Terrain footprint coverage shared by the height fog base and weather
+    // media: flat-map fog fades out past the map edge instead of raising a
+    // floating slab over empty air.
+    float groundCoverage = bf_weather_ground_coverage(ctx.data, worldPos.xz);
     float baseDensity = 0.0;
-    if (ctx.data.fogDensity > 0.0 && heightBlend < 1.0) {
+    if (ctx.data.fogDensity > 0.0 && heightBlend < 1.0 && groundCoverage > 0.0) {
         baseDensity = ctx.data.fogDensity * densityScale *
             exp(-ctx.data.fogFalloff * max(worldPos.y - ctx.data.fogBaseHeight, 0.0)) *
-            (1.0 - heightBlend);
+            (1.0 - heightBlend) * groundCoverage;
         baseDensity = max(baseDensity, 0.0);
     }
 
@@ -172,7 +176,8 @@ void main() {
             smoothstep(2.0, 11.0, weatherSpeed);
     }
     bool hasWeatherMedium = driftIntensity > 0.001 || squallIntensity > 0.001 || rainSpray > 0.001;
-    if (hasWeatherMedium && !bf_weather_sheltered(ctx.data, worldPos)) {
+    float weatherCoverage = hasWeatherMedium ? groundCoverage : 0.0;
+    if (weatherCoverage > 0.0 && !bf_weather_sheltered(ctx.data, worldPos)) {
         float driftLift = bf_weather_gust_lift(driftIntensity, weatherSpeed);
         float squallLift = bf_weather_gust_lift(squallIntensity, weatherSpeed);
         float sprayLift = bf_weather_gust_lift(rainSpray, weatherSpeed);
@@ -231,6 +236,12 @@ void main() {
             }
         }
     }
+    // Fade the whole weather medium out past the authored map footprint so thin
+    // edge cells cannot form a tall squall/drift slab above empty air.
+    driftDensity *= weatherCoverage;
+    squallDensity *= weatherCoverage;
+    sprayDensity *= weatherCoverage;
+    weatherColourWeighted *= weatherCoverage;
     float weatherDensity = driftDensity + squallDensity + sprayDensity;
     float density = clamp(baseDensity + localDensity + aerosolDensity + weatherDensity, 0.0, 8.0);
     if (density <= 0.0) {
@@ -301,8 +312,7 @@ void main() {
     // Airborne dust warms the whole haze veil, not just the direct sun glow.
     fogColour *= mix(vec3(1.0), aerosolScatter, clamp(0.80 * atmo.dust, 0.0, 0.80));
     if ((ctx.data.skyFlags & 2u) != 0u) {
-        vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
-        vec3 skyLit = (skyAmbient * 0.55 + sunRadiance * 0.06) * fogNightScale;
+        vec3 skyLit = bf_atmo_fog_inscatter_colour(ctx, atmo, sunRadiance);
         fogColour = mix(fogColour, skyLit, mix(0.65, 1.0, nightF));
         if (weatherWeight > 1e-4) {
             // Keep the medium's own scattering chroma under the procedural sky

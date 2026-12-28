@@ -63,6 +63,18 @@ void main() {
             true, true, false, sampleCount, distance);
         rgb = clamp(r.L, vec3(0.0), vec3(60000.0)) * bf_atmo_scaled_sun_radiance(a);
         transmittance = clamp(dot(r.transmittance, vec3(1.0 / 3.0)), 0.0, 1.0);
+        // The solar LUT is zero below the horizon while extinction stays
+        // non-zero; without a moonlit medium a night aerial path would absorb
+        // distant geometry toward black. Use the same shared in-scatter
+        // illumination as the analytic/froxel fog so far terrain and fog match.
+        float nightF = bf_atmo_night_factor(a);
+        if (nightF > 0.001) {
+            vec3 keyRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
+            if (bf_atmo_moon_key(a)) {
+                keyRadiance = bf_atmo_moon_radiance(a) * nightF;
+            }
+            rgb += bf_atmo_fog_inscatter_colour(ctx, a, keyRadiance) * (1.0 - transmittance) * nightF;
+        }
     }
 
     imageStore(aerialOut, voxel, vec4(rgb, transmittance));

@@ -65,7 +65,9 @@ vec3 bf_tl_eval_direct(
         D = bf_tl_D_GGX(NoH, alphaR);
     }
     vec3 spec = D * bf_tl_V_SmithGGX(NoV, NoL, alphaR) * F;
-    vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);
+    // `diffuse_color` already carries (1 - metallic) at the caller, matching
+    // ambient diffuse and Traditional.frag.
+    vec3 kd = vec3(1.0) - F;
     return (kd * diffuse_color / PI + spec) * radiance * NoL * shadow;
 }
 

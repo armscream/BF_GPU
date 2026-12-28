@@ -196,6 +196,10 @@ vec4 bf_height_fog_term(
     }
     float rayStart = max(ctx.data.fogStart, 0.0);
     float rayEnd = fogMax > 0.0 ? min(distance, fogMax) : distance;
+    // Flat-map base height fog fades outside the terrain footprint along the
+    // same rays the weather medium uses, preventing a lifted fog slab past the
+    // map edge.
+    float baseCoverage = bf_weather_ray_coverage(ctx.data, cam.eye.xyz, dir, rayStart, rayEnd);
     if ((driftIntensity > 0.001 || squallIntensity > 0.001 || rainSpray > 0.001) && rayEnd > rayStart) {
         float driftLift = bf_weather_gust_lift(driftIntensity, weatherSpeed);
         float squallLift = bf_weather_gust_lift(squallIntensity, weatherSpeed);
@@ -217,6 +221,8 @@ vec4 bf_height_fog_term(
             float s1 = (i == WEATHER_SAMPLES - 1) ? rayEnd : s0 + span;
             vec3 samplePos = cam.eye.xyz + dir * (0.5 * (s0 + s1));
             if (bf_weather_sheltered(ctx.data, samplePos)) continue;
+            float coverage = bf_weather_ground_coverage(ctx.data, samplePos.xz);
+            if (coverage <= 0.0) continue;
             float ground = bf_weather_ground_height(ctx.data, samplePos.xz);
             if (driftIntensity > 0.001) {
                 float noise = bf_weather_drift_density_noise(
@@ -229,7 +235,7 @@ vec4 bf_height_fog_term(
                         samplePos, ground, weatherWind, weatherTime,
                         driftHeight, sand, driftLift);
                     float densityScale = sand ? BF_WEATHER_DRIFT_DUST_DENSITY : BF_WEATHER_DRIFT_SNOW_DENSITY;
-                    float d = densityScale * driftIntensity * noise * shape * gust * 0.85;
+                    float d = densityScale * driftIntensity * noise * shape * gust * 0.85 * coverage;
                     driftSum += d;
                     driftOd += bf_fog_optical_depth(
                         cam.eye.y, dir.y, s1, d, driftFalloff,
@@ -248,7 +254,7 @@ vec4 bf_height_fog_term(
                         12.0 + 14.0 * squallLift));
                     float yAbove = max(samplePos.y - ground, 0.0);
                     float squallShape = 1.0 - smoothstep(squallHeight * 0.6, squallHeight, yAbove);
-                    float q = BF_WEATHER_SQUALL_DENSITY * wall * squallShape * squallMod * squallMist * 0.85;
+                    float q = BF_WEATHER_SQUALL_DENSITY * wall * squallShape * squallMod * squallMist * 0.85 * coverage;
                     squallSum += q;
                     squallOd += bf_fog_optical_depth(
                         cam.eye.y, dir.y, s1, q, squallFalloff, ground, s0, s1);
@@ -263,7 +269,7 @@ vec4 bf_height_fog_term(
                         sprayHeight, false, sprayLift);
                     float gust = bf_weather_gust_activity(
                         samplePos, ground, weatherWind, weatherTime, 53.0, sprayLift);
-                    float d = BF_WEATHER_RAIN_SPRAY_DENSITY * rainSpray * noise * shape * gust * 0.85;
+                    float d = BF_WEATHER_RAIN_SPRAY_DENSITY * rainSpray * noise * shape * gust * 0.85 * coverage;
                     spraySum += d;
                     sprayOd += bf_fog_optical_depth(
                         cam.eye.y, dir.y, s1, d, sprayFalloff, ground, s0, s1);
@@ -278,7 +284,7 @@ vec4 bf_height_fog_term(
 
     float od = bf_fog_optical_depth(
         cam.eye.y, dir.y, distance,
-        density, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
+        density * baseCoverage, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
         ctx.data.fogStart, fogMax);
     if (aerosolDensity > 0.0) {
         od += bf_fog_optical_depth(
@@ -360,8 +366,7 @@ vec4 bf_height_fog_term(
     if ((ctx.data.skyFlags & 2u) != 0u) {
         // Under the procedural atmosphere the in-scatter follows the sky and sun
         // instead of reading as a fixed authored RGB.
-        vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
-        vec3 skyLit = (skyAmbient * 0.55 + keyRadiance * 0.06) * fogNightScale;
+        vec3 skyLit = bf_atmo_fog_inscatter_colour(ctx, atmo, keyRadiance);
         fogColour = mix(fogColour, skyLit, mix(0.65, 1.0, fogNightF));
         if (weatherWeight > 1e-4) {
             // Keep the medium's own scattering chroma under the procedural sky

@@ -78,6 +78,17 @@ Vulkan_Shadow_State :: struct {
 	static_layout:     vk.ImageLayout,
 	dynamic_layout:    vk.ImageLayout,
 	maps_cleared:      bool,
+	// CPU prep results from vulkan_shadow_prepare; consumed by
+	// vulkan_shadow_record so fitting and hashing stay off the record path.
+	prepared_frame:         u64,
+	prepared_valid:         bool,
+	prepared_skip:          bool,
+	prepared_count:         u32,
+	prepared_any_static:    bool,
+	prepared_any_dynamic:   bool,
+	prepared_static_needs:  [SHADOW_CASCADE_MAX]bool,
+	prepared_dynamic_needs: [SHADOW_CASCADE_MAX]bool,
+	clear_pending:          bool,
 	// Last-frame work counters surfaced through Diagnostics.
 	diag_static_updates:   u32,
 	diag_dynamic_updates:  u32,
@@ -774,9 +785,51 @@ shadow_clear_map_layers :: proc(
 
 // Hashes the scene change sets that can alter the static shadow map. Dynamic
 // instances are skipped so a moving character does not invalidate the cached
-// static cascades every frame.
+// static cascades every frame. hash_combine_u64 is a commutative XOR mix, so a
+// large update list folds in chunks with the same result as the serial loop.
+SHADOW_HASH_PARALLEL_MIN :: 8192
+SHADOW_HASH_GRAIN_MIN    :: 512
+SHADOW_HASH_CHUNKS       :: 32
+
 @(private)
-shadow_scene_change_hash :: proc(scene: ^Render_Scene) -> u64 {
+shadow_update_hash_value :: #force_inline proc(scene: ^Render_Scene, id: Render_Instance_ID) -> (u64, bool) {
+	slot := render_instance_index(id)
+	if int(slot) < len(scene.instances) {
+		instance := scene.instances[slot]
+		if .Dynamic in instance.flags do return 0, false
+		return u64(instance.entity.ix), true
+	}
+	return u64(id), true
+}
+
+@(private)
+Shadow_Update_Hash_Ctx :: struct {
+	scene:  ^Render_Scene,
+	hashes: ^[SHADOW_HASH_CHUNKS]u64,
+	grain:  int,
+}
+
+@(private)
+shadow_update_hash_chunk :: proc(user: rawptr, begin, end, worker_id: int) {
+	_ = worker_id
+	ctx := cast(^Shadow_Update_Hash_Ctx) user
+	if ctx == nil || ctx.scene == nil do return
+	lo := max(begin, 0)
+	hi := min(end, len(ctx.scene.updated))
+	h := u64(0)
+	for i in lo ..< hi {
+		if v, ok := shadow_update_hash_value(ctx.scene, ctx.scene.updated[i]); ok {
+			h = hash_combine_u64(h, v)
+		}
+	}
+	if ctx.grain > 0 {
+		chunk := begin / ctx.grain
+		if chunk >= 0 && chunk < SHADOW_HASH_CHUNKS do ctx.hashes[chunk] = h
+	}
+}
+
+@(private)
+shadow_scene_change_hash :: proc(scene: ^Render_Scene, worker_id: int) -> u64 {
 	h := u64(0x9E3779B97F4A7C15)
 	for id in scene.added {
 		h = hash_combine_u64(h, u64(id))
@@ -784,38 +837,44 @@ shadow_scene_change_hash :: proc(scene: ^Render_Scene) -> u64 {
 	for removal in scene.removed {
 		h = hash_combine_u64(h, u64(removal.entity.ix))
 	}
-	for id in scene.updated {
-		slot := render_instance_index(id)
-		if int(slot) < len(scene.instances) {
-			instance := scene.instances[slot]
-			if .Dynamic in instance.flags do continue
-			h = hash_combine_u64(h, u64(instance.entity.ix))
-		} else {
-			h = hash_combine_u64(h, u64(id))
+	updated := scene.updated[:]
+	if len(updated) >= SHADOW_HASH_PARALLEL_MIN && worker_id >= 0 &&
+	   BF_GPU_STATE.module.scheduler != nil &&
+	   BF_GPU_STATE.module.scheduler.parallel_for != nil {
+		grain := max(SHADOW_HASH_GRAIN_MIN, (len(updated) + SHADOW_HASH_CHUNKS - 1) / SHADOW_HASH_CHUNKS)
+		chunk_count := (len(updated) + grain - 1) / grain
+		hashes: [SHADOW_HASH_CHUNKS]u64
+		ctx := Shadow_Update_Hash_Ctx{scene = scene, hashes = &hashes, grain = grain}
+		BF_GPU_STATE.module.scheduler.parallel_for(
+			BF_GPU_STATE.module.scheduler,
+			0,
+			len(updated),
+			grain,
+			shadow_update_hash_chunk,
+			rawptr(&ctx),
+			worker_id,
+		)
+		for i in 0 ..< chunk_count do h ~= hashes[i]
+	} else {
+		for id in updated {
+			if v, ok := shadow_update_hash_value(scene, id); ok {
+				h = hash_combine_u64(h, v)
+			}
 		}
 	}
 	return h
 }
 
-// Must run inside the frame command buffer, after culling wrote indirect counts
-// and before the traditional shading pass reads the maps.
-vulkan_shadow_record :: proc(
-	cmd_buffer: vk.CommandBuffer,
-	frame_ctx: ^Frame_Context_State,
-) -> bool {
+// vulkan_shadow_prepare runs the CPU-only shadow prep (change hash, cascade
+// fitting, per-cascade update plan) in Render_Upload so the record pass only
+// records commands. worker_id >= 0 lets the update hash use BF_DAG workers.
+vulkan_shadow_prepare :: proc(worker_id: int = -1) {
 	st := &VULKAN_SHADOW_STATE
-	if !st.initialized || st.pipeline == nil do return false
-	if cmd_buffer == {} || frame_ctx == nil do return false
-	st.diag_static_updates = 0
-	st.diag_dynamic_updates = 0
-	st.diag_total_cascades = 0
-	st.diag_skipped_cascades = 0
-	frame_idx := frame_ctx.frame_idx
+	st.prepared_valid = false
+	if !st.initialized || st.pipeline == nil do return
 
 	if !st.maps_cleared {
-		shadow_clear_map_layers(cmd_buffer, st.image, &st.static_layout, st.render_views)
-		shadow_clear_map_layers(cmd_buffer, st.dynamic_image, &st.dynamic_layout, st.dynamic_render_views)
-		st.maps_cleared = true
+		st.clear_pending = true
 		for i in 0 ..< SHADOW_CASCADE_MAX {
 			st.cascade_fit_valid[i] = false
 			st.static_layer_valid[i] = false
@@ -824,6 +883,13 @@ vulkan_shadow_record :: proc(
 		st.have_last_fit = false
 		st.have_scene_rev = false
 	}
+
+	frame_idx := BF_GPU_STATE.module.frame_ctx.frame_idx
+	st.prepared_frame = frame_idx
+	st.prepared_valid = true
+	st.prepared_skip = true
+	st.diag_total_cascades = 0
+	st.diag_skipped_cascades = 0
 
 	matrix_changed: [SHADOW_CASCADE_MAX]bool
 	static_needs: [SHADOW_CASCADE_MAX]bool
@@ -834,7 +900,7 @@ vulkan_shadow_record :: proc(
 	camera_index := int(gpu.frame_active_camera)
 	scene := &BF_GPU_STATE.module.scene
 	terrain_rev := terrain_mesh_shadow_revision()
-	change_hash := shadow_scene_change_hash(scene)
+	change_hash := shadow_scene_change_hash(scene, worker_id)
 	scene_changed := !st.have_scene_rev ||
 		st.last_scene_live != scene.live_count ||
 		st.last_scene_change_hash != change_hash ||
@@ -858,10 +924,10 @@ vulkan_shadow_record :: proc(
 		if far <= near || count == 0 {
 			st.cascade_count = 0
 			st.valid_this_frame = false
-			return false
+			return
 		}
 		light, light_ok := shadow_light_direction()
-		if !light_ok do return false
+		if !light_ok do return
 		splits := shadow_cascade_splits(near, far, count)
 
 		eye := [3]f32{camera.eye.x, camera.eye.y, camera.eye.z}
@@ -907,14 +973,14 @@ vulkan_shadow_record :: proc(
 		}
 		if fallback_bounds {
 			st.cascade_count = 1
-			if !shadow_fit_scene_bounds() do return false
+			if !shadow_fit_scene_bounds() do return
 			matrix_changed[0] = true
 		} else {
 			for i in int(count) ..< SHADOW_CASCADE_MAX do st.cascade_fit_valid[i] = false
 		}
 	} else {
 		st.cascade_count = 1
-		if !shadow_fit_scene_bounds() do return false
+		if !shadow_fit_scene_bounds() do return
 		matrix_changed[0] = true
 	}
 
@@ -931,6 +997,50 @@ vulkan_shadow_record :: proc(
 		if !static_needs[i] && !dynamic_needs[i] do st.diag_skipped_cascades += 1
 		st.diag_total_cascades += 1
 	}
+
+	st.prepared_count = count
+	st.prepared_any_static = any_static
+	st.prepared_any_dynamic = any_dynamic
+	st.prepared_static_needs = static_needs
+	st.prepared_dynamic_needs = dynamic_needs
+	st.prepared_skip = false
+}
+
+// Must run inside the frame command buffer, after culling wrote indirect counts
+// and before the traditional shading pass reads the maps.
+vulkan_shadow_record :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+) -> bool {
+	st := &VULKAN_SHADOW_STATE
+	if !st.initialized || st.pipeline == nil do return false
+	if cmd_buffer == {} || frame_ctx == nil do return false
+	st.diag_static_updates = 0
+	st.diag_dynamic_updates = 0
+
+	if !st.prepared_valid || st.prepared_frame != frame_ctx.frame_idx ||
+	   view_panes_frame_count() > 0 {
+		// Split-view panes patch frame_active_camera per pane, so each pane's
+		// shadow pass refits inline; single-view uses the Render_Upload plan.
+		vulkan_shadow_prepare(-1)
+	}
+
+	// First-frame GPU clear stays here; prepare only marked it and reset the
+	// CPU-side cache flags.
+	if st.clear_pending {
+		shadow_clear_map_layers(cmd_buffer, st.image, &st.static_layout, st.render_views)
+		shadow_clear_map_layers(cmd_buffer, st.dynamic_image, &st.dynamic_layout, st.dynamic_render_views)
+		st.maps_cleared = true
+		st.clear_pending = false
+	}
+
+	if !st.prepared_valid || st.prepared_skip do return false
+
+	count := st.prepared_count
+	any_static := st.prepared_any_static
+	any_dynamic := st.prepared_any_dynamic
+	static_needs := st.prepared_static_needs
+	dynamic_needs := st.prepared_dynamic_needs
 
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline)
 	if pipeline == {} || layout == {} do return false

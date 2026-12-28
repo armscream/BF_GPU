@@ -192,6 +192,9 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		p0 = time.tick_now()
 		p1 = p0; p2 = p0; p3 = p0; p4 = p0; p5 = p0; p6 = p0; p7 = p0; p8 = p0
 	}
+	// CPU split folded into the diagnostics ring on successful submits.
+	frame_idx := BF_GPU_STATE.module.frame_ctx.frame_idx
+	acquire_ns, record_ns, end_cmd_ns, queue_submit_ns, present_ns: u64
 	ms :: proc(a, b: time.Tick) -> f64 {
 		return f64(time.duration_nanoseconds(time.tick_diff(a, b))) / 1.0e6
 	}
@@ -253,6 +256,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	diag_maybe_tick(BF_GPU_STATE.module.frame_ctx.frame_idx)
 	if prof do p3 = time.tick_now()
 
+	acquire_begin := time.tick_now()
 	window := window_get_handle()
 	swap_extent := BF_GPU_STATE.vulkan.swapchain.extent
 	if window_resize_pending() ||
@@ -301,6 +305,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		log.errorf("[BF_GPU/Vulkan] vkAcquireNextImageKHR failed: %v", acquire_result)
 		return vulkan_frame_fail_code("acquire", i32(acquire_result))
 	}
+	acquire_ns = u64(time.duration_nanoseconds(time.tick_since(acquire_begin)))
 	if prof do p4 = time.tick_now()
 
 	// Virtual-texture streaming: bind this frame's pages and stage tile copies
@@ -331,6 +336,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	preview_render_prepare_frame()
 	vulkan_ui_prepare_frame()
 
+	record_begin := time.tick_now()
 	if !vulkan_begin_command_buffer(frame.command_buffer) do return vulkan_frame_fail("begin-graphics-cmd")
 
 	// Async compute: leading compute segment (upload + culling + compaction). Its
@@ -514,19 +520,25 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		if FRAME_RECORDER.failed != nil do stage = FRAME_RECORDER.failed
 		return vulkan_frame_fail(stage)
 	}
+	record_ns += u64(time.duration_nanoseconds(time.tick_since(record_begin)))
 
 	// Close the compute command buffer and hand it to the compute queue before the
 	// graphics submission, which waits on compute_timeline.
 	compute_wait: u64 = 0
 	if compute_cmd != {} {
 		compute_used := frame_recorder_compute_used(&FRAME_RECORDER)
+		compute_end_begin := time.tick_now()
 		if !vulkan_end_command_buffer(compute_cmd) do return vulkan_frame_fail("end-compute-cmd")
+		end_cmd_ns += u64(time.duration_nanoseconds(time.tick_since(compute_end_begin)))
 		if compute_used {
+			compute_submit_begin := time.tick_now()
 			if !vulkan_submit_compute(frame) do return vulkan_frame_fail("submit-compute")
+			queue_submit_ns += u64(time.duration_nanoseconds(time.tick_since(compute_submit_begin)))
 			compute_wait = frame.compute_completion_value
 		}
 	}
 
+	post_record_begin := time.tick_now()
 	// One-shot capture readback: settle condition sampled after the in-frame passes
 	// so it matches the historical post-recording sample.
 	capture_fire := false
@@ -547,11 +559,17 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		if FRAME_RECORDER.failed != nil do stage = FRAME_RECORDER.failed
 		return vulkan_frame_fail(stage)
 	}
+	record_ns += u64(time.duration_nanoseconds(time.tick_since(post_record_begin)))
+	diag_record_record_passes(&FRAME_RECORDER)
 	if prof do p5 = time.tick_now()
 
+	end_begin := time.tick_now()
 	if !vulkan_end_command_buffer(frame.command_buffer) do return vulkan_frame_fail("end-graphics-cmd")
+	end_cmd_ns += u64(time.duration_nanoseconds(time.tick_since(end_begin)))
 	if prof do p6 = time.tick_now()
-		if !vulkan_submit_graphics(frame, image_index, compute_wait) do return vulkan_frame_fail("submit-graphics")
+	submit_begin := time.tick_now()
+	if !vulkan_submit_graphics(frame, image_index, compute_wait) do return vulkan_frame_fail("submit-graphics")
+	queue_submit_ns += u64(time.duration_nanoseconds(time.tick_since(submit_begin)))
 	if prof do p7 = time.tick_now()
 
 	// Write the parity readback before the capture path can exit the process.
@@ -571,7 +589,9 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		// Present diagnostic frames so the acquired image is released; skipping this
 		// made the next acquire reuse an unpresented image (validation failure).
 		if !render_probe_no_present() {
+			capture_present_begin := time.tick_now()
 			present_result := vulkan_present(image_index)
+			present_ns = u64(time.duration_nanoseconds(time.tick_since(capture_present_begin)))
 			if present_result == .ERROR_OUT_OF_DATE_KHR || present_result == .SUBOPTIMAL_KHR {
 				if !vulkan_recreate_swapchain() do return vulkan_frame_fail("capture-recreate")
 			} else if present_result != .SUCCESS {
@@ -579,6 +599,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 				return vulkan_frame_fail("capture-present")
 			}
 		}
+		diag_record_frame_split(frame_idx, acquire_ns, record_ns, end_cmd_ns, queue_submit_ns, present_ns)
 
 		// Advance the frame slot in capture too, or timestamp queries write the
 		// same slot every frame and GPU per-pass timings read zero.
@@ -609,13 +630,15 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 
 	// Torn-out panel windows are separate swapchains; present them after the main frame.
 	gpu_ui_present_targets()
+	present_ns = u64(time.duration_nanoseconds(time.tick_since(present_begin)))
+	diag_record_frame_split(frame_idx, acquire_ns, record_ns, end_cmd_ns, queue_submit_ns, present_ns)
 
 	BF_GPU_STATE.vulkan.frame_index = (BF_GPU_STATE.vulkan.frame_index + 1) % MAX_FRAMES_IN_FLIGHT
 	if prof {
 		p8 = time.tick_now()
-		fmt.eprintfln("[VKPROF] f=%d poll=%.2f slotwait=%.2f diag=%.2f pre=%.2f acquire=%.2f record=%.2f end=%.2f submit=%.2f present=%.2f total=%.2f",
+		fmt.eprintfln("[VKPROF] f=%d poll=%.2f slotwait=%.2f diag=%.2f acquire=%.2f record=%.2f end=%.2f submit=%.2f present=%.2f total=%.2f",
 			BF_GPU_STATE.module.frame_ctx.frame_idx,
-			ms(p0, p1), ms(p1, p2), ms(p2, p3), ms(p3, p4), ms(p4, p5), ms(p5, p6), ms(p6, p7), ms(p7, p8), ms(p7, p8), ms(p0, p8))
+			ms(p0, p1), ms(p1, p2), ms(p2, p3), ms(p3, p4), ms(p4, p5), ms(p5, p6), ms(p6, p7), ms(p7, p8), ms(p0, p8))
 	}
 
 	return true

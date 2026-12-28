@@ -199,8 +199,7 @@ void main() {
     // Meteorologically dim moonlit fill; dense cloud cover attenuates it too so
     // overcast nights stay dark instead of glowing above the ground.
     float cloudNight = bf_atmo_night_factor(atmo);
-    cloudSun += bf_atmo_moon_radiance(atmo) * BF_ATMO_MOON_CLOUD_SCALE *
-                cloudNight * bf_atmo_cloud_attenuation(atmo);
+    cloudSun += bf_atmo_moon_radiance(atmo) * BF_ATMO_MOON_CLOUD_SCALE * cloudNight;
     cloudSun += lightningFlash * 6.0;
 
     vec3 sky;
@@ -240,6 +239,10 @@ void main() {
             vec3 dome = solarRadiance * bf_atmo_overcast_dome_transfer(dir, atmo);
             sky = mix(sky, dome, overcast);
         }
+        // Moonlit night dome: the sun-driven LUT and overcast dome are zero at
+        // midnight, so without this the base sky (and gaps in the cloud deck)
+        // reads black while the moon-lit ground and precipitation stay lit.
+        sky += bf_atmo_night_sky(dir, atmo);
 
         // Cloud deck first: its optical transmittance gates everything behind
         // it (sun disc, moon, stars).

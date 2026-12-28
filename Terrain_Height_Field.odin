@@ -89,6 +89,9 @@ terrain_height_field_publish :: proc(fc: ^Gpu_Frame_Global_Context) {
 	fc.terrain_height_cell_size = st.cell_size
 	fc.terrain_height_cells = st.cells
 	fc.terrain_height_valid = 1
+	// Non-zero marks a camera-centred tiled window: terrain continues beyond
+	// its bounds, so weather coverage must not fade out at the window edge.
+	fc.terrain_height_window = st.tiled ? 1 : 0
 }
 
 // terrain_height_field_sync uploads the active terrain source when its revision
@@ -106,6 +109,7 @@ terrain_height_field_sync :: proc(
 	fc.terrain_height_cell_size = 0
 	fc.terrain_height_cells = 0
 	fc.terrain_height_valid = 0
+	fc.terrain_height_window = 0
 	st := &TERRAIN_HEIGHT_FIELD_STATE
 
 	// Flat maps: keep the whole-world buffer (one upload per terrain revision).

@@ -1331,16 +1331,17 @@ Gpu_Frame_Global_Context :: struct {
 	weather_lightning:             f32,
 	weather_lightning_seed:        u32,
 
-	// Whole-world flat terrain heightfield (cells+1)^2 samples, row-major world
-	// Y. Lets fog/drift cells sample local ground height instead of the single
-	// per-frame camera ground. Valid only for flat maps; tiled maps fall back.
+	// Terrain heightfield (cells+1)^2 samples, row-major world Y. Flat maps upload
+	// the whole world; tiled maps upload a camera-centred window (marked by
+	// terrain_height_window = 1). Lets fog/drift cells sample local ground height
+	// instead of the single per-frame camera ground.
 	terrain_height_buffer_addr:    u64,
 	terrain_height_origin_x:       f32,
 	terrain_height_origin_z:       f32,
 	terrain_height_cell_size:      f32,
 	terrain_height_cells:          u32,
 	terrain_height_valid:          u32,
-	_terrain_height_pad:           u32,
+	terrain_height_window:         u32,
 
 	// Authored weather-shelter AABBs (fog volumes flagged block_weather). Entry 0
 	// holds the combined bounds; entries 1..count hold individual boxes. Kept as
@@ -1399,7 +1400,7 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, terrain_height_cell_size) == 2024)
 #assert(offset_of(Gpu_Frame_Global_Context, terrain_height_cells) == 2028)
 #assert(offset_of(Gpu_Frame_Global_Context, terrain_height_valid) == 2032)
-#assert(offset_of(Gpu_Frame_Global_Context, _terrain_height_pad) == 2036)
+#assert(offset_of(Gpu_Frame_Global_Context, terrain_height_window) == 2036)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_shelter_buffer_addr) == 2040)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_shelter_count) == 2048)
 #assert(offset_of(Gpu_Frame_Global_Context, _weather_shelter_pad) == 2052)

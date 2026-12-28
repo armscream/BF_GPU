@@ -94,7 +94,9 @@ vec3 eval_direct_light(
 
     vec3 F = F_Schlick(F0, VoH);
     vec3 spec = D_GGX(NoH, alphaR) * V_SmithGGXCorrelated(NoV, NoL, alphaR) * F;
-    vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);
+    // `diffuse_color` already carries the (1 - metallic) factor at the caller,
+    // matching ambient diffuse; multiplying again would darken partial metals.
+    vec3 kd = vec3(1.0) - F;
     return (kd * diffuse_color / PI + spec) * radiance * NoL * shadow;
 }
 
