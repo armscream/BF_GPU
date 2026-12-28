@@ -5,11 +5,18 @@
 // each (x, y) column, in place. Each cell becomes the accumulated in-scatter
 // radiance (rgb) and transmittance (a) from the camera to the end of that
 // slice, so Composite's single sample applies the full fog path.
+//
+// One workgroup handles one column with a 64-thread Hillis-Steele inclusive
+// scan over the slices. This replaces 9216 serial 64-step invocations with
+// ~590k parallel invocations using the associative front-to-back composition
+// (A, B) -> (A.rgb + A.a * B.rgb, A.a * B.a).
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/PostChain.glsl"
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+const int FROXEL_INTEGRATE_MAX_SLICES = 64;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PushConstants {
     FroxelGridBuffer gridAddr;
@@ -19,18 +26,35 @@ layout(push_constant) uniform PushConstants {
     uint pad;
 } pc;
 
+shared vec4 s_scan_a[FROXEL_INTEGRATE_MAX_SLICES];
+shared vec4 s_scan_b[FROXEL_INTEGRATE_MAX_SLICES];
+
 void main() {
-    uint x = gl_GlobalInvocationID.x;
-    uint y = gl_GlobalInvocationID.y;
+    uint x = gl_WorkGroupID.x;
+    uint y = gl_WorkGroupID.y;
     if (x >= pc.width || y >= pc.height) return;
 
-    vec3 accum = vec3(0.0);
-    float transmittance = 1.0;
-    for (uint z = 0u; z < pc.slices; ++z) {
-        uint idx = (z * pc.height + y) * pc.width + x;
-        vec4 local = pc.gridAddr.cells[idx];
-        accum += transmittance * local.rgb;
-        transmittance *= clamp(local.a, 0.0, 1.0);
-        pc.gridAddr.cells[idx] = vec4(accum, transmittance);
+    int z = int(gl_LocalInvocationID.x);
+    int slices = min(int(pc.slices), FROXEL_INTEGRATE_MAX_SLICES);
+    vec4 val = vec4(0.0, 0.0, 0.0, 1.0);
+    uint idx = 0u;
+    if (z < slices) {
+        idx = (uint(z) * pc.height + y) * pc.width + x;
+        val = pc.gridAddr.cells[idx];
+    }
+    s_scan_a[z] = val;
+    barrier();
+
+    for (int offset = 1; offset < FROXEL_INTEGRATE_MAX_SLICES; offset <<= 1) {
+        vec4 cur = s_scan_a[z];
+        vec4 prev = z >= offset ? s_scan_a[z - offset] : vec4(0.0, 0.0, 0.0, 1.0);
+        s_scan_b[z] = vec4(prev.rgb + prev.a * cur.rgb, prev.a * cur.a);
+        barrier();
+        s_scan_a[z] = s_scan_b[z];
+        barrier();
+    }
+
+    if (z < slices) {
+        pc.gridAddr.cells[idx] = s_scan_a[z];
     }
 }

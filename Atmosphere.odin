@@ -841,15 +841,14 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 		}
 	}
 
-	// Cloud-shadow grids: rebaked every 4th frame the procedural deck is active
-	// so drifting clouds project moving shadows without a full FBM bake each
-	// frame. The far 8 km window covers the camera surroundings; the near 2 km
-	// window resolves gap detail for shafts and crepuscular rays.
-	if st.pipeline_cloud_shadow != nil &&
-	   (frame_ctx.frame_idx % 4) == 0 &&
-	   (fc.sky_flags & 4) != 0 {
-		far_ready := fc.cloud_shadow_valid != 0 &&
-			fc.cloud_shadow_buffer_addr != 0 &&
+	// Cloud-shadow grids: the far 8 km window rebakes every 8th frame and the
+	// near 2 km window every 4th frame while the procedural deck is active. The
+	// origins in the frame context are latched by Cloud_Shadow.odin to these
+	// exact bake frames so receivers never sample an old grid with a new origin.
+	if st.pipeline_cloud_shadow != nil && (fc.sky_flags & 4) != 0 {
+		far_due := cloud_shadow_far_bake_due(frame_ctx.frame_idx)
+		near_due := cloud_shadow_near_bake_due(frame_ctx.frame_idx)
+		far_ready := far_due && fc.cloud_shadow_buffer_addr != 0 &&
 			fc.cloud_shadow_size > 0
 		if far_ready {
 			pc := PC_Atmosphere {
@@ -864,10 +863,10 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 			}
 			groups := (fc.cloud_shadow_size + 7) / 8
 			cloud_shadow_dispatch(cmd, st.pipeline_cloud_shadow, pc, groups, groups)
+			cloud_shadow_mark_baked(false)
 			dispatched = true
 		}
-		near_ready := fc.cloud_shadow_near_valid != 0 &&
-			fc.cloud_shadow_near_buffer_addr != 0 &&
+		near_ready := near_due && fc.cloud_shadow_near_buffer_addr != 0 &&
 			fc.cloud_shadow_near_size > 0
 		if near_ready {
 			pc := PC_Atmosphere {
@@ -882,6 +881,7 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 			}
 			groups := (fc.cloud_shadow_near_size + 7) / 8
 			cloud_shadow_dispatch(cmd, st.pipeline_cloud_shadow, pc, groups, groups)
+			cloud_shadow_mark_baked(true)
 			dispatched = true
 		}
 		if far_ready || near_ready {

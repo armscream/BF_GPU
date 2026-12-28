@@ -1306,14 +1306,19 @@ terrain_mesh_height_source_window_copy :: proc(
 	sync.mutex_lock(&state.lock)
 	defer sync.mutex_unlock(&state.lock)
 	if !state.source_enabled || !state.source_pool.enabled do return
-	sync.mutex_lock(&state.source_lock)
+	// Never stall the render thread on a background clipmap build: keep the
+	// previous window and retry next frame while the worker holds the pool.
+	if !sync.mutex_try_lock(&state.source_lock) do return
 	defer sync.mutex_unlock(&state.source_lock)
+	mi := terrain_source_mip_for_step(&state.source_pool, 1)
+	if mi < 0 do return
+	m := state.source_pool.desc.mips[mi]
 	for z in 0 ..< width {
 		wz := window_origin_z + f32(z) * window_cell_size
 		for x in 0 ..< width {
 			wx := window_origin_x + f32(x) * window_cell_size
-			dst[z * width + x] = terrain_source_pool_sample_bilinear(
-				&state.source_pool, wx, wz, state.origin, state.cell_size,
+			dst[z * width + x] = terrain_source_pool_sample_bilinear_mip(
+				&state.source_pool, u32(mi), m, wx, wz, state.origin, state.cell_size,
 			)
 		}
 	}
@@ -1673,6 +1678,35 @@ terrain_source_pool_sample :: proc(
 	return terrain_source_pool_sample_level(pool, u32(mi), ix, iz)
 }
 
+// terrain_source_pool_sample_bilinear_mip samples an already-selected source mip
+// so grid loops pay the mip lookup once. Caller holds state.source_lock.
+@(private)
+terrain_source_pool_sample_bilinear_mip :: proc(
+	pool: ^Terrain_Source_Pool,
+	mi: u32,
+	m: Core.Terrain_Source_Mip,
+	world_x, world_z: f32,
+	origin: [3]f32,
+	cell_size: f32,
+) -> f32 {
+	if pool == nil || !pool.enabled || !(cell_size > 0) do return 0
+	step := max(int(m.step), 1)
+	cells := f32(pool.desc.cells)
+	fx := clamp((world_x - origin[0]) / cell_size, 0.0, cells)
+	fz := clamp((world_z - origin[2]) / cell_size, 0.0, cells)
+	gx := fx / f32(step)
+	gz := fz / f32(step)
+	x0 := int(math.floor_f32(gx))
+	z0 := int(math.floor_f32(gz))
+	tx := gx - f32(x0)
+	tz := gz - f32(z0)
+	h00 := terrain_source_pool_sample_level(pool, mi, x0, z0)
+	h10 := terrain_source_pool_sample_level(pool, mi, x0 + 1, z0)
+	h01 := terrain_source_pool_sample_level(pool, mi, x0, z0 + 1)
+	h11 := terrain_source_pool_sample_level(pool, mi, x0 + 1, z0 + 1)
+	return (h00 + (h10 - h00) * tx) * (1.0 - tz) + (h01 + (h11 - h01) * tx) * tz
+}
+
 // terrain_source_pool_sample_bilinear samples the finest source mip at a world
 // position. The caller must hold state.source_lock for tiled sources.
 @(private)
@@ -1685,22 +1719,9 @@ terrain_source_pool_sample_bilinear :: proc(
 	if pool == nil || !pool.enabled || !(cell_size > 0) do return 0
 	mi := terrain_source_mip_for_step(pool, 1)
 	if mi < 0 do return 0
-	m := pool.desc.mips[mi]
-	step := max(int(m.step), 1)
-	cells := f32(pool.desc.cells)
-	fx := clamp((world_x - origin[0]) / cell_size, 0.0, cells)
-	fz := clamp((world_z - origin[2]) / cell_size, 0.0, cells)
-	gx := fx / f32(step)
-	gz := fz / f32(step)
-	x0 := int(math.floor_f32(gx))
-	z0 := int(math.floor_f32(gz))
-	tx := gx - f32(x0)
-	tz := gz - f32(z0)
-	h00 := terrain_source_pool_sample_level(pool, u32(mi), x0, z0)
-	h10 := terrain_source_pool_sample_level(pool, u32(mi), x0 + 1, z0)
-	h01 := terrain_source_pool_sample_level(pool, u32(mi), x0, z0 + 1)
-	h11 := terrain_source_pool_sample_level(pool, u32(mi), x0 + 1, z0 + 1)
-	return (h00 + (h10 - h00) * tx) * (1.0 - tz) + (h01 + (h11 - h01) * tx) * tz
+	return terrain_source_pool_sample_bilinear_mip(
+		pool, u32(mi), pool.desc.mips[mi], world_x, world_z, origin, cell_size,
+	)
 }
 
 // terrain_source_sample resolves one world cell through the active source.

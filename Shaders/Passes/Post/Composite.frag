@@ -50,6 +50,7 @@ layout(set = 0, binding = 13) uniform sampler3D compositeAerial;
 layout(set = 0, binding = 15) uniform sampler2D compositeGodrays;
 layout(set = 0, binding = 17) uniform sampler2D compositeAnalyticFogA;
 layout(set = 0, binding = 18) uniform sampler2D compositeAnalyticFogB;
+layout(set = 0, binding = 19) uniform sampler2D compositePrecip;
 
 layout(location = 0) in vec2 outUV;
 layout(location = 0) out vec4 outColor;
@@ -340,6 +341,12 @@ void main() {
     }
 
     vec3 scene = hdr * ao;
+    if ((pc.flags & BF_POST_FLAG_PRECIP_TARGET_ACTIVE) != 0u) {
+        // Precipitation overlay was blended over a transparent clear; composite it
+        // after AO so occlusion darkens geometry without also darkening particles.
+        vec4 overlay = texture(compositePrecip, sampleUV);
+        scene = scene * (1.0 - clamp(overlay.a, 0.0, 1.0)) + overlay.rgb;
+    }
     float sceneDepth = texture(compositeDepth, sampleUV).r;
     // Procedural/hybrid atmosphere aerial perspective on geometry. Sky pixels
     // already evaluated the full atmosphere in the sky pass.
@@ -418,7 +425,8 @@ void main() {
     float precipIntensity = fogCtx.data.weatherPrecipIntensity;
     bool precipVisible = precipType == BF_PRECIP_RAIN ||
                          precipType == BF_PRECIP_SNOW ||
-                         precipType == BF_PRECIP_SLEET;
+                         precipType == BF_PRECIP_SLEET ||
+                         precipType == BF_PRECIP_HAIL;
     float precipThreshold = precipType == BF_PRECIP_SNOW ? 0.25 :
                             (precipType == BF_PRECIP_SLEET ? 0.35 : 0.40);
     if ((fogCtx.data.skyFlags & 1u) == 0u && precipVisible &&
@@ -448,6 +456,14 @@ void main() {
             amountGain = 0.36;
             cellScale = 1.20;
             streakColour = vec3(0.60, 0.68, 0.82);
+        } else if (precipType == BF_PRECIP_HAIL) {
+            fallSpeed = 12.5;
+            windDrag = 0.35;
+            densityScale = 0.85 + 0.45 * storm;
+            amountScale = 0.85 + 0.35 * storm;
+            amountGain = 0.42;
+            cellScale = 1.25;
+            streakColour = vec3(0.68, 0.76, 0.88);
         }
         float streakDensity = clamp(strength * densityScale, 0.0, 1.0);
         float streakAmount = clamp(strength * amountScale, 0.0, 1.25);
@@ -456,6 +472,11 @@ void main() {
         uint precipCamDense = GET_SPARSE_INDEX(fogCtx.data.cameraSparseMapBufferAddr, fogCtx.data.activeCameraEntity);
         if (precipCamDense != INVALID_INDEX) {
             CameraComponent precipCam = GET_CAMERA(fogCtx.data.cameraBufferAddr, precipCamDense);
+            float localMod = clamp(
+                bf_weather_precip_modulation(fogCtx.data, precipCam.eye.xz, fogCtx.data.weatherTime),
+                0.0, 1.0);
+            streakDensity *= localMod;
+            streakAmount *= localMod;
             vec3 worldVel = vec3(
                 fogCtx.data.skyWindX * windDrag, -fallSpeed, fogCtx.data.skyWindZ * windDrag);
             vec3 viewVel = mat3(precipCam.view) * worldVel;

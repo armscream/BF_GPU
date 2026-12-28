@@ -37,6 +37,9 @@ Wind_Field_State :: struct {
 	last_dir:   f32,
 	last_speed: f32,
 	ecs_pending: bool,
+	ecs_valid:   bool,
+	ecs_eye_x:   f32,
+	ecs_eye_z:   f32,
 }
 
 @(private)
@@ -161,16 +164,16 @@ wind_field_sync :: proc(
 		st.last_dir = atmo.wind_direction
 		st.last_speed = atmo.wind_speed
 		st.have_key = true
-		if have_eye {
-			wind_field_rebuild_ecs(atmo, eye)
-			st.ecs_pending = false
-		} else {
-			st.ecs_pending = true
-		}
+		st.ecs_pending = true
 	}
-	if st.ecs_pending && have_eye {
+	if have_eye && (st.ecs_pending || !st.ecs_valid ||
+	   math.abs(eye[0] - st.ecs_eye_x) > WIND_FIELD_ECS_REFRESH_RADIUS * 0.5 ||
+	   math.abs(eye[2] - st.ecs_eye_z) > WIND_FIELD_ECS_REFRESH_RADIUS * 0.5) {
 		wind_field_rebuild_ecs(atmo, eye)
 		st.ecs_pending = false
+		st.ecs_valid = true
+		st.ecs_eye_x = eye[0]
+		st.ecs_eye_z = eye[2]
 	}
 	if need_grid {
 		target_eye := have_eye ? eye : [3]f32{0, 0, 0}

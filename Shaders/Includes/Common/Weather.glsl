@@ -127,17 +127,22 @@ float bf_weather_cover_noise(
     return 0.62 * n1 + 0.38 * n2;
 }
 
+float bf_weather_patch_from_noise(float n, float cover, float thresholdFull) {
+    float c = clamp(cover, 0.0, 1.0);
+    if (c <= 0.0) return 0.0;
+    float threshold = mix(0.86, thresholdFull, c);
+    return smoothstep(threshold - 0.09, threshold + 0.14, n) * clamp(c * 1.2, 0.0, 1.0);
+}
+
 // Map a 0..1 cover amount to a sparse noisy mask: low cover only touches the
 // high-noise patches, full cover still leaves bare gaps between drifts.
 float bf_weather_ground_patch(
     vec3 worldPos, vec2 wind, float cover,
     float alongScale, float sideScale, vec2 offset, int seed, float thresholdFull
 ) {
-    float c = clamp(cover, 0.0, 1.0);
-    if (c <= 0.0) return 0.0;
+    if (cover <= 0.0) return 0.0;
     float n = bf_weather_cover_noise(worldPos, wind, alongScale, sideScale, offset, seed);
-    float threshold = mix(0.86, thresholdFull, c);
-    return smoothstep(threshold - 0.09, threshold + 0.14, n) * clamp(c * 1.2, 0.0, 1.0);
+    return bf_weather_patch_from_noise(n, cover, thresholdFull);
 }
 
 float bf_weather_snow_patch(vec3 worldPos, vec2 wind, float cover) {
@@ -191,37 +196,50 @@ void bf_weather_surface_response(
     float up = clamp(n.y, 0.0, 1.0);
     up = up * up * (3.0 - 2.0 * up);
     vec2 wind = vec2(w.skyWindX, w.skyWindZ);
+    // Damp and puddles share the same water patch field, so evaluate its noise
+    // once instead of twice when both are active.
+    float waterNoise = 0.0;
+    if (wet > 0.0 || puddles > 0.0) {
+        waterNoise = bf_weather_cover_noise(worldPos, wind, 5.6, 2.9, vec2(9.4, 5.1), 677);
+    }
     if (wet > 0.0) {
-        float damp = bf_weather_water_patch(worldPos, wind, wet) * (0.55 + 0.45 * up);
+        float damp = bf_weather_patch_from_noise(waterNoise, wet, 0.58) * (0.55 + 0.45 * up);
         albedo *= mix(1.0, 0.66, damp);
         roughness = clamp(mix(roughness, min(roughness * 0.45, 0.16), damp), 0.045, 1.0);
     }
     if (puddles > 0.0) {
-        float mask = bf_weather_water_patch(worldPos, wind, puddles);
+        float mask = bf_weather_patch_from_noise(waterNoise, puddles, 0.58);
         if (mask > 0.0) {
             // Puddles only collect on near-horizontal ground; steeper slopes shed
             // water instead of holding a pool.
             float flatness = smoothstep(0.975, 0.998, n.y);
-            float pool = clamp(mask * flatness * bf_weather_puddle_lowspot(w, worldPos), 0.0, 1.0);
-            if (pool > 0.0) {
-                albedo = mix(albedo, albedo * 0.48 + vec3(0.012, 0.018, 0.024), pool * 0.90);
-                roughness = mix(roughness, 0.035, pool);
-                metallic = mix(metallic, 0.0, pool);
+            if (flatness > 0.0) {
+                float pool = clamp(mask * flatness * bf_weather_puddle_lowspot(w, worldPos), 0.0, 1.0);
+                if (pool > 0.0) {
+                    albedo = mix(albedo, albedo * 0.48 + vec3(0.012, 0.018, 0.024), pool * 0.90);
+                    roughness = mix(roughness, 0.035, pool);
+                    metallic = mix(metallic, 0.0, pool);
+                }
             }
         }
     }
-    float dust = bf_weather_dust_patch(worldPos, wind, dustCover) * smoothstep(0.15, 0.70, n.y);
-    if (dust > 0.0) {
-        vec3 dustColour = BF_WEATHER_DRIFT_DUST_COLOUR * mix(1.0, 0.62, wet);
-        albedo = mix(albedo, dustColour, dust * 0.80);
-        roughness = mix(roughness, 0.88, dust);
-        metallic = mix(metallic, 0.0, dust);
+    float upMask = smoothstep(0.15, 0.70, n.y);
+    if (dustCover > 0.0 && upMask > 0.0) {
+        float dust = bf_weather_dust_patch(worldPos, wind, dustCover) * upMask;
+        if (dust > 0.0) {
+            vec3 dustColour = BF_WEATHER_DRIFT_DUST_COLOUR * mix(1.0, 0.62, wet);
+            albedo = mix(albedo, dustColour, dust * 0.80);
+            roughness = mix(roughness, 0.88, dust);
+            metallic = mix(metallic, 0.0, dust);
+        }
     }
-    float snow = bf_weather_snow_patch(worldPos, wind, snowCover) * smoothstep(0.15, 0.70, n.y);
-    if (snow > 0.0) {
-        albedo = mix(albedo, vec3(0.80, 0.84, 0.90), snow);
-        roughness = mix(roughness, 0.72, snow);
-        metallic = mix(metallic, 0.0, snow);
+    if (snowCover > 0.0 && upMask > 0.0) {
+        float snow = bf_weather_snow_patch(worldPos, wind, snowCover) * upMask;
+        if (snow > 0.0) {
+            albedo = mix(albedo, vec3(0.80, 0.84, 0.90), snow);
+            roughness = mix(roughness, 0.72, snow);
+            metallic = mix(metallic, 0.0, snow);
+        }
     }
 }
 

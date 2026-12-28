@@ -127,8 +127,10 @@ vec3 bf_wind_sample_at(FrameContextBuffer ctx, vec3 worldPos, float time) {
 // modulation: clouds and particles speed up / slow down together without the
 // caller integrating a time-varying field.
 vec2 bf_wind_advect(vec2 wind, float time) {
-    float slow = bf_wind_noise1(time * 0.13, 401) - 0.5;
-    float fast = bf_wind_noise1(time * 0.47, 977) - 0.5;
+    // Same slow/fast gust tempo as bf_wind_gust so cloud drift and precipitation
+    // speed up and slow down together instead of oscillating out of phase.
+    float slow = bf_wind_noise1(time * 0.35, 401) - 0.5;
+    float fast = bf_wind_noise1(time * 1.9, 977) - 0.5;
     return wind * (time + slow * 1.2 + fast * 0.35);
 }
 

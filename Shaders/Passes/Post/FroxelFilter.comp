@@ -18,8 +18,10 @@
 const uint FROXEL_FILTER_WIDTH = 128u;
 const uint FROXEL_FILTER_HEIGHT = 72u;
 const uint FROXEL_FILTER_SLICES = 64u;
+const uint FROXEL_TILE = 4u;
+const uint FROXEL_TILE_HALO = FROXEL_TILE + 2u;
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 layout(push_constant) uniform PushConstants {
     mat4 prevViewProj;
@@ -35,6 +37,8 @@ layout(push_constant) uniform PushConstants {
     uint historyValid;
     float advectDt;
 } pc;
+
+shared vec4 s_tile[6][6][6];
 
 vec4 fetch(in FroxelGridBuffer grid, int x, int y, int z) {
     x = clamp(x, 0, int(FROXEL_FILTER_WIDTH) - 1);
@@ -73,27 +77,61 @@ vec4 history_sample(vec2 uv, float sliceF) {
 
 void main() {
     ivec3 cell = ivec3(gl_GlobalInvocationID);
-    if (cell.x >= int(FROXEL_FILTER_WIDTH) || cell.y >= int(FROXEL_FILTER_HEIGHT) ||
-        cell.z >= int(FROXEL_FILTER_SLICES)) return;
-    uint idx = (uint(cell.z) * FROXEL_FILTER_HEIGHT + uint(cell.y)) * FROXEL_FILTER_WIDTH + uint(cell.x);
+    bool in_bounds = cell.x < int(FROXEL_FILTER_WIDTH) &&
+        cell.y < int(FROXEL_FILTER_HEIGHT) &&
+        cell.z < int(FROXEL_FILTER_SLICES);
 
-    vec4 center = pc.srcAddr.cells[idx];
+    // Cooperative load of this workgroup's 4x4x4 block plus a one-cell halo.
+    // A 6x6x6 shared tile replaces 27 global fetches per cell with 216 loads
+    // per 64 cells, cutting the spatial filter's SSBO traffic ~8x.
+    ivec3 base = ivec3(gl_WorkGroupID) * int(FROXEL_TILE) - 1;
+    const int TILE_LOAD_COUNT = int(FROXEL_TILE_HALO * FROXEL_TILE_HALO * FROXEL_TILE_HALO);
+    for (int i = int(gl_LocalInvocationIndex); i < TILE_LOAD_COUNT; i += 64) {
+        int sx = i % int(FROXEL_TILE_HALO);
+        int sy = (i / int(FROXEL_TILE_HALO)) % int(FROXEL_TILE_HALO);
+        int sz = i / int(FROXEL_TILE_HALO * FROXEL_TILE_HALO);
+        s_tile[sx][sy][sz] = fetch(pc.srcAddr, base.x + sx, base.y + sy, base.z + sz);
+    }
+    barrier();
+    if (!in_bounds) return;
+
+    uint idx = (uint(cell.z) * FROXEL_FILTER_HEIGHT + uint(cell.y)) * FROXEL_FILTER_WIDTH + uint(cell.x);
+    ivec3 loc = ivec3(gl_LocalInvocationID) + 1;
+    vec4 center = s_tile[loc.x][loc.y][loc.z];
     float strength = clamp(pc.strength, 0.0, 1.0);
     vec4 spatial = center;
     vec4 minC = center;
     vec4 maxC = center;
-    bool empty = center.a >= 0.999 && max(center.r, max(center.g, center.b)) <= 1.0e-6;
-    if (!empty && strength > 0.0) {
-        vec4 sum = center;
-        float weightSum = 1.0;
-        for (int dz = -1; dz <= 1; ++dz) {
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    if (dx == 0 && dy == 0 && dz == 0) continue;
-                    vec4 s = fetch(pc.srcAddr, cell.x + dx, cell.y + dy, cell.z + dz);
-                    minC = min(minC, s);
-                    maxC = max(maxC, s);
-                    float spatialW = exp(-float(dx * dx + dy * dy + dz * dz) * 0.45);
+
+    // Empty cells stay empty through spatial clamping and temporal clamping; skip
+    // the history fetch and hyperboloid weights entirely.
+    if (center.a >= 0.999 && max(center.r, max(center.g, center.b)) <= 1.0e-6) {
+        pc.dstAddr.cells[idx] = center;
+        pc.historyNextAddr.cells[idx] = center;
+        return;
+    }
+    if (strength <= 0.0 && pc.historyValid == 0u) {
+        pc.dstAddr.cells[idx] = center;
+        pc.historyNextAddr.cells[idx] = center;
+        return;
+    }
+
+    // Spatial weights depend only on squared offset: exp(-d2 * 0.45).
+    float w1 = exp(-0.45);
+    float w2 = exp(-0.90);
+    float w3 = exp(-1.35);
+    vec4 sum = center;
+    float weightSum = 1.0;
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0 && dz == 0) continue;
+                vec4 s = s_tile[loc.x + dx][loc.y + dy][loc.z + dz];
+                minC = min(minC, s);
+                maxC = max(maxC, s);
+                if (strength > 0.0) {
+                    int d2 = dx * dx + dy * dy + dz * dz;
+                    float spatialW = d2 <= 1 ? w1 : (d2 <= 2 ? w2 : w3);
                     float transDiff = abs(s.a - center.a);
                     float edge = exp(-transDiff * 14.0 * strength);
                     float w = spatialW * edge;
@@ -102,8 +140,8 @@ void main() {
                 }
             }
         }
-        spatial = sum / weightSum;
     }
+    if (strength > 0.0) spatial = sum / weightSum;
 
     vec4 result = spatial;
     if (pc.historyValid != 0u) {

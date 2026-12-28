@@ -15,6 +15,62 @@ import mth "../../Core/BF_Math"
 import ECS "../BF_ECS"
 import formats "../../Shared/Asset_Formats"
 
+// Process-lifetime cache of the BF_GPU_* tuning environment variables. Reading
+// them every frame performed dozens of OS environment lookups/allocations; smoke
+// runs set them before launching the process, so one parse at init is enough.
+Weather_Env_Cache :: struct {
+	loaded: bool,
+	// Atmosphere overrides.
+	has_time_of_day:  bool,
+	time_of_day:      f32,
+	has_sky_mode:     bool,
+	sky_mode:         u32,
+	has_day_seed:     bool,
+	day_seed:         u64,
+	has_sun_azimuth:  bool,
+	sun_azimuth:      f32,
+	has_sun_intensity: bool,
+	sun_intensity:    f32,
+	has_mie:          bool,
+	mie:              f32,
+	has_haze:         bool,
+	haze:             f32,
+	has_ozone:        bool,
+	ozone:            f32,
+	has_rayleigh:     bool,
+	rayleigh:         f32,
+	// Climate overrides.
+	has_biome:         bool,
+	biome:             u32,
+	has_season:        bool,
+	season:            u32,
+	has_temp_offset:   bool,
+	temp_offset_c:     f32,
+	has_precip_bias:   bool,
+	precip_bias:       f32,
+	has_humidity_bias: bool,
+	humidity_bias:     f32,
+	has_wind_bias:     bool,
+	wind_bias:         f32,
+	has_dust_bias:     bool,
+	dust_bias:         f32,
+	// Direct weather driver overrides.
+	weather: Core.Weather_Overrides,
+	// Lightning and surface cover overrides.
+	has_lightning:      bool,
+	lightning:          f32,
+	has_lightning_seed: bool,
+	lightning_seed:     u32,
+	has_snow_cover:     bool,
+	snow_cover:         f32,
+	has_wetness:        bool,
+	wetness:            f32,
+	has_dust_cover:     bool,
+	dust_cover:         f32,
+	has_puddles:        bool,
+	puddles:            f32,
+}
+
 Module_State :: struct {
 	allocator:   runtime.Allocator,
 	frame_ctx:   Frame_Context_State,
@@ -51,6 +107,17 @@ Module_State :: struct {
 	volumetric_fog:  Core.Volumetric_Fog_Settings,
 	// Transient editor/harness preview (clock scrub and forced day/cover).
 	weather_preview: Core.Weather_Preview_Settings,
+	weather_env:     Weather_Env_Cache,
+	// Authoritative climate after env overrides for this frame's sun arc.
+	weather_climate: Core.Climate_Settings,
+	// Inputs of the last resolved day sample so steady frames skip re-rolling.
+	weather_inputs_atmo:    Core.Atmosphere_Settings,
+	weather_inputs_climate: Core.Climate_Settings,
+	weather_inputs_preview_ov:  Core.Weather_Overrides,
+	weather_inputs_preview_has: bool,
+	weather_inputs_valid:   bool,
+	weather_sync_frame:     u64,
+	weather_sync_valid:     bool,
 	// Per-frame day weather derived from atmosphere.day_seed inside the map
 	// climate, plus the effective atmosphere the sky, terrain and rigs evaluate.
 	weather:             Core.Day_Weather,
@@ -392,6 +459,8 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 	s.climate = Core.climate_settings_default()
 	s.volumetric_fog = Core.volumetric_fog_settings_default()
 	s.weather_preview = Core.weather_preview_default()
+	renderer_weather_env_load(&s.weather_env)
+	s.weather_climate = s.climate
 	s.weather = Core.weather_day_sample(s.atmosphere, s.climate)
 	s.effective_atmosphere = Core.atmosphere_apply_weather(s.atmosphere, s.weather)
 	s.settings  = sanitize_gpu_settings(settings)
@@ -1160,125 +1229,179 @@ renderer_ground_height_under_active_camera :: proc(s: ^Module_State) -> (height:
 	return 0, false
 }
 
+@(private)
+renderer_env_f32 :: proc(name: string) -> (value: f32, ok: bool) {
+	if env := os.get_env_alloc(name, context.temp_allocator); len(env) > 0 {
+		if parsed, parsed_ok := strconv.parse_f32(env); parsed_ok do return parsed, true
+	}
+	return 0, false
+}
+
+@(private)
+renderer_env_u64 :: proc(name: string) -> (value: u64, ok: bool) {
+	if env := os.get_env_alloc(name, context.temp_allocator); len(env) > 0 {
+		if parsed, parsed_ok := strconv.parse_u64(env); parsed_ok do return parsed, true
+	}
+	return 0, false
+}
+
+@(private)
+renderer_env_uint :: proc(name: string) -> (value: uint, ok: bool) {
+	if env := os.get_env_alloc(name, context.temp_allocator); len(env) > 0 {
+		if parsed, parsed_ok := strconv.parse_uint(env); parsed_ok do return parsed, true
+	}
+	return 0, false
+}
+
+@(private)
+renderer_weather_env_load :: proc(cache: ^Weather_Env_Cache) {
+	cache^ = {}
+	cache.loaded = true
+	if v, ok := renderer_env_f32("BF_GPU_TIME_OF_DAY"); ok {
+		cache.has_time_of_day = true; cache.time_of_day = v
+	}
+	if v, ok := renderer_env_uint("BF_GPU_SKY_MODE"); ok {
+		cache.has_sky_mode = true; cache.sky_mode = u32(min(v, uint(2)))
+	}
+	if v, ok := renderer_env_u64("BF_GPU_DAY_SEED"); ok {
+		cache.has_day_seed = true; cache.day_seed = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_SUN_AZIMUTH"); ok {
+		cache.has_sun_azimuth = true; cache.sun_azimuth = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_SUN_INTENSITY"); ok {
+		cache.has_sun_intensity = true; cache.sun_intensity = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_MIE"); ok {
+		cache.has_mie = true; cache.mie = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_HAZE"); ok {
+		cache.has_haze = true; cache.haze = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_OZONE"); ok {
+		cache.has_ozone = true; cache.ozone = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_RAYLEIGH"); ok {
+		cache.has_rayleigh = true; cache.rayleigh = v
+	}
+	if v, ok := renderer_env_uint("BF_GPU_BIOME"); ok {
+		cache.has_biome = true; cache.biome = u32(min(v, uint(Core.CLIMATE_BIOME_COUNT - 1)))
+	}
+	if v, ok := renderer_env_uint("BF_GPU_SEASON"); ok {
+		cache.has_season = true; cache.season = u32(min(v, uint(Core.CLIMATE_SEASON_COUNT - 1)))
+	}
+	if v, ok := renderer_env_f32("BF_GPU_TEMP_OFFSET"); ok {
+		cache.has_temp_offset = true; cache.temp_offset_c = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_PRECIP_BIAS"); ok {
+		cache.has_precip_bias = true; cache.precip_bias = clamp(v, -1.0, 1.0)
+	}
+	if v, ok := renderer_env_f32("BF_GPU_HUMIDITY_BIAS"); ok {
+		cache.has_humidity_bias = true; cache.humidity_bias = clamp(v, -1.0, 1.0)
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WIND_BIAS"); ok {
+		cache.has_wind_bias = true; cache.wind_bias = clamp(v, -1.0, 1.0)
+	}
+	if v, ok := renderer_env_f32("BF_GPU_DUST_BIAS"); ok {
+		cache.has_dust_bias = true; cache.dust_bias = clamp(v, -1.0, 1.0)
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_OVERCAST"); ok {
+		cache.weather.has_overcast = true; cache.weather.overcast = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_STORM"); ok {
+		cache.weather.has_storm = true; cache.weather.storm = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_WIND"); ok {
+		cache.weather.has_wind_speed = true; cache.weather.wind_speed = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_WIND_DIRECTION"); ok {
+		cache.weather.has_wind_direction = true; cache.weather.wind_direction = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_DUST"); ok {
+		cache.weather.has_dust = true; cache.weather.dust = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_HUMIDITY"); ok {
+		cache.weather.has_humidity = true; cache.weather.humidity = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_PRECIP_INTENSITY"); ok {
+		cache.weather.has_precip_intensity = true; cache.weather.precip_intensity = v
+	}
+	if v, ok := renderer_env_uint("BF_GPU_WEATHER_PRECIP_TYPE"); ok {
+		cache.weather.has_precip_type = true
+		cache.weather.precip_type = Core.Precip_Type(min(v, uint(Core.Precip_Type.Hail)))
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_LIGHTNING"); ok && v > 0 {
+		cache.has_lightning = true; cache.lightning = v
+	}
+	if v, ok := renderer_env_uint("BF_GPU_WEATHER_LIGHTNING_SEED"); ok {
+		cache.has_lightning_seed = true; cache.lightning_seed = u32(v)
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_SNOW_COVER"); ok {
+		cache.has_snow_cover = true; cache.snow_cover = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_WETNESS"); ok {
+		cache.has_wetness = true; cache.wetness = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_DUST_COVER"); ok {
+		cache.has_dust_cover = true; cache.dust_cover = v
+	}
+	if v, ok := renderer_env_f32("BF_GPU_WEATHER_PUDDLES"); ok {
+		cache.has_puddles = true; cache.puddles = v
+	}
+}
+
 // renderer_weather_sync folds env overrides and the map's day seed into the
 // per-frame effective atmosphere. Runs before GPU scene update so rig wind and
 // terrain roots share the same day wind as the sky and fog.
 @(private)
 renderer_weather_sync :: proc(s: ^Module_State) {
+	frame_idx := s.frame_ctx.frame_idx
+	if s.weather_sync_valid && s.weather_sync_frame == frame_idx do return
+	s.weather_sync_frame = frame_idx
+	s.weather_sync_valid = true
+
+	env := &s.weather_env
 	atmo := s.atmosphere
-	if env := os.get_env_alloc("BF_GPU_TIME_OF_DAY", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do atmo.time_of_day = value
-	}
-	if env := os.get_env_alloc("BF_GPU_SKY_MODE", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_uint(env); ok {
-			atmo.mode = Core.Atmosphere_Mode(min(value, uint(2)))
-		}
-	}
-	if env := os.get_env_alloc("BF_GPU_DAY_SEED", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_u64(env); ok do atmo.day_seed = value
-	}
-	if env := os.get_env_alloc("BF_GPU_SUN_AZIMUTH", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do atmo.sun_azimuth = value
-	}
-	if env := os.get_env_alloc("BF_GPU_SUN_INTENSITY", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do atmo.sun_intensity = value
-	}
-	if env := os.get_env_alloc("BF_GPU_MIE", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do atmo.mie = value
-	}
-	if env := os.get_env_alloc("BF_GPU_HAZE", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do atmo.haze = value
-	}
-	if env := os.get_env_alloc("BF_GPU_OZONE", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do atmo.ozone = value
-	}
-	if env := os.get_env_alloc("BF_GPU_RAYLEIGH", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do atmo.rayleigh = value
-	}
+	if env.has_time_of_day do atmo.time_of_day = env.time_of_day
+	if env.has_sky_mode do atmo.mode = Core.Atmosphere_Mode(env.sky_mode)
+	if env.has_day_seed do atmo.day_seed = env.day_seed
+	if env.has_sun_azimuth do atmo.sun_azimuth = env.sun_azimuth
+	if env.has_sun_intensity do atmo.sun_intensity = env.sun_intensity
+	if env.has_mie do atmo.mie = env.mie
+	if env.has_haze do atmo.haze = env.haze
+	if env.has_ozone do atmo.ozone = env.ozone
+	if env.has_rayleigh do atmo.rayleigh = env.rayleigh
 	if !vulkan_atmosphere_available() && atmo.mode != .HDRI do atmo.mode = .HDRI
 	climate := s.climate
-	if env := os.get_env_alloc("BF_GPU_BIOME", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_uint(env); ok {
-			climate.biome = Core.Climate_Biome(min(value, uint(Core.CLIMATE_BIOME_COUNT - 1)))
-		}
+	if env.has_biome do climate.biome = Core.Climate_Biome(env.biome)
+	if env.has_season do climate.season = Core.Climate_Season(env.season)
+	if env.has_temp_offset do climate.temp_offset_c = env.temp_offset_c
+	if env.has_precip_bias do climate.precip_bias = env.precip_bias
+	if env.has_humidity_bias do climate.humidity_bias = env.humidity_bias
+	if env.has_wind_bias do climate.wind_bias = env.wind_bias
+	if env.has_dust_bias do climate.dust_bias = env.dust_bias
+	s.weather_climate = climate
+
+	preview_ov, preview_has := Core.weather_preview_overrides(s.weather_preview)
+	if s.weather_inputs_valid &&
+	   s.weather_inputs_atmo == atmo &&
+	   s.weather_inputs_climate == climate &&
+	   s.weather_inputs_preview_has == preview_has &&
+	   s.weather_inputs_preview_ov == preview_ov {
+		return
 	}
-	if env := os.get_env_alloc("BF_GPU_SEASON", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_uint(env); ok {
-			climate.season = Core.Climate_Season(min(value, uint(Core.CLIMATE_SEASON_COUNT - 1)))
-		}
-	}
-	if env := os.get_env_alloc("BF_GPU_TEMP_OFFSET", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do climate.temp_offset_c = value
-	}
-	if env := os.get_env_alloc("BF_GPU_PRECIP_BIAS", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do climate.precip_bias = clamp(value, -1.0, 1.0)
-	}
-	if env := os.get_env_alloc("BF_GPU_HUMIDITY_BIAS", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do climate.humidity_bias = clamp(value, -1.0, 1.0)
-	}
-	if env := os.get_env_alloc("BF_GPU_WIND_BIAS", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do climate.wind_bias = clamp(value, -1.0, 1.0)
-	}
-	if env := os.get_env_alloc("BF_GPU_DUST_BIAS", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do climate.dust_bias = clamp(value, -1.0, 1.0)
-	}
+	s.weather_inputs_atmo = atmo
+	s.weather_inputs_climate = climate
+	s.weather_inputs_preview_ov = preview_ov
+	s.weather_inputs_preview_has = preview_has
+	s.weather_inputs_valid = true
+
 	s.weather = Core.weather_day_sample(atmo, climate)
 	// Editor/harness preview layer first, then env smoke knobs on top.
-	if ov, ok := Core.weather_preview_overrides(s.weather_preview); ok {
-		Core.weather_apply_overrides(&s.weather, ov)
+	if preview_has {
+		Core.weather_apply_overrides(&s.weather, preview_ov)
 	}
-	// Direct weather field overrides for live tuning/smoke runs. Applied after
-	// the seeded sample so a capture can force rain/snow/storm/dust days.
-	env_ov: Core.Weather_Overrides
-	if env := os.get_env_alloc("BF_GPU_WEATHER_OVERCAST", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok {
-			env_ov.has_overcast = true
-			env_ov.overcast = value
-		}
-	}
-	if env := os.get_env_alloc("BF_GPU_WEATHER_STORM", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok {
-			env_ov.has_storm = true
-			env_ov.storm = value
-		}
-	}
-	if env := os.get_env_alloc("BF_GPU_WEATHER_WIND", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok {
-			env_ov.has_wind_speed = true
-			env_ov.wind_speed = value
-		}
-	}
-	if env := os.get_env_alloc("BF_GPU_WEATHER_WIND_DIRECTION", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok {
-			env_ov.has_wind_direction = true
-			env_ov.wind_direction = value
-		}
-	}
-	if env := os.get_env_alloc("BF_GPU_WEATHER_DUST", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok {
-			env_ov.has_dust = true
-			env_ov.dust = value
-		}
-	}
-	if env := os.get_env_alloc("BF_GPU_WEATHER_HUMIDITY", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok {
-			env_ov.has_humidity = true
-			env_ov.humidity = value
-		}
-	}
-	if env := os.get_env_alloc("BF_GPU_WEATHER_PRECIP_INTENSITY", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok {
-			env_ov.has_precip_intensity = true
-			env_ov.precip_intensity = value
-		}
-	}
-	if env := os.get_env_alloc("BF_GPU_WEATHER_PRECIP_TYPE", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_uint(env); ok {
-			env_ov.has_precip_type = true
-			env_ov.precip_type = Core.Precip_Type(min(value, uint(Core.Precip_Type.Hail)))
-		}
-	}
-	Core.weather_apply_overrides(&s.weather, env_ov)
+	Core.weather_apply_overrides(&s.weather, env.weather)
 	// Refresh the aerosol tint, haze/mie scales and visibility from the current
 	// drivers so forced dust/precipitation days render with consistent optics.
 	Core.weather_derive_optics(climate, &s.weather)
@@ -1509,6 +1632,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// already folded into the effective atmosphere.
 	atmo := s.effective_atmosphere
 	weather := s.weather
+	weather_time := Core.weather_preview_time(s.weather_preview, s.frame_time)
 	sky_mode_u := u32(atmo.mode)
 	proc_mode := sky_mode_u == u32(Core.Atmosphere_Mode.Procedural)
 	// Procedural skies carry their own sun/ambient brightness (time of day and
@@ -1520,7 +1644,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// time of day, HDRI/Hybrid keep the environment's baked sun.
 	resolved_dir, resolved_color := Core.atmosphere_resolve_sun(
 		atmo,
-		s.climate,
+		s.weather_climate,
 		proc_mode ? .Procedural : .HDRI,
 		s.environment.sun_direction,
 		s.environment.sun_radiance,
@@ -1546,30 +1670,23 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	}
 	// Live tuning knobs for surface cover captures (applied after the step so a
 	// smoke run can inspect any cover level directly).
-	if env := os.get_env_alloc("BF_GPU_WEATHER_SNOW_COVER", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok {
-			s.weather_surface.snow_cover = clamp(value, 0.0, 1.0)
-		}
+	if s.weather_env.has_snow_cover {
+		s.weather_surface.snow_cover = clamp(s.weather_env.snow_cover, 0.0, 1.0)
 	}
-	if env := os.get_env_alloc("BF_GPU_WEATHER_WETNESS", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok {
-			s.weather_surface.wetness = clamp(value, 0.0, 1.0)
-		}
+	if s.weather_env.has_wetness {
+		s.weather_surface.wetness = clamp(s.weather_env.wetness, 0.0, 1.0)
 	}
-	if env := os.get_env_alloc("BF_GPU_WEATHER_DUST_COVER", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok {
-			s.weather_surface.dust_cover = clamp(value, 0.0, 1.0)
-		}
+	if s.weather_env.has_dust_cover {
+		s.weather_surface.dust_cover = clamp(s.weather_env.dust_cover, 0.0, 1.0)
 	}
-	if env := os.get_env_alloc("BF_GPU_WEATHER_PUDDLES", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok {
-			s.weather_surface.puddles = clamp(value, 0.0, 1.0)
-		}
+	if s.weather_env.has_puddles {
+		s.weather_surface.puddles = clamp(s.weather_env.puddles, 0.0, 1.0)
 	}
 	s.weather_drift = Core.weather_drift_at(weather, s.weather_surface.snow_cover)
 	sky_ambient := [3]f32{0, 0, 0}
 	if proc_mode {
-		a := Core.atmosphere_sky_ambient(resolved_dir, atmo, weather.aerosol_tint)
+		a := Core.atmosphere_sky_ambient_with_overcast(
+			resolved_dir, atmo, weather.aerosol_tint, weather.overcast)
 		sky_ambient = {a[0] * light_ambient, a[1] * light_ambient, a[2] * light_ambient}
 		night := Core.atmosphere_night_factor(resolved_dir)
 		if night > 0.0 {
@@ -1582,8 +1699,12 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// Dense cloud cover cuts direct sun hard while the grey overcast dome lifts
 	// diffuse sky ambient, so overcast maps stop reading as sunlit without going
 	// dark. HDRI mode draws no procedural cloud deck, so it keeps both at 1.
-	cloud_atten: f32 = sky_mode_u >= 1 ? Core.atmosphere_cloud_attenuation(atmo) : 1.0
-	cloud_diffuse: f32 = sky_mode_u >= 1 ? Core.atmosphere_cloud_diffuse_scale(atmo) : 1.0
+	cloud_atten: f32 = 1.0
+	cloud_diffuse: f32 = 1.0
+	if sky_mode_u >= 1 {
+		cloud_atten = Core.atmosphere_cloud_attenuation(atmo)
+		cloud_diffuse = Core.atmosphere_cloud_diffuse_scale_for(atmo, weather.overcast)
+	}
 	resolved_color = {
 		resolved_color[0] * cloud_atten,
 		resolved_color[1] * cloud_atten,
@@ -1611,13 +1732,13 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.fog_density      = post.fog_density * weather.fog_density_scale + weather.fog_density_add
 	fc.fog_falloff      = clamp(post.fog_falloff * weather.fog_falloff_scale, 0.0, 1.0)
 	fc.fog_base_height  = post.fog_base_height + weather.fog_base_height_add
+	ground_y, ground_ok := renderer_ground_height_under_active_camera(s)
 	// Seeded ground/froxel fog hugs the map's terrain floor instead of sitting
 	// underground when a map left its authored base at the world origin. Use
 	// the terrain height under the active camera so foggy days layer mist onto
 	// the ground the player actually sees (a global scene minimum can sit far
 	// below elevated dunes/hills).
 	if weather.fog_density_add > 0.0 {
-		ground_y, ground_ok := renderer_ground_height_under_active_camera(s)
 		if ground_ok {
 			fc.fog_base_height = max(fc.fog_base_height, ground_y)
 		} else if s.scene_bounds_valid {
@@ -1625,11 +1746,9 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		}
 	}
 	// Drift medium ground reference: runtime terrain under the camera, falling
-	// back to the scene floor / authored fog base / climate elevation. The GPU
-	// froxel grid has no terrain-height binding, so the layer is anchored to
-	// this per-frame ground height instead of sampling a heightfield per cell.
+	// back to the scene floor / authored fog base / climate elevation.
 	drift_base := fc.fog_base_height
-	if ground_y, ground_ok := renderer_ground_height_under_active_camera(s); ground_ok {
+	if ground_ok {
 		drift_base = ground_y
 	} else if s.scene_bounds_valid {
 		drift_base = s.scene_bounds_min.y
@@ -1658,7 +1777,9 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.sky_cloud_density = atmo.cloud_layers[0].density
 	fc.sky_cloud_altitude = atmo.cloud_layers[0].altitude
 	fc.sky_ground_albedo = atmo.ground_albedo
-	fc.sky_time = f32(s.frame_ctx.frame_idx) / 60.0 + atmo.cloud_time_offset
+	// Clouds, foliage, precipitation and drift share the same wall-clock weather
+	// time so gusting and fronts stay aligned at non-60 Hz frame rates.
+	fc.sky_time = weather_time + atmo.cloud_time_offset
 	fc.sky_time_of_day = atmo.time_of_day
 	fc.sky_moon_intensity = weather.moon_intensity
 	fc.sky_moon_phase = weather.moon_phase
@@ -1693,7 +1814,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// Weather motion (rain fall, drift, fronts, gusts) follows accumulated wall
 	// clock time so it is frame-rate independent instead of locked to 60 Hz
 	// frame index.
-	fc.weather_time = Core.weather_preview_time(s.weather_preview, s.frame_time)
+	fc.weather_time = weather_time
 	fc.weather_ambient_temp_c = weather.ambient_temp_c
 	fc.weather_wind_temp_c = weather.wind_temp_c
 	fc.weather_wind_chill_c = weather.wind_chill_c
@@ -1719,7 +1840,9 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	if weather.precip_type != .None || weather.precip_intensity > 0.0 {
 		weather_flags |= Core.WEATHER_FLAG_PRECIP_ACTIVE
 	}
-	if weather.precip_type == .Dust do weather_flags |= Core.WEATHER_FLAG_DUST_ACTIVE
+	if weather.precip_type == .Dust || weather.dust_intensity > 0.0 {
+		weather_flags |= Core.WEATHER_FLAG_DUST_ACTIVE
+	}
 	if weather.storm_intensity > 0.0 do weather_flags |= Core.WEATHER_FLAG_STORM
 	if weather.overcast > 0.0 do weather_flags |= Core.WEATHER_FLAG_OVERCAST
 	if drift.intensity > 0.0 {
@@ -1742,7 +1865,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 			have_eye = true
 		}
 		wind_field_sync(fc, atmo, eye, have_eye)
-		cloud_shadow_sync(fc, eye, have_eye)
+		cloud_shadow_sync(fc, eye, have_eye, s.frame_ctx.frame_idx)
 		terrain_height_field_sync(fc, eye, have_eye)
 		weather_roof_field_sync(fc, s, eye, have_eye)
 		s.weather_lightning = Core.weather_lightning_at(weather, eye, fc.weather_time)
@@ -1752,13 +1875,12 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 				seed      = s.weather_preview.lightning_seed,
 			}
 		}
-		if env := os.get_env_alloc("BF_GPU_WEATHER_LIGHTNING", context.temp_allocator); len(env) > 0 {
-			if value, ok := strconv.parse_f32(env); ok && value > 0 {
-				seed := u32(0x9E3779B9)
-				if seed_env := os.get_env_alloc("BF_GPU_WEATHER_LIGHTNING_SEED", context.temp_allocator); len(seed_env) > 0 {
-					if seed_value, seed_ok := strconv.parse_uint(seed_env); seed_ok do seed = u32(seed_value)
-				}
-				s.weather_lightning = Core.Weather_Lightning{intensity = clamp(value, 0.0, 1.0), seed = seed}
+		if s.weather_env.has_lightning {
+			seed := u32(0x9E3779B9)
+			if s.weather_env.has_lightning_seed do seed = s.weather_env.lightning_seed
+			s.weather_lightning = Core.Weather_Lightning{
+				intensity = clamp(s.weather_env.lightning, 0.0, 1.0),
+				seed      = seed,
 			}
 		}
 		fc.weather_lightning = s.weather_lightning.intensity
@@ -1791,14 +1913,10 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	}
 
 	// Expose the GPU froxel grid only when the high-tier compute pass is active.
+	// Shared predicate with Post_Chain so the renderer and the recorder never
+	// disagree about whether the filtered grid was produced this frame.
 	st := &BF_GPU_STATE.vulkan.post_chain
-	froxel_on := !gpu_low_tier() &&
-	             vfog.enabled &&
-	             (fc.fog_density * fc.fog_density_scale > 0.0 ||
-	              s.fog_volume_count > 0 ||
-	              fc.sky_haze > 0.01 ||
-	              fc.weather_drift_intensity > 0.0 ||
-	              fc.weather_squall > 0.0) &&
+	froxel_on := post_chain_froxel_wanted(fc, vfog) &&
 	             st.froxel_filtered_addr != 0 && st.pipeline_froxel != nil &&
 	             st.pipeline_froxel_filter != nil && st.pipeline_froxel_integrate != nil
 	if froxel_on {

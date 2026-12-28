@@ -165,14 +165,34 @@ void main() {
     float cameraGround = bf_weather_ground_height(ctx.data, eye.xz);
     vec3 center = vec3(eye.x, max(eye.y, cameraGround + box.y * 0.5), eye.z);
 
-    // Shared wind at the stream's approximate world cell: gusted horizontal wind
-    // with ground shear plus the vertical turbulence component.
+    // Shared wind at the stream's approximate world cell. Position advects with
+    // the mean field through the bounded gust-modulated displacement so gusts do
+    // not teleport particles each time they change; the instantaneous gusted wind
+    // still drives the fall streak's speed and angle.
     vec2 probeXZ = eye.xz + base.xz - box.xz * 0.5;
     float probeY = center.y + base.y - box.y * 0.5;
-    vec3 wind = bf_wind_sample_at(ctx, vec3(probeXZ.x, probeY, probeXZ.y), time);
+    vec3 probePos = vec3(probeXZ.x, probeY, probeXZ.y);
+    float fieldGust;
+    vec3 field = bf_wind_field_sample(ctx, probeXZ, fieldGust);
+    vec2 meanWind = field.xy;
+    float meanSpeed = length(meanWind);
+    float shear = bf_wind_ground_shear(max(probeY - ctx.data.weatherDriftBase, 0.0));
+    vec2 gustedHorizontal = vec2(0.0);
+    float gustedVertical = 0.0;
+    if (meanSpeed >= 0.02) {
+        float energy = clamp(meanSpeed / 10.0, 0.08, 2.6);
+        float coherence = smoothstep(0.5, 1.4, 0.5 * energy);
+        float gustTime = time * pow(max(energy / 0.6, 1.0), 0.6);
+        gustedHorizontal = meanWind * bf_wind_gust(fieldGust, probePos, gustTime, 0, coherence) * shear;
+        gustedVertical = bf_wind_vertical_at(probePos, time, length(gustedHorizontal));
+    }
+    vec2 advected = bf_wind_advect(meanWind, time) * shear;
     vec3 velocity = vec3(
-        wind.x * windDrag, -fallSpeed + wind.y * windDrag, wind.z * windDrag);
-    vec3 p = base + velocity * time;
+        gustedHorizontal.x * windDrag,
+        -fallSpeed + gustedVertical * windDrag,
+        gustedHorizontal.y * windDrag);
+    vec3 p = base + vec3(
+        advected.x * windDrag, -fallSpeed * time, advected.y * windDrag);
     if (isSnow) {
         float phase = rnd.x * 6.2831853;
         p += vec3(

@@ -397,6 +397,8 @@ Post_Chain_State :: struct {
 	// through the chain's static descriptor set.
 	hdr:      Post_Target,
 	bloom:    Post_Target,
+	// Precipitation is composited after AO so occlusion only darkens geometry.
+	precip:   Post_Target,
 	ao:       Post_Target,
 	ao_raw:   Post_Target,
 	ldr:      Post_Target,
@@ -441,7 +443,7 @@ Post_Chain_State :: struct {
 	//   7 Hi-Z pyramid, 8 shadow map, 9 overdraw, 10 transmittance LUT,
 	//   11 multiscatter LUT, 12 sky-view LUT, 13 aerial-perspective volume,
 	//   14 dynamic shadow map, 15 god-ray colour, 16 god-ray mask,
-	//   17/18 analytic fog A/B.
+	//   17/18 analytic fog A/B, 19 precipitation overlay.
 	post_static_layout: vk.DescriptorSetLayout,
 	post_static_pool:   vk.DescriptorPool,
 	post_sets:          [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet,
@@ -492,7 +494,7 @@ POST_STATIC_SET_COUNT :: MAX_FRAMES_IN_FLIGHT
 // shadow, overdraw, the four atmosphere LUTs, the dynamic shadow map, the two
 // half-res god-ray targets and the two analytic height-fog targets. Extension
 // post effects sample their own targets through bindless.
-POST_STATIC_BINDING_COUNT :: 19
+POST_STATIC_BINDING_COUNT :: 20
 
 // Froxel grid dimensions. The buffer is 128 * 72 * 64 * RGBA16F (~9 MiB).
 FROXEL_GRID_WIDTH  :: u32(128)
@@ -627,6 +629,7 @@ POST_FLAG_FXAA_LOW      :: u32(1 << 4)
 POST_FLAG_FXAA_SHARPEN_ONLY :: u32(1 << 5)
 POST_FLAG_GODRAYS_ACTIVE :: u32(1 << 6)
 POST_FLAG_ANALYTIC_FOG_ACTIVE :: u32(1 << 7)
+POST_FLAG_PRECIP_TARGET_ACTIVE :: u32(1 << 8)
 
 // Precip instanced billboard budgets (rain/sleet/snow share the budget; snow
 // uses fewer, larger flakes). Storm headroom lets heavy storms thicken rain.
@@ -998,6 +1001,17 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		}
 	}
 
+	// Precipitation overlay composited after AO; failure falls back to drawing
+	// precipitation into HDR (darkened by AO as before).
+	precip, precip_ok := post_chain_create_target(
+		hdr_format,
+		Image_Extent_2D{width = extent.width, height = extent.height},
+		{.Color_Attachment, .Sampled},
+	)
+	if !precip_ok {
+		log.warn("[BF_GPU/Vulkan] post chain: precipitation target unavailable; using HDR path")
+	}
+
 	sampler_desc := sampler_description_default()
 	sampler_desc.address_u = .Clamp_To_Edge
 	sampler_desc.address_v = .Clamp_To_Edge
@@ -1009,6 +1023,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		if sampler == GPU_SAMPLER_INVALID {
 			post_chain_destroy_target(&godray)
 			post_chain_destroy_target(&godray_mask)
+			post_chain_destroy_target(&precip)
 			post_chain_destroy_target(&overdraw)
 			post_chain_destroy_target(&ldr)
 			post_chain_destroy_target(&ao_raw)
@@ -1024,6 +1039,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 
 	st.hdr = hdr
 	st.bloom = bloom
+	st.precip = precip
 	st.ao = ao
 	st.ao_raw = ao_raw
 	st.ldr = ldr
@@ -1047,6 +1063,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		if depth_sampler == GPU_SAMPLER_INVALID {
 			post_chain_destroy_target(&godray)
 			post_chain_destroy_target(&godray_mask)
+			post_chain_destroy_target(&precip)
 			post_chain_destroy_target(&overdraw)
 			post_chain_destroy_target(&ldr)
 			post_chain_destroy_target(&ao_raw)
@@ -1061,17 +1078,22 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		st.post_depth_sampler = depth_sampler
 	}
 
-	// Optional full-res analytic height-fog history targets. A failure keeps
-	// the inline Composite height-fog path.
+	// Half-res analytic height-fog history targets; Composite upsamples with the
+	// linear sampler, and the shadow/medium evaluation cost is quartered. A
+	// failure keeps the inline Composite height-fog path.
+	fog_half := Image_Extent_2D{
+		width  = max(1, (extent.width + 1) / 2),
+		height = max(1, (extent.height + 1) / 2),
+	}
 	fog_a, fog_b := Post_Target{}, Post_Target{}
 	if created_a, ok_a := post_chain_create_target(
 		.R16G16B16A16_Sfloat,
-		Image_Extent_2D{width = extent.width, height = extent.height},
+		fog_half,
 		{.Color_Attachment, .Sampled},
 	); ok_a {
 		if created_b, ok_b := post_chain_create_target(
 			.R16G16B16A16_Sfloat,
-			Image_Extent_2D{width = extent.width, height = extent.height},
+			fog_half,
 			{.Color_Attachment, .Sampled},
 		); ok_b {
 			fog_a = created_a
@@ -1175,6 +1197,7 @@ post_chain_destroy_targets :: proc(keep_bindless: bool) {
 	post_chain_destroy_target(&st.godray_mask)
 	post_chain_destroy_target(&st.fog_a)
 	post_chain_destroy_target(&st.fog_b)
+	post_chain_destroy_target(&st.precip)
 	post_chain_destroy_target(&st.ao_raw)
 	post_chain_destroy_target(&st.ao)
 	post_chain_destroy_target(&st.bloom)
@@ -1353,6 +1376,8 @@ post_chain_write_sets :: proc(slot: int) {
 	if fog_a_view == {} do fog_a_view = st.hdr.view
 	fog_b_view := st.fog_b.view
 	if fog_b_view == {} do fog_b_view = st.hdr.view
+	precip_view := st.precip.view
+	if precip_view == {} do precip_view = st.hdr.view
 
 	infos := [POST_STATIC_BINDING_COUNT]vk.DescriptorImageInfo {
 		{sampler = sampler, imageView = st.hdr.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
@@ -1374,6 +1399,7 @@ post_chain_write_sets :: proc(slot: int) {
 		{sampler = sampler, imageView = godray_mask_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = fog_a_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = fog_b_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = precip_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
 	if !st.set_cache_valid[slot] {
@@ -1419,6 +1445,11 @@ post_chain_write_sets :: proc(slot: int) {
 			sampler = sampler, imageView = reader_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL,
 		}
 		fog_infos[18] = fog_infos[17]
+		// Never bind the precipitation overlay in the auxiliary set: it is also
+		// used as the precipitation pass's set while the overlay is the render target.
+		fog_infos[19] = vk.DescriptorImageInfo {
+			sampler = sampler, imageView = st.hdr.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL,
+		}
 		for i in 0 ..< POST_STATIC_BINDING_COUNT {
 			writes[i] = vk.WriteDescriptorSet {
 				sType           = .WRITE_DESCRIPTOR_SET,
@@ -1924,46 +1955,48 @@ post_chain_draw_fullscreen :: proc(
 	vk.CmdDraw(cmd, 3, 1, 0, 0)
 }
 
-// Camera-wrapped precipitation billboards drawn into HDR after geometry. The
+// Camera-wrapped precipitation billboards. When the overlay target exists it is
+// drawn there with a transparent clear and composited after AO, so occlusion
+// only darkens geometry; a missing target falls back to drawing into HDR. The
 // scene depth image is read-only in the post chain, so the shader fades sprites
 // into geometry instead of needing a second depth attachment.
+// Returns true when the precipitation overlay target holds this frame's sprites.
 @(private)
-post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_State) {
+post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_State) -> bool {
 	st := &BF_GPU_STATE.vulkan.post_chain
-	if st.pipeline_precip == nil || st.hdr.image == {} do return
+	if st.pipeline_precip == nil || st.hdr.image == {} do return false
 	fc := &frame_ctx.frame_ctx
 	precip_type := fc.weather_precip_type
 	intensity := clamp(fc.weather_precip_intensity, 0.0, 1.0)
 	count := weather_precip_instance_count(precip_type, intensity, fc.weather_storm, gpu_low_tier())
-	if count == 0 do return
+	if count == 0 do return false
 
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
-	if slot < 0 || slot >= POST_STATIC_SET_COUNT do return
+	if slot < 0 || slot >= POST_STATIC_SET_COUNT do return false
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline_precip)
-	if pipeline == {} || layout == {} do return
-	if st.post_sets[slot] == {} do return
+	if pipeline == {} || layout == {} do return false
+	if st.post_sets[slot] == {} do return false
 
-	post_chain_transition_color(cmd, st.hdr.image, st.hdr.layout, .COLOR_ATTACHMENT_OPTIMAL)
-	st.hdr.layout = .COLOR_ATTACHMENT_OPTIMAL
+	use_overlay := st.precip.image != {}
+	target: ^Post_Target = &st.hdr
+	clear: [4]f32 = {0, 0, 0, 1}
+	if use_overlay {
+		target = &st.precip
+		clear = {0, 0, 0, 0}
+	}
+	post_chain_transition_color(cmd, target.image, target.layout, .COLOR_ATTACHMENT_OPTIMAL)
+	target.layout = .COLOR_ATTACHMENT_OPTIMAL
 
-	attachment := vk.RenderingAttachmentInfo {
-		sType       = .RENDERING_ATTACHMENT_INFO,
-		imageView   = st.hdr.view,
-		imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
-		loadOp      = .LOAD,
-		storeOp     = .STORE,
-	}
-	info := vk.RenderingInfo {
-		sType                = .RENDERING_INFO,
-		renderArea           = vk.Rect2D{offset = {0, 0}, extent = st.render_extent},
-		layerCount           = 1,
-		colorAttachmentCount = 1,
-		pColorAttachments    = &attachment,
-	}
-	vk.CmdBeginRendering(cmd, &info)
+	post_chain_begin_rendering(cmd, target.view, .COLOR_ATTACHMENT_OPTIMAL, st.render_extent, clear)
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
 	post_chain_set_viewport(cmd, st.render_extent)
-	sets := [1]vk.DescriptorSet{st.post_sets[slot]}
+	bind_set := st.post_sets[slot]
+	if use_overlay && st.fog_history_sets[slot] != {} {
+		// Auxiliary set binds no view of the overlay target; the shader only
+		// samples depth (binding 3), so this avoids a render-target feedback hazard.
+		bind_set = st.fog_history_sets[slot]
+	}
+	sets := [1]vk.DescriptorSet{bind_set}
 	vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
 	pc := PC_Precip {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
@@ -1979,8 +2012,9 @@ post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame
 	}
 	vk.CmdEndRendering(cmd)
 
-	post_chain_transition_color(cmd, st.hdr.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
-	st.hdr.layout = .SHADER_READ_ONLY_OPTIMAL
+	post_chain_transition_color(cmd, target.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+	target.layout = .SHADER_READ_ONLY_OPTIMAL
+	return use_overlay
 }
 
 // Half-res screen-space god rays: build the sky sun-visibility mask from the
@@ -2105,7 +2139,10 @@ post_chain_record :: proc(
 		}
 	}
 
-	if !debug_raw do post_chain_record_precipitation(cmd, frame_ctx)
+	precip_target_active := false
+	if !debug_raw {
+		precip_target_active = post_chain_record_precipitation(cmd, frame_ctx)
+	}
 	godray_active := false
 	if !debug_raw {
 		godray_active = post_chain_record_godrays(cmd, frame_ctx)
@@ -2183,6 +2220,7 @@ post_chain_record :: proc(
 	if bloom_available do flags |= POST_FLAG_BLOOM_ACTIVE
 	if godray_active do flags |= POST_FLAG_GODRAYS_ACTIVE
 	if analytic_fog_active do flags |= POST_FLAG_ANALYTIC_FOG_ACTIVE
+	if precip_target_active do flags |= POST_FLAG_PRECIP_TARGET_ACTIVE
 	diag_record_post_state(settings, settings.exposure_mode == .Auto ? 0.0 : exposure)
 
 	info := extension_frame_info_fill(cmd, exposure, exposure_state_addr, debug_view_ordinal())
@@ -2592,6 +2630,21 @@ post_chain_record_exposure :: proc(
 // Grid of 8x8 16x16 workgroups covers a 128x128 sample grid.
 EXPOSURE_HISTOGRAM_GROUPS :: u32(8)
 
+// post_chain_froxel_wanted is the single activation predicate shared by the
+// renderer (when publishing the grid to the frame context) and the recorder, so
+// Composite never samples a grid that was not produced this frame.
+post_chain_froxel_wanted :: proc(
+	fc: ^Gpu_Frame_Global_Context,
+	vfog: Core.Volumetric_Fog_Settings,
+) -> bool {
+	if fc == nil || gpu_low_tier() || !vfog.enabled do return false
+	return fc.fog_density * max(fc.fog_density_scale, 0.0) > 0.0 ||
+		fc.fog_volume_count > 0 ||
+		fc.sky_haze > 0.01 ||
+		fc.weather_drift_intensity > 0.0 ||
+		fc.weather_squall > 0.0
+}
+
 // Dispatches the froxel fog injection pass. The grid is built every frame from
 // the clustered forward+ light ranges and the directional shadow map; the
 // filter reprojects last frame's filtered grid for temporal smoothing, with a
@@ -2614,13 +2667,9 @@ post_chain_record_froxel :: proc(
 	   st.froxel_history_b.buffer == {} || st.froxel_history_b_addr == 0 {
 		return false
 	}
-	if gpu_low_tier() do return false
 	vfog := BF_GPU_STATE.module.volumetric_fog
-	if !vfog.enabled do return false
 	fc := &frame_ctx.frame_ctx
-	if fc.fog_density * fc.fog_density_scale <= 0.0 && fc.fog_volume_count == 0 {
-		return false
-	}
+	if !post_chain_froxel_wanted(fc, vfog) do return false
 
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
@@ -2695,9 +2744,9 @@ post_chain_record_froxel :: proc(
 		vk.CmdPushConstants(cmd, filter_layout, {.COMPUTE}, 0, u32(size_of(PC_FroxelFilter)), transmute([^]u8)&fpc)
 		vk.CmdDispatch(
 			cmd,
-			(FROXEL_GRID_WIDTH + 7) / 8,
-			(FROXEL_GRID_HEIGHT + 7) / 8,
-			FROXEL_GRID_SLICES,
+			(FROXEL_GRID_WIDTH + 3) / 4,
+			(FROXEL_GRID_HEIGHT + 3) / 4,
+			(FROXEL_GRID_SLICES + 3) / 4,
 		)
 	}
 	post_chain_compute_barrier(cmd)
@@ -2726,8 +2775,8 @@ post_chain_record_froxel :: proc(
 		vk.CmdPushConstants(cmd, integrate_layout, {.COMPUTE}, 0, u32(size_of(PC_FroxelIntegrate)), transmute([^]u8)&ipc)
 		vk.CmdDispatch(
 			cmd,
-			(FROXEL_GRID_WIDTH + 7) / 8,
-			(FROXEL_GRID_HEIGHT + 7) / 8,
+			FROXEL_GRID_WIDTH,
+			FROXEL_GRID_HEIGHT,
 			1,
 		)
 	}

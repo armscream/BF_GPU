@@ -46,6 +46,8 @@ layout(buffer_reference, std430) readonly buffer AnalyticFogPrevBuffer {
 #define BF_POST_FLAG_GODRAYS_ACTIVE (1u << 6)
 // Precomputed analytic height-fog target is active for the composite.
 #define BF_POST_FLAG_ANALYTIC_FOG_ACTIVE (1u << 7)
+// Precipitation overlay target holds this frame's sprites (composited after AO).
+#define BF_POST_FLAG_PRECIP_TARGET_ACTIVE (1u << 8)
 
 
 #endif

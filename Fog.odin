@@ -36,6 +36,20 @@ Weather_Shelter_GPU :: struct {
 
 #assert(size_of(Weather_Shelter_GPU) == 32)
 
+// Cached fog-volume entity list keyed by the authored store revision so steady
+// frames do not rescan every authored entity in the ECS world.
+@(private)
+Fog_Extract_Cache :: struct {
+	world:             ^ECS.World,
+	authored_revision: u64,
+	valid:             bool,
+	count:             int,
+	entities:          [FOG_VOLUME_MAX]ECS.Entity,
+}
+
+@(private)
+FOG_EXTRACT_CACHE: Fog_Extract_Cache
+
 // Henyey-Greenstein phase normalisation. g = 0 reduces to the isotropic
 // 1 / (4π) value.
 FOG_PHASE_FOUR_PI :: f32(4.0 * math.PI)
@@ -133,9 +147,18 @@ renderer_extract_fog_volumes :: proc(s: ^Module_State) {
 	s.weather_shelter_count = 0
 	if s.world == nil do return
 
-	entities: [FOG_VOLUME_MAX]ECS.Entity
-	total := ECS.world_authored_collect_component_entities(s.world, "fog_volume", entities[:])
-	n := min(total, FOG_VOLUME_MAX)
+	rev := ECS.world_authored_revision(s.world)
+	if !FOG_EXTRACT_CACHE.valid || FOG_EXTRACT_CACHE.world != s.world ||
+	   FOG_EXTRACT_CACHE.authored_revision != rev {
+		total := ECS.world_authored_collect_component_entities(
+			s.world, "fog_volume", FOG_EXTRACT_CACHE.entities[:])
+		FOG_EXTRACT_CACHE.count = min(total, FOG_VOLUME_MAX)
+		FOG_EXTRACT_CACHE.world = s.world
+		FOG_EXTRACT_CACHE.authored_revision = rev
+		FOG_EXTRACT_CACHE.valid = true
+	}
+	entities := FOG_EXTRACT_CACHE.entities
+	n := FOG_EXTRACT_CACHE.count
 	count: u32 = 0
 	shelter_total := 0
 	shelter_lo := [3]f32{1e30, 1e30, 1e30}

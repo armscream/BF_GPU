@@ -58,7 +58,7 @@ void bf_apply_foliage_wind(
     float amplitude = max(addrs.windParams0.w, 0.0);
     float droopParam = clamp(addrs.windParams1.x, 0.0, 2.0);
     float modelPhase = addrs.windParams1.y;
-    float time = ctxRef.data.terrainTime;
+    float time = ctxRef.data.weatherTime;
 
     // Metres/second mapped to a gentle sway multiplier; calm stays calm.
     float baseFlow = clamp(windSpeed / 10.0, 0.08, 2.6);

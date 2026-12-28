@@ -31,6 +31,6 @@ void main() {
     Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
     float extent = max(pc.pad2, 1.0);
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.width), float(pc.height));
-    vec3 worldPos = vec3(pc.pad0 + uv.x * extent, 0.0, pc.pad1 + uv.y * extent);
+    vec3 worldPos = vec3(pc.pad0 + uv.x * extent, ctx.data.weatherDriftBase, pc.pad1 + uv.y * extent);
     outBuf.data[gid.y * pc.width + gid.x] = bf_atmo_cloud_shadow_visibility(worldPos, a.sunDir, a);
 }
