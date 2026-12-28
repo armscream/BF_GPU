@@ -40,7 +40,7 @@ void main() {
         outUV, depth, ctx, pc.param, pc.shadowCascadeBufferAddr,
         analyticShadow, analyticShadowDynamic);
     vec4 result = current;
-    if (pc.historyValid != 0u && pc.temporalWeight > 0.0 && BF_BUFFER_PRESENT(pc.fogPrevViewProjAddr)) {
+    if (depth < 1.0 && pc.historyValid != 0u && pc.temporalWeight > 0.0 && BF_BUFFER_PRESENT(pc.fogPrevViewProjAddr)) {
         uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
         if (dense != INVALID_INDEX) {
             CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);

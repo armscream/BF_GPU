@@ -260,7 +260,7 @@ void main() {
     float metallic = 0.0;
     vec3 albedo = colour;
     FrameContextBuffer ctxRef = pc.terrain.frame_global_context_buffer_addr;
-    bf_weather_surface_response(ctxRef.data, normal, albedo, roughness, metallic);
+    bf_weather_surface_response(ctxRef.data, v_world, normal, albedo, roughness, metallic);
     float alphaR = roughness * roughness;
     vec3 F0 = vec3(0.04);
     ShadowCascadeBuffer scb = pc.terrain.shadow_cascade_buffer_addr;

@@ -1551,6 +1551,23 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	s.weather_surface = Core.weather_surface_step(
 		s.weather_surface, weather, s.frame_dt, sun_factor,
 	)
+	// Live tuning knobs for surface cover captures (applied after the step so a
+	// smoke run can inspect any cover level directly).
+	if env := os.get_env_alloc("BF_GPU_WEATHER_SNOW_COVER", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok {
+			s.weather_surface.snow_cover = clamp(value, 0.0, 1.0)
+		}
+	}
+	if env := os.get_env_alloc("BF_GPU_WEATHER_WETNESS", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok {
+			s.weather_surface.wetness = clamp(value, 0.0, 1.0)
+		}
+	}
+	if env := os.get_env_alloc("BF_GPU_WEATHER_DUST_COVER", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok {
+			s.weather_surface.dust_cover = clamp(value, 0.0, 1.0)
+		}
+	}
 	s.weather_drift = Core.weather_drift_at(weather, s.weather_surface.snow_cover)
 	sky_ambient := [3]f32{0, 0, 0}
 	if proc_mode {
@@ -1675,7 +1692,10 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	frame_slot := int(BF_GPU_STATE.vulkan.frame_index)
 	fc.sky_irradiance_buffer_addr = vulkan_atmosphere_sky_irradiance_addr(frame_slot)
 	fc.terrain_time = f32(s.frame_ctx.frame_idx) / 60.0
-	fc.weather_time = fc.terrain_time
+	// Weather motion (rain fall, drift, fronts, gusts) follows accumulated wall
+	// clock time so it is frame-rate independent instead of locked to 60 Hz
+	// frame index.
+	fc.weather_time = s.frame_time
 	fc.weather_ambient_temp_c = weather.ambient_temp_c
 	fc.weather_wind_temp_c = weather.wind_temp_c
 	fc.weather_wind_chill_c = weather.wind_chill_c

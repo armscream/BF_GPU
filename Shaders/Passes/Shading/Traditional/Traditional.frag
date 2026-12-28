@@ -401,7 +401,7 @@ void main() {
     roughness = clamp(roughness, 0.045, 1.0);
     metallic  = clamp(metallic, 0.0, 1.0);
     vec3 surfaceAlbedo = albedo.rgb;
-    bf_weather_surface_response(ctxRef.data, n, surfaceAlbedo, roughness, metallic);
+    bf_weather_surface_response(ctxRef.data, inWorldPos, n, surfaceAlbedo, roughness, metallic);
     albedo.rgb = surfaceAlbedo;
 
     // Specular anti-aliasing: widen roughness by the screen-space normal

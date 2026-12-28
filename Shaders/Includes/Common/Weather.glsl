@@ -22,7 +22,7 @@ const uint WEATHER_FLAG_LIGHTNING = 256u;
 
 // Mirrors Core/atmosphere.odin WEATHER_DRIFT_* / WEATHER_SQUALL_* constants.
 const float BF_WEATHER_DRIFT_DUST_DENSITY = 0.050;
-const float BF_WEATHER_DRIFT_SNOW_DENSITY = 0.110;
+const float BF_WEATHER_DRIFT_SNOW_DENSITY = 0.060;
 const float BF_WEATHER_SQUALL_DENSITY = 0.050;
 const float BF_WEATHER_RAIN_SPRAY_DENSITY = 0.055;
 const float BF_WEATHER_SQUALL_HEIGHT = 90.0;
@@ -102,8 +102,29 @@ float bf_weather_thermal_surface(
 // Weather-driven surface cover shared by Traditional and terrain shading. Wet
 // surfaces darken and sharpen; snow blends upward-facing surfaces toward a
 // bright matte coat.
+float bf_weather_value_noise(vec2 p, int seed);
+
+// Sparse, noisy ground snow mask: wind-aligned drifts with bare gaps so full
+// cover never reads as a solid white blanket.
+float bf_weather_snow_patch(vec3 worldPos, vec2 wind, float cover) {
+    float c = clamp(cover, 0.0, 1.0);
+    if (c <= 0.0) return 0.0;
+    float speed = length(wind);
+    vec2 dir = speed > 1e-4 ? wind / speed : vec2(1.0, 0.0);
+    vec2 across = vec2(-dir.y, dir.x);
+    float along = dot(worldPos.xz, dir);
+    float side = dot(worldPos.xz, across);
+    float n1 = bf_weather_value_noise(vec2(along / 8.5, side / 3.2) + vec2(3.7, 8.1), 541);
+    float n2 = bf_weather_value_noise(vec2(along / 2.7, side / 1.4) + vec2(11.3, 5.7), 547);
+    float snowNoise = 0.62 * n1 + 0.38 * n2;
+    float threshold = mix(0.86, 0.62, c);
+    float mask = smoothstep(threshold - 0.09, threshold + 0.14, snowNoise);
+    return mask * clamp(c * 1.2, 0.0, 1.0);
+}
+
 void bf_weather_surface_response(
     FrameGlobalContext w,
+    vec3 worldPos,
     vec3 N,
     inout vec3 albedo,
     inout float roughness,
@@ -125,7 +146,8 @@ void bf_weather_surface_response(
         roughness = mix(roughness, 0.88, dust);
         metallic = mix(metallic, 0.0, dust);
     }
-    float snow = clamp(w.weatherSnowCover, 0.0, 1.0) * smoothstep(0.15, 0.70, n.y);
+    float snow = bf_weather_snow_patch(worldPos, vec2(w.skyWindX, w.skyWindZ), w.weatherSnowCover) *
+        smoothstep(0.15, 0.70, n.y);
     if (snow > 0.0) {
         albedo = mix(albedo, vec3(0.80, 0.84, 0.90), snow);
         roughness = mix(roughness, 0.72, snow);
@@ -194,11 +216,11 @@ float bf_weather_drift_noise(vec2 worldXZ, vec2 wind, float time, float height) 
     return clamp(0.35 + 1.05 * (0.62 * n1 + 0.38 * n2), 0.0, 1.8);
 }
 
-// Sand billows are patchier than soft blowing-snow streamers: remap the shared
-// drift noise to widen the gaps and concentrate the dense dust walls.
+// Sand and snow drift both break into sparse, noisy patches: sand concentrates
+// into thicker billowing walls, snow into thin wind-blown wisps.
 float bf_weather_drift_density_noise(float noise, bool sand) {
-    if (!sand) return noise;
-    return smoothstep(0.25, 1.55, noise) * 1.55;
+    if (sand) return smoothstep(0.25, 1.55, noise) * 1.55;
+    return smoothstep(0.52, 1.55, noise) * 1.45;
 }
 
 // Gust activity for a blowing weather medium at a world position. Combines the

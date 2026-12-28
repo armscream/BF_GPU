@@ -129,8 +129,10 @@ vec4 bf_height_fog_term(
     bool froxelActive = ctx.data.froxelWidth > 0u && ctx.data.froxelHeight > 0u && ctx.data.froxelSlices > 0u;
     bool localFallback = !froxelActive && ctx.data.fogVolumeCount > 0u;
     // The froxel grid already integrates the drift/squall medium; only the
-    // analytic fallback adds it here.
-    float weatherBlend = froxelActive ? 0.0 : 1.0;
+    // analytic fallback adds it here, and only for geometry, matching the froxel
+    // path (which is skipped on sky pixels). Sky rays must not see near-ground
+    // gust sheets as large flat patches across the sky.
+    float weatherBlend = (froxelActive || depth >= 1.0) ? 0.0 : 1.0;
     float driftIntensity = clamp(ctx.data.weatherDriftIntensity, 0.0, 1.0) * weatherBlend;
     float squallIntensity = clamp(ctx.data.weatherSquall, 0.0, 1.0) * weatherBlend;
     if (density <= 0.0 && aerosolDensity <= 0.0 && !localFallback &&

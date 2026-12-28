@@ -411,6 +411,10 @@ Post_Chain_State :: struct {
 	fog_last_target_b:   bool,
 	fog_history_valid:   bool,
 	fog_have_prev_camera: bool,
+	fog_prev_cam_entity: u32,
+	// Dedicated per-slot sets for AnalyticFog that bind only the history reader
+	// (never the render target), avoiding a feedback-loop descriptor hazard.
+	fog_history_sets:    [POST_STATIC_SET_COUNT]vk.DescriptorSet,
 	fog_prev_view_proj:  [16]f32,
 	fog_prev_eye:        [3]f32,
 	fog_prev_proj0:      f32,
@@ -1078,6 +1082,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	st.fog_last_target_b = false
 	st.fog_history_valid = false
 	st.fog_have_prev_camera = false
+	st.fog_prev_cam_entity = 0
 
 	// First creation mints fresh slots; recreation transfers old ones.
 	if register_bindless {
@@ -1245,6 +1250,11 @@ post_chain_create_static :: proc() -> bool {
 		post_chain_destroy_static()
 		return false
 	}
+	if vk.AllocateDescriptorSets(BF_GPU_STATE.vulkan.device, &alloc_info, &st.fog_history_sets[0]) != .SUCCESS {
+		log.error("[BF_GPU/Vulkan] post static: fog history set allocation failed")
+		post_chain_destroy_static()
+		return false
+	}
 	return true
 }
 
@@ -1260,6 +1270,7 @@ post_chain_destroy_static :: proc() {
 	st.post_static_pool = {}
 	st.post_static_layout = {}
 	st.post_sets = {}
+	st.fog_history_sets = {}
 	st.set_cache_valid = {}
 }
 
@@ -1391,6 +1402,27 @@ post_chain_write_sets :: proc(slot: int) {
 		if n > 0 {
 			vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(n), &writes[0], 0, nil)
 		}
+	}
+	// AnalyticFog binds a history-only set: both fog bindings point at the
+	// reader target, never at the image it renders into.
+	if st.fog_history_sets[slot] != {} {
+		reader_view := st.fog_write_b ? fog_a_view : fog_b_view
+		fog_infos := infos
+		fog_infos[17] = vk.DescriptorImageInfo {
+			sampler = sampler, imageView = reader_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL,
+		}
+		fog_infos[18] = fog_infos[17]
+		for i in 0 ..< POST_STATIC_BINDING_COUNT {
+			writes[i] = vk.WriteDescriptorSet {
+				sType           = .WRITE_DESCRIPTOR_SET,
+				dstSet          = st.fog_history_sets[slot],
+				dstBinding      = u32(i),
+				descriptorCount = 1,
+				descriptorType  = .COMBINED_IMAGE_SAMPLER,
+				pImageInfo      = &fog_infos[i],
+			}
+		}
+		vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, POST_STATIC_BINDING_COUNT, &writes[0], 0, nil)
 	}
 }
 
@@ -2741,7 +2773,12 @@ post_chain_record_analytic_fog :: proc(
 
 	cam_idx := int(BF_GPU_STATE.module.gpu.frame_active_camera)
 	cam_valid := cam_idx >= 0 && cam_idx < len(BF_GPU_STATE.module.gpu.cameras.data)
-	history_valid := cam_valid && had_history && st.fog_have_prev_camera
+	cam_entity := BF_GPU_STATE.module.gpu.frame_active_camera_entity
+	// A different active camera (multi-pane editor / view switch) or a resize /
+	// projection change invalidates temporal history instead of ghosting one
+	// view into another.
+	history_valid := cam_valid && had_history && st.fog_have_prev_camera &&
+		st.fog_prev_cam_entity == cam_entity
 	if !cam_valid {
 		st.fog_have_prev_camera = false
 	} else if history_valid {
@@ -2781,7 +2818,9 @@ post_chain_record_analytic_fog :: proc(
 		cmd, writer.view, .COLOR_ATTACHMENT_OPTIMAL, writer.extent, {0.0, 0.0, 0.0, 1.0})
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
 	post_chain_set_viewport(cmd, writer.extent)
-	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
+	history_set := st.post_sets[slot]
+	if st.fog_history_sets[slot] != {} do history_set = st.fog_history_sets[slot]
+	post_chain_draw_fullscreen(cmd, layout, history_set, PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		param                            = blend,
 		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(slot),
@@ -2801,6 +2840,7 @@ post_chain_record_analytic_fog :: proc(
 		st.fog_prev_eye = {camera.eye[0], camera.eye[1], camera.eye[2]}
 		st.fog_prev_proj0 = camera.proj_vulkan[0]
 		st.fog_prev_proj1 = camera.proj_vulkan[5]
+		st.fog_prev_cam_entity = cam_entity
 		st.fog_have_prev_camera = true
 	}
 	st.fog_last_target_b = st.fog_write_b
