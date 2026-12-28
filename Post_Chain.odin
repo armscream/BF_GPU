@@ -405,26 +405,11 @@ Post_Chain_State :: struct {
 	// Half-res screen-space god rays: mask target and radial-blurred result.
 	godray_mask: Post_Target,
 	godray:      Post_Target,
-	// Full-res analytic height-fog history targets (rgb = in-scatter, a =
-	// transmittance), ping-ponged for temporal reprojection.
-	fog_a:               Post_Target,
-	fog_b:               Post_Target,
-	fog_write_b:         bool,
-	fog_last_target_b:   bool,
-	fog_history_valid:   bool,
-	fog_have_prev_camera: bool,
-	fog_prev_cam_entity: u32,
-	// Dedicated per-slot sets for AnalyticFog that bind only the history reader
-	// (never the render target), avoiding a feedback-loop descriptor hazard.
-	fog_history_sets:    [POST_STATIC_SET_COUNT]vk.DescriptorSet,
-	fog_prev_view_proj:  [16]f32,
-	fog_prev_eye:        [3]f32,
-	fog_prev_proj0:      f32,
-	fog_prev_proj1:      f32,
-	// Per-slot mapped storage holding the previous camera view-projection for
-	// the AnalyticFog pass (keeps its push-constant block under 128 bytes).
-	fog_prev_buffers:    [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	fog_prev_mapped:     [MAX_FRAMES_IN_FLIGHT]rawptr,
+	// Full-res analytic height-fog target (rgb = in-scatter, a = transmittance).
+	fog: Post_Target,
+	// Per-slot static-set variant with binding 19 redirected off the
+	// precipitation overlay, used while that overlay is the render target.
+	post_aux_sets: [POST_STATIC_SET_COUNT]vk.DescriptorSet,
 	// Empty when anti-aliasing is not an Msaa* mode or sample count is unsupported.
 	// Traditional pass renders into it and resolves into `hdr`.
 	hdr_msaa: Post_Target,
@@ -443,7 +428,7 @@ Post_Chain_State :: struct {
 	//   7 Hi-Z pyramid, 8 shadow map, 9 overdraw, 10 transmittance LUT,
 	//   11 multiscatter LUT, 12 sky-view LUT, 13 aerial-perspective volume,
 	//   14 dynamic shadow map, 15 god-ray colour, 16 god-ray mask,
-	//   17/18 analytic fog A/B, 19 precipitation overlay.
+	//   17 analytic height fog, 18 unused, 19 precipitation overlay.
 	post_static_layout: vk.DescriptorSetLayout,
 	post_static_pool:   vk.DescriptorPool,
 	post_sets:          [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet,
@@ -476,8 +461,9 @@ Post_Chain_State :: struct {
 POST_STATIC_SET_COUNT :: MAX_FRAMES_IN_FLIGHT
 // Bindings 0..18: scene targets, environment, depth, AO, LDR, Hi-Z, static
 // shadow, overdraw, the four atmosphere LUTs, the dynamic shadow map, the two
-// half-res god-ray targets and the two analytic height-fog targets. Extension
-// post effects sample their own targets through bindless.
+// half-res god-ray targets, the analytic height-fog target and the
+// precipitation overlay. Extension post effects sample their own targets
+// through bindless.
 POST_STATIC_BINDING_COUNT :: 20
 
 // Froxel grid dimensions. The buffer is 128 * 72 * 64 * RGBA16F (~9 MiB).
@@ -512,15 +498,9 @@ PC_Post_Pass :: struct {
 	sharpen:                          f32,
 	// Directional shadow cascades for analytic-fog shadowing.
 	shadow_cascade_buffer_addr:      u64,
-	// AnalyticFog temporal reprojection state (unused by other passes).
-	fog_prev_view_proj_addr:         u64,
-	history_valid:                   u32,
-	temporal_weight:                 f32,
-	analytic_fog_target:             u32,
-	_pc_pad:                         u32,
 }
 
-#assert(size_of(PC_Post_Pass) == 120)
+#assert(size_of(PC_Post_Pass) == 96)
 
 // Push-constant block shared by the exposure histogram / adaptation compute pair.
 PC_Exposure :: struct {
@@ -695,23 +675,6 @@ vulkan_post_chain_init :: proc() -> bool {
 		st.froxel_filtered = filtered
 		st.froxel_filtered_addr = u64(filtered.device_address)
 	}
-	for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
-		buf, buf_ok := vulkan_create_buffer(
-			vk.DeviceSize(16 * size_of(f32)),
-			{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
-			.CPU_TO_GPU,
-		)
-		if !buf_ok do continue
-		mapped: rawptr
-		if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, buf.allocation, &mapped) != .SUCCESS || mapped == nil {
-			vulkan_destroy_buffer_now(&buf)
-			continue
-		}
-		data := cast(^[16]f32)mapped
-		data^ = {}
-		st.fog_prev_buffers[slot] = buf
-		st.fog_prev_mapped[slot] = mapped
-	}
 	if !vulkan_atmosphere_init() {
 		log.warn("[BF_GPU/Vulkan] post chain: atmosphere LUTs unavailable; procedural sky disabled")
 	}
@@ -753,12 +716,6 @@ vulkan_post_chain_shutdown :: proc() {
 	vulkan_atmosphere_shutdown()
 	if st.froxel_grid.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_grid)
 	if st.froxel_filtered.buffer != {} do vulkan_destroy_buffer_now(&st.froxel_filtered)
-	for slot in 0 ..< MAX_FRAMES_IN_FLIGHT {
-		if st.fog_prev_mapped[slot] != nil && BF_GPU_STATE.vulkan.allocator != nil {
-			vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.fog_prev_buffers[slot].allocation)
-		}
-		if st.fog_prev_buffers[slot].buffer != {} do vulkan_destroy_buffer_now(&st.fog_prev_buffers[slot])
-	}
 	st^ = {}
 }
 
@@ -1042,37 +999,21 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		st.post_depth_sampler = depth_sampler
 	}
 
-	// Full-res analytic height-fog history targets. Keeping them at render
-	// resolution avoids half-res depth/silhouette mismatches that bleed ground fog
-	// into sky pixels at terrain edges. A failure keeps the inline Composite path.
+	// Full-res analytic height-fog target. Keeping it at render resolution
+	// avoids half-res depth/silhouette mismatches that bleed ground fog into sky
+	// pixels at terrain edges. A failure keeps the inline Composite path.
 	fog_extent := Image_Extent_2D{width = extent.width, height = extent.height}
-	fog_a, fog_b := Post_Target{}, Post_Target{}
-	if created_a, ok_a := post_chain_create_target(
+	fog_target: Post_Target
+	if created, ok := post_chain_create_target(
 		.R16G16B16A16_Sfloat,
 		fog_extent,
 		{.Color_Attachment, .Sampled},
-	); ok_a {
-		if created_b, ok_b := post_chain_create_target(
-			.R16G16B16A16_Sfloat,
-			fog_extent,
-			{.Color_Attachment, .Sampled},
-		); ok_b {
-			fog_a = created_a
-			fog_b = created_b
-		} else {
-			post_chain_destroy_target(&created_a)
-			log.warn("[BF_GPU/Vulkan] post chain: analytic fog targets unavailable; inline fallback")
-		}
+	); ok {
+		fog_target = created
 	} else {
-		log.warn("[BF_GPU/Vulkan] post chain: analytic fog targets unavailable; inline fallback")
+		log.warn("[BF_GPU/Vulkan] post chain: analytic fog target unavailable; inline fallback")
 	}
-	st.fog_a = fog_a
-	st.fog_b = fog_b
-	st.fog_write_b = false
-	st.fog_last_target_b = false
-	st.fog_history_valid = false
-	st.fog_have_prev_camera = false
-	st.fog_prev_cam_entity = 0
+	st.fog = fog_target
 
 	// First creation mints fresh slots; recreation transfers old ones.
 	if register_bindless {
@@ -1156,8 +1097,7 @@ post_chain_destroy_targets :: proc(keep_bindless: bool) {
 	post_chain_destroy_target(&st.ldr)
 	post_chain_destroy_target(&st.godray)
 	post_chain_destroy_target(&st.godray_mask)
-	post_chain_destroy_target(&st.fog_a)
-	post_chain_destroy_target(&st.fog_b)
+	post_chain_destroy_target(&st.fog)
 	post_chain_destroy_target(&st.precip)
 	post_chain_destroy_target(&st.ao_raw)
 	post_chain_destroy_target(&st.ao)
@@ -1241,8 +1181,8 @@ post_chain_create_static :: proc() -> bool {
 		post_chain_destroy_static()
 		return false
 	}
-	if vk.AllocateDescriptorSets(BF_GPU_STATE.vulkan.device, &alloc_info, &st.fog_history_sets[0]) != .SUCCESS {
-		log.error("[BF_GPU/Vulkan] post static: fog history set allocation failed")
+	if vk.AllocateDescriptorSets(BF_GPU_STATE.vulkan.device, &alloc_info, &st.post_aux_sets[0]) != .SUCCESS {
+		log.error("[BF_GPU/Vulkan] post static: auxiliary set allocation failed")
 		post_chain_destroy_static()
 		return false
 	}
@@ -1261,7 +1201,7 @@ post_chain_destroy_static :: proc() {
 	st.post_static_pool = {}
 	st.post_static_layout = {}
 	st.post_sets = {}
-	st.fog_history_sets = {}
+	st.post_aux_sets = {}
 	st.set_cache_valid = {}
 }
 
@@ -1333,10 +1273,8 @@ post_chain_write_sets :: proc(slot: int) {
 	if godray_view == {} do godray_view = st.hdr.view
 	godray_mask_view := st.godray_mask.view
 	if godray_mask_view == {} do godray_mask_view = st.hdr.view
-	fog_a_view := st.fog_a.view
-	if fog_a_view == {} do fog_a_view = st.hdr.view
-	fog_b_view := st.fog_b.view
-	if fog_b_view == {} do fog_b_view = st.hdr.view
+	fog_view := st.fog.view
+	if fog_view == {} do fog_view = st.hdr.view
 	precip_view := st.precip.view
 	if precip_view == {} do precip_view = st.hdr.view
 
@@ -1358,8 +1296,8 @@ post_chain_write_sets :: proc(slot: int) {
 		{sampler = shadow_dynamic_sampler, imageView = shadow_dynamic_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = godray_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = godray_mask_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
-		{sampler = sampler, imageView = fog_a_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
-		{sampler = sampler, imageView = fog_b_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = fog_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = fog_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = precip_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
@@ -1397,28 +1335,21 @@ post_chain_write_sets :: proc(slot: int) {
 			vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, u32(n), &writes[0], 0, nil)
 		}
 	}
-	// AnalyticFog binds a history-only set: both fog bindings point at the
-	// reader target, never at the image it renders into.
-	if st.fog_history_sets[slot] != {} {
-		reader_view := st.fog_write_b ? fog_a_view : fog_b_view
-		fog_infos := infos
-		fog_infos[17] = vk.DescriptorImageInfo {
-			sampler = sampler, imageView = reader_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL,
-		}
-		fog_infos[18] = fog_infos[17]
-		// Never bind the precipitation overlay in the auxiliary set: it is also
-		// used as the precipitation pass's set while the overlay is the render target.
-		fog_infos[19] = vk.DescriptorImageInfo {
+	// Auxiliary set: redirect binding 19 off the overlay target so the
+	// precipitation pass never samples the image it renders into.
+	if st.post_aux_sets[slot] != {} {
+		aux_infos := infos
+		aux_infos[19] = vk.DescriptorImageInfo {
 			sampler = sampler, imageView = st.hdr.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL,
 		}
 		for i in 0 ..< POST_STATIC_BINDING_COUNT {
 			writes[i] = vk.WriteDescriptorSet {
 				sType           = .WRITE_DESCRIPTOR_SET,
-				dstSet          = st.fog_history_sets[slot],
+				dstSet          = st.post_aux_sets[slot],
 				dstBinding      = u32(i),
 				descriptorCount = 1,
 				descriptorType  = .COMBINED_IMAGE_SAMPLER,
-				pImageInfo      = &fog_infos[i],
+				pImageInfo      = &aux_infos[i],
 			}
 		}
 		vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, POST_STATIC_BINDING_COUNT, &writes[0], 0, nil)
@@ -1684,8 +1615,8 @@ post_chain_build_pipelines :: proc() -> bool {
 		}
 	}
 
-	// Optional temporally smoothed analytic height-fog pass; a failure keeps
-	// the inline composite path.
+	// Optional spatial analytic height-fog pass; a failure keeps the inline
+	// composite path.
 	if fog_shader := vulkan_backend_compile_shader_impl(
 		cstring_source("Passes/Post/AnalyticFog.frag"), cstring_source("fragment"),
 	); fog_shader != nil {
@@ -1952,10 +1883,10 @@ post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
 	post_chain_set_viewport(cmd, st.render_extent)
 	bind_set := st.post_sets[slot]
-	if use_overlay && st.fog_history_sets[slot] != {} {
+	if use_overlay && st.post_aux_sets[slot] != {} {
 		// Auxiliary set binds no view of the overlay target; the shader only
 		// samples depth (binding 3), so this avoids a render-target feedback hazard.
-		bind_set = st.fog_history_sets[slot]
+		bind_set = st.post_aux_sets[slot]
 	}
 	sets := [1]vk.DescriptorSet{bind_set}
 	vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
@@ -2214,7 +2145,6 @@ post_chain_record :: proc(
 		color_tint_g                     = settings.color_tint[1],
 		color_tint_b                     = settings.color_tint[2],
 		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(slot),
-		analytic_fog_target              = st.fog_last_target_b ? 1 : 0,
 	})
 	vk.CmdEndRendering(cmd)
 
@@ -2698,18 +2628,17 @@ post_chain_record_froxel :: proc(
 	return true
 }
 
-// Analytic height-fog term with temporal reprojection. Writes the current
-// ping-pong target (rgb = in-scatter, a = transmittance) for Composite; skipped
-// when the froxel grid owns the whole height medium or no fog term is active.
+// Analytic height-fog term. Writes the full-res target (rgb = in-scatter,
+// a = transmittance) for Composite; skipped when the froxel grid owns the
+// whole height medium or no fog term is active. Purely spatial: no temporal
+// history is reprojected, so moving hands and characters cannot smear fog.
 @(private)
 post_chain_record_analytic_fog :: proc(
 	cmd: vk.CommandBuffer,
 	frame_ctx: ^Frame_Context_State,
 ) -> bool {
 	st := &BF_GPU_STATE.vulkan.post_chain
-	had_history := st.fog_history_valid
-	st.fog_history_valid = false
-	if st.pipeline_analytic_fog == nil || st.fog_a.image == {} || st.fog_b.image == {} {
+	if st.pipeline_analytic_fog == nil || st.fog.image == {} {
 		return false
 	}
 	fc := &frame_ctx.frame_ctx
@@ -2730,92 +2659,21 @@ post_chain_record_analytic_fog :: proc(
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline_analytic_fog)
 	if pipeline == {} || layout == {} do return false
 
-	writer: ^Post_Target
-	reader: ^Post_Target
-	if st.fog_write_b {
-		writer = &st.fog_b
-		reader = &st.fog_a
-	} else {
-		writer = &st.fog_a
-		reader = &st.fog_b
-	}
-	if writer.image == {} || reader.image == {} do return false
-
-	cam_idx := int(BF_GPU_STATE.module.gpu.frame_active_camera)
-	cam_valid := cam_idx >= 0 && cam_idx < len(BF_GPU_STATE.module.gpu.cameras.data)
-	cam_entity := BF_GPU_STATE.module.gpu.frame_active_camera_entity
-	// A different active camera (multi-pane editor / view switch) or a resize /
-	// projection change invalidates temporal history instead of ghosting one
-	// view into another.
-	history_valid := cam_valid && had_history && st.fog_have_prev_camera &&
-		st.fog_prev_cam_entity == cam_entity
-	if !cam_valid {
-		st.fog_have_prev_camera = false
-	} else if history_valid {
-		camera := &BF_GPU_STATE.module.gpu.cameras.data[cam_idx]
-		dx := camera.eye[0] - st.fog_prev_eye[0]
-		dy := camera.eye[1] - st.fog_prev_eye[1]
-		dz := camera.eye[2] - st.fog_prev_eye[2]
-		if dx*dx + dy*dy + dz*dz > 64.0 * 64.0 ||
-		   abs(camera.proj_vulkan[0] - st.fog_prev_proj0) > 1e-4 ||
-		   abs(camera.proj_vulkan[5] - st.fog_prev_proj1) > 1e-4 {
-			history_valid = false
-		}
-	}
-
-	// The reader holds the previous frame's term; keep it sampleable even on
-	// the first frame or after a target recreation.
-	if reader.layout != .SHADER_READ_ONLY_OPTIMAL {
-		post_chain_transition_color(cmd, reader.image, reader.layout, .SHADER_READ_ONLY_OPTIMAL)
-		reader.layout = .SHADER_READ_ONLY_OPTIMAL
-	}
-	prev_addr: u64 = 0
-	if st.fog_prev_buffers[slot].buffer != {} && st.fog_prev_mapped[slot] != nil {
-		dst := cast(^[16]f32)st.fog_prev_mapped[slot]
-		dst^ = st.fog_prev_view_proj
-		_ = vma.FlushAllocation(
-			BF_GPU_STATE.vulkan.allocator,
-			st.fog_prev_buffers[slot].allocation,
-			0,
-			vk.DeviceSize(16 * size_of(f32)),
-		)
-		prev_addr = u64(st.fog_prev_buffers[slot].device_address)
-	}
-
-	post_chain_transition_color(cmd, writer.image, writer.layout, .COLOR_ATTACHMENT_OPTIMAL)
-	writer.layout = .COLOR_ATTACHMENT_OPTIMAL
+	post_chain_transition_color(cmd, st.fog.image, st.fog.layout, .COLOR_ATTACHMENT_OPTIMAL)
+	st.fog.layout = .COLOR_ATTACHMENT_OPTIMAL
 	post_chain_begin_rendering(
-		cmd, writer.view, .COLOR_ATTACHMENT_OPTIMAL, writer.extent, {0.0, 0.0, 0.0, 1.0})
+		cmd, st.fog.view, .COLOR_ATTACHMENT_OPTIMAL, st.fog.extent, {0.0, 0.0, 0.0, 1.0})
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
-	post_chain_set_viewport(cmd, writer.extent)
-	history_set := st.post_sets[slot]
-	if st.fog_history_sets[slot] != {} do history_set = st.fog_history_sets[slot]
-	post_chain_draw_fullscreen(cmd, layout, history_set, PC_Post_Pass {
+	post_chain_set_viewport(cmd, st.fog.extent)
+	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		param                            = blend,
 		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(slot),
-		fog_prev_view_proj_addr          = prev_addr,
-		history_valid                    = history_valid ? 1 : 0,
-		temporal_weight                  = 0.80,
-		analytic_fog_target              = st.fog_write_b ? 1 : 0,
 	})
 	vk.CmdEndRendering(cmd)
 	post_chain_transition_color(
-		cmd, writer.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
-	writer.layout = .SHADER_READ_ONLY_OPTIMAL
-
-	if cam_valid {
-		camera := &BF_GPU_STATE.module.gpu.cameras.data[cam_idx]
-		st.fog_prev_view_proj = camera.view_proj_vulkan
-		st.fog_prev_eye = {camera.eye[0], camera.eye[1], camera.eye[2]}
-		st.fog_prev_proj0 = camera.proj_vulkan[0]
-		st.fog_prev_proj1 = camera.proj_vulkan[5]
-		st.fog_prev_cam_entity = cam_entity
-		st.fog_have_prev_camera = true
-	}
-	st.fog_last_target_b = st.fog_write_b
-	st.fog_write_b = !st.fog_write_b
-	st.fog_history_valid = cam_valid
+		cmd, st.fog.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+	st.fog.layout = .SHADER_READ_ONLY_OPTIMAL
 	return true
 }
 

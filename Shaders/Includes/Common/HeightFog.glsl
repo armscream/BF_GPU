@@ -2,7 +2,7 @@
 #define BF_GPU_INCLUDES_COMMON_HEIGHT_FOG_GLSL
 
 // Analytic height fog / aerial-perspective layer shared by the composite
-// fallback and the temporally smoothed AnalyticFog pass in the post chain.
+// fallback and the precomputed AnalyticFog pass in the post chain.
 
 #include "../Core.glsl"
 #include "FrameGlobalContext.glsl"

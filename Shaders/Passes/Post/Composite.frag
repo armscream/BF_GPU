@@ -48,8 +48,7 @@ layout(set = 0, binding = 14) uniform sampler2DArray compositeShadowDynamic;
 layout(set = 0, binding = 9) uniform sampler2D compositeOverdraw;
 layout(set = 0, binding = 13) uniform sampler3D compositeAerial;
 layout(set = 0, binding = 15) uniform sampler2D compositeGodrays;
-layout(set = 0, binding = 17) uniform sampler2D compositeAnalyticFogA;
-layout(set = 0, binding = 18) uniform sampler2D compositeAnalyticFogB;
+layout(set = 0, binding = 17) uniform sampler2D compositeAnalyticFog;
 layout(set = 0, binding = 19) uniform sampler2D compositePrecip;
 
 layout(location = 0) in vec2 outUV;
@@ -391,12 +390,10 @@ void main() {
     }
     // Froxel fog owns the height medium when active; the analytic path is the
     // integrated/low-tier fallback and handles the authored height-fog blend.
-    // The post chain precomputes it in the temporally smoothed AnalyticFog
-    // pass; extension-host composite views and pass failures fall back inline.
+    // The post chain precomputes it in the AnalyticFog pass; extension-host
+    // composite views and pass failures fall back inline.
     if ((pc.flags & BF_POST_FLAG_ANALYTIC_FOG_ACTIVE) != 0u) {
-        vec4 analyticFog = pc.analyticFogTarget == 0u
-            ? texture(compositeAnalyticFogA, sampleUV)
-            : texture(compositeAnalyticFogB, sampleUV);
+        vec4 analyticFog = texture(compositeAnalyticFog, sampleUV);
         scene = scene * analyticFog.a + analyticFog.rgb;
     } else if (!froxel_active) {
         vec4 fog = bf_height_fog_term(

@@ -21,10 +21,6 @@ layout(buffer_reference, std430) buffer FroxelGridBuffer {
     vec4 cells[];
 };
 
-// Analytic height-fog temporal history: previous frame's camera view-projection.
-layout(buffer_reference, std430) readonly buffer AnalyticFogPrevBuffer {
-    mat4 viewProj[];
-};
 
 // Luminance range mapped onto the 256 histogram bins.
 #define BF_EXPOSURE_LOG_MIN -8.0

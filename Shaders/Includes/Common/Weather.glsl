@@ -575,20 +575,21 @@ vec3 bf_weather_lightning_flash(float intensity, uint seed) {
 }
 
 // Terrain ground height under a world XZ position for per-cell drift/squall and
-// precipitation ground contact. Bilinearly samples the heightfield and clamps
-// to its edge so the medium stays continuous at terrain/window edges; falls
-// back to the frame's weather drift base only when no heightfield is available.
+// precipitation ground contact. Bilinearly samples the heightfield; outside
+// its bounds the edge sample fades smoothly into the frame's weather drift base
+// so the fog floor is continuous at terrain/window edges without staying lifted
+// to an elevated boundary height.
+const float BF_WEATHER_GROUND_EDGE_BLEND_M = 64.0;
 float bf_weather_ground_height(FrameGlobalContext w, vec2 worldXZ) {
     float fallback = w.weatherDriftBase;
     if (w.terrainHeightValid == 0u) return fallback;
     float cellSize = max(w.terrainHeightCellSize, 1e-4);
     float cells = float(w.terrainHeightCells);
     if (cells <= 0.0) return fallback;
-    // Clamp to the heightfield edge rather than snapping to the camera-plane
-    // fallback: a discontinuous ground sample made ground-hugging fog jump up
-    // into the air at the edge of the heightfield window and terrain.
-    float fx = clamp((worldXZ.x - w.terrainHeightOriginX) / cellSize, 0.0, cells);
-    float fz = clamp((worldXZ.y - w.terrainHeightOriginZ) / cellSize, 0.0, cells);
+    float sx = (worldXZ.x - w.terrainHeightOriginX) / cellSize;
+    float sz = (worldXZ.y - w.terrainHeightOriginZ) / cellSize;
+    float fx = clamp(sx, 0.0, cells);
+    float fz = clamp(sz, 0.0, cells);
     int width = int(w.terrainHeightCells) + 1;
     int x0 = int(floor(fx));
     int z0 = int(floor(fz));
@@ -601,7 +602,13 @@ float bf_weather_ground_height(FrameGlobalContext w, vec2 worldXZ) {
     float h10 = heights.data[z0 * width + x1];
     float h01 = heights.data[z1 * width + x0];
     float h11 = heights.data[z1 * width + x1];
-    return mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
+    float height = mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
+    float outsideCells = max(max(max(-sx, sx - cells), max(-sz, sz - cells)), 0.0);
+    if (outsideCells > 0.0) {
+        float outsideM = outsideCells * cellSize;
+        return mix(height, fallback, smoothstep(0.0, BF_WEATHER_GROUND_EDGE_BLEND_M, outsideM));
+    }
+    return height;
 }
 
 #endif
