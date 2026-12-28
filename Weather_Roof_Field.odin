@@ -38,8 +38,8 @@ Weather_Roof_State :: struct {
 	origin_z:            f32,
 	ref_y:               f32,
 	slope:               [2]f32,
-	last_scene_live:     u32,
-	last_store_revision: u64,
+	last_scene_live:        u32,
+	last_geometry_revision: u64,
 }
 
 @(private)
@@ -241,7 +241,7 @@ weather_roof_field_sync :: proc(
 	scene_changed := !st.have_grid ||
 		st.last_scene_live != s.scene.live_count ||
 		weather_roof_scene_changed(&s.scene) ||
-		st.last_store_revision != s.store.revision ||
+		st.last_geometry_revision != s.store.geometry_revision ||
 		st.slope != slope
 	need_rebuild := scene_changed
 	if !need_rebuild {
@@ -275,7 +275,7 @@ weather_roof_field_sync :: proc(
 		st.ref_y = ref_y
 		st.slope = slope
 		st.last_scene_live = s.scene.live_count
-		st.last_store_revision = s.store.revision
+		st.last_geometry_revision = s.store.geometry_revision
 		st.have_grid = true
 	}
 	fc.weather_roof_buffer_addr = st.addr

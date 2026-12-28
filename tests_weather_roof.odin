@@ -65,6 +65,27 @@ weather_roof_shears_boxes_and_shelters_under_roofs :: proc(t: ^testing.T) {
 }
 
 @(test)
+weather_roof_geometry_revision_tracks_only_geometry :: proc(t: ^testing.T) {
+	store: GPU_Resource_Store
+	if !gpu_store_init(&store) do testing.fail(t)
+	defer gpu_store_destroy(&store)
+
+	before := store.geometry_revision
+	gpu_material_register(&store, Asset_ID(1), GPU_Material{})
+	testing.expect(t, store.revision > before)
+	testing.expect(t, store.geometry_revision == before)
+	gpu_texture_register(&store, Asset_ID(2), GPU_Texture{})
+	testing.expect(t, store.revision > before)
+	testing.expect(t, store.geometry_revision == before)
+
+	gpu_model_register(&store, Asset_ID(3), GPU_Model{})
+	testing.expect(t, store.geometry_revision > before)
+	geo := store.geometry_revision
+	gpu_mesh_register(&store, Asset_ID(4), GPU_Mesh{})
+	testing.expect(t, store.geometry_revision > geo)
+}
+
+@(test)
 weather_roof_scene_changes_ignore_dynamic_updates :: proc(t: ^testing.T) {
 	scene: Render_Scene
 	render_scene_init(&scene)

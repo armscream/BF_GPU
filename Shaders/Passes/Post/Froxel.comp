@@ -97,7 +97,6 @@ void main() {
     float scale = depth / max(-viewDir.z, 1e-4);
     vec3 viewPos = viewDir * scale;
     vec3 worldPos = (cam.viewInv * vec4(viewPos, 1.0)).xyz;
-    vec3 rayDir = normalize(worldPos - cam.eye.xyz);
 
     float sliceLength = max(depth * (exp(logRatio) - 1.0), 0.02);
 
@@ -146,8 +145,7 @@ void main() {
 
     // Aerosol shaft medium: hazy/dusty air adds visible shafts without raising
     // the authored height-fog density. Mirrors the analytic bf_height_fog term.
-    Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
-    float haze = clamp(atmo.haze, 0.0, 4.0);
+    float haze = clamp(ctx.data.skyHaze, 0.0, 4.0);
     float aerosolDensity = 0.0;
     if (haze > 0.001) {
         aerosolDensity = BF_ATMO_AEROSOL_SHAFT_DENSITY * haze *
@@ -167,35 +165,37 @@ void main() {
     vec3 weatherColourWeighted = vec3(0.0);
     float sprayDensity = 0.0;
     float squallIntensity = clamp(ctx.data.weatherSquall, 0.0, 1.0);
-    float driftLift = bf_weather_gust_lift(driftIntensity, weatherSpeed);
-    float squallLift = bf_weather_gust_lift(squallIntensity, weatherSpeed);
     float rainSpray = 0.0;
     if ((ctx.data.weatherPrecipType == BF_PRECIP_RAIN || ctx.data.weatherPrecipType == BF_PRECIP_SLEET) &&
         ctx.data.weatherPrecipIntensity > 0.001) {
         rainSpray = clamp(ctx.data.weatherPrecipIntensity, 0.0, 1.0) *
             smoothstep(2.0, 11.0, weatherSpeed);
     }
-    float sprayLift = bf_weather_gust_lift(rainSpray, weatherSpeed);
-    float driftFalloff = bf_weather_drift_falloff(ctx.data.weatherDriftFalloff, driftLift);
     bool hasWeatherMedium = driftIntensity > 0.001 || squallIntensity > 0.001 || rainSpray > 0.001;
     if (hasWeatherMedium && !bf_weather_sheltered(ctx.data, worldPos)) {
+        float driftLift = bf_weather_gust_lift(driftIntensity, weatherSpeed);
+        float squallLift = bf_weather_gust_lift(squallIntensity, weatherSpeed);
+        float sprayLift = bf_weather_gust_lift(rainSpray, weatherSpeed);
+        float driftFalloff = bf_weather_drift_falloff(ctx.data.weatherDriftFalloff, driftLift);
         float ground = bf_weather_ground_height(ctx.data, worldPos.xz);
         float yAbove = max(worldPos.y - ground, 0.0);
         float driftHeight = max(ctx.data.weatherDriftHeight, 0.1);
         float squallHeight = BF_WEATHER_SQUALL_HEIGHT * (0.72 + 0.55 * squallLift);
         float sprayHeight = (1.4 + 3.2 * rainSpray) * (1.0 + 0.80 * sprayLift);
         if (driftIntensity > 0.001 && yAbove < driftHeight * 2.0) {
-            float profile = bf_weather_drift_profile(
-                worldPos, ground, weatherWind, weatherTime,
-                driftHeight, driftFalloff, sand, driftLift);
             float noise = bf_weather_drift_density_noise(
                 bf_weather_drift_noise(worldPos.xz, weatherWind, weatherTime, driftHeight), sand);
-            float gust = bf_weather_gust_activity(
-                worldPos, ground, weatherWind, weatherTime, sand ? 11.0 : 23.0, driftLift);
-            float densityScale = sand ? BF_WEATHER_DRIFT_DUST_DENSITY : BF_WEATHER_DRIFT_SNOW_DENSITY;
-            driftDensity = densityScale * driftIntensity * profile * noise * gust;
-            weatherColourWeighted += (sand ? BF_WEATHER_DRIFT_DUST_COLOUR : BF_WEATHER_DRIFT_SNOW_COLOUR) *
-                driftDensity;
+            if (noise > 0.0) {
+                float profile = bf_weather_drift_profile(
+                    worldPos, ground, weatherWind, weatherTime,
+                    driftHeight, driftFalloff, sand, driftLift);
+                float gust = bf_weather_gust_activity(
+                    worldPos, ground, weatherWind, weatherTime, sand ? 11.0 : 23.0, driftLift);
+                float densityScale = sand ? BF_WEATHER_DRIFT_DUST_DENSITY : BF_WEATHER_DRIFT_SNOW_DENSITY;
+                driftDensity = densityScale * driftIntensity * profile * noise * gust;
+                weatherColourWeighted += (sand ? BF_WEATHER_DRIFT_DUST_COLOUR : BF_WEATHER_DRIFT_SNOW_COLOUR) *
+                    driftDensity;
+            }
         }
         if (squallIntensity > 0.001 && yAbove < squallHeight) {
             float front = bf_weather_front(worldPos.xz, weatherWind, weatherTime);
@@ -218,15 +218,17 @@ void main() {
         // Wind-driven rain spray: a low, gusty ground-hugging veil of blown water
         // that reads differently from the tall squall wall and clears in lulls.
         if (rainSpray > 0.001 && yAbove < sprayHeight * 2.0) {
-            float sprayFalloff = max(2.5 / max(sprayHeight, 0.1), 0.02);
-            float profile = bf_weather_drift_profile(
-                worldPos, ground, weatherWind, weatherTime, sprayHeight, sprayFalloff, false, sprayLift);
             float noise = bf_weather_rain_spray_noise(bf_weather_drift_noise(
                 worldPos.xz + vec2(17.0, -9.0), weatherWind, weatherTime, sprayHeight));
-            float gust = bf_weather_gust_activity(
-                worldPos, ground, weatherWind, weatherTime, 53.0, sprayLift);
-            sprayDensity = BF_WEATHER_RAIN_SPRAY_DENSITY * rainSpray * profile * noise * gust;
-            weatherColourWeighted += BF_WEATHER_RAIN_SPRAY_COLOUR * sprayDensity;
+            if (noise > 0.0) {
+                float sprayFalloff = max(2.5 / max(sprayHeight, 0.1), 0.02);
+                float profile = bf_weather_drift_profile(
+                    worldPos, ground, weatherWind, weatherTime, sprayHeight, sprayFalloff, false, sprayLift);
+                float gust = bf_weather_gust_activity(
+                    worldPos, ground, weatherWind, weatherTime, 53.0, sprayLift);
+                sprayDensity = BF_WEATHER_RAIN_SPRAY_DENSITY * rainSpray * profile * noise * gust;
+                weatherColourWeighted += BF_WEATHER_RAIN_SPRAY_COLOUR * sprayDensity;
+            }
         }
     }
     float weatherDensity = driftDensity + squallDensity + sprayDensity;
@@ -239,6 +241,8 @@ void main() {
     float transmittance = exp(-extinction * sliceLength);
     float absorbed = 1.0 - transmittance;
 
+    vec3 rayDir = normalize(worldPos - cam.eye.xyz);
+    Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
     vec3 sunDir = vec3(ctx.data.sunDirX, ctx.data.sunDirY, ctx.data.sunDirZ);
     if (dot(sunDir, sunDir) < 0.25) sunDir = normalize(vec3(0.55, 0.55, -0.45));
     sunDir = normalize(sunDir);

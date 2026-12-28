@@ -20,6 +20,7 @@ gpu_store_init :: proc(store: ^GPU_Resource_Store, allocator := context.allocato
 	store.material_by_name = make(map[u64]GPU_Material_ID, allocator)
 	store.texture_by_asset = make(map[Asset_ID]GPU_Texture_ID, allocator)
 	store.revision = 1
+	store.geometry_revision = 1
 	store.initialized = true
 	return true
 }
@@ -65,12 +66,14 @@ gpu_model_register :: proc(
 		socket_nodes_destroy(store.models[u32(existing)].socket_nodes, store.allocator)
 		store.models[u32(existing)] = model
 		store.revision += 1
+		store.geometry_revision += 1
 		return existing
 	}
 	append(&store.models, model)
 	id := GPU_Model_ID(len(store.models) - 1)
 	store.model_by_asset[asset] = id
 	store.revision += 1
+	store.geometry_revision += 1
 	return id
 }
 
@@ -82,6 +85,7 @@ gpu_model_unregister :: proc(store: ^GPU_Resource_Store, asset: Asset_ID) -> boo
 	store.models[u32(id)] = {}
 	delete_key(&store.model_by_asset, asset)
 	store.revision += 1
+	store.geometry_revision += 1
 	return true
 }
 
@@ -109,12 +113,14 @@ gpu_mesh_register :: proc(
 	if existing, ok := store.mesh_by_asset[asset]; ok {
 		store.meshes[u32(existing)] = mesh
 		store.revision += 1
+		store.geometry_revision += 1
 		return existing
 	}
 	append(&store.meshes, mesh)
 	id := GPU_Mesh_ID(len(store.meshes) - 1)
 	store.mesh_by_asset[asset] = id
 	store.revision += 1
+	store.geometry_revision += 1
 	return id
 }
 
@@ -125,6 +131,7 @@ gpu_mesh_unregister :: proc(store: ^GPU_Resource_Store, asset: Asset_ID) -> bool
 	store.meshes[u32(id)] = {}
 	delete_key(&store.mesh_by_asset, asset)
 	store.revision += 1
+	store.geometry_revision += 1
 	return true
 }
 

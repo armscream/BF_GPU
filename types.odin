@@ -112,6 +112,10 @@ GPU_Resource_Store :: struct {
 	// Bumped when an asset -> GPU id mapping changes so extraction can cheaply
 	// detect that pending assets are worth re-resolving.
 	revision:          u64,
+	// Bumped only when model/mesh geometry changes. Consumers that depend on
+	// scene spatial bounds (weather roof raster) skip rebuilds for material or
+	// texture-only churn.
+	geometry_revision: u64,
 }
 
 // Renderer-owned CPU projection of the ECS state it cares about. Every entry is
