@@ -507,6 +507,34 @@ renderer_service_set_climate_settings :: proc(settings: ^Core.Climate_Settings) 
 	BF_GPU_STATE.module.climate = next
 }
 
+renderer_service_weather_preview_settings :: proc(out: ^Core.Weather_Preview_Settings) {
+	if out == nil do return
+	out^ = BF_GPU_STATE.module.weather_preview
+}
+
+renderer_service_set_weather_preview_settings :: proc(settings: ^Core.Weather_Preview_Settings) {
+	if settings == nil {
+		BF_GPU_STATE.module.weather_preview = Core.weather_preview_default()
+		return
+	}
+	next := settings^
+	next.overcast = clamp(next.overcast, 0.0, 1.0)
+	next.storm = clamp(next.storm, 0.0, 1.0)
+	next.wind_speed = max(next.wind_speed, 0.0)
+	next.humidity = clamp(next.humidity, 0.0, 1.0)
+	next.dust = clamp(next.dust, 0.0, 1.0)
+	if u8(next.precip_type) > u8(Core.Precip_Type.Dust) do next.precip_type = .None
+	next.precip_intensity = clamp(next.precip_intensity, 0.0, 1.0)
+	next.lightning = clamp(next.lightning, 0.0, 1.0)
+	next.wetness = clamp(next.wetness, 0.0, 1.0)
+	next.snow_cover = clamp(next.snow_cover, 0.0, 1.0)
+	next.dust_cover = clamp(next.dust_cover, 0.0, 1.0)
+	next.puddles = clamp(next.puddles, 0.0, 1.0)
+	if !(next.weather_time_s >= 0.0) do next.weather_time_s = 0.0
+	if next.weather_time_s > 1_000_000.0 do next.weather_time_s = 1_000_000.0
+	BF_GPU_STATE.module.weather_preview = next
+}
+
 renderer_service_set_post_settings :: proc(settings: ^Core.Renderer_Post_Settings) {
 	if settings == nil do return
 	prev := BF_GPU_STATE.module.settings.post
@@ -1198,6 +1226,8 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.set_volumetric_fog_settings = renderer_service_set_volumetric_fog_settings
 	svc.climate_settings = renderer_service_climate_settings
 	svc.set_climate_settings = renderer_service_set_climate_settings
+	svc.weather_preview_settings = renderer_service_weather_preview_settings
+	svc.set_weather_preview_settings = renderer_service_set_weather_preview_settings
 	svc.set_debug_settings = renderer_set_debug_settings
 	svc.graphics_settings     = renderer_service_graphics_settings
 	svc.set_graphics_settings = renderer_service_set_graphics_settings

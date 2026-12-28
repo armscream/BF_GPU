@@ -49,6 +49,8 @@ Module_State :: struct {
 	atmosphere:      Core.Atmosphere_Settings,
 	climate:         Core.Climate_Settings,
 	volumetric_fog:  Core.Volumetric_Fog_Settings,
+	// Transient editor/harness preview (clock scrub and forced day/cover).
+	weather_preview: Core.Weather_Preview_Settings,
 	// Per-frame day weather derived from atmosphere.day_seed inside the map
 	// climate, plus the effective atmosphere the sky, terrain and rigs evaluate.
 	weather:             Core.Day_Weather,
@@ -389,6 +391,7 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 	s.atmosphere = Core.atmosphere_settings_default()
 	s.climate = Core.climate_settings_default()
 	s.volumetric_fog = Core.volumetric_fog_settings_default()
+	s.weather_preview = Core.weather_preview_default()
 	s.weather = Core.weather_day_sample(s.atmosphere, s.climate)
 	s.effective_atmosphere = Core.atmosphere_apply_weather(s.atmosphere, s.weather)
 	s.settings  = sanitize_gpu_settings(settings)
@@ -1220,90 +1223,62 @@ renderer_weather_sync :: proc(s: ^Module_State) {
 		if value, ok := strconv.parse_f32(env); ok do climate.dust_bias = clamp(value, -1.0, 1.0)
 	}
 	s.weather = Core.weather_day_sample(atmo, climate)
+	// Editor/harness preview layer first, then env smoke knobs on top.
+	if ov, ok := Core.weather_preview_overrides(s.weather_preview); ok {
+		Core.weather_apply_overrides(&s.weather, ov)
+	}
 	// Direct weather field overrides for live tuning/smoke runs. Applied after
 	// the seeded sample so a capture can force rain/snow/storm/dust days.
+	env_ov: Core.Weather_Overrides
 	if env := os.get_env_alloc("BF_GPU_WEATHER_OVERCAST", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do s.weather.overcast = clamp(value, 0.0, 1.0)
+		if value, ok := strconv.parse_f32(env); ok {
+			env_ov.has_overcast = true
+			env_ov.overcast = value
+		}
 	}
 	if env := os.get_env_alloc("BF_GPU_WEATHER_STORM", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do s.weather.storm_intensity = clamp(value, 0.0, 1.0)
+		if value, ok := strconv.parse_f32(env); ok {
+			env_ov.has_storm = true
+			env_ov.storm = value
+		}
 	}
 	if env := os.get_env_alloc("BF_GPU_WEATHER_WIND", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do s.weather.wind_speed = max(value, 0.0)
+		if value, ok := strconv.parse_f32(env); ok {
+			env_ov.has_wind_speed = true
+			env_ov.wind_speed = value
+		}
 	}
 	if env := os.get_env_alloc("BF_GPU_WEATHER_WIND_DIRECTION", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do s.weather.wind_direction = value
+		if value, ok := strconv.parse_f32(env); ok {
+			env_ov.has_wind_direction = true
+			env_ov.wind_direction = value
+		}
 	}
-	phase_override := false
 	if env := os.get_env_alloc("BF_GPU_WEATHER_DUST", context.temp_allocator); len(env) > 0 {
 		if value, ok := strconv.parse_f32(env); ok {
-			v := clamp(value, 0.0, 1.0)
-			s.weather.dust_intensity = v
-			if v > 0.0 {
-				s.weather.precip_type = .Dust
-				phase_override = true
-			} else if s.weather.precip_type == .Dust {
-				s.weather.precip_type = .None
-				phase_override = true
-			}
+			env_ov.has_dust = true
+			env_ov.dust = value
 		}
 	}
 	if env := os.get_env_alloc("BF_GPU_WEATHER_HUMIDITY", context.temp_allocator); len(env) > 0 {
-		if value, ok := strconv.parse_f32(env); ok do s.weather.humidity = clamp(value, 0.0, 1.0)
+		if value, ok := strconv.parse_f32(env); ok {
+			env_ov.has_humidity = true
+			env_ov.humidity = value
+		}
 	}
-	intensity_forced := false
-	forced_intensity := s.weather.precip_intensity
 	if env := os.get_env_alloc("BF_GPU_WEATHER_PRECIP_INTENSITY", context.temp_allocator); len(env) > 0 {
 		if value, ok := strconv.parse_f32(env); ok {
-			forced_intensity = clamp(value, 0.0, 1.0)
-			intensity_forced = true
-			s.weather.precip_intensity = forced_intensity
+			env_ov.has_precip_intensity = true
+			env_ov.precip_intensity = value
 		}
 	}
-	type_forced := false
 	if env := os.get_env_alloc("BF_GPU_WEATHER_PRECIP_TYPE", context.temp_allocator); len(env) > 0 {
 		if value, ok := strconv.parse_uint(env); ok {
-			s.weather.precip_type = Core.Precip_Type(min(value, uint(Core.Precip_Type.Dust)))
-			type_forced = true
+			env_ov.has_precip_type = true
+			env_ov.precip_type = Core.Precip_Type(min(value, uint(Core.Precip_Type.Dust)))
 		}
 	}
-	if type_forced || intensity_forced || phase_override {
-		s.weather.rain_intensity = 0
-		s.weather.snow_intensity = 0
-		switch s.weather.precip_type {
-		case .Rain:
-			s.weather.rain_intensity = forced_intensity
-			s.weather.dust_intensity = 0
-			s.weather.precip_intensity = forced_intensity
-		case .Snow:
-			s.weather.snow_intensity = forced_intensity
-			s.weather.dust_intensity = 0
-			s.weather.precip_intensity = forced_intensity
-		case .Sleet:
-			s.weather.rain_intensity = forced_intensity * 0.5
-			s.weather.snow_intensity = forced_intensity * 0.5
-			s.weather.dust_intensity = 0
-			s.weather.precip_intensity = forced_intensity
-		case .Dust:
-			if forced_intensity > 0.0 {
-				s.weather.dust_intensity = max(s.weather.dust_intensity, forced_intensity)
-			}
-			if s.weather.dust_intensity <= 0.0 do s.weather.dust_intensity = 1.0
-			s.weather.precip_intensity = max(forced_intensity, s.weather.dust_intensity)
-		case .None:
-			s.weather.dust_intensity = 0
-			s.weather.precip_intensity = 0
-		}
-		s.weather.rain_intensity = clamp(s.weather.rain_intensity, 0.0, 1.0)
-		s.weather.snow_intensity = clamp(s.weather.snow_intensity, 0.0, 1.0)
-		s.weather.precip_accum_rate = clamp(
-			0.65 * s.weather.rain_intensity + 0.35 * s.weather.snow_intensity, 0.0, 1.0)
-		s.weather.wetness_rate = Core.WEATHER_WETNESS_RISE_RATE * s.weather.precip_accum_rate
-		if type_forced {
-			s.weather.snow_cover_equilibrium =
-				s.weather.precip_type == .Snow || s.weather.precip_type == .Sleet ? 1.0 : 0.0
-		}
-	}
+	Core.weather_apply_overrides(&s.weather, env_ov)
 	// Refresh the aerosol tint, haze/mie scales and visibility from the current
 	// drivers so forced dust/precipitation days render with consistent optics.
 	Core.weather_derive_optics(climate, &s.weather)
@@ -1563,6 +1538,12 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	s.weather_surface = Core.weather_surface_step(
 		s.weather_surface, weather, s.frame_dt, sun_factor,
 	)
+	if s.weather_preview.cover_override {
+		s.weather_surface.wetness = clamp(s.weather_preview.wetness, 0.0, 1.0)
+		s.weather_surface.puddles = clamp(s.weather_preview.puddles, 0.0, 1.0)
+		s.weather_surface.snow_cover = clamp(s.weather_preview.snow_cover, 0.0, 1.0)
+		s.weather_surface.dust_cover = clamp(s.weather_preview.dust_cover, 0.0, 1.0)
+	}
 	// Live tuning knobs for surface cover captures (applied after the step so a
 	// smoke run can inspect any cover level directly).
 	if env := os.get_env_alloc("BF_GPU_WEATHER_SNOW_COVER", context.temp_allocator); len(env) > 0 {
@@ -1712,7 +1693,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// Weather motion (rain fall, drift, fronts, gusts) follows accumulated wall
 	// clock time so it is frame-rate independent instead of locked to 60 Hz
 	// frame index.
-	fc.weather_time = s.frame_time
+	fc.weather_time = Core.weather_preview_time(s.weather_preview, s.frame_time)
 	fc.weather_ambient_temp_c = weather.ambient_temp_c
 	fc.weather_wind_temp_c = weather.wind_temp_c
 	fc.weather_wind_chill_c = weather.wind_chill_c
@@ -1765,6 +1746,12 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		terrain_height_field_sync(fc)
 		weather_roof_field_sync(fc, s, eye, have_eye)
 		s.weather_lightning = Core.weather_lightning_at(weather, eye, fc.weather_time)
+		if s.weather_preview.day_override && s.weather_preview.lightning > 0.0 {
+			s.weather_lightning = Core.Weather_Lightning{
+				intensity = clamp(s.weather_preview.lightning, 0.0, 1.0),
+				seed      = s.weather_preview.lightning_seed,
+			}
+		}
 		if env := os.get_env_alloc("BF_GPU_WEATHER_LIGHTNING", context.temp_allocator); len(env) > 0 {
 			if value, ok := strconv.parse_f32(env); ok && value > 0 {
 				seed := u32(0x9E3779B9)
