@@ -1330,9 +1330,20 @@ Gpu_Frame_Global_Context :: struct {
 	_cloud_shadow_near_pad:        u32,
 	weather_lightning:             f32,
 	weather_lightning_seed:        u32,
+
+	// Whole-world flat terrain heightfield (cells+1)^2 samples, row-major world
+	// Y. Lets fog/drift cells sample local ground height instead of the single
+	// per-frame camera ground. Valid only for flat maps; tiled maps fall back.
+	terrain_height_buffer_addr:    u64,
+	terrain_height_origin_x:       f32,
+	terrain_height_origin_z:       f32,
+	terrain_height_cell_size:      f32,
+	terrain_height_cells:          u32,
+	terrain_height_valid:          u32,
+	_terrain_height_pad:           u32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 2008)
+#assert(size_of(Gpu_Frame_Global_Context) == 2040)
 #assert(offset_of(Gpu_Frame_Global_Context, forward_plus_full_pool) == 1872)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_time) == 1880)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_ambient_temp_c) == 1884)
@@ -1362,6 +1373,13 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, cloud_shadow_near_valid) == 1992)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_lightning) == 2000)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_lightning_seed) == 2004)
+#assert(offset_of(Gpu_Frame_Global_Context, terrain_height_buffer_addr) == 2008)
+#assert(offset_of(Gpu_Frame_Global_Context, terrain_height_origin_x) == 2016)
+#assert(offset_of(Gpu_Frame_Global_Context, terrain_height_origin_z) == 2020)
+#assert(offset_of(Gpu_Frame_Global_Context, terrain_height_cell_size) == 2024)
+#assert(offset_of(Gpu_Frame_Global_Context, terrain_height_cells) == 2028)
+#assert(offset_of(Gpu_Frame_Global_Context, terrain_height_valid) == 2032)
+#assert(offset_of(Gpu_Frame_Global_Context, _terrain_height_pad) == 2036)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_buffer_addr) == 1840)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_origin_x) == 1848)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_size) == 1860)

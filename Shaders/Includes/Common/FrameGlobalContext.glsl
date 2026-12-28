@@ -62,6 +62,10 @@ struct FogVolume {
 };
 layout(buffer_reference, std430) readonly buffer FogVolumeBuffer { FogVolume data[]; };
 
+// Whole-world flat terrain heightfield for per-cell fog/drift ground sampling.
+// Row-major (cells+1)^2 world-Y samples; mirrors Gpu_Frame_Global_Context.
+layout(buffer_reference, std430) readonly buffer WeatherTerrainHeightBuffer { float data[]; };
+
 // NVG_AutogateBuffer and per-extension parameters are declared by extensions.
 
 struct FrameGlobalContext {
@@ -500,6 +504,14 @@ struct FrameGlobalContext {
 	    uint cloudShadowNearPad;
 	    float weatherLightning;
 	    uint weatherLightningSeed;
+	    // Whole-world flat terrain heightfield and its world-space window.
+	    WeatherTerrainHeightBuffer terrainHeightBufferAddr;
+	    float terrainHeightOriginX;
+	    float terrainHeightOriginZ;
+	    float terrainHeightCellSize;
+	    uint terrainHeightCells;
+	    uint terrainHeightValid;
+	    uint terrainHeightPad;
 	};
 
 #ifndef __cplusplus

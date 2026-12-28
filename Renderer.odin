@@ -1184,7 +1184,117 @@ renderer_weather_sync :: proc(s: ^Module_State) {
 		if value, ok := strconv.parse_f32(env); ok do atmo.rayleigh = value
 	}
 	if !vulkan_atmosphere_available() && atmo.mode != .HDRI do atmo.mode = .HDRI
-	s.weather = Core.weather_day_sample(atmo, s.climate)
+	climate := s.climate
+	if env := os.get_env_alloc("BF_GPU_BIOME", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_uint(env); ok {
+			climate.biome = Core.Climate_Biome(min(value, uint(Core.CLIMATE_BIOME_COUNT - 1)))
+		}
+	}
+	if env := os.get_env_alloc("BF_GPU_SEASON", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_uint(env); ok {
+			climate.season = Core.Climate_Season(min(value, uint(Core.CLIMATE_SEASON_COUNT - 1)))
+		}
+	}
+	if env := os.get_env_alloc("BF_GPU_TEMP_OFFSET", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do climate.temp_offset_c = value
+	}
+	if env := os.get_env_alloc("BF_GPU_PRECIP_BIAS", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do climate.precip_bias = clamp(value, -1.0, 1.0)
+	}
+	if env := os.get_env_alloc("BF_GPU_HUMIDITY_BIAS", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do climate.humidity_bias = clamp(value, -1.0, 1.0)
+	}
+	if env := os.get_env_alloc("BF_GPU_WIND_BIAS", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do climate.wind_bias = clamp(value, -1.0, 1.0)
+	}
+	if env := os.get_env_alloc("BF_GPU_DUST_BIAS", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do climate.dust_bias = clamp(value, -1.0, 1.0)
+	}
+	s.weather = Core.weather_day_sample(atmo, climate)
+	// Direct weather field overrides for live tuning/smoke runs. Applied after
+	// the seeded sample so a capture can force rain/snow/storm/dust days.
+	if env := os.get_env_alloc("BF_GPU_WEATHER_OVERCAST", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do s.weather.overcast = clamp(value, 0.0, 1.0)
+	}
+	if env := os.get_env_alloc("BF_GPU_WEATHER_STORM", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do s.weather.storm_intensity = clamp(value, 0.0, 1.0)
+	}
+	if env := os.get_env_alloc("BF_GPU_WEATHER_WIND", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do s.weather.wind_speed = max(value, 0.0)
+	}
+	phase_override := false
+	if env := os.get_env_alloc("BF_GPU_WEATHER_DUST", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok {
+			v := clamp(value, 0.0, 1.0)
+			s.weather.dust_intensity = v
+			if v > 0.0 {
+				s.weather.precip_type = .Dust
+				phase_override = true
+			} else if s.weather.precip_type == .Dust {
+				s.weather.precip_type = .None
+				phase_override = true
+			}
+		}
+	}
+	if env := os.get_env_alloc("BF_GPU_WEATHER_HUMIDITY", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok do s.weather.humidity = clamp(value, 0.0, 1.0)
+	}
+	intensity_forced := false
+	forced_intensity := s.weather.precip_intensity
+	if env := os.get_env_alloc("BF_GPU_WEATHER_PRECIP_INTENSITY", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_f32(env); ok {
+			forced_intensity = clamp(value, 0.0, 1.0)
+			intensity_forced = true
+			s.weather.precip_intensity = forced_intensity
+		}
+	}
+	type_forced := false
+	if env := os.get_env_alloc("BF_GPU_WEATHER_PRECIP_TYPE", context.temp_allocator); len(env) > 0 {
+		if value, ok := strconv.parse_uint(env); ok {
+			s.weather.precip_type = Core.Precip_Type(min(value, uint(Core.Precip_Type.Dust)))
+			type_forced = true
+		}
+	}
+	if type_forced || intensity_forced || phase_override {
+		s.weather.rain_intensity = 0
+		s.weather.snow_intensity = 0
+		switch s.weather.precip_type {
+		case .Rain:
+			s.weather.rain_intensity = forced_intensity
+			s.weather.dust_intensity = 0
+			s.weather.precip_intensity = forced_intensity
+		case .Snow:
+			s.weather.snow_intensity = forced_intensity
+			s.weather.dust_intensity = 0
+			s.weather.precip_intensity = forced_intensity
+		case .Sleet:
+			s.weather.rain_intensity = forced_intensity * 0.5
+			s.weather.snow_intensity = forced_intensity * 0.5
+			s.weather.dust_intensity = 0
+			s.weather.precip_intensity = forced_intensity
+		case .Dust:
+			if forced_intensity > 0.0 {
+				s.weather.dust_intensity = max(s.weather.dust_intensity, forced_intensity)
+			}
+			if s.weather.dust_intensity <= 0.0 do s.weather.dust_intensity = 1.0
+			s.weather.precip_intensity = max(forced_intensity, s.weather.dust_intensity)
+		case .None:
+			s.weather.dust_intensity = 0
+			s.weather.precip_intensity = 0
+		}
+		s.weather.rain_intensity = clamp(s.weather.rain_intensity, 0.0, 1.0)
+		s.weather.snow_intensity = clamp(s.weather.snow_intensity, 0.0, 1.0)
+		s.weather.precip_accum_rate = clamp(
+			0.65 * s.weather.rain_intensity + 0.35 * s.weather.snow_intensity, 0.0, 1.0)
+		s.weather.wetness_rate = Core.WEATHER_WETNESS_RISE_RATE * s.weather.precip_accum_rate
+		if type_forced {
+			s.weather.snow_cover_equilibrium =
+				s.weather.precip_type == .Snow || s.weather.precip_type == .Sleet ? 1.0 : 0.0
+		}
+	}
+	// Refresh the aerosol tint, haze/mie scales and visibility from the current
+	// drivers so forced dust/precipitation days render with consistent optics.
+	Core.weather_derive_optics(climate, &s.weather)
 	s.effective_atmosphere = Core.atmosphere_apply_weather(atmo, s.weather)
 }
 
@@ -1614,7 +1724,17 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		}
 		wind_field_sync(fc, atmo, eye, have_eye)
 		cloud_shadow_sync(fc, eye, have_eye)
+		terrain_height_field_sync(fc)
 		s.weather_lightning = Core.weather_lightning_at(weather, eye, fc.weather_time)
+		if env := os.get_env_alloc("BF_GPU_WEATHER_LIGHTNING", context.temp_allocator); len(env) > 0 {
+			if value, ok := strconv.parse_f32(env); ok && value > 0 {
+				seed := u32(0x9E3779B9)
+				if seed_env := os.get_env_alloc("BF_GPU_WEATHER_LIGHTNING_SEED", context.temp_allocator); len(seed_env) > 0 {
+					if seed_value, seed_ok := strconv.parse_uint(seed_env); seed_ok do seed = u32(seed_value)
+				}
+				s.weather_lightning = Core.Weather_Lightning{intensity = clamp(value, 0.0, 1.0), seed = seed}
+			}
+		}
 		fc.weather_lightning = s.weather_lightning.intensity
 		fc.weather_lightning_seed = s.weather_lightning.seed
 		if s.weather_lightning.intensity > 0.0 {

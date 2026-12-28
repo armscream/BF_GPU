@@ -21,6 +21,11 @@ layout(buffer_reference, std430) buffer FroxelGridBuffer {
     vec4 cells[];
 };
 
+// Analytic height-fog temporal history: previous frame's camera view-projection.
+layout(buffer_reference, std430) readonly buffer AnalyticFogPrevBuffer {
+    mat4 viewProj[];
+};
+
 // Luminance range mapped onto the 256 histogram bins.
 #define BF_EXPOSURE_LOG_MIN -8.0
 #define BF_EXPOSURE_LOG_MAX  8.0
@@ -39,6 +44,8 @@ layout(buffer_reference, std430) buffer FroxelGridBuffer {
 #define BF_POST_FLAG_FXAA_SHARPEN_ONLY (1u << 5)
 // Screen-space god-ray overlay is active for the composite.
 #define BF_POST_FLAG_GODRAYS_ACTIVE (1u << 6)
+// Precomputed analytic height-fog target is active for the composite.
+#define BF_POST_FLAG_ANALYTIC_FOG_ACTIVE (1u << 7)
 
 
 #endif

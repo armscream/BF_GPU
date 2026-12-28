@@ -77,7 +77,8 @@ void main() {
         vec2 offs = vec2(
             (precip_unit(spawnSeed, 1u) - 0.5) * 2.0 * radius,
             (precip_unit(spawnSeed, 2u) - 0.5) * 2.0 * radius);
-        vec3 center = vec3(eye.x + offs.x, ctx.data.weatherDriftBase + 0.02, eye.z + offs.y);
+        		vec2 splashXZ = eye.xz + offs;
+        		vec3 center = vec3(splashXZ.x, bf_weather_ground_height(ctx.data, splashXZ) + 0.02, splashXZ.y);
         float mod = clamp(
             intensity * bf_weather_precip_modulation(ctx.data, center.xz, time), 0.0, 1.0);
         float size = mix(0.05, 0.26, phase);
@@ -158,11 +159,12 @@ void main() {
     // or sparser density when the view moves. Near the ground the volume base is
     // raised to the camera's ground plane so precipitation stops at the surface
     // instead of falling through it.
-    float ground = ctx.data.weatherDriftBase;
-    vec3 center = vec3(eye.x, max(eye.y, ground + box.y * 0.5), eye.z);
+    float cameraGround = bf_weather_ground_height(ctx.data, eye.xz);
+    vec3 center = vec3(eye.x, max(eye.y, cameraGround + box.y * 0.5), eye.z);
     vec3 rel = p - center;
     rel = mod(rel + box * 0.5, box) - box * 0.5;
     vec3 world = center + rel;
+    float ground = bf_weather_ground_height(ctx.data, world.xz);
     float groundFade = smoothstep(ground, ground + 0.10, world.y);
 
     // Sub-day fronts and storm cells modulate the local intensity so squalls

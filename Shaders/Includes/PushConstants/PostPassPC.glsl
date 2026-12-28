@@ -38,6 +38,15 @@ struct PostPassPC {
     float sharpen;
     // Directional shadow cascade table for analytic-fog shadowing.
     ShadowCascadeBuffer shadowCascadeBufferAddr;
+    // AnalyticFog temporal reprojection state (unused by other passes).
+    // analyticFogTarget selects the fog history target: 0 = A (binding 17),
+    // 1 = B (binding 18). The previous camera matrix lives in a small storage
+    // buffer to keep the push constant block within the 128-byte minimum.
+    AnalyticFogPrevBuffer fogPrevViewProjAddr;
+    uint historyValid;
+    float temporalWeight;
+    uint analyticFogTarget;
+    uint pcPad;
 };
 
 #endif

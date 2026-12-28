@@ -2,6 +2,7 @@
 #define BF_GPU_INCLUDES_COMMON_WEATHER_GLSL
 
 #include "FrameGlobalContext.glsl"
+#include "Wind.glsl"
 
 // Weather/temperature coupling shared by the thermal shaders. Constants mirror
 // Core/atmosphere.odin (WEATHER_THERMAL_*_C and WEATHER_FLAG_*).
@@ -20,13 +21,15 @@ const uint WEATHER_FLAG_SQUALL = 128u;
 const uint WEATHER_FLAG_LIGHTNING = 256u;
 
 // Mirrors Core/atmosphere.odin WEATHER_DRIFT_* / WEATHER_SQUALL_* constants.
-const float BF_WEATHER_DRIFT_DUST_DENSITY = 0.085;
-const float BF_WEATHER_DRIFT_SNOW_DENSITY = 0.030;
+const float BF_WEATHER_DRIFT_DUST_DENSITY = 0.050;
+const float BF_WEATHER_DRIFT_SNOW_DENSITY = 0.110;
 const float BF_WEATHER_SQUALL_DENSITY = 0.050;
+const float BF_WEATHER_RAIN_SPRAY_DENSITY = 0.055;
 const float BF_WEATHER_SQUALL_HEIGHT = 90.0;
-const vec3 BF_WEATHER_DRIFT_DUST_COLOUR = vec3(0.72, 0.56, 0.36);
-const vec3 BF_WEATHER_DRIFT_SNOW_COLOUR = vec3(0.80, 0.86, 0.94);
-const vec3 BF_WEATHER_SQUALL_COLOUR = vec3(0.56, 0.60, 0.66);
+const vec3 BF_WEATHER_DRIFT_DUST_COLOUR = vec3(0.78, 0.55, 0.30);
+const vec3 BF_WEATHER_DRIFT_SNOW_COLOUR = vec3(0.86, 0.92, 0.99);
+const vec3 BF_WEATHER_SQUALL_COLOUR = vec3(0.44, 0.49, 0.57);
+const vec3 BF_WEATHER_RAIN_SPRAY_COLOUR = vec3(0.54, 0.60, 0.68);
 
 // Mirrors Core.Precip_Type ordinals.
 const uint BF_PRECIP_NONE = 0u;
@@ -191,6 +194,99 @@ float bf_weather_drift_noise(vec2 worldXZ, vec2 wind, float time, float height) 
     return clamp(0.35 + 1.05 * (0.62 * n1 + 0.38 * n2), 0.0, 1.8);
 }
 
+// Sand billows are patchier than soft blowing-snow streamers: remap the shared
+// drift noise to widen the gaps and concentrate the dense dust walls.
+float bf_weather_drift_density_noise(float noise, bool sand) {
+    if (!sand) return noise;
+    return smoothstep(0.25, 1.55, noise) * 1.55;
+}
+
+// Gust activity for a blowing weather medium at a world position. Combines the
+// shared stateless wind gust train (the same pulses foliage and precipitation
+// feel) with advected large-scale gust sheets so dust, snow and rain mist pass
+// through in bursts with clear gaps instead of blanketing the whole scene.
+float bf_weather_gust_activity(vec3 worldPos, vec2 meanWind, float time, float seedOffset) {
+    float speed = length(meanWind);
+    vec2 dir = speed > 1e-4 ? meanWind / speed : vec2(1.0, 0.0);
+    vec2 across = vec2(-dir.y, dir.x);
+    float advSpeed = max(speed * 0.45, 0.6);
+    vec2 p = worldPos.xz - dir * (time * advSpeed);
+    vec2 lac = vec2(dot(p, dir), dot(p, across));
+    // Large-scale gust events open clear lulls between blowing regions, while
+    // the sheets and laces below break each event into noisy wind streamers.
+    float event = bf_weather_value_noise(
+        vec2(lac.x / 280.0 - time * 0.05, lac.y / 160.0) + vec2(seedOffset + 9.3, 1.1), 389);
+    float eventEnv = smoothstep(0.38, 0.68, event);
+    // Gust sheets run long downwind and break up across and with height; laces
+    // and vanes add finer wind-aligned streamers so the layer reads as passing
+    // gust wisps rather than a smooth fog bank or vertical columns.
+    float yv = worldPos.y;
+    float sheet = bf_weather_value_noise(
+        vec2(lac.x / 64.0 - time * 0.16, (lac.y + yv * 0.35) / 38.0) + vec2(seedOffset, 4.3), 401);
+    float lace = bf_weather_value_noise(
+        vec2(lac.x / 22.0 - time * 0.42, (lac.y + yv * 0.90) / 13.0) + vec2(seedOffset + 2.1, 7.7), 419);
+    float vane = bf_weather_value_noise(
+        vec2(lac.x / 8.0 - time * 0.90, (lac.y + yv * 1.80) / 4.5) + vec2(seedOffset + 5.7, 2.9), 431);
+    float sheetEnv = smoothstep(0.26, 0.78, 0.46 * sheet + 0.34 * lace + 0.20 * vane);
+    // Shared temporal gust pulse, matching bf_wind_sample_at's timing.
+    float energy = clamp(speed / 10.0, 0.08, 2.6);
+    float coherence = smoothstep(0.5, 1.4, 0.5 * energy);
+    float gustTime = time * pow(max(energy / 0.6, 1.0), 0.6);
+    float pulse = bf_wind_gust(1.0, worldPos, gustTime, int(seedOffset * 13.0), coherence);
+    float burst = clamp(pulse / 0.90, 0.0, 1.8);
+    return clamp(sheetEnv * eventEnv * burst * 3.4, 0.0, 3.2);
+}
+
+// Vertical density profile of the near-ground drift layer above its sampled
+// terrain height. Sand gets a ragged, billowing top edge; snow stays a soft
+// exponential streamer layer.
+float bf_weather_drift_profile(
+    vec3 worldPos, float groundY, vec2 wind, float time,
+    float height, float falloff, bool sand
+) {
+    float yAbove = max(worldPos.y - groundY, 0.0);
+    float h = max(height, 0.1);
+    float profile = exp(-max(falloff, 0.0) * yAbove);
+    profile *= 1.0 - smoothstep(h * 0.75, h * 1.35, yAbove);
+    if (sand) {
+        float speed = length(wind);
+        vec2 dir = speed > 1e-4 ? wind / speed : vec2(1.0, 0.0);
+        vec2 adv = worldPos.xz - dir * (time * max(speed * 0.55, 0.8));
+        float top = bf_weather_value_noise(adv * (1.0 / max(h, 1.0)) + vec2(3.7, 9.1), 311);
+        profile *= mix(0.55, 1.30, smoothstep(0.15, 0.85, top));
+    }
+    return max(profile, 0.0);
+}
+
+// In-scatter radiance of a weather medium lit by the procedural sky. The sky
+// only supplies the illumination level; the medium keeps its own scattering
+// chroma so ochre dust does not wash out into the blue-grey ambient fog.
+// `skyLit` is the already night-scaled sky ambient colour.
+vec3 bf_weather_medium_lit(vec3 mediumColour, vec3 skyLit) {
+    float lum = max(dot(skyLit, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+    return mediumColour * (lum / 0.55) * 0.85;
+}
+
+// Direct-sun in-scatter through the weather medium: dust dims and warms the
+// glow, blowing snow stays cool and bright, a squall front dims it to slate.
+void bf_weather_sun_response(
+    float dustFraction, float snowFraction, float squallFraction,
+    out vec3 tint, out float scale
+) {
+    float sum = dustFraction + snowFraction + squallFraction;
+    if (sum < 1e-4) {
+        tint = vec3(1.0);
+        scale = 1.0;
+        return;
+    }
+    float inv = 1.0 / sum;
+    vec3 dustTint = vec3(1.00, 0.66, 0.34);
+    vec3 snowTint = vec3(0.92, 0.96, 1.04);
+    vec3 squallTint = vec3(0.72, 0.78, 0.90);
+    tint = (dustTint * dustFraction + snowTint * snowFraction + squallTint * squallFraction) * inv;
+    scale = (0.42 * dustFraction + 0.85 * snowFraction + 0.55 * squallFraction) * inv;
+}
+
 // Advected drift flow (mean drift plus curl noise) in m/s. Mirrors
 // Core.weather_flow_at and drives the froxel temporal reprojection.
 const float BF_WEATHER_CURL_SPEED = 1.5;
@@ -261,6 +357,33 @@ vec3 bf_weather_lightning_flash(float intensity, uint seed) {
     float i = clamp(intensity, 0.0, 1.0);
     if (i <= 0.0) return vec3(0.0);
     return bf_weather_lightning_colour(seed) * i;
+}
+
+// Terrain ground height under a world XZ position for per-cell drift/squall and
+// precipitation ground contact. Bilinearly samples the whole-world flat height
+// source; falls back to the frame's weather drift base when unavailable (tiled
+// maps, out of bounds) so the medium still hugs a plausible ground plane.
+float bf_weather_ground_height(FrameGlobalContext w, vec2 worldXZ) {
+    float fallback = w.weatherDriftBase;
+    if (w.terrainHeightValid == 0u) return fallback;
+    float cellSize = max(w.terrainHeightCellSize, 1e-4);
+    float fx = (worldXZ.x - w.terrainHeightOriginX) / cellSize;
+    float fz = (worldXZ.y - w.terrainHeightOriginZ) / cellSize;
+    float cells = float(w.terrainHeightCells);
+    if (fx < 0.0 || fz < 0.0 || fx > cells || fz > cells) return fallback;
+    int width = int(w.terrainHeightCells) + 1;
+    int x0 = int(floor(fx));
+    int z0 = int(floor(fz));
+    int x1 = min(x0 + 1, width - 1);
+    int z1 = min(z0 + 1, width - 1);
+    float tx = fx - float(x0);
+    float tz = fz - float(z0);
+    WeatherTerrainHeightBuffer heights = w.terrainHeightBufferAddr;
+    float h00 = heights.data[z0 * width + x0];
+    float h10 = heights.data[z0 * width + x1];
+    float h01 = heights.data[z1 * width + x0];
+    float h11 = heights.data[z1 * width + x1];
+    return mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
 }
 
 #endif

@@ -1234,6 +1234,39 @@ terrain_mesh_set :: proc(desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	return terrain_mesh_set_at(0, desc)
 }
 
+// terrain_mesh_height_source_info reports the active instance's flat whole-world
+// height source for GPU consumers that need a world-XZ ground reference. Tiled
+// sources have no flat array and return ok = false.
+terrain_mesh_height_source_info :: proc(index: int) -> (
+	samples: int,
+	cells: u32,
+	cell_size: f32,
+	origin: [3]f32,
+	revision: u64,
+	ok: bool,
+) {
+	state := terrain_mesh_state_at(index)
+	if state == nil do return
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+	if state.source_enabled || len(state.heights) == 0 || state.cells == 0 || !(state.cell_size > 0) {
+		return
+	}
+	return len(state.heights), state.cells, state.cell_size, state.origin, state.revision, true
+}
+
+// terrain_mesh_height_source_copy copies the flat whole-world height source into
+// dst under the state lock. It fails when the source is tiled or dst is short.
+terrain_mesh_height_source_copy :: proc(index: int, dst: []f32) -> (revision: u64, ok: bool) {
+	state := terrain_mesh_state_at(index)
+	if state == nil || len(dst) == 0 do return
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+	if state.source_enabled || len(state.heights) == 0 || len(dst) < len(state.heights) do return
+	copy(dst, state.heights)
+	return state.revision, true
+}
+
 // terrain_mesh_edited reports a revision the render thread has not consumed. It
 // is called at frame setup, before culling, so a sculpt edit cannot use the
 // previous frame's terrain depth as an occluder. Tracked per instance.
