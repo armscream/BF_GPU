@@ -844,3 +844,19 @@ weather_precip_instance_count_scales_with_intensity_and_tier :: proc(t: ^testing
 	testing.expect(t, snow > 0 && snow < heavy)
 	testing.expect(t, weather_precip_instance_count(u32(Core.Precip_Type.Sleet), 0.001, false) >= 32)
 }
+
+@(test)
+weather_precip_splash_count_gates_type_intensity_and_tier :: proc(t: ^testing.T) {
+	rain := u32(Core.Precip_Type.Rain)
+	sleet := u32(Core.Precip_Type.Sleet)
+	testing.expect_value(t, weather_precip_splash_count(rain, 1.0, true), u32(0))
+	testing.expect_value(t, weather_precip_splash_count(u32(Core.Precip_Type.None), 1.0, false), u32(0))
+	testing.expect_value(t, weather_precip_splash_count(u32(Core.Precip_Type.Snow), 1.0, false), u32(0))
+	testing.expect_value(t, weather_precip_splash_count(rain, 0.10, false), u32(0))
+	heavy := weather_precip_splash_count(rain, 1.0, false)
+	light := weather_precip_splash_count(rain, 0.40, false)
+	testing.expect_value(t, heavy, WEATHER_PRECIP_SPLASH_MAX_INSTANCES)
+	testing.expect(t, light > 0 && light < heavy)
+	testing.expect(t, weather_precip_splash_count(sleet, 0.60, false) > 0)
+	testing.expect(t, weather_precip_splash_count(rain, 0.16, false) >= 16)
+}

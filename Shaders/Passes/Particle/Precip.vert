@@ -11,11 +11,12 @@
 #include "../../Includes/Common/Camera.glsl"
 #include "../../Includes/Common/Wind.glsl"
 #include "../../Includes/Common/Weather.glsl"
-#include "../../Includes/PushConstants/FrameContextOnlyPC.glsl"
 
 layout(push_constant) uniform PushConstants {
-    FrameContextOnlyPC pc;
-};
+    FrameContextBuffer frameGlobalContextBufferAddr;
+    uint mode;
+    uint pad;
+} pc;
 
 layout(location = 0) out vec2 outUV;
 layout(location = 1) out vec4 outColor;
@@ -50,12 +51,6 @@ void main() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint precipType = ctx.data.weatherPrecipType;
     float intensity = clamp(ctx.data.weatherPrecipIntensity, 0.0, 1.0);
-    if ((precipType != BF_PRECIP_RAIN && precipType != BF_PRECIP_SNOW &&
-         precipType != BF_PRECIP_SLEET) || intensity <= 0.0) {
-        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-        return;
-    }
-
     uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
     if (dense == INVALID_INDEX) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -64,6 +59,54 @@ void main() {
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
     vec3 eye = cam.eye.xyz;
     float time = ctx.data.weatherTime;
+
+    // Mode 1: ground splash ripples where rain/sleet lands. Each instance runs a
+    // short deterministic cycle at a hashed point around the camera.
+    if (pc.mode == 1u) {
+        if ((precipType != BF_PRECIP_RAIN && precipType != BF_PRECIP_SLEET) || intensity <= 0.0) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+        }
+        uint idx = gl_InstanceIndex;
+        float rate = precipType == BF_PRECIP_RAIN ? 1.7 : 1.15;
+        float cycleF = time * rate + precip_unit(idx * 5u + 311u, 0u);
+        float cycleIdx = floor(cycleF);
+        float phase = fract(cycleF);
+        uint spawnSeed = idx * 131u + uint(cycleIdx) * 977u + precipType * 37u;
+        float radius = precipType == BF_PRECIP_RAIN ? 9.0 : 11.0;
+        vec2 offs = vec2(
+            (precip_unit(spawnSeed, 1u) - 0.5) * 2.0 * radius,
+            (precip_unit(spawnSeed, 2u) - 0.5) * 2.0 * radius);
+        vec3 center = vec3(eye.x + offs.x, ctx.data.weatherDriftBase + 0.02, eye.z + offs.y);
+        float mod = clamp(
+            intensity * bf_weather_precip_modulation(ctx.data, center.xz, time), 0.0, 1.0);
+        float size = mix(0.05, 0.26, phase);
+        vec2 corner = PRECIP_CORNERS[gl_VertexIndex % 6u];
+        vec3 pos = center + vec3(corner.x * size, 0.0, corner.y * size);
+        float dist = length(pos - eye);
+        float nearFade = smoothstep(0.8, 2.0, dist);
+        float edge = max(abs(offs.x) / radius, abs(offs.y) / radius);
+        float edgeFade = 1.0 - smoothstep(0.70, 1.0, edge);
+        float lifeFade = smoothstep(0.0, 0.10, phase) * (1.0 - smoothstep(0.72, 1.0, phase));
+        float fade = nearFade * edgeFade * lifeFade * clamp(0.35 + 0.65 * mod, 0.0, 1.0);
+
+        vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
+        vec3 sunRad = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
+        float lightLum = dot(skyAmbient * 0.55 + sunRad * 0.12, vec3(0.2126, 0.7152, 0.0722));
+        float daylight = clamp(lightLum * 0.75, 0.28, 1.35);
+        outUV = corner;
+        outColor = vec4(vec3(0.74, 0.82, 0.94) * daylight, 0.55 * fade);
+        outShape = 2.0 + phase;
+        outViewDepth = -(cam.view * vec4(pos, 1.0)).z;
+        gl_Position = cam.viewProjVulkan * vec4(pos, 1.0);
+        return;
+    }
+
+    if ((precipType != BF_PRECIP_RAIN && precipType != BF_PRECIP_SNOW &&
+         precipType != BF_PRECIP_SLEET) || intensity <= 0.0) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
 
     bool isSnow = precipType == BF_PRECIP_SNOW;
     bool isSleet = precipType == BF_PRECIP_SLEET;

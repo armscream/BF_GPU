@@ -191,6 +191,49 @@ float bf_weather_drift_noise(vec2 worldXZ, vec2 wind, float time, float height) 
     return clamp(0.35 + 1.05 * (0.62 * n1 + 0.38 * n2), 0.0, 1.8);
 }
 
+// Advected drift flow (mean drift plus curl noise) in m/s. Mirrors
+// Core.weather_flow_at and drives the froxel temporal reprojection.
+const float BF_WEATHER_CURL_SPEED = 1.5;
+const float BF_WEATHER_CURL_FEATURE_M = 48.0;
+const int BF_WEATHER_CURL_SEED = 131;
+
+vec2 bf_weather_flow(vec2 worldXZ, vec2 wind, float time) {
+    float speed = length(wind);
+    vec2 dir = speed > 1e-4 ? wind / speed : vec2(1.0, 0.0);
+    float advSpeed = max(speed * 0.55, 0.8);
+    vec2 p = worldXZ - dir * (time * advSpeed);
+    vec2 q = p * (1.0 / BF_WEATHER_CURL_FEATURE_M);
+    float d = 0.02;
+    float dndx = bf_weather_value_noise(q + vec2(d, 0.0), BF_WEATHER_CURL_SEED) -
+                 bf_weather_value_noise(q - vec2(d, 0.0), BF_WEATHER_CURL_SEED);
+    float dndz = bf_weather_value_noise(q + vec2(0.0, d), BF_WEATHER_CURL_SEED) -
+                 bf_weather_value_noise(q - vec2(0.0, d), BF_WEATHER_CURL_SEED);
+    float inv = BF_WEATHER_CURL_SPEED / (2.0 * d);
+    return dir * advSpeed + vec2(dndz, -dndx) * inv;
+}
+
+uint bf_weather_hash32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+// Seeded bolt geometry from a strike seed. Mirrors Core.weather_lightning_bolt.
+void bf_weather_lightning_bolt(uint seed, out float azimuth, out float distanceM, out float lean) {
+    uint h0 = bf_weather_hash32(seed ^ 0x9E3779B9u);
+    uint h1 = bf_weather_hash32(h0 + 0x7F4A7C15u);
+    uint h2 = bf_weather_hash32(h1 + 0x7F4A7C15u);
+    float u0 = float(h0 >> 8) * (1.0 / 16777216.0);
+    float u1 = float(h1 >> 8) * (1.0 / 16777216.0);
+    float u2 = float(h2 >> 8) * (1.0 / 16777216.0);
+    azimuth = u0 * 6.28318530718;
+    distanceM = 320.0 + 800.0 * u1;
+    lean = u2 * 2.0 - 1.0;
+}
+
 // Sub-day precipitation modulation shared by particles and cloud/fog consumers.
 float bf_weather_precip_modulation(FrameGlobalContext w, vec2 worldXZ, float time) {
     vec2 wind = vec2(w.skyWindX, w.skyWindZ);

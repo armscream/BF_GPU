@@ -550,10 +550,20 @@ PC_FroxelFilter :: struct {
 	strength:                         f32,
 	temporal_weight:                  f32,
 	history_valid:                    u32,
-	_pad:                             u32,
+	advect_dt:                        f32,
 }
 
 #assert(size_of(PC_FroxelFilter) == 128)
+
+// Precipitation billboard push constants: mode 0 draws the camera-wrapped
+// rain/snow volume, mode 1 draws ground splash ripples. Matches Precip.vert/frag.
+PC_Precip :: struct {
+	frame_global_context_buffer_addr: u64,
+	mode:                             u32,
+	_pad:                             u32,
+}
+
+#assert(size_of(PC_Precip) == 16)
 
 // Front-to-back froxel column integration push constants.
 PC_FroxelIntegrate :: struct {
@@ -592,6 +602,24 @@ POST_FLAG_GODRAYS_ACTIVE :: u32(1 << 6)
 // uses fewer, larger flakes).
 WEATHER_PRECIP_MAX_INSTANCES :: u32(6144)
 WEATHER_PRECIP_LOW_TIER_INSTANCES :: u32(2048)
+WEATHER_PRECIP_SPLASH_MAX_INSTANCES :: u32(1536)
+
+// weather_precip_splash_count scales ground splash ripples to rain/sleet
+// intensity. Low tier skips them entirely.
+weather_precip_splash_count :: proc(
+	precip_type: u32,
+	intensity: f32,
+	low_tier: bool,
+) -> u32 {
+	if low_tier do return 0
+	if precip_type != u32(Core.Precip_Type.Rain) && precip_type != u32(Core.Precip_Type.Sleet) {
+		return 0
+	}
+	if !(intensity > 0.15) do return 0
+	scale := clamp((intensity - 0.15) / 0.85, 0.0, 1.0)
+	count := u32(math.ceil(f32(WEATHER_PRECIP_SPLASH_MAX_INSTANCES) * scale))
+	return max(count, u32(16))
+}
 
 // weather_precip_instance_count scales the procedural precip draw to the day's
 // precipitation intensity and the active quality tier.
@@ -1473,7 +1501,7 @@ post_chain_build_pipelines :: proc() -> bool {
 	precip_desc.name = "BF_GPU.Post.Precipitation"
 	precip_desc.vertex_shader = shaders[9]
 	precip_desc.fragment_shader = shaders[10]
-	precip_desc.push_constant_size = u32(size_of(PC_Frame_Context_Only))
+	precip_desc.push_constant_size = u32(size_of(PC_Precip))
 	precip_desc.blend_enable = true
 	precip_desc.depth_test = false
 	precip_desc.depth_write = false
@@ -1791,11 +1819,18 @@ post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame
 	post_chain_set_viewport(cmd, st.render_extent)
 	sets := [1]vk.DescriptorSet{st.post_sets[slot]}
 	vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
-	pc := PC_Frame_Context_Only {
+	pc := PC_Precip {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
+		mode                             = 0,
 	}
-	vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Frame_Context_Only)), transmute([^]u8)&pc)
+	vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Precip)), transmute([^]u8)&pc)
 	vk.CmdDraw(cmd, 6, count, 0, 0)
+	splash_count := weather_precip_splash_count(precip_type, intensity, gpu_low_tier())
+	if splash_count > 0 {
+		pc.mode = 1
+		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Precip)), transmute([^]u8)&pc)
+		vk.CmdDraw(cmd, 6, splash_count, 0, 0)
+	}
 	vk.CmdEndRendering(cmd)
 
 	post_chain_transition_color(cmd, st.hdr.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
@@ -2502,6 +2537,7 @@ post_chain_record_froxel :: proc(
 			strength                         = clamp(vfog.filter_strength, 0.0, 1.0),
 			temporal_weight                  = 0.82,
 			history_valid                    = history_valid ? 1 : 0,
+			advect_dt                        = history_valid ? clamp(f32(BF_GPU_STATE.module.frame_dt), 0.0, 0.1) : 0,
 		}
 		vk.CmdBindPipeline(cmd, .COMPUTE, filter_pipeline)
 		vk.CmdPushConstants(cmd, filter_layout, {.COMPUTE}, 0, u32(size_of(PC_FroxelFilter)), transmute([^]u8)&fpc)

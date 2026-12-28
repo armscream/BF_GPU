@@ -12,6 +12,7 @@
 #include "../../Includes/Common/Camera.glsl"
 #include "../../Includes/Common/Atmosphere.glsl"
 #include "../../Includes/Common/Weather.glsl"
+#include "../../Includes/Common/CloudShadow.glsl"
 #include "../../Includes/Utils/Color.glsl"
 #include "../../Includes/PushConstants/PostPassPC.glsl"
 
@@ -50,6 +51,96 @@ float bf_sky_stars(vec3 dir, float time) {
     float star = smoothstep(radius, radius * 0.35, d);
     float twinkle = 0.85 + 0.15 * sin(time * 1.9 + h * 61.0);
     return star * twinkle * (0.08 + 0.42 * t);
+}
+
+bool bf_sky_world_dir_from_uv(CameraComponent cam, vec2 uv, out vec3 dir) {
+    float px = cam.projVulkan[0][0];
+    float py = cam.projVulkan[1][1];
+    float ox = cam.projVulkan[2][0];
+    float oy = cam.projVulkan[2][1];
+    if (abs(px) < 1e-6 || abs(py) < 1e-6) {
+        dir = vec3(0.0, 1.0, 0.0);
+        return false;
+    }
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec3 viewDir = normalize(vec3((ndc.x + ox) / px, (ndc.y + oy) / py, -1.0));
+    dir = normalize((cam.viewInv * vec4(viewDir, 0.0)).xyz);
+    return true;
+}
+
+// Cloud-gap streaks along the screen vector to the sun. Mirrors the god-ray
+// mask's cloud-plane lookup so the analytic aureole breaks into shafts when the
+// sun sits near the screen edge instead of glowing through solid deck.
+float bf_sky_cloud_gap_gain(
+    FrameContextBuffer ctx, CameraComponent cam, vec2 uv, vec2 sunUV,
+    Bf_Atmosphere atmo, vec3 eye
+) {
+    if ((ctx.data.skyFlags & 4u) == 0u || atmo.sunDir.y <= 0.01) return 1.0;
+    const int TAPS = 4;
+    float acc = 0.0;
+    float wsum = 0.0;
+    for (int i = 0; i < TAPS; ++i) {
+        float t = (float(i) + 0.5) / float(TAPS) * 0.55;
+        vec3 dir;
+        if (!bf_sky_world_dir_from_uv(cam, mix(uv, sunUV, t), dir)) continue;
+        float cloudAlt = max(atmo.cloudA[0].z, 200.0);
+        float ct = dir.y > 0.01 ? (cloudAlt - eye.y) / dir.y : 4000.0;
+        vec3 cloudPoint = eye + dir * clamp(ct, 50.0, 12000.0);
+        vec3 groundProbe = cloudPoint - atmo.sunDir * (cloudPoint.y / max(atmo.sunDir.y, 0.08));
+        float vis = bf_cloud_shadow_grid(ctx, vec3(groundProbe.x, 0.0, groundProbe.z));
+        float w = 1.0 - 0.6 * t;
+        acc += vis * w;
+        wsum += w;
+    }
+    float gain = acc / max(wsum, 1e-4);
+    return mix(0.45, 1.35, clamp(gain, 0.0, 1.0));
+}
+
+float bf_sky_segment_dist(vec2 p, vec2 a, vec2 b) {
+    vec2 ab = b - a;
+    float t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+    return length(p - (a + ab * t));
+}
+
+// Seeded jagged bolt projected from the cloud base toward the ground. Only
+// sky pixels are shaded here, so geometry occludes it naturally.
+vec3 bf_sky_lightning_bolt(
+    FrameContextBuffer ctx, CameraComponent cam, vec2 uv, vec2 screenSize,
+    Bf_Atmosphere atmo, vec3 eye, float intensity, uint seed
+) {
+    if (intensity <= 0.001) return vec3(0.0);
+    float azimuth, distanceM, lean;
+    bf_weather_lightning_bolt(seed, azimuth, distanceM, lean);
+    float topY = max(atmo.cloudA[0].z, eye.y + 80.0);
+    float bottomY = eye.y - 4.0;
+    vec3 anchor = eye + vec3(cos(azimuth), 0.0, sin(azimuth)) * distanceM;
+    vec2 pixel = uv * screenSize;
+    const int SEGMENTS = 8;
+    float minDist = 1.0e9;
+    bool havePrev = false;
+    vec2 prevP = vec2(0.0);
+    int sx = int(seed & 1023u);
+    for (int i = 0; i <= SEGMENTS; ++i) {
+        float t = float(i) / float(SEGMENTS);
+        float y = mix(topY, bottomY, t);
+        float jitter = 14.0 * (1.0 - 0.55 * t);
+        float jx = (bf_weather_hash2(ivec2(sx, i), 7) - 0.5) * 2.0 * jitter;
+        float jz = (bf_weather_hash2(ivec2(sx, i), 11) - 0.5) * 2.0 * jitter;
+        vec3 world = vec3(anchor.x + jx + lean * 24.0 * t, y, anchor.z + jz);
+        vec4 clip = cam.viewProjVulkan * vec4(world, 1.0);
+        if (clip.w > 1e-4) {
+            vec2 p = (clip.xy / clip.w * 0.5 + 0.5) * screenSize;
+            if (havePrev) minDist = min(minDist, bf_sky_segment_dist(pixel, prevP, p));
+            prevP = p;
+            havePrev = true;
+        } else {
+            havePrev = false;
+        }
+    }
+    if (minDist > 64.0) return vec3(0.0);
+    float core = 1.0 - smoothstep(0.6, 2.0, minDist);
+    float glow = exp(-minDist / 14.0) * 0.35;
+    return bf_weather_lightning_colour(seed) * ((core + glow) * intensity);
 }
 
 void main() {
@@ -197,6 +288,7 @@ void main() {
         // as the camera turns or the sun moves across the sky.
         float sunShape = 0.0;
         float haloProfile = 0.0;
+        float skyGapGain = 1.0;
         if (has_camera && abs(cam.projVulkan[0][0]) > 1e-6 && abs(cam.projVulkan[1][1]) > 1e-6) {
             vec3 sun_view = (cam.view * vec4(atmo.sunDir, 0.0)).xyz;
             vec4 sun_clip = cam.projVulkan * vec4(sun_view, 1.0);
@@ -217,6 +309,10 @@ void main() {
                 float core_px = max(tan(BF_ATMO_SUN_HALO_CORE_RADIUS) * focal_px, 1.5);
                 float wide_px = max(tan(BF_ATMO_SUN_HALO_WIDE_RADIUS) * focal_px, 6.0);
                 haloProfile = 0.62 * exp(-dist_px / core_px) + 0.38 * exp(-dist_px / wide_px);
+                if (haloProfile > 0.002 && overcast < 0.85) {
+                    skyGapGain = bf_sky_cloud_gap_gain(
+                        ctx, cam, outUV, sun_pixel / screen_size, atmo, eye);
+                }
             }
         }
         vec3 sunDiscRadiance = bf_atmo_sun_disc_radiance(
@@ -227,7 +323,7 @@ void main() {
             // removes the disc and tightens the aureole to a faint halo.
             float sunVisible = cloudTrans * (1.0 - overcast);
             float haloScale = mix(1.0, 0.35, overcast);
-            sky += sunRadiance * BF_ATMO_SUN_HALO_SCALE * haloProfile * haloScale * sunVisible;
+            sky += sunRadiance * BF_ATMO_SUN_HALO_SCALE * haloProfile * haloScale * sunVisible * skyGapGain;
             // Keep a minimum contrast against the local sky so exposure and
             // tonemap compression cannot erode the disc below its minimum size.
             sky += max(sunDiscRadiance, sky * 4.0) * sunShape *
@@ -249,6 +345,12 @@ void main() {
     // Guard against a stale/foreign environment cube containing non-finite
     // HDR texels: inf/inf in tonemap and bloom otherwise renders black spots.
     sky += lightningFlash * 2.5;
+    if (has_camera) {
+        vec2 screenSize = vec2(max(ctx.data.screenWidth, 1.0), max(ctx.data.screenHeight, 1.0));
+        sky += bf_sky_lightning_bolt(
+            ctx, cam, outUV, screenSize, atmo, eye,
+            ctx.data.weatherLightning, ctx.data.weatherLightningSeed) * 3.0;
+    }
     sky = clamp(sky, vec3(0.0), vec3(60000.0));
     outColor = vec4(sky * ambient, 1.0);
 }

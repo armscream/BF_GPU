@@ -12,6 +12,7 @@
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../Includes/Common/Camera.glsl"
+#include "../../Includes/Common/Weather.glsl"
 
 // Mirrors FROXEL_GRID_* in Post_Chain.odin.
 const uint FROXEL_FILTER_WIDTH = 128u;
@@ -32,7 +33,7 @@ layout(push_constant) uniform PushConstants {
     float strength;
     float temporalWeight;
     uint historyValid;
-    uint pad;
+    float advectDt;
 } pc;
 
 vec4 fetch(in FroxelGridBuffer grid, int x, int y, int z) {
@@ -120,6 +121,19 @@ void main() {
             float scale = depth / max(-viewDir.z, 1e-4);
             vec3 viewPos = viewDir * scale;
             vec3 worldPos = (cam.viewInv * vec4(viewPos, 1.0)).xyz;
+
+            // Drifting fog history follows the wind instead of smearing: rewinding
+            // the sample position by the advected flow (mean + curl) makes a fog
+            // parcel reproject onto where it was last frame.
+            if (pc.advectDt > 0.0) {
+                float advect = clamp(
+                    ctx.data.weatherDriftIntensity + ctx.data.weatherSquall, 0.0, 1.0);
+                if (advect > 0.001) {
+                    vec2 flow = bf_weather_flow(
+                        worldPos.xz, vec2(ctx.data.skyWindX, ctx.data.skyWindZ), ctx.data.weatherTime);
+                    worldPos.xz -= flow * (pc.advectDt * advect);
+                }
+            }
 
             vec4 prevClip = pc.prevViewProj * vec4(worldPos, 1.0);
             float prevNear = max(pc.prevNear, 1e-4);

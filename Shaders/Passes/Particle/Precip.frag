@@ -9,11 +9,12 @@
 #include "../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../Includes/Common/Camera.glsl"
 #include "../../Includes/Utils/DepthMath.glsl"
-#include "../../Includes/PushConstants/FrameContextOnlyPC.glsl"
 
 layout(push_constant) uniform PushConstants {
-    FrameContextOnlyPC pc;
-};
+    FrameContextBuffer frameGlobalContextBufferAddr;
+    uint mode;
+    uint pad;
+} pc;
 
 layout(set = 0, binding = 3) uniform sampler2D precipDepth;
 
@@ -25,8 +26,16 @@ layout(location = 3) flat in float inShape;
 layout(location = 0) out vec4 outColor;
 
 void main() {
+    bool splash = inShape >= 1.5;
     float alpha;
-    if (inShape > 0.5) {
+    if (splash) {
+        float life = clamp(inShape - 2.0, 0.0, 1.0);
+        float r = length(inUV);
+        float ringR = mix(0.18, 0.88, sqrt(life));
+        float ring = 1.0 - smoothstep(0.0, 0.16, abs(r - ringR));
+        float inner = (1.0 - smoothstep(0.0, ringR, r)) * 0.15;
+        alpha = (ring + inner) * (1.0 - smoothstep(0.92, 1.0, r));
+    } else if (inShape > 0.5) {
         float radial = length(inUV);
         alpha = 1.0 - smoothstep(0.15, 1.0, radial);
         alpha *= alpha;
@@ -46,7 +55,11 @@ void main() {
         float sceneRaw = texture(precipDepth, gl_FragCoord.xy / screen).r;
         if (sceneRaw < 1.0) {
             float sceneLinear = ConvertDepthToLinear(sceneRaw, cam.params.x, cam.params.y);
-            soft = smoothstep(0.0, 0.45, sceneLinear - inViewDepth);
+            // Splash quads sit on the ground plane so their depth gap to the
+            // surface is tiny; a tighter fade keeps them visible on the ground.
+            soft = splash
+                ? smoothstep(-0.02, 0.12, sceneLinear - inViewDepth)
+                : smoothstep(0.0, 0.45, sceneLinear - inViewDepth);
         }
     }
     alpha *= soft;
