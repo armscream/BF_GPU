@@ -286,6 +286,25 @@ float bf_weather_value_noise(vec2 p, int seed) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
+// Advected noise for placed fog volumes flagged wind_noise. Samples a
+// wind-stretched field advected along the shared weather wind/time so volume
+// fog billows and drifts with the weather instead of sitting still. Returns a
+// density multiplier centred a little below 1.
+float bf_weather_volume_noise(FrameGlobalContext w, vec3 worldPos) {
+    vec2 wind = vec2(w.skyWindX, w.skyWindZ);
+    float speed = length(wind);
+    vec2 dir = speed > 1e-4 ? wind / speed : vec2(1.0, 0.0);
+    vec2 across = vec2(-dir.y, dir.x);
+    float advSpeed = max(speed * 0.55, 0.6);
+    float along = dot(worldPos.xz, dir) - w.weatherTime * advSpeed;
+    float side = dot(worldPos.xz, across);
+    float n1 = bf_weather_value_noise(
+        vec2(along / 7.5, (side + worldPos.y * 1.3) / 5.0) + vec2(3.1, 8.7), 613);
+    float n2 = bf_weather_value_noise(
+        vec2(along / 2.6 + 5.3, (side + worldPos.y * 2.1) / 2.2 + 1.9), 647);
+    return clamp(0.20 + 1.45 * (0.62 * n1 + 0.38 * n2), 0.0, 1.7);
+}
+
 // 0..1 front envelope advected along the mean wind. Mirrors Core.weather_front_at.
 float bf_weather_front(vec2 worldXZ, vec2 wind, float time) {
     float speed = length(wind);

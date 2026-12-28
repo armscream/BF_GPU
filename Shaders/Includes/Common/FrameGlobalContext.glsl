@@ -58,7 +58,7 @@ struct FogVolume {
     vec4 boxMinRadius;    // xyz = world AABB min, w = bounding radius
     vec4 boxMaxDensity;   // xyz = world AABB max, w = density multiplier
     vec4 colorFalloff;    // rgb = colour, a = height falloff
-    vec4 params;          // x = enabled, y/z/w reserved
+    vec4 params;          // x = enabled, y = anisotropy, z = wind noise, w reserved
 };
 layout(buffer_reference, std430) readonly buffer FogVolumeBuffer { FogVolume data[]; };
 

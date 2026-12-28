@@ -112,12 +112,21 @@ fog_field_vec3 :: proc(
 	return def
 }
 
+// fog_volume_pack_params packs authored fog volume fields into FogVolume.params:
+// x = enabled, y = scattering anisotropy, z = wind-advected noise flag, w
+// reserved. Mirrors the FogVolume.params layout in FrameGlobalContext.glsl.
+fog_volume_pack_params :: proc(anisotropy: f32, wind_noise: bool) -> [4]f32 {
+	return {1.0, clamp(anisotropy, -0.95, 0.95), wind_noise ? 1.0 : 0.0, 0.0}
+}
+
 // renderer_extract_fog_volumes reads authored `fog_volume` components from the
 // ECS world and stages their world AABBs into the GPU buffer read by Froxel.comp.
 // Volumes flagged `block_weather` also fill the compact weather-shelter list so
 // indoor/covered regions skip precipitation, ground media and surface cover.
-// The editor volume defaults to a 2 x 1 x 2 box (matching the hierarchy-add
-// physics shape); entity scale and rotation are honoured through the world matrix.
+// Per-volume anisotropy and wind noise let placed volumes join the weather
+// medium instead of sitting static. The editor volume defaults to a 2 x 1 x 2 box
+// (matching the hierarchy-add physics shape); entity scale and rotation are
+// honoured through the world matrix.
 renderer_extract_fog_volumes :: proc(s: ^Module_State) {
 	if s == nil do return
 	s.fog_volume_count = 0
@@ -142,6 +151,8 @@ renderer_extract_fog_volumes :: proc(s: ^Module_State) {
 		if !(density > 0.0) && !block_weather do continue
 		if !(density > 0.0) do density = 0.0
 		height_falloff := max(fog_field_f32(fields, "height_falloff", 1.0), 0.0)
+		anisotropy := fog_field_f32(fields, "anisotropy", Core.FOG_ANISOTROPY_DEFAULT)
+		wind_noise := fog_field_bool(fields, "wind_noise", false)
 		color := fog_field_vec3(fields, "color", {0.5, 0.5, 0.5})
 
 		m := ECS.transform_world_from_chain(s.world, entity)
@@ -166,7 +177,7 @@ renderer_extract_fog_volumes :: proc(s: ^Module_State) {
 				box_min_radius  = {lo[0], lo[1], lo[2], radius},
 				box_max_density = {hi[0], hi[1], hi[2], density},
 				color_falloff   = {color.x, color.y, color.z, height_falloff},
-				params          = {1.0, 0, 0, 0},
+				params          = fog_volume_pack_params(anisotropy, wind_noise),
 			}
 			count += 1
 		}

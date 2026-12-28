@@ -71,10 +71,11 @@ float bf_fog_shadow_tap(
 // (low tier): ray/AABB clipped optical depth with a midpoint density sample.
 void bf_local_fog_volumes(
     FrameContextBuffer ctx, vec3 eye, vec3 dir, float maxDist,
-    out float od, out vec3 colourWeighted
+    out float od, out vec3 colourWeighted, out float anisoWeighted
 ) {
     od = 0.0;
     colourWeighted = vec3(0.0);
+    anisoWeighted = 0.0;
     if (ctx.data.fogVolumeCount == 0u || !BF_BUFFER_PRESENT(ctx.data.fogVolumeBufferAddr)) return;
     FogVolumeBuffer volumes = ctx.data.fogVolumeBufferAddr;
     uint count = min(ctx.data.fogVolumeCount, 64u);
@@ -109,9 +110,13 @@ void bf_local_fog_volumes(
         float fall = exp(-max(v.colorFalloff.a, 0.0) * max(p.y - centerY, 0.0));
         float localDensity = max(v.boxMaxDensity.w, 0.0) * fall * edge;
         if (localDensity <= 0.0) continue;
+        // Volumes flagged wind_noise billow with the shared weather wind so
+        // placed fog joins the weather medium instead of sitting static.
+        if (v.params.z > 0.5) localDensity *= bf_weather_volume_noise(ctx.data, p);
         float span = t1 - t0;
         od += localDensity * span;
         colourWeighted += v.colorFalloff.rgb * localDensity * span;
+        anisoWeighted += clamp(v.params.y, -0.95, 0.95) * localDensity * span;
     }
 }
 
@@ -262,9 +267,11 @@ vec4 bf_height_fog_term(
     od += driftOd + squallOd + sprayOd;
     float localOd = 0.0;
     vec3 localColourWeighted = vec3(0.0);
+    float localAnisoWeighted = 0.0;
     if (localFallback) {
         float localMax = fogMax > 0.0 ? min(distance, fogMax) : distance;
-        bf_local_fog_volumes(ctx, cam.eye.xyz, dir, localMax, localOd, localColourWeighted);
+        bf_local_fog_volumes(
+            ctx, cam.eye.xyz, dir, localMax, localOd, localColourWeighted, localAnisoWeighted);
         od += localOd;
     }
     float transmittance = exp(-max(od, 0.0));
@@ -307,8 +314,15 @@ vec4 bf_height_fog_term(
         snowFraction = sand ? 0.0 : driftDensity * invWeather;
         squallFraction = (squallDensity + sprayDensity) * invWeather;
     }
-    float phase = bf_atmo_two_lobe_phase(
-        dot(dir, keyL), mix(ctx.data.fogAnisotropy, 0.05, snowFraction * 0.85));
+    // Blowing snow is a near-isotropic scatterer; dust and squalls keep the
+    // scene's forward fog phase. Placed volumes contribute their own anisotropy
+    // weighted by their share of the optical depth.
+    float baseAniso = mix(ctx.data.fogAnisotropy, 0.05, snowFraction * 0.85);
+    if (localOd > 1e-5) {
+        float localAniso = clamp(localAnisoWeighted / localOd, -0.95, 0.95);
+        baseAniso = mix(baseAniso, localAniso, clamp(localOd / max(od, 1e-5), 0.0, 1.0));
+    }
+    float phase = bf_atmo_two_lobe_phase(dot(dir, keyL), baseAniso);
     // Midnight fog follows the dark night sky instead of the gameplay moon
     // ambient that keeps terrain readable, so distant fog does not glow.
     float fogNightF = bf_atmo_night_factor(atmo);
