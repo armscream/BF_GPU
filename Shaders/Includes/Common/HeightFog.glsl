@@ -14,11 +14,15 @@
 #include "ShadowCascade.glsl"
 
 float bf_fog_density_at(float density, float falloff, float base, float y) {
-    return density * exp(-falloff * (y - base));
+    // Clamp below the base: exponential growth under a raised ground-fog base
+    // turns valleys at map edges into opaque fog walls.
+    return density * exp(-falloff * max(y - base, 0.0));
 }
 
 // Analytic integral of the exponential height density along a ray. Fog only
 // accumulates beyond `start`, and `maxDist` (0 = unlimited) caps the path.
+// Rays that cross the fog base integrate the constant below-base layer and the
+// exponential above-base layer separately.
 float bf_fog_optical_depth(
     float camY, float dirY, float distance,
     float density, float falloff, float base, float start, float maxDist
@@ -29,9 +33,21 @@ float bf_fog_optical_depth(
     if (t1 <= t0) return 0.0;
 
     float span = t1 - t0;
-    float density0 = bf_fog_density_at(density, falloff, base, camY + dirY * t0);
+    float y0 = camY + dirY * t0;
+    float y1 = camY + dirY * t1;
     float k = falloff * dirY;
-    if (abs(k) < 1e-6) return density0 * span;
+    if (abs(k) < 1e-6) return bf_fog_density_at(density, falloff, base, y0) * span;
+    float tCross = (base - camY) / dirY;
+    if (tCross > t0 && tCross < t1) {
+        float belowLen = dirY > 0.0 ? (tCross - t0) : (t1 - tCross);
+        float tAbove = dirY > 0.0 ? tCross : t0;
+        float aboveLen = dirY > 0.0 ? (t1 - tCross) : (tCross - t0);
+        float yAbove = camY + dirY * tAbove;
+        float dAbove = bf_fog_density_at(density, falloff, base, yAbove);
+        return density * belowLen + dAbove * (1.0 - exp(-k * aboveLen)) / k;
+    }
+    if (y0 <= base && y1 <= base) return density * span;
+    float density0 = bf_fog_density_at(density, falloff, base, y0);
     return density0 * (1.0 - exp(-k * span)) / k;
 }
 
@@ -238,7 +254,7 @@ vec4 bf_height_fog_term(
                 float shape = bf_weather_drift_shape(
                     samplePos, ground, weatherWind, weatherTime,
                     sprayHeight, false, sprayLift);
-                float noise = bf_weather_mist_density_noise(bf_weather_drift_noise(
+                float noise = bf_weather_rain_spray_noise(bf_weather_drift_noise(
                     samplePos.xz + vec2(17.0, -9.0), weatherWind, weatherTime, sprayHeight));
                 float gust = bf_weather_gust_activity(
                     samplePos, ground, weatherWind, weatherTime, 53.0, sprayLift);

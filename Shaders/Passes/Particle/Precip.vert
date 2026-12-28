@@ -63,17 +63,20 @@ void main() {
     // Mode 1: ground splash ripples where rain/sleet lands. Each instance runs a
     // short deterministic cycle at a hashed point around the camera.
     if (pc.mode == 1u) {
-        if ((precipType != BF_PRECIP_RAIN && precipType != BF_PRECIP_SLEET) || intensity <= 0.0) {
+        if ((precipType != BF_PRECIP_RAIN && precipType != BF_PRECIP_SLEET &&
+             precipType != BF_PRECIP_HAIL) || intensity <= 0.0) {
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
             return;
         }
         uint idx = gl_InstanceIndex;
-        float rate = precipType == BF_PRECIP_RAIN ? 1.7 : 1.15;
+        float rate = precipType == BF_PRECIP_RAIN ? 1.7 :
+                     (precipType == BF_PRECIP_HAIL ? 1.4 : 1.15);
         float cycleF = time * rate + precip_unit(idx * 5u + 311u, 0u);
         float cycleIdx = floor(cycleF);
         float phase = fract(cycleF);
         uint spawnSeed = idx * 131u + uint(cycleIdx) * 977u + precipType * 37u;
-        float radius = precipType == BF_PRECIP_RAIN ? 9.0 : 11.0;
+        float radius = precipType == BF_PRECIP_RAIN ? 9.0 :
+                       (precipType == BF_PRECIP_HAIL ? 8.0 : 11.0);
         vec2 offs = vec2(
             (precip_unit(spawnSeed, 1u) - 0.5) * 2.0 * radius,
             (precip_unit(spawnSeed, 2u) - 0.5) * 2.0 * radius);
@@ -100,7 +103,10 @@ void main() {
         float lightLum = dot(skyAmbient * 0.55 + sunRad * 0.12, vec3(0.2126, 0.7152, 0.0722));
         float daylight = clamp(lightLum * 0.75, 0.28, 1.35);
         outUV = corner;
-        outColor = vec4(vec3(0.74, 0.82, 0.94) * daylight, 0.55 * fade);
+        vec3 splashColour = precipType == BF_PRECIP_HAIL
+            ? vec3(0.80, 0.88, 0.96)
+            : vec3(0.74, 0.82, 0.94);
+        outColor = vec4(splashColour * daylight, 0.55 * fade);
         outShape = 2.0 + phase;
         outViewDepth = -(cam.view * vec4(pos, 1.0)).z;
         gl_Position = cam.viewProjVulkan * vec4(pos, 1.0);
@@ -108,13 +114,14 @@ void main() {
     }
 
     if ((precipType != BF_PRECIP_RAIN && precipType != BF_PRECIP_SNOW &&
-         precipType != BF_PRECIP_SLEET) || intensity <= 0.0) {
+         precipType != BF_PRECIP_SLEET && precipType != BF_PRECIP_HAIL) || intensity <= 0.0) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;
     }
 
     bool isSnow = precipType == BF_PRECIP_SNOW;
     bool isSleet = precipType == BF_PRECIP_SLEET;
+    bool isHail = precipType == BF_PRECIP_HAIL;
     vec3 box = vec3(28.0, 20.0, 28.0);
     float fallSpeed = 9.5;
     float windDrag = 0.65;
@@ -138,6 +145,14 @@ void main() {
         baseSize = 0.024;
         baseColor = vec3(0.72, 0.80, 0.92);
         baseAlpha = 0.46;
+    } else if (isHail) {
+        box = vec3(24.0, 18.0, 24.0);
+        fallSpeed = 12.5;
+        windDrag = 0.35;
+        streakShutter = 0.018;
+        baseSize = 0.055;
+        baseColor = vec3(0.80, 0.88, 0.96);
+        baseAlpha = 0.72;
     }
 
     uint idx = gl_InstanceIndex;
@@ -145,12 +160,18 @@ void main() {
     vec3 rnd = vec3(precip_unit(seed, 0u), precip_unit(seed, 1u), precip_unit(seed, 2u));
     vec3 base = vec3(rnd.x * box.x, rnd.y * box.y, rnd.z * box.z);
 
-    // Shared wind at the stream's approximate world cell. bf_wind_field_sample
-    // returns (windX, windZ, gust); use xy for the horizontal wind vector.
+    // Near the ground the spawn volume base is raised to the camera's ground
+    // plane so precipitation stops at the surface instead of falling through it.
+    float cameraGround = bf_weather_ground_height(ctx.data, eye.xz);
+    vec3 center = vec3(eye.x, max(eye.y, cameraGround + box.y * 0.5), eye.z);
+
+    // Shared wind at the stream's approximate world cell: gusted horizontal wind
+    // with ground shear plus the vertical turbulence component.
     vec2 probeXZ = eye.xz + base.xz - box.xz * 0.5;
-    float gust;
-    vec3 field = bf_wind_field_sample(ctx, probeXZ, gust);
-    vec3 velocity = vec3(field.x * windDrag, -fallSpeed, field.y * windDrag);
+    float probeY = center.y + base.y - box.y * 0.5;
+    vec3 wind = bf_wind_sample_at(ctx, vec3(probeXZ.x, probeY, probeXZ.y), time);
+    vec3 velocity = vec3(
+        wind.x * windDrag, -fallSpeed + wind.y * windDrag, wind.z * windDrag);
     vec3 p = base + velocity * time;
     if (isSnow) {
         float phase = rnd.x * 6.2831853;
@@ -161,11 +182,7 @@ void main() {
     }
 
     // Tile the spawn volume around the camera so it follows without clustering
-    // or sparser density when the view moves. Near the ground the volume base is
-    // raised to the camera's ground plane so precipitation stops at the surface
-    // instead of falling through it.
-    float cameraGround = bf_weather_ground_height(ctx.data, eye.xz);
-    vec3 center = vec3(eye.x, max(eye.y, cameraGround + box.y * 0.5), eye.z);
+    // or sparser density when the view moves.
     vec3 rel = p - center;
     rel = mod(rel + box * 0.5, box) - box * 0.5;
     vec3 world = center + rel;
@@ -215,7 +232,7 @@ void main() {
 
     outUV = corner;
     outColor = vec4(baseColor * daylight, baseAlpha * fade * clamp(0.55 + 0.45 * intensity, 0.0, 1.0));
-    outShape = isSnow ? 1.0 : 0.0;
+    outShape = (isSnow || isHail) ? 1.0 : 0.0;
     outViewDepth = -(cam.view * vec4(pos, 1.0)).z;
     gl_Position = cam.viewProjVulkan * vec4(pos, 1.0);
 }

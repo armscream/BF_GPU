@@ -1275,7 +1275,7 @@ renderer_weather_sync :: proc(s: ^Module_State) {
 	if env := os.get_env_alloc("BF_GPU_WEATHER_PRECIP_TYPE", context.temp_allocator); len(env) > 0 {
 		if value, ok := strconv.parse_uint(env); ok {
 			env_ov.has_precip_type = true
-			env_ov.precip_type = Core.Precip_Type(min(value, uint(Core.Precip_Type.Dust)))
+			env_ov.precip_type = Core.Precip_Type(min(value, uint(Core.Precip_Type.Hail)))
 		}
 	}
 	Core.weather_apply_overrides(&s.weather, env_ov)

@@ -850,6 +850,8 @@ weather_precip_instance_count_scales_with_intensity_and_tier :: proc(t: ^testing
 	testing.expect(t, low > 0 && low < heavy)
 	testing.expect(t, snow > 0 && snow < heavy)
 	testing.expect(t, weather_precip_instance_count(u32(Core.Precip_Type.Sleet), 0.001, 0.0, false) >= 32)
+	hail := weather_precip_instance_count(u32(Core.Precip_Type.Hail), 1.0, 0.0, false)
+	testing.expect(t, hail > 0 && hail < heavy, "hail draws fewer, larger stones than rain")
 }
 
 @(test)
@@ -865,5 +867,6 @@ weather_precip_splash_count_gates_type_intensity_and_tier :: proc(t: ^testing.T)
 	testing.expect_value(t, heavy, WEATHER_PRECIP_SPLASH_MAX_INSTANCES)
 	testing.expect(t, light > 0 && light < heavy)
 	testing.expect(t, weather_precip_splash_count(sleet, 0.60, false) > 0)
+	testing.expect(t, weather_precip_splash_count(u32(Core.Precip_Type.Hail), 0.60, false) > 0)
 	testing.expect(t, weather_precip_splash_count(rain, 0.16, false) >= 16)
 }

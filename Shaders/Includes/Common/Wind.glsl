@@ -85,8 +85,28 @@ float bf_wind_gust(float field_gust, vec3 worldPos, float gustTime, int seedExtr
     return max(field_gust * temporalGust, gustFloor);
 }
 
-// Shared world wind vector (metres/second, world XZ, y = 0) at a position and
-// time. Mirrors Core.weather_wind_at.
+// Shared vertical wind / ground shear constants mirrored in Core.atmosphere.
+const float BF_WIND_SHEAR_HEIGHT_M = 18.0;
+const float BF_WIND_SHEAR_MIN = 0.35;
+
+float bf_wind_ground_shear(float heightAboveGround) {
+    float t = clamp(heightAboveGround / BF_WIND_SHEAR_HEIGHT_M, 0.0, 1.0);
+    t = t * t * (3.0 - 2.0 * t);
+    return mix(BF_WIND_SHEAR_MIN, 1.0, t);
+}
+
+float bf_wind_vertical_at(vec3 worldPos, float time, float horizontalSpeed) {
+    float speed = clamp(horizontalSpeed, 0.0, 120.0);
+    float n1 = bf_wind_noise1(
+        worldPos.x * 0.047 + worldPos.z * 0.031 + time * 0.23, 733);
+    float n2 = bf_wind_noise1(
+        worldPos.z * 0.071 - worldPos.x * 0.019 + time * 0.41, 811);
+    return ((n1 - 0.5) * 0.14 + (n2 - 0.5) * 0.06) * speed;
+}
+
+// Shared world wind vector (metres/second, world XYZ) at a position and time.
+// Horizontal wind is sheared near the ground and the vector carries a small
+// vertical turbulence component. Mirrors Core.weather_wind_at.
 vec3 bf_wind_sample_at(FrameContextBuffer ctx, vec3 worldPos, float time) {
     float field_gust;
     vec3 field = bf_wind_field_sample(ctx, worldPos.xz, field_gust);
@@ -97,7 +117,10 @@ vec3 bf_wind_sample_at(FrameContextBuffer ctx, vec3 worldPos, float time) {
     float coherence = smoothstep(0.5, 1.4, 0.5 * energy);
     float gustTime = time * pow(max(energy / 0.6, 1.0), 0.6);
     float gust = bf_wind_gust(field_gust, worldPos, gustTime, 0, coherence);
-    return vec3(base * gust, 0.0);
+    float shear = bf_wind_ground_shear(max(worldPos.y - ctx.data.weatherDriftBase, 0.0));
+    vec2 horizontal = base * gust * shear;
+    float vertical = bf_wind_vertical_at(worldPos, time, length(horizontal));
+    return vec3(horizontal.x, vertical, horizontal.y);
 }
 
 // Advection distance for a mean wind vector over time with a bounded gust

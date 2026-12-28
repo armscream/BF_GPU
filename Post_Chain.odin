@@ -634,7 +634,7 @@ WEATHER_PRECIP_MAX_INSTANCES :: u32(12288)
 WEATHER_PRECIP_LOW_TIER_INSTANCES :: u32(3072)
 WEATHER_PRECIP_SPLASH_MAX_INSTANCES :: u32(1536)
 
-// weather_precip_splash_count scales ground splash ripples to rain/sleet
+// weather_precip_splash_count scales ground splash ripples to rain/sleet/hail
 // intensity. Low tier skips them entirely.
 weather_precip_splash_count :: proc(
 	precip_type: u32,
@@ -642,7 +642,9 @@ weather_precip_splash_count :: proc(
 	low_tier: bool,
 ) -> u32 {
 	if low_tier do return 0
-	if precip_type != u32(Core.Precip_Type.Rain) && precip_type != u32(Core.Precip_Type.Sleet) {
+	if precip_type != u32(Core.Precip_Type.Rain) &&
+	   precip_type != u32(Core.Precip_Type.Sleet) &&
+	   precip_type != u32(Core.Precip_Type.Hail) {
 		return 0
 	}
 	if !(intensity > 0.15) do return 0
@@ -667,6 +669,7 @@ weather_precip_instance_count :: proc(
 	if !(intensity > 0.0) do return 0
 	cap := low_tier ? WEATHER_PRECIP_LOW_TIER_INSTANCES : WEATHER_PRECIP_MAX_INSTANCES
 	if precip_type == u32(Core.Precip_Type.Snow) do cap = cap * 2 / 3
+	if precip_type == u32(Core.Precip_Type.Hail) do cap = cap * 3 / 4
 	scale := clamp(intensity, 0.0, 1.0) * (0.75 + 0.25 * clamp(storm, 0.0, 1.0))
 	count := u32(math.ceil(f32(cap) * scale))
 	return max(count, u32(32))

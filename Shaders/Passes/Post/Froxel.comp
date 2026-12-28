@@ -55,7 +55,10 @@ float froxel_shadow(vec3 worldPos, float viewDepth, ShadowCascadeBuffer scb) {
     float angle = noise * 6.28318530718;
     float rc = cos(angle);
     float rs = sin(angle);
-    float radiusUV = 1.5 * scb.data.params2.x;
+    // Shafts read sharper than the soft self-shadow PCF: a tighter disk keeps
+    // canopy/terrain light shafts defined instead of hazing them out.
+    const float SHAFT_SHADOW_RADIUS = 0.75;
+    float radiusUV = SHAFT_SHADOW_RADIUS * scb.data.params2.x;
     float visible = 0.0;
     for (int i = 0; i < 4; ++i) {
         vec2 offset = bf_pcss_disk(i, 4, rc, rs) * radiusUV;
@@ -105,7 +108,7 @@ void main() {
     float baseDensity = 0.0;
     if (ctx.data.fogDensity > 0.0) {
         baseDensity = ctx.data.fogDensity * densityScale *
-            exp(-ctx.data.fogFalloff * (worldPos.y - ctx.data.fogBaseHeight)) *
+            exp(-ctx.data.fogFalloff * max(worldPos.y - ctx.data.fogBaseHeight, 0.0)) *
             (1.0 - heightBlend);
         baseDensity = max(baseDensity, 0.0);
     }
@@ -216,7 +219,7 @@ void main() {
             float sprayFalloff = max(2.5 / max(sprayHeight, 0.1), 0.02);
             float profile = bf_weather_drift_profile(
                 worldPos, ground, weatherWind, weatherTime, sprayHeight, sprayFalloff, false, sprayLift);
-            float noise = bf_weather_mist_density_noise(bf_weather_drift_noise(
+            float noise = bf_weather_rain_spray_noise(bf_weather_drift_noise(
                 worldPos.xz + vec2(17.0, -9.0), weatherWind, weatherTime, sprayHeight));
             float gust = bf_weather_gust_activity(
                 worldPos, ground, weatherWind, weatherTime, 53.0, sprayLift);

@@ -535,7 +535,7 @@ renderer_service_weather_preview_settings :: proc(out: ^Core.Weather_Preview_Set
 	next.wind_speed = max(next.wind_speed, 0.0)
 	next.humidity = clamp(next.humidity, 0.0, 1.0)
 	next.dust = clamp(next.dust, 0.0, 1.0)
-	if u8(next.precip_type) > u8(Core.Precip_Type.Dust) do next.precip_type = .None
+	if u8(next.precip_type) > u8(Core.Precip_Type.Hail) do next.precip_type = .None
 	next.precip_intensity = clamp(next.precip_intensity, 0.0, 1.0)
 	next.lightning = clamp(next.lightning, 0.0, 1.0)
 	next.wetness = clamp(next.wetness, 0.0, 1.0)

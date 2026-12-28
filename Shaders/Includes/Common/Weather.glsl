@@ -38,6 +38,7 @@ const uint BF_PRECIP_RAIN = 1u;
 const uint BF_PRECIP_SNOW = 2u;
 const uint BF_PRECIP_SLEET = 3u;
 const uint BF_PRECIP_DUST = 4u;
+const uint BF_PRECIP_HAIL = 5u;
 
 float bf_weather_temp_norm(float tempC) {
     return clamp(
@@ -198,7 +199,9 @@ void bf_weather_surface_response(
     if (puddles > 0.0) {
         float mask = bf_weather_water_patch(worldPos, wind, puddles);
         if (mask > 0.0) {
-            float flatness = smoothstep(0.84, 0.97, n.y);
+            // Puddles only collect on near-horizontal ground; steeper slopes shed
+            // water instead of holding a pool.
+            float flatness = smoothstep(0.975, 0.998, n.y);
             float pool = clamp(mask * flatness * bf_weather_puddle_lowspot(w, worldPos), 0.0, 1.0);
             if (pool > 0.0) {
                 albedo = mix(albedo, albedo * 0.48 + vec3(0.012, 0.018, 0.024), pool * 0.90);
@@ -349,6 +352,14 @@ float bf_weather_drift_density_noise(float noise, bool sand) {
 
 float bf_weather_mist_density_noise(float noise) {
     return smoothstep(0.55, 1.55, noise) * 1.45;
+}
+
+// Rain-spray mist is sparser at the top end: threshold high and square the
+// falloff so dense billows are rare instead of a broad filled veil.
+float bf_weather_rain_spray_noise(float noise) {
+    float t = clamp((noise - 0.78) / 0.77, 0.0, 1.0);
+    t = t * t * (3.0 - 2.0 * t);
+    return t * t * 1.40;
 }
 
 // Gust lift 0..1 from medium amount and wind strength: denser drifting snow,

@@ -25,6 +25,7 @@ WEATHER_ROOF_MAX_SLOPE :: f32(0.85)
 WEATHER_ROOF_FALL_SPEED_RAIN :: f32(9.5)
 WEATHER_ROOF_FALL_SPEED_SNOW :: f32(1.35)
 WEATHER_ROOF_FALL_SPEED_SLEET :: f32(5.8)
+WEATHER_ROOF_FALL_SPEED_HAIL :: f32(12.5)
 WEATHER_ROOF_FALL_SPEED_DEFAULT :: f32(6.0)
 
 @(private)
@@ -53,6 +54,7 @@ weather_roof_slope_for :: proc(weather: Core.Day_Weather) -> [2]f32 {
 	case .Rain: fall_speed = WEATHER_ROOF_FALL_SPEED_RAIN
 	case .Snow: fall_speed = WEATHER_ROOF_FALL_SPEED_SNOW
 	case .Sleet: fall_speed = WEATHER_ROOF_FALL_SPEED_SLEET
+	case .Hail: fall_speed = WEATHER_ROOF_FALL_SPEED_HAIL
 	case .Dust, .None: fall_speed = WEATHER_ROOF_FALL_SPEED_DEFAULT
 	}
 	speed := max(weather.wind_speed, 0.0) / max(fall_speed, 0.1)
