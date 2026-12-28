@@ -2,12 +2,15 @@
 
 package BF_GPU
 
+import "base:runtime"
 import "core:fmt"
 import "core:log"
 import "core:mem"
 import "core:os"
 import "core:strings"
 import vk "vendor:vulkan"
+
+import shader_compiler "../../Shared/Shader_Compiler"
 
 Shader_Stage :: enum u8 {
 	Vertex,
@@ -365,32 +368,79 @@ shader_key :: proc(path, defines: string) -> Shader_Key {
 }
 
 
-// Adds the first existing `<dir>/<root>` include directory found walking up from
+// Finds the first existing `<dir>/<root>` include directory walking up from
 // `start_dir`. Generated shaders live in the temp directory, and their checked-in
 // #include headers resolve relative to the repo root even when the editor or game
 // runs from Project/ or Project/bin/<config>/.
 @(private)
-vulkan_append_include_root :: proc(
-	args: ^[dynamic]string,
+vulkan_find_include_root :: proc(
 	root: string,
 	start_dir: string,
-) {
+	allocator: runtime.Allocator,
+) -> (string, bool) {
 	dir := start_dir
 	for _ in 0 ..< 8 {
 		if len(dir) == 0 do break
-		candidate, join_err := os.join_path({dir, root}, context.temp_allocator)
-		if join_err == nil && os.exists(candidate) {
-			append(args, strings.concatenate({"-I", candidate}, context.temp_allocator))
-			return
+		candidate, join_err := os.join_path({dir, root}, allocator)
+		if join_err == nil {
+			if os.exists(candidate) do return candidate, true
+			delete(candidate, allocator)
 		}
 		parent := os.dir(dir)
 		if len(parent) == 0 || parent == dir do break
 		dir = parent
 	}
+	return "", false
 }
 
-// Runs glslangValidator and returns SPIR-V words allocated with the caller's
-// allocator.
+@(private)
+vulkan_append_unique_root :: proc(roots: ^[dynamic]string, candidate: string, allocator: runtime.Allocator) {
+	for existing in roots^ {
+		if existing == candidate {
+			delete(candidate, allocator)
+			return
+		}
+	}
+	append(roots, candidate)
+}
+
+@(private)
+vulkan_collect_include_roots :: proc(roots: ^[dynamic]string, allocator: runtime.Allocator) {
+	vulkan_shader_roots_ensure()
+
+	cwd, cwd_err := os.get_working_directory(allocator)
+	defer if cwd_err == nil do delete(cwd, allocator)
+	exe_dir, exe_err := os.get_executable_directory(allocator)
+	defer if exe_err == nil do delete(exe_dir, allocator)
+
+	for root in SHADER_ROOT_PATHS {
+		if cwd_err == nil {
+			if candidate, ok := vulkan_find_include_root(root, cwd, allocator); ok {
+				vulkan_append_unique_root(roots, candidate, allocator)
+			}
+		}
+		if exe_err == nil {
+			if candidate, ok := vulkan_find_include_root(root, exe_dir, allocator); ok {
+				vulkan_append_unique_root(roots, candidate, allocator)
+			}
+		}
+	}
+}
+
+@(private)
+shader_stage_to_compiler_stage :: proc(stage: Shader_Stage) -> (mapped: shader_compiler.Stage, ok: bool) {
+	switch stage {
+	case .Vertex:   return .Vertex, true
+	case .Fragment: return .Fragment, true
+	case .Compute:  return .Compute, true
+	case .Task:     return .Task, true
+	case .Mesh:     return .Mesh, true
+	}
+	return .Vertex, false
+}
+
+// Compiles a shader with the in-process shaderc path when available, falling
+// back to glslangValidator. Returns SPIR-V words allocated with `allocator`.
 vulkan_compile_glsl_to_spirv :: proc(
 	path: string,
 	stage: Shader_Stage,
@@ -406,9 +456,77 @@ vulkan_compile_glsl_to_spirv :: proc(
 	}
 
 	glslang := vulkan_locate_glslang()
-
 	stage_ext := Shader_Stage_To_Extension_Map[stage]
 
+	include_roots := make([dynamic]string, 0, 8, allocator)
+	defer {
+		for root in include_roots do delete(root, allocator)
+		delete(include_roots)
+	}
+	vulkan_collect_include_roots(&include_roots, allocator)
+
+	source, source_err := os.read_entire_file_from_path(path, allocator)
+	if source_err != nil {
+		log.errorf("[BF_GPU/Vulkan] could not read shader source %s: %v", path, source_err)
+		return nil, false
+	}
+	defer delete(source, allocator)
+
+	mapped_stage, stage_ok := shader_stage_to_compiler_stage(stage)
+	if stage_ok {
+		result := shader_compiler.compile_spirv(shader_compiler.Compile_Options{
+			source              = source,
+			input_file_name     = path,
+			stage               = mapped_stage,
+			defines             = defines,
+			target              = shader_compiler.Target_Env{
+				env_version   = shader_compiler.ENV_VULKAN_1_0,
+				spirv_version = shader_compiler.SPIRV_1_6,
+			},
+			include_roots       = include_roots[:],
+			compiler_hint_path  = glslang,
+			allocator           = allocator,
+		})
+
+		switch result.status {
+		case .Success:
+			defer delete(result.spirv, allocator)
+			if len(result.spirv) == 0 || len(result.spirv) % 4 != 0 {
+				log.errorf(
+					"[BF_GPU/Vulkan] SPIR-V blob for %s is misaligned (%d bytes)",
+					path,
+					len(result.spirv),
+				)
+				return nil, false
+			}
+			return mem_byte_slice_to_u32(result.spirv, allocator), true
+
+		case .Error:
+			if len(result.message) > 0 {
+				log.errorf(
+					"[BF_GPU/Vulkan] shaderc failed for %s (stage %s, defines %q):\n%s",
+					path,
+					stage_ext,
+					defines,
+					result.message,
+				)
+				delete(result.message, allocator)
+			} else {
+				log.errorf(
+					"[BF_GPU/Vulkan] shaderc failed for %s (stage %s, defines %q)",
+					path,
+					stage_ext,
+					defines,
+				)
+			}
+			return nil, false
+
+		case .Unavailable:
+			// Fall through to the glslangValidator subprocess path.
+		}
+	}
+
+	// glslangValidator fallback.
 	// Unique output filename keyed by (path, defines); in-memory cache prevents
 	// duplicate compilation despite a file race.
 	key := shader_key(path, defines)
@@ -432,15 +550,8 @@ vulkan_compile_glsl_to_spirv :: proc(
 	append(&args, "--target-env", "spirv1.6")
 	append(&args, "-V")
 	append(&args, "-S", stage_ext)
-	// Generated shaders live outside the shader tree (temp dir), so give glslang
-	// explicit include roots for the checked-in Common headers. Search upward
-	// from the working directory and executable so dev layouts resolve whether
-	// launched from the repo root, Project/, or Project/bin/<config>/.
-	vulkan_shader_roots_ensure()
-	exe_dir, exe_err := os.get_executable_directory(context.temp_allocator)
-	for root in SHADER_ROOT_PATHS {
-		vulkan_append_include_root(&args, root, cwd)
-		if exe_err == nil do vulkan_append_include_root(&args, root, exe_dir)
+	for root in include_roots {
+		append(&args, strings.concatenate({"-I", root}, context.temp_allocator))
 	}
 	if defines != "" {
 		define_arg := strings.concatenate({"-D", defines}, context.temp_allocator)
@@ -478,6 +589,7 @@ vulkan_compile_glsl_to_spirv :: proc(
 		log.errorf("[BF_GPU/Vulkan] could not read SPIR-V from %s: %v", output_path, file_err)
 		return nil, false
 	}
+	defer delete(spirv_bytes, allocator)
 
 	if len(spirv_bytes) == 0 || len(spirv_bytes) % 4 != 0 {
 		log.errorf(
@@ -485,12 +597,10 @@ vulkan_compile_glsl_to_spirv :: proc(
 			path,
 			len(spirv_bytes),
 		)
-		delete(spirv_bytes)
 		return nil, false
 	}
 
-	spirv := mem_byte_slice_to_u32(spirv_bytes)
-	return spirv, true
+	return mem_byte_slice_to_u32(spirv_bytes, allocator), true
 }
 
 // Resolves glslangValidator: $VK_SDK_PATH/Bin, $VULKAN_SDK/Bin, then PATH.
@@ -513,9 +623,9 @@ vulkan_locate_glslang :: proc() -> string {
 	return "glslangValidator.exe"
 }
 
-mem_byte_slice_to_u32 :: proc(b: []byte) -> []u32 {
+mem_byte_slice_to_u32 :: proc(b: []byte, allocator := context.allocator) -> []u32 {
 	if len(b) == 0 do return nil
-	out := make([]u32, len(b) / 4)
+	out := make([]u32, len(b) / 4, allocator)
 	for i in 0 ..< len(out) {
 		v: u32
 		v |= u32(b[i * 4 + 0])
