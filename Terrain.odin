@@ -710,6 +710,10 @@ Terrain_Mesh_State :: struct {
 	source_enabled:  bool,
 	source_pool:     Terrain_Source_Pool,
 	build_source:    Terrain_Source,
+	// source_lock guards source_pool between the background clipmap worker and
+	// the frame-thread weather height window sampler. state.lock still guards
+	// publishing/tearing down the pool itself.
+	source_lock:     sync.Mutex,
 	// clip_generation is a process-monotonic build counter. terrain_mesh_set and
 	// clear reset `clip` but not this, so the GPU slot's uploaded-generation gate
 	// can never coincide with a fresh clipmap built from a reallocated buffer.
@@ -1267,6 +1271,55 @@ terrain_mesh_height_source_copy :: proc(index: int, dst: []f32) -> (revision: u6
 	return state.revision, true
 }
 
+// terrain_mesh_height_source_tiled_info reports the active instance's tiled
+// height source metadata for GPU consumers that sample a local ground window.
+terrain_mesh_height_source_tiled_info :: proc(index: int) -> (
+	cells: u32,
+	cell_size: f32,
+	origin: [3]f32,
+	revision: u64,
+	ok: bool,
+) {
+	state := terrain_mesh_state_at(index)
+	if state == nil do return
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+	if !state.source_enabled || !state.source_pool.enabled || state.cells == 0 || !(state.cell_size > 0) {
+		return
+	}
+	return state.cells, state.cell_size, state.origin, state.revision, true
+}
+
+// terrain_mesh_height_source_window_copy samples a (window_cells+1)^2 bilinearly
+// interpolated height window from the active tiled source. It fails for flat
+// sources (use terrain_mesh_height_source_copy) and short buffers.
+terrain_mesh_height_source_window_copy :: proc(
+	index: int,
+	window_origin_x, window_origin_z, window_cell_size: f32,
+	window_cells: u32,
+	dst: []f32,
+) -> (revision: u64, ok: bool) {
+	state := terrain_mesh_state_at(index)
+	if state == nil || window_cells == 0 || !(window_cell_size > 0) do return
+	width := int(window_cells) + 1
+	if len(dst) < width * width do return
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+	if !state.source_enabled || !state.source_pool.enabled do return
+	sync.mutex_lock(&state.source_lock)
+	defer sync.mutex_unlock(&state.source_lock)
+	for z in 0 ..< width {
+		wz := window_origin_z + f32(z) * window_cell_size
+		for x in 0 ..< width {
+			wx := window_origin_x + f32(x) * window_cell_size
+			dst[z * width + x] = terrain_source_pool_sample_bilinear(
+				&state.source_pool, wx, wz, state.origin, state.cell_size,
+			)
+		}
+	}
+	return state.revision, true
+}
+
 // terrain_mesh_edited reports a revision the render thread has not consumed. It
 // is called at frame setup, before culling, so a sculpt edit cannot use the
 // previous frame's terrain depth as an occluder. Tracked per instance.
@@ -1579,6 +1632,30 @@ terrain_source_pool_page :: proc(
 }
 
 @(private)
+terrain_source_pool_sample_level :: proc(
+	pool: ^Terrain_Source_Pool,
+	mi: u32,
+	ix, iz: int,
+) -> f32 {
+	m := pool.desc.mips[mi]
+	t := int(m.tile_cells)
+	last_x := int(m.tiles_x) * t
+	last_z := int(m.tiles_z) * t
+	cx := clamp(ix, 0, last_x)
+	cz := clamp(iz, 0, last_z)
+	tx := min(cx / t, int(m.tiles_x) - 1)
+	tz := min(cz / t, int(m.tiles_z) - 1)
+	tile := u32(tz * int(m.tiles_x) + tx)
+	page := terrain_source_pool_page(pool, mi, tile)
+	if page == nil do return 0
+
+	axis := t + int(m.overlap)
+	lx := clamp(cx - tx * t, 0, axis - 1)
+	lz := clamp(cz - tz * t, 0, axis - 1)
+	return page.samples[lz * axis + lx]
+}
+
+@(private)
 terrain_source_pool_sample :: proc(
 	pool: ^Terrain_Source_Pool,
 	level_step, wx, wz: int,
@@ -1593,21 +1670,37 @@ terrain_source_pool_sample :: proc(
 	// world map to the edge samples the builder stored (heights[0] / heights[cells]).
 	ix := wx >= 0 ? wx / step : -((-wx + step - 1) / step)
 	iz := wz >= 0 ? wz / step : -((-wz + step - 1) / step)
-	t := int(m.tile_cells)
-	last_x := int(m.tiles_x) * t
-	last_z := int(m.tiles_z) * t
-	ix = clamp(ix, 0, last_x)
-	iz = clamp(iz, 0, last_z)
-	tx := min(ix / t, int(m.tiles_x) - 1)
-	tz := min(iz / t, int(m.tiles_z) - 1)
-	tile := u32(tz * int(m.tiles_x) + tx)
-	page := terrain_source_pool_page(pool, u32(mi), tile)
-	if page == nil do return 0
+	return terrain_source_pool_sample_level(pool, u32(mi), ix, iz)
+}
 
-	axis := t + int(m.overlap)
-	lx := clamp(ix - tx * t, 0, axis - 1)
-	lz := clamp(iz - tz * t, 0, axis - 1)
-	return page.samples[lz * axis + lx]
+// terrain_source_pool_sample_bilinear samples the finest source mip at a world
+// position. The caller must hold state.source_lock for tiled sources.
+@(private)
+terrain_source_pool_sample_bilinear :: proc(
+	pool: ^Terrain_Source_Pool,
+	world_x, world_z: f32,
+	origin: [3]f32,
+	cell_size: f32,
+) -> f32 {
+	if pool == nil || !pool.enabled || !(cell_size > 0) do return 0
+	mi := terrain_source_mip_for_step(pool, 1)
+	if mi < 0 do return 0
+	m := pool.desc.mips[mi]
+	step := max(int(m.step), 1)
+	cells := f32(pool.desc.cells)
+	fx := clamp((world_x - origin[0]) / cell_size, 0.0, cells)
+	fz := clamp((world_z - origin[2]) / cell_size, 0.0, cells)
+	gx := fx / f32(step)
+	gz := fz / f32(step)
+	x0 := int(math.floor_f32(gx))
+	z0 := int(math.floor_f32(gz))
+	tx := gx - f32(x0)
+	tz := gz - f32(z0)
+	h00 := terrain_source_pool_sample_level(pool, u32(mi), x0, z0)
+	h10 := terrain_source_pool_sample_level(pool, u32(mi), x0 + 1, z0)
+	h01 := terrain_source_pool_sample_level(pool, u32(mi), x0, z0 + 1)
+	h11 := terrain_source_pool_sample_level(pool, u32(mi), x0 + 1, z0 + 1)
+	return (h00 + (h10 - h00) * tx) * (1.0 - tz) + (h01 + (h11 - h01) * tx) * tz
 }
 
 // terrain_source_sample resolves one world cell through the active source.
@@ -2824,10 +2917,26 @@ terrain_clip_worker :: proc(state: ^Terrain_Mesh_State) {
 		req := state.build_request
 		sync.atomic_store(&state.build_requested, false)
 		start := time.tick_now()
+		sync.mutex_lock(&state.source_lock)
 		_ = terrain_clip_build_into(&req, &state.clip_build)
+		sync.mutex_unlock(&state.source_lock)
 		state.last_build_ns = time.duration_nanoseconds(time.tick_since(start))
 		sync.atomic_store(&state.build_done, true)
 	}
+}
+
+// terrain_clip_build_synced serialises clipmap builds against the weather
+// height window sampler, which reads the same tiled source page pool.
+@(private)
+terrain_clip_build_synced :: proc(
+	state: ^Terrain_Mesh_State,
+	req: ^Terrain_Clip_Request,
+	dst: ^Terrain_Clip_State,
+	allow_gpu := true,
+) -> bool {
+	sync.mutex_lock(&state.source_lock)
+	defer sync.mutex_unlock(&state.source_lock)
+	return terrain_clip_build_into(req, dst, allow_gpu)
 }
 
 // terrain_clip_stop_worker_locked joins the instance's worker. The caller holds
@@ -2924,7 +3033,7 @@ terrain_clip_service_async :: proc(index: int, eye_x, eye_z, view_distance: f32)
 	if !clip.valid || !terrain_async_build_enabled() {
 		terrain_clip_request_locked(state, eye_x, eye_z, view_distance)
 		start := time.tick_now()
-		_ = terrain_clip_build_into(&state.build_request, clip)
+		_ = terrain_clip_build_synced(state, &state.build_request, clip)
 		terrain_clip_record_dirty_locked(state)
 		state.last_build_ns = time.duration_nanoseconds(time.tick_since(start))
 		return
@@ -2940,7 +3049,7 @@ terrain_clip_service_async :: proc(index: int, eye_x, eye_z, view_distance: f32)
 			// No worker available: stay correct by building inline.
 			terrain_clip_request_locked(state, eye_x, eye_z, view_distance)
 			start := time.tick_now()
-			_ = terrain_clip_build_into(&state.build_request, clip)
+			_ = terrain_clip_build_synced(state, &state.build_request, clip)
 			terrain_clip_record_dirty_locked(state)
 			state.last_build_ns = time.duration_nanoseconds(time.tick_since(start))
 			return
@@ -2973,7 +3082,7 @@ terrain_clip_update_at :: proc(index: int, eye_x, eye_z, view_distance: f32) {
 	terrain_clip_request_locked(state, eye_x, eye_z, view_distance)
 	// Synchronous/test/no-worker path: always the CPU reference build (the GPU build is
 	// produced per frame by TerrainBuild.comp at runtime).
-	_ = terrain_clip_build_into(&state.build_request, clip, false)
+	_ = terrain_clip_build_synced(state, &state.build_request, clip, false)
 	terrain_clip_record_dirty_locked(state)
 }
 

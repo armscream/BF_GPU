@@ -512,7 +512,19 @@ renderer_service_weather_preview_settings :: proc(out: ^Core.Weather_Preview_Set
 	out^ = BF_GPU_STATE.module.weather_preview
 }
 
-renderer_service_set_weather_preview_settings :: proc(settings: ^Core.Weather_Preview_Settings) {
+	renderer_service_weather_state :: proc(out: ^Core.Weather_Runtime_State) {
+		if out == nil do return
+		s := &BF_GPU_STATE.module
+		out.weather = s.weather
+		out.surface = s.weather_surface
+		out.drift = s.weather_drift
+		out.lightning = s.weather_lightning
+		out.time = s.frame_ctx.frame_ctx.weather_time
+		out.sun_direction = s.resolved_sun_dir
+		out.sun_radiance = s.resolved_sun_color
+	}
+
+	renderer_service_set_weather_preview_settings :: proc(settings: ^Core.Weather_Preview_Settings) {
 	if settings == nil {
 		BF_GPU_STATE.module.weather_preview = Core.weather_preview_default()
 		return
@@ -1228,6 +1240,7 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.set_climate_settings = renderer_service_set_climate_settings
 	svc.weather_preview_settings = renderer_service_weather_preview_settings
 	svc.set_weather_preview_settings = renderer_service_set_weather_preview_settings
+	svc.weather_state = renderer_service_weather_state
 	svc.set_debug_settings = renderer_set_debug_settings
 	svc.graphics_settings     = renderer_service_graphics_settings
 	svc.set_graphics_settings = renderer_service_set_graphics_settings

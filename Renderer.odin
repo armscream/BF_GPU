@@ -1743,7 +1743,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		}
 		wind_field_sync(fc, atmo, eye, have_eye)
 		cloud_shadow_sync(fc, eye, have_eye)
-		terrain_height_field_sync(fc)
+		terrain_height_field_sync(fc, eye, have_eye)
 		weather_roof_field_sync(fc, s, eye, have_eye)
 		s.weather_lightning = Core.weather_lightning_at(weather, eye, fc.weather_time)
 		if s.weather_preview.day_override && s.weather_preview.lightning > 0.0 {
