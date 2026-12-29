@@ -1615,6 +1615,7 @@ vulkan_upload_ring_init :: proc(slot_size: vk.DeviceSize, slot_count: u32) -> bo
 		log.errorf("[BF_GPU/Vulkan] upload ring create failed: %v", result)
 		return false
 	}
+	vulkan_diag_set_object_name(u64(ring.buffer), .BUFFER, "Upload.Ring")
 	// SEQUENTIAL_WRITE+MAPPED maps at create time; verify the pointer landed.
 	if ring.mapped == nil {
 		map_result := vma.MapMemory(BF_GPU_STATE.vulkan.allocator, ring.allocation, &ring.mapped)
@@ -1809,7 +1810,7 @@ vulkan_destroy_staging_buffer :: proc(buffer: vk.Buffer, allocation: vma.Allocat
 }
 
 vulkan_create_staging_buffer :: proc(data: rawptr, size: u64) -> (vk.Buffer, vma.Allocation, bool) {
-	return vulkan_create_staging_buffer_from(data, size, STAGING_POOL_READY ? STAGING_POOL : nil)
+	return vulkan_create_staging_buffer_from(data, size, STAGING_POOL_READY ? STAGING_POOL : nil, "Staging")
 }
 
 // Long-lived pool lets defrag compact asset staging without one-shot churn.
@@ -1822,11 +1823,11 @@ vulkan_create_asset_staging_buffer :: proc(data: rawptr, size: u64) -> (vk.Buffe
 	if ASSET_STAGING_POOL_READY && size <= ASSET_STAGING_POOL_MAX_ALLOCATION {
 		pool = ASSET_STAGING_POOL
 	}
-	return vulkan_create_staging_buffer_from(data, size, pool)
+	return vulkan_create_staging_buffer_from(data, size, pool, "Staging.Asset")
 }
 
 @(private)
-vulkan_create_staging_buffer_from :: proc(data: rawptr, size: u64, pool: vma.Pool) -> (vk.Buffer, vma.Allocation, bool) {
+vulkan_create_staging_buffer_from :: proc(data: rawptr, size: u64, pool: vma.Pool, debug_name: string) -> (vk.Buffer, vma.Allocation, bool) {
 	if size == 0 || data == nil do return {}, {}, false
 	families: [3]u32
 	create_info := vulkan_staging_buffer_create_info(size, &families)
@@ -1844,6 +1845,7 @@ vulkan_create_staging_buffer_from :: proc(data: rawptr, size: u64, pool: vma.Poo
 		log.errorf("[BF_GPU/Vulkan] staging buffer create failed: %v", result)
 		return {}, {}, false
 	}
+	vulkan_diag_set_object_name(u64(buffer), .BUFFER, debug_name)
 	if STAGING_POOL_READY || ASSET_STAGING_POOL_READY {
 		STAGING_REGISTRY[allocation] = buffer
 	}

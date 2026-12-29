@@ -2598,6 +2598,24 @@ diag_record_domain_uploads :: proc(stats: []Scene_Domain_Stats) {
 @(private)
 BF_GPU_DIAG_ENABLE_VALIDATION :: #config(BF_GPU_ENABLE_VALIDATION, false)
 
+// Labels and object names stay available in Release/perf builds when
+// BF_GPU_DEBUG_LABELS is set; validation alone is not required.
+@(private)
+DIAG_DEBUG_LABELS_ENABLED: bool
+@(private)
+DIAG_DEBUG_LABELS_INIT: bool
+
+@(private)
+diag_debug_labels_enabled :: proc() -> bool {
+	if BF_GPU_DIAG_ENABLE_VALIDATION do return true
+	if !DIAG_DEBUG_LABELS_INIT {
+		DIAG_DEBUG_LABELS_INIT = true
+		value := os.get_env_alloc("BF_GPU_DEBUG_LABELS", context.temp_allocator)
+		DIAG_DEBUG_LABELS_ENABLED = !(value == "" || value == "0" || value == "off" || value == "false")
+	}
+	return DIAG_DEBUG_LABELS_ENABLED
+}
+
 // vulkan_validation_layer_names returns the requested validation layers (nil
 // when validation is compiled out or the layer is missing).
 @(private)
@@ -2672,7 +2690,7 @@ probe_debug_utils_instance_extension :: proc() {
 
 @(private)
 vulkan_debug_utils_extension_names :: proc() -> []cstring {
-	if !BF_GPU_DIAG_ENABLE_VALIDATION do return nil
+	if !diag_debug_labels_enabled() do return nil
 	probe_debug_utils_instance_extension()
 	if !DEBUG_UTILS_EXTENSION_AVAILABLE do return nil
 	return BF_GPU_DEBUG_UTILS_EXTENSION_NAMES
@@ -2723,7 +2741,7 @@ vulkan_diag_init :: proc() -> bool {
 	BF_GPU_STATE.diagnostics.debug.timestamp_pool_ready = BF_GPU_STATE.vulkan.diagnostics_gpu.query_pool_valid
 	BF_GPU_STATE.diagnostics.debug.validation_enabled  = BF_GPU_DIAG_ENABLE_VALIDATION && VALIDATION_LAYER_AVAILABLE
 	BF_GPU_STATE.diagnostics.debug.label_capability    = BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported \
-		? .Enabled_With_Validation \
+		? (BF_GPU_STATE.diagnostics.debug.validation_enabled ? .Enabled_With_Validation : .Enabled) \
 		: .Unsupported
 	log.infof(
 		"[BF_GPU/Vulkan] Diagnostics ready: validation=%v label=%v timestamp_pool=%v",
@@ -2850,7 +2868,7 @@ vulkan_diag_create_debug_messenger :: proc() -> bool {
 // vulkan_diag_probe_debug_utils probes VK_EXT_debug_utils and sets the gate for
 // every debug label helper and messenger creation.
 vulkan_diag_probe_debug_utils :: proc() {
-	if !BF_GPU_DIAG_ENABLE_VALIDATION {
+	if !diag_debug_labels_enabled() {
 		BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported = false
 		return
 	}
@@ -2875,7 +2893,9 @@ vulkan_diag_probe_debug_utils :: proc() {
 			// The proc-addr loader pulled CreateDebugUtilsMessengerEXT
 			// during load_proc_addresses_instance; we just need to
 			// wire the messenger.
-			vulkan_diag_create_debug_messenger()
+			if BF_GPU_DIAG_ENABLE_VALIDATION {
+				vulkan_diag_create_debug_messenger()
+			}
 			return
 		}
 	}
@@ -2885,6 +2905,7 @@ vulkan_diag_probe_debug_utils :: proc() {
 // vulkan_diag_begin_frame_label wraps vk.CmdBeginDebugUtilsLabelEXT so RenderDoc
 // renders nested scopes on the GPU timeline.
 vulkan_diag_begin_frame_label :: proc(command_buffer: vk.CommandBuffer, name: cstring, color: [4]f32 = {0.05, 0.55, 0.85, 1.0}) {
+	if name != nil do vulkan_aftermath_checkpoint(command_buffer, name)
 	if !BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported do return
 	if cast(rawptr)vk.CmdBeginDebugUtilsLabelEXT == nil do return
 	label := vk.DebugUtilsLabelEXT {
@@ -2900,6 +2921,25 @@ vulkan_diag_end_frame_label :: proc(command_buffer: vk.CommandBuffer) {
 	if !BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported do return
 	if cast(rawptr)vk.CmdEndDebugUtilsLabelEXT == nil do return
 	vk.CmdEndDebugUtilsLabelEXT(command_buffer)
+}
+
+// vulkan_diag_set_object_name gives resources, shaders and pipelines readable
+// names in Nsight Graphics and RenderDoc. No-op unless debug utils is active.
+vulkan_diag_set_object_name :: proc(handle: u64, object_type: vk.ObjectType, name: string) {
+	if handle == 0 || len(name) == 0 do return
+	if !BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported do return
+	if BF_GPU_STATE.vulkan.device == nil do return
+	if cast(rawptr)vk.SetDebugUtilsObjectNameEXT == nil do return
+	alloc := context.allocator
+	cname := strings.clone_to_cstring(name, alloc)
+	defer delete(cname, alloc)
+	info := vk.DebugUtilsObjectNameInfoEXT {
+		sType        = .DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
+		objectType   = object_type,
+		objectHandle = handle,
+		pObjectName  = cname,
+	}
+	vk.SetDebugUtilsObjectNameEXT(BF_GPU_STATE.vulkan.device, &info)
 }
 
 // diag_gpu_timers_enabled reports whether per-pass GPU timestamp writes are

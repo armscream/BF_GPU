@@ -370,6 +370,7 @@ gpu_asset_sync_texture_report :: proc(
 		array_layers = 1,
 		samples      = 1,
 		usage        = cooked.usage,
+		name         = "Asset.Texture",
 	}
 	image_handle: Gpu_Image_Handle
 	if cooked.sparse && backend.create_sparse_image != nil {

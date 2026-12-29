@@ -230,6 +230,7 @@ env_create_2d :: proc(
 		usage        = {.Sampled, .Transfer_Dst},
 		array_layers = 1,
 		samples      = 1,
+		name         = "Environment.2D",
 	}
 	image = backend.create_image(desc)
 	if image == GPU_IMAGE_INVALID {
@@ -266,6 +267,7 @@ env_create_cube :: proc(
 		array_layers = 6,
 		samples      = 1,
 		cube         = true,
+		name         = "Environment.Cube",
 	}
 	image = backend.create_image(desc)
 	if image == GPU_IMAGE_INVALID {

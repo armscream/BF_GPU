@@ -729,6 +729,9 @@ vulkan_build_graphics_pipeline :: proc(
 		)
 		return {}, false
 	}
+	if len(d.name) > 0 {
+		vulkan_diag_set_object_name(u64(pipeline), .PIPELINE, d.name)
+	}
 	return pipeline, true
 }
 
@@ -880,6 +883,9 @@ vulkan_build_compute_pipeline :: proc(
 			result,
 		)
 		return {}, false
+	}
+	if len(d.name) > 0 {
+		vulkan_diag_set_object_name(u64(pipeline), .PIPELINE, d.name)
 	}
 	return pipeline, true
 }

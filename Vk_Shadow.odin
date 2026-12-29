@@ -139,6 +139,7 @@ shadow_create_map :: proc(
 		{.Depth_Stencil_Attachment, .Sampled, .Transfer_Src},
 	)
 	desc.array_layers = SHADOW_CASCADE_MAX
+	desc.name = "Shadow.Map"
 	handle = vulkan_backend_create_image(desc)
 	if handle == GPU_IMAGE_INVALID {
 		log.error("[BF_GPU/Vulkan] shadow: image creation failed")

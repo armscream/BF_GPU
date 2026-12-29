@@ -673,10 +673,12 @@ vulkan_post_chain_init :: proc() -> bool {
 	if grid, grid_ok := vulkan_create_buffer(froxel_size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY); grid_ok {
 		st.froxel_grid = grid
 		st.froxel_grid_addr = u64(grid.device_address)
+		vulkan_diag_set_object_name(u64(grid.buffer), .BUFFER, "Post.Froxel.Grid")
 	}
 	if filtered, filtered_ok := vulkan_create_buffer(froxel_size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY); filtered_ok {
 		st.froxel_filtered = filtered
 		st.froxel_filtered_addr = u64(filtered.device_address)
+		vulkan_diag_set_object_name(u64(filtered.buffer), .BUFFER, "Post.Froxel.Filtered")
 	}
 	if !vulkan_atmosphere_init() {
 		log.warn("[BF_GPU/Vulkan] post chain: atmosphere LUTs unavailable; procedural sky disabled")
@@ -784,6 +786,7 @@ vulkan_post_chain_rebuild_msaa_target :: proc() {
 		post_chain_hdr_format(),
 		Image_Extent_2D{width = extent.width, height = extent.height},
 		{.Color_Attachment, .Sampled},
+		"Post.HDR_MSAA",
 		samples,
 	)
 	if !ok {
@@ -830,6 +833,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		hdr_format,
 		Image_Extent_2D{width = extent.width, height = extent.height},
 		{.Color_Attachment, .Sampled},
+		"Post.HDR",
 	)
 	if !hdr_ok do return false
 
@@ -838,7 +842,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		width  = max(1, extent.width / bloom_divisor),
 		height = max(1, extent.height / bloom_divisor),
 	}
-	bloom, bloom_ok := post_chain_create_target(hdr_format, bloom_extent, {.Color_Attachment, .Sampled})
+	bloom, bloom_ok := post_chain_create_target(hdr_format, bloom_extent, {.Color_Attachment, .Sampled}, "Post.Bloom")
 	if !bloom_ok {
 		post_chain_destroy_target(&hdr)
 		return false
@@ -852,7 +856,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	if !gpu_low_tier() && vulkan_format_supports_storage(.R8_Unorm) {
 		ao_usage += {.Storage}
 	}
-	ao, ao_ok := post_chain_create_target(.R8_Unorm, ao_extent, ao_usage)
+	ao, ao_ok := post_chain_create_target(.R8_Unorm, ao_extent, ao_usage, "Post.AO")
 	if !ao_ok {
 		post_chain_destroy_target(&bloom)
 		post_chain_destroy_target(&hdr)
@@ -861,7 +865,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 
 	// Raw GTAO feeds denoise; composite samples the denoised target. SSAO writes
 	// ao directly. Raw target also carries view-space normal (gba).
-	ao_raw, ao_raw_ok := post_chain_create_target(.R8G8B8A8_Unorm, ao_extent, {.Color_Attachment, .Sampled})
+	ao_raw, ao_raw_ok := post_chain_create_target(.R8G8B8A8_Unorm, ao_extent, {.Color_Attachment, .Sampled}, "Post.AO_Raw")
 	if !ao_raw_ok {
 		log.warn("[BF_GPU/Vulkan] post chain: GTAO raw target unavailable; GTAO disabled")
 	}
@@ -871,9 +875,9 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	godray_mask, godray: Post_Target
 	if !gpu_low_tier() {
 		gm, gm_ok := post_chain_create_target(
-			hdr_format, ao_extent, {.Color_Attachment, .Sampled})
+			hdr_format, ao_extent, {.Color_Attachment, .Sampled}, "Post.Godray.Mask")
 		g, g_ok := post_chain_create_target(
-			hdr_format, ao_extent, {.Color_Attachment, .Sampled})
+			hdr_format, ao_extent, {.Color_Attachment, .Sampled}, "Post.Godray")
 		godray_mask, godray = gm, g
 		if !gm_ok || !g_ok {
 			log.warn("[BF_GPU/Vulkan] post chain: god-ray targets unavailable; god rays disabled")
@@ -891,6 +895,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 			ldr_format,
 			Image_Extent_2D{width = extent.width, height = extent.height},
 			{.Color_Attachment, .Sampled, .Transfer_Src, .Transfer_Dst},
+			"Post.LDR",
 		)
 	}
 	if !ldr_ok {
@@ -907,6 +912,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 			hdr_format,
 			Image_Extent_2D{width = extent.width, height = extent.height},
 			{.Color_Attachment, .Sampled},
+			"Post.HDR_MSAA",
 			VULKAN_TRADITIONAL_STATE.msaa_samples,
 		)
 		if ok {
@@ -923,6 +929,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 			.R16_Unorm,
 			Image_Extent_2D{width = extent.width, height = extent.height},
 			{.Color_Attachment, .Sampled},
+			"Post.Overdraw",
 		); ok {
 			overdraw = target
 		} else {
@@ -941,6 +948,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 			.R16G16B16A16_Sfloat,
 			Image_Extent_2D{width = extent.width, height = extent.height},
 			{.Color_Attachment, .Sampled},
+			"Post.Precip",
 		)
 		if ok {
 			precip = created
@@ -1027,6 +1035,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 			.R16G16B16A16_Sfloat,
 			fog_extent,
 			{.Color_Attachment, .Sampled},
+			"Post.Fog",
 		); ok {
 			fog_target = created
 		} else {
@@ -1060,12 +1069,14 @@ post_chain_create_target :: proc(
 	format: Image_Format,
 	extent: Image_Extent_2D,
 	usage: Image_Usage,
+	name := "",
 	samples: u32 = 1,
 ) -> (Post_Target, bool) {
 	if extent.width == 0 || extent.height == 0 do return {}, false
 
 	desc := image_description_default(format, extent, usage)
 	desc.samples = samples
+	desc.name = name
 	handle := vulkan_backend_create_image(desc)
 	if handle == GPU_IMAGE_INVALID do return {}, false
 	entry, ok := VULKAN_IMAGE_MAP[handle]

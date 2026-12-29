@@ -86,6 +86,7 @@ smaa_create_lut_target :: proc(
 	if data == nil || size <= 0 do return {}, false
 
 	desc := image_description_default(format, {width = width, height = height}, {.Sampled, .Transfer_Dst})
+	desc.name = "SMAA.LUT"
 	handle := vulkan_backend_create_image(desc)
 	if handle == GPU_IMAGE_INVALID do return {}, false
 	entry, ok := VULKAN_IMAGE_MAP[handle]
@@ -129,6 +130,7 @@ smaa_create_resolution_targets :: proc() -> bool {
 		.R8G8B8A8_Unorm,
 		Image_Extent_2D{width = extent.width, height = extent.height},
 		{.Color_Attachment, .Sampled},
+		"SMAA.Edges",
 	)
 	if !edges_ok do return false
 
@@ -136,6 +138,7 @@ smaa_create_resolution_targets :: proc() -> bool {
 		.R8G8B8A8_Unorm,
 		Image_Extent_2D{width = extent.width, height = extent.height},
 		{.Color_Attachment, .Sampled},
+		"SMAA.Weights",
 	)
 	if !weights_ok {
 		post_chain_destroy_target(&edges)

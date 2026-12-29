@@ -626,6 +626,7 @@ vulkan_traditional_create_depth_attachment :: proc() -> bool {
 		{width = extent.width, height = extent.height},
 		{.Depth_Stencil_Attachment, .Sampled},
 	)
+	desc.name = "Traditional.Depth"
 	// Register in the backend handle map so view validation can resolve it.
 	img_handle := vulkan_backend_create_image(desc)
 	if img_handle == Gpu_Image_Handle(0) {
@@ -695,6 +696,7 @@ vulkan_traditional_create_msaa_depth_attachment :: proc(extent: vk.Extent2D) -> 
 		{.Depth_Stencil_Attachment, .Sampled},
 	)
 	desc.samples = samples
+	desc.name = "Traditional.DepthMSAA"
 
 	handle := vulkan_backend_create_image(desc)
 	if handle == Gpu_Image_Handle(0) {
@@ -1079,6 +1081,7 @@ vulkan_traditional_create_fallback_cube :: proc() -> bool {
 	desc := image_description_default(.R16G16B16A16_Sfloat, {width = 1, height = 1}, {.Sampled})
 	desc.array_layers = 6
 	desc.cube = true
+	desc.name = "Traditional.FallbackCube"
 	handle := vulkan_backend_create_image(desc)
 	if handle == GPU_IMAGE_INVALID {
 		return false

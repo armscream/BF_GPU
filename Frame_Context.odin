@@ -152,6 +152,8 @@ Image_Description :: struct {
 	samples:     u32, // MSAA; 1 disables
 	// Cube-compatible (array_layers must be 6); backend sets CUBE_COMPATIBLE_BIT.
 	cube:        bool,
+	// Optional VK_EXT_debug_utils object name.
+	name:        string,
 }
 
 image_description_default :: proc(

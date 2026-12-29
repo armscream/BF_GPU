@@ -9,6 +9,7 @@
 
 package BF_GPU
 
+import "core:fmt"
 import "core:log"
 import vk "vendor:vulkan"
 import vma "../../dependencies/odin-vma"
@@ -232,6 +233,7 @@ gpu_arena_init :: proc(arena: ^GPU_Arena, class: GPU_Resource_Class, capacity: u
 	arena.allocation = allocation
 	arena.device_address = address
 	arena.mapped = mapped
+	vulkan_diag_set_object_name(u64(arena.buffer), .BUFFER, fmt.tprintf("Arena.%v", class))
 
 	append(&arena.free_list, GPU_Arena_Block{offset = 0, size = capacity})
 	arena.initialized = true

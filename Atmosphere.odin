@@ -155,6 +155,7 @@ atmo_create_target :: proc(
 		{.Sampled, .Storage},
 	)
 	desc.depth = depth
+	desc.name = "Atmosphere.Target"
 	img, ok := vulkan_create_image(desc)
 	if !ok do return {}, false
 
@@ -502,6 +503,7 @@ vulkan_atmosphere_init :: proc() -> bool {
 			vk.DeviceSize(9 * 16), {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY,
 		); created {
 			st.irradiance_buffers[slot] = buf
+			vulkan_diag_set_object_name(u64(buf.buffer), .BUFFER, "Atmosphere.Irradiance")
 		}
 	}
 

@@ -236,6 +236,7 @@ renderer_extract_fog_volumes :: proc(s: ^Module_State) {
 				log.warn("[BF_GPU] fog volumes: buffer allocation failed")
 				s.fog_volume_count = 0
 			} else {
+				vulkan_diag_set_object_name(u64(vbuf.buffer), .BUFFER, "Fog.Volumes")
 				entry := new(Vulkan_Buffer)
 				entry^ = vbuf
 				s.fog_volume_handle = vulkan_register_buffer_entry(entry)
@@ -275,6 +276,7 @@ renderer_extract_fog_volumes :: proc(s: ^Module_State) {
 			}
 			entry := new(Vulkan_Buffer)
 			entry^ = vbuf
+			vulkan_diag_set_object_name(u64(vbuf.buffer), .BUFFER, "Fog.WeatherShelters")
 			s.weather_shelter_handle = vulkan_register_buffer_entry(entry)
 			s.weather_shelter_buffer = vbuf
 			s.weather_shelter_addr = u64(vbuf.device_address)

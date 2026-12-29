@@ -96,6 +96,9 @@ vulkan_sparse_image_create :: proc(desc: Image_Description) -> (out: Sparse_Imag
 		log.errorf("[BF_GPU/VT] CreateImage(sparse) failed: %v", res)
 		return {}, false
 	}
+	if len(desc.name) > 0 {
+		vulkan_diag_set_object_name(u64(image), .IMAGE, desc.name)
+	}
 
 	mem_req: vk.MemoryRequirements
 	vk.GetImageMemoryRequirements(BF_GPU_STATE.vulkan.device, image, &mem_req)

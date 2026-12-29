@@ -385,11 +385,13 @@ vulkan_culling_build_cleanup :: proc(shaders: []rawptr, pipelines: []rawptr) {
 vulkan_culling_create_hiz_placeholder :: proc() -> bool {
 	// Use the handle-registering backend path so view validation and VMA-tracked
 	// destruction can resolve the image.
-	img_handle := vulkan_backend_create_image(image_description_default(
+	desc := image_description_default(
 		.R32_Sfloat,
 		{width = 1, height = 1},
 		{.Sampled, .Transfer_Dst},
-	))
+	)
+	desc.name = "Culling.HiZPlaceholder"
+	img_handle := vulkan_backend_create_image(desc)
 	if img_handle == Gpu_Image_Handle(0) {
 		log.error("[BF_GPU/Vulkan] culling: failed to create HiZ placeholder image")
 		return false

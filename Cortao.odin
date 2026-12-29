@@ -240,6 +240,7 @@ cortao_create_targets :: proc() -> bool {
 
 	desc := image_description_default(.R32_Uint, {width = w, height = h}, {.Sampled, .Storage})
 	desc.mip_count = mips
+	desc.name = "Cortao.AO.Packed"
 	packed_img, packed_ok := vulkan_create_image(desc)
 	if !packed_ok do return false
 	st.packed_image = packed_img
@@ -274,6 +275,7 @@ cortao_create_targets :: proc() -> bool {
 		.R8_Unorm,
 		Image_Extent_2D{width = w, height = h},
 		{.Sampled, .Storage},
+		"Cortao.RawAO",
 	)
 	if !raw_ok {
 		cortao_destroy_targets()
@@ -397,6 +399,7 @@ vulkan_cortao_init :: proc() -> bool {
 		{.Sampled, .Transfer_Dst},
 	)
 	lut_image_desc.array_layers = CORTAO_LUT_LAYERS
+	lut_image_desc.name = "Cortao.LUT"
 	lut_handle := vulkan_backend_create_image(lut_image_desc)
 	if lut_handle == GPU_IMAGE_INVALID {
 		log.warn("[BF_GPU/Vulkan] CORTAO: occluder LUT image creation failed")

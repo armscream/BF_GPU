@@ -601,6 +601,7 @@ extension_target_create_entry :: proc(handle: Extension_Target_Handle, desc: Ext
 		usage,
 	)
 	image_desc.samples = samples
+	image_desc.name = "Extension.Target"
 	img_handle := vulkan_backend_create_image(image_desc)
 	if img_handle == GPU_IMAGE_INVALID do return nil, false
 	img_entry, ok := VULKAN_IMAGE_MAP[img_handle]
@@ -1123,6 +1124,7 @@ extension_host_create_buffer :: proc(desc: ^Extension_Buffer_Desc) -> Extension_
 			free(entry)
 			return EXTENSION_BUFFER_INVALID
 		}
+		vulkan_diag_set_object_name(u64(buf.buffer), .BUFFER, "Extension.Buffer")
 		mapped: rawptr
 		if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, buf.allocation, &mapped) != .SUCCESS || mapped == nil {
 			vulkan_destroy_buffer_now(&buf)

@@ -207,6 +207,8 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 
 	// Lay out buffer descriptions early so gpu_buffer_descriptions works anywhere.
 	vulkan_buffer_layout_init()
+	// Aftermath crash-dump callbacks must be registered before device creation.
+	vulkan_aftermath_init()
 
 	if !vulkan_create_instance() {
 		log.error("[BF_GPU/Vulkan] instance creation failed")
@@ -264,8 +266,8 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 
 	// GPU timestamp query pool + debug-utils probe.
 	vulkan_diag_init_logger()
-	vulkan_diag_init()
 	vulkan_diag_probe_debug_utils()
+	vulkan_diag_init()
 
 	// Per-slot persistent buffers are single-buffered: the double-buffered swap
 	// path corrupts streamed per-slot data and device-loses async compute.
@@ -394,6 +396,7 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	if BF_GPU_STATE.vulkan.device != nil {
 		vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 	}
+	vulkan_aftermath_wait_for_pending_dump()
 
 	// Drain pending BF_DAG completion notifications while the external node lives.
 	flushed := vulkan_flush_pending_completion_signals()
@@ -521,6 +524,7 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 		vk.DestroyInstance(BF_GPU_STATE.vulkan.instance, nil)
 		BF_GPU_STATE.vulkan.instance = nil
 	}
+	vulkan_aftermath_shutdown()
 
 	// Zero state for a clean later init, preserving per-session diagnostics.
 	integrated := BF_GPU_STATE.vulkan.integrated_gpu
@@ -631,6 +635,7 @@ vulkan_defrag_move_staging :: proc(move: ^vma.DefragmentationMove) {
 		move.operation = .IGNORE
 		return
 	}
+	vulkan_diag_set_object_name(u64(new_buffer), .BUFFER, "Staging.Defrag")
 	if vma.BindBufferMemory(BF_GPU_STATE.vulkan.allocator, move.dstTmpAllocation, new_buffer) != .SUCCESS {
 		vk.DestroyBuffer(BF_GPU_STATE.vulkan.device, new_buffer, nil)
 		move.operation = .IGNORE
@@ -1642,6 +1647,35 @@ vulkan_create_device :: proc() -> bool {
 		append(&enabled_extensions, "VK_EXT_robustness2")
 	}
 
+	// Aftermath is opt-in and only configures devices that expose the NV
+	// diagnostics extensions/feature; otherwise the engine runs unchanged.
+	aftermath_diag_enabled := false
+	aftermath_checkpoints_enabled := false
+	if vulkan_aftermath_active() {
+		if device_extension_present(extensions, "VK_NV_device_diagnostics_config") {
+			diag_features := vk.PhysicalDeviceDiagnosticsConfigFeaturesNV {
+				sType = .PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV,
+			}
+			diag_query := vk.PhysicalDeviceFeatures2 {
+				sType = .PHYSICAL_DEVICE_FEATURES_2,
+				pNext = &diag_features,
+			}
+			vk.GetPhysicalDeviceFeatures2(BF_GPU_STATE.vulkan.physical_device, &diag_query)
+			if diag_features.diagnosticsConfig == true {
+				aftermath_diag_enabled = true
+				append(&enabled_extensions, "VK_NV_device_diagnostics_config")
+				if device_extension_present(extensions, "VK_NV_device_diagnostic_checkpoints") {
+					aftermath_checkpoints_enabled = true
+					append(&enabled_extensions, "VK_NV_device_diagnostic_checkpoints")
+				}
+			} else {
+				log.warn("[BF_GPU/Aftermath] VK_NV_device_diagnostics_config feature unavailable")
+			}
+		} else {
+			log.warn("[BF_GPU/Aftermath] VK_NV_device_diagnostics_config extension unavailable")
+		}
+	}
+
 	features13 := vk.PhysicalDeviceVulkan13Features {
 		sType                        = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
 		dynamicRendering             = true,
@@ -1791,6 +1825,20 @@ vulkan_create_device :: proc() -> bool {
 		robustness2_features.pNext = var_chain
 		var_chain = &robustness2_features
 	}
+	aftermath_diag_config: vk.DeviceDiagnosticsConfigCreateInfoNV
+	if aftermath_diag_enabled {
+		aftermath_diag_config = vk.DeviceDiagnosticsConfigCreateInfoNV {
+			sType = .DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV,
+			flags = {
+				.ENABLE_SHADER_DEBUG_INFO,
+				.ENABLE_RESOURCE_TRACKING,
+				.ENABLE_AUTOMATIC_CHECKPOINTS,
+				.ENABLE_SHADER_ERROR_REPORTING,
+			},
+		}
+		aftermath_diag_config.pNext = var_chain
+		var_chain = &aftermath_diag_config
+	}
 	features13.pNext = var_chain
 
 	create_info := vk.DeviceCreateInfo {
@@ -1818,6 +1866,7 @@ vulkan_create_device :: proc() -> bool {
 	}
 
 	vk.load_proc_addresses_device(BF_GPU_STATE.vulkan.device)
+	vulkan_aftermath_on_device_created(aftermath_diag_enabled, aftermath_checkpoints_enabled)
 	BF_GPU_STATE.vulkan.memory_budget_available = device_extension_present(extensions, "VK_EXT_memory_budget")
 	vk.GetDeviceQueue(BF_GPU_STATE.vulkan.device, queues.graphics, 0, &BF_GPU_STATE.vulkan.graphics_queue)
 	vk.GetDeviceQueue(BF_GPU_STATE.vulkan.device, queues.compute, 0, &BF_GPU_STATE.vulkan.compute_queue)

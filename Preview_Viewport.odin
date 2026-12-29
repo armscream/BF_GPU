@@ -169,6 +169,7 @@ preview_viewport_create_target :: proc(vp: ^Preview_Viewport) -> bool {
 		extent,
 		{.Color_Attachment, .Sampled},
 	)
+	color_desc.name = "Preview.Color"
 	color_image, color_ok := vulkan_create_image(color_desc)
 	if !color_ok {
 		log.warn("[BF_GPU] preview viewport: colour image creation failed")
@@ -186,6 +187,7 @@ preview_viewport_create_target :: proc(vp: ^Preview_Viewport) -> bool {
 		extent,
 		{.Depth_Stencil_Attachment},
 	)
+	depth_desc.name = "Preview.Depth"
 	depth_image, depth_ok := vulkan_create_image(depth_desc)
 	if !depth_ok {
 		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, color_view, nil)

@@ -530,6 +530,7 @@ vulkan_hiz_create_slot_resources :: proc(slot: ^Vulkan_Hiz_Slot, index: int) -> 
 		{.Sampled, .Storage, .Transfer_Dst},
 	)
 	desc.mip_count = state.mip_count
+	desc.name = "HiZ.Pyramid"
 	slot.handle = vulkan_backend_create_image(desc)
 	if slot.handle == GPU_IMAGE_INVALID {
 		log.errorf("[BF_GPU/Vulkan] hiz: pyramid %d image creation failed", index)

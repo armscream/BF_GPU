@@ -439,6 +439,14 @@ shader_stage_to_compiler_stage :: proc(stage: Shader_Stage) -> (mapped: shader_c
 	return .Vertex, false
 }
 
+@(private)
+vulkan_shader_debug_info_enabled :: proc() -> bool {
+	if value := os.get_env_alloc("BF_GPU_SHADER_DEBUG_INFO", context.temp_allocator); len(value) > 0 {
+		return !(value == "0" || value == "off" || value == "false" || value == "FALSE")
+	}
+	return ODIN_DEBUG
+}
+
 // Compiles a shader with the in-process shaderc path when available, falling
 // back to glslangValidator. Returns SPIR-V words allocated with `allocator`.
 vulkan_compile_glsl_to_spirv :: proc(
@@ -457,6 +465,7 @@ vulkan_compile_glsl_to_spirv :: proc(
 
 	glslang := vulkan_locate_glslang()
 	stage_ext := Shader_Stage_To_Extension_Map[stage]
+	debug_info := vulkan_shader_debug_info_enabled()
 
 	include_roots := make([dynamic]string, 0, 8, allocator)
 	defer {
@@ -485,6 +494,7 @@ vulkan_compile_glsl_to_spirv :: proc(
 			},
 			include_roots       = include_roots[:],
 			compiler_hint_path  = glslang,
+			generate_debug_info = debug_info,
 			allocator           = allocator,
 		})
 
@@ -529,7 +539,11 @@ vulkan_compile_glsl_to_spirv :: proc(
 	// glslangValidator fallback.
 	// Unique output filename keyed by (path, defines); in-memory cache prevents
 	// duplicate compilation despite a file race.
-	key := shader_key(path, defines)
+	key_defines := defines
+	if debug_info {
+		key_defines = strings.concatenate({defines, "|g"}, context.temp_allocator)
+	}
+	key := shader_key(path, key_defines)
 	cwd, cwd_err := os.get_working_directory(context.temp_allocator)
 	if cwd_err != nil {
 		log.errorf("[BF_GPU/Vulkan] shader compile: cannot resolve cwd: %v", cwd_err)
@@ -549,6 +563,7 @@ vulkan_compile_glsl_to_spirv :: proc(
 	append(&args, glslang)
 	append(&args, "--target-env", "spirv1.6")
 	append(&args, "-V")
+	if debug_info do append(&args, "-g")
 	append(&args, "-S", stage_ext)
 	for root in include_roots {
 		append(&args, strings.concatenate({"-I", root}, context.temp_allocator))
@@ -650,8 +665,13 @@ u64_to_hex :: proc(v: u64) -> string {
 }
 
 
+@(private)
+shader_debug_name :: proc(canonical: string, stage: Shader_Stage) -> string {
+	return fmt.tprintf("%s [%s]", canonical, Shader_Stage_To_Extension_Map[stage])
+}
+
 // Caller frees the slice; the cache owns the module.
-vulkan_load_spirv_module :: proc(spirv: []u32, stage: Shader_Stage) -> (vk.ShaderModule, bool) {
+vulkan_load_spirv_module :: proc(spirv: []u32, stage: Shader_Stage, debug_name: string = "") -> (vk.ShaderModule, bool) {
 	if BF_GPU_STATE.vulkan.device == nil {
 		log.error("[BF_GPU/Vulkan] create_shader_module before device init")
 		return {}, false
@@ -675,6 +695,9 @@ vulkan_load_spirv_module :: proc(spirv: []u32, stage: Shader_Stage) -> (vk.Shade
 			result,
 		)
 		return {}, false
+	}
+	if len(debug_name) > 0 {
+		vulkan_diag_set_object_name(u64(module), .SHADER_MODULE, debug_name)
 	}
 	return module, true
 }
@@ -748,7 +771,7 @@ vulkan_shader_get_or_create :: proc(
 	// Offline step writes `<source-name>.<stage-ext>.spv` under PRECOMPILED_ROOT_PATHS.
 	precompiled_spirv, precompiled_ok := vulkan_load_precompiled_spirv(canonical, defines)
 	if precompiled_ok {
-		module, module_ok := vulkan_load_spirv_module(precompiled_spirv, stage)
+		module, module_ok := vulkan_load_spirv_module(precompiled_spirv, stage, shader_debug_name(canonical, stage))
 		delete(precompiled_spirv)
 		if !module_ok do return nil
 		return vulkan_register_shader(module, key, canonical, defines, stage)
@@ -758,7 +781,7 @@ vulkan_shader_get_or_create :: proc(
 	if !spirv_ok do return nil
 	defer delete(spirv)
 
-	module, module_ok := vulkan_load_spirv_module(spirv, stage)
+	module, module_ok := vulkan_load_spirv_module(spirv, stage, shader_debug_name(canonical, stage))
 	if !module_ok do return nil
 
 	return vulkan_register_shader(module, key, canonical, defines, stage)
@@ -777,7 +800,7 @@ vulkan_register_spirv_shader :: proc(
 		entry.refcount += 1
 		return rawptr(entry)
 	}
-	module, module_ok := vulkan_load_spirv_module(spirv, stage)
+	module, module_ok := vulkan_load_spirv_module(spirv, stage, shader_debug_name(canonical, stage))
 	if !module_ok do return nil
 	return rawptr(vulkan_register_shader(module, key, canonical, "", stage))
 }

@@ -425,6 +425,9 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 	result.is_cube      = desc.cube
 	result.view         = {}
 	result.owns_view    = false
+	if len(desc.name) > 0 {
+		vulkan_diag_set_object_name(u64(result.image), .IMAGE, desc.name)
+	}
 	return result, true
 }
 

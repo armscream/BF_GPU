@@ -171,6 +171,7 @@ texture_atlas_create :: proc(
 	image_desc := image_description_default(key.format, {key.width, key.height}, key.usage)
 	image_desc.mip_count = key.mip_count
 	image_desc.array_layers = capacity
+	image_desc.name = "TextureAtlas"
 	image_handle := backend.create_image(image_desc)
 	if image_handle == GPU_IMAGE_INVALID do return 0
 

@@ -366,6 +366,7 @@ ui_layer_ensure :: proc(st: ^UI_Render_State) -> bool {
 		{width = swap.extent.width, height = swap.extent.height},
 		{.Sampled, .Color_Attachment, .Transfer_Src},
 	)
+	desc.name = "UI.Layer"
 	image, image_ok := vulkan_create_image(desc)
 	if !image_ok {
 		log.warn("[BF_GPU/Vulkan] UI layer: image creation failed")
@@ -788,6 +789,7 @@ ui_backdrop_ensure :: proc(st: ^UI_Render_State) -> bool {
 		{.Sampled, .Transfer_Dst, .Transfer_Src},
 	)
 	desc.mip_count = mips
+	desc.name = "UI.Backdrop"
 	image, image_ok := vulkan_create_image(desc)
 	if !image_ok {
 		log.warn("[BF_GPU/Vulkan] UI backdrop: image creation failed")
@@ -895,6 +897,7 @@ ui_placeholder_ensure :: proc(st: ^UI_Render_State) -> bool {
 
 	format := vk_to_image_format(BF_GPU_STATE.vulkan.swapchain.format)
 	desc := image_description_default(format, {width = 1, height = 1}, {.Sampled, .Transfer_Dst})
+	desc.name = "UI.Placeholder"
 	image, image_ok := vulkan_create_image(desc)
 	if !image_ok do return false
 
@@ -1262,6 +1265,7 @@ ui_ensure_texture :: proc(id: u32, width, height: i32) -> (gpu: UI_GPU_Texture, 
 		{width = u32(width), height = u32(height)},
 		{.Sampled, .Transfer_Dst},
 	)
+	desc.name = "UI.Texture"
 	image, created := vulkan_create_image(desc)
 	if !created {
 		log.warn("[BF_GPU/Vulkan] UI texture: image creation failed")

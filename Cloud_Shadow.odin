@@ -49,10 +49,12 @@ cloud_shadow_init :: proc() -> bool {
 	size := vk.DeviceSize(CLOUD_SHADOW_SIZE) * vk.DeviceSize(CLOUD_SHADOW_SIZE) * vk.DeviceSize(size_of(f32))
 	buf, ok := vulkan_create_buffer(size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY)
 	if !ok do return false
+	vulkan_diag_set_object_name(u64(buf.buffer), .BUFFER, "CloudShadow.Buffer")
 	st.buffer = buf
 	st.addr = u64(buf.device_address)
 	near_size := vk.DeviceSize(CLOUD_SHADOW_NEAR_SIZE) * vk.DeviceSize(CLOUD_SHADOW_NEAR_SIZE) * vk.DeviceSize(size_of(f32))
 	if near, near_ok := vulkan_create_buffer(near_size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .GPU_ONLY); near_ok {
+		vulkan_diag_set_object_name(u64(near.buffer), .BUFFER, "CloudShadow.NearBuffer")
 		st.near_buffer = near
 		st.near_addr = u64(near.device_address)
 	}
