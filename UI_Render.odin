@@ -106,6 +106,9 @@ UI_Render_State :: struct {
 	texture_layout:  vk.DescriptorSetLayout,
 	descriptor_pool: vk.DescriptorPool,
 	descriptor_pool_capacity: u32,
+	// Live sets allocated from descriptor_pool. Tracked so the pool can grow
+	// before a full pool makes vkAllocateDescriptorSets fail.
+	descriptor_pool_used: u32,
 	sampler:         vk.Sampler,
 
 	vertex_buffers:  [MAX_FRAMES_IN_FLIGHT]UI_GPU_Buffer,
@@ -142,6 +145,15 @@ UI_Render_State :: struct {
 
 @(private)
 UI_RENDER: UI_Render_State
+
+@(private)
+ui_pool_note_freed :: proc(count: u32 = 1) {
+	if UI_RENDER.descriptor_pool_used >= count {
+		UI_RENDER.descriptor_pool_used -= count
+	} else {
+		UI_RENDER.descriptor_pool_used = 0
+	}
+}
 
 // ui_descriptor_pool_create makes a pool sized for `capacity` single-image
 // descriptor sets.
@@ -220,22 +232,23 @@ UI_Texture_Pool_Entry :: struct {
 	external: bool,
 }
 
-// ui_descriptor_pool_grow replaces the pool with one of twice the capacity,
-// reallocating every live set against the same images and samplers. Growth is
-// rare (only past the initial atlas capacity), so waiting for the device before
+// ui_descriptor_pool_grow replaces the pool with one large enough for every
+// live set plus `min_capacity`, reallocating every live set against the same
+// images and samplers. Growth is rare, so waiting for the device before
 // dropping the old pool keeps in-flight command buffers valid.
 @(private)
-ui_descriptor_pool_grow :: proc() -> bool {
+ui_descriptor_pool_grow :: proc(min_capacity: u32) -> bool {
 	st := &UI_RENDER
 	if st.descriptor_pool == {} do return false
 
-	capacity := max(st.descriptor_pool_capacity * 2, UI_TEXTURE_POOL_INITIAL_SETS)
+	capacity := max(st.descriptor_pool_capacity * 2, max(min_capacity, UI_TEXTURE_POOL_INITIAL_SETS))
 	pool, pool_ok := ui_descriptor_pool_create(capacity)
 	if !pool_ok {
 		log.warn("[BF_GPU/Vulkan] UI overlay: descriptor pool grow failed")
 		return false
 	}
 
+	allocated: u32 = 0
 	layer_set: vk.DescriptorSet
 	if st.layer.view != {} {
 		set, ok := ui_descriptor_set_allocate(pool, st.texture_layout)
@@ -245,6 +258,7 @@ ui_descriptor_pool_grow :: proc() -> bool {
 		}
 		ui_descriptor_set_write_sampler(set, st.sampler, st.layer.view)
 		layer_set = set
+		allocated += 1
 	}
 
 	backdrop_sets: [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet
@@ -257,6 +271,7 @@ ui_descriptor_pool_grow :: proc() -> bool {
 			}
 			ui_descriptor_set_write_sampler(set, st.backdrop.sampler, st.backdrop.view)
 			backdrop_sets[i] = set
+			allocated += 1
 		}
 	}
 
@@ -269,6 +284,7 @@ ui_descriptor_pool_grow :: proc() -> bool {
 		}
 		ui_descriptor_set_write_sampler(set, st.sampler, st.placeholder_view)
 		placeholder_set = set
+		allocated += 1
 	}
 
 	entries: [dynamic]UI_Texture_Pool_Entry
@@ -281,6 +297,7 @@ ui_descriptor_pool_grow :: proc() -> bool {
 		}
 		ui_descriptor_set_write_sampler(set, st.sampler, tex.view)
 		append(&entries, UI_Texture_Pool_Entry{id = id, set = set})
+		allocated += 1
 	}
 	for id, &ext in st.external {
 		set, ok := ui_descriptor_set_allocate(pool, st.texture_layout)
@@ -290,12 +307,14 @@ ui_descriptor_pool_grow :: proc() -> bool {
 		}
 		ui_descriptor_set_write_sampler(set, st.sampler, ext.view)
 		append(&entries, UI_Texture_Pool_Entry{id = id, set = set, external = true})
+		allocated += 1
 	}
 
 	_ = vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 	old_pool := st.descriptor_pool
 	st.descriptor_pool = pool
 	st.descriptor_pool_capacity = capacity
+	st.descriptor_pool_used = allocated
 	if st.layer.view != {} do st.layer.set = layer_set
 	if st.backdrop.view != {} do st.backdrop_sets = backdrop_sets
 	if st.placeholder_view != {} do st.placeholder_set = placeholder_set
@@ -314,8 +333,9 @@ ui_descriptor_pool_grow :: proc() -> bool {
 	return true
 }
 
-// ui_allocate_descriptor_sets allocates `count` sets, growing the pool once
-// when the initial allocation runs out of room.
+// ui_allocate_descriptor_sets allocates `count` sets, growing the pool before
+// an allocation would exceed its capacity so a full pool never reaches the
+// Vulkan call site.
 @(private)
 ui_allocate_descriptor_sets :: proc(
 	layout: vk.DescriptorSetLayout,
@@ -324,15 +344,35 @@ ui_allocate_descriptor_sets :: proc(
 	st := &UI_RENDER
 	for i in 0 ..< len(out) do out[i] = {}
 
-	if ui_descriptor_sets_fill(st.descriptor_pool, layout, out) do return true
+	needed := st.descriptor_pool_used + u32(len(out))
+	if needed > st.descriptor_pool_capacity {
+		if !ui_descriptor_pool_grow(needed) do return false
+	}
+	if ui_descriptor_sets_fill(st.descriptor_pool, layout, out) {
+		st.descriptor_pool_used += u32(len(out))
+		return true
+	}
 	for i in 0 ..< len(out) {
 		if out[i] != {} {
 			vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, st.descriptor_pool, 1, &out[i])
 			out[i] = {}
 		}
 	}
-	if !ui_descriptor_pool_grow() do return false
-	return ui_descriptor_sets_fill(st.descriptor_pool, layout, out)
+
+	// Capacity tracking can drift if a set was freed outside the helpers; grow
+	// past the live count and retry once.
+	if !ui_descriptor_pool_grow(needed + u32(len(out))) do return false
+	if ui_descriptor_sets_fill(st.descriptor_pool, layout, out) {
+		st.descriptor_pool_used += u32(len(out))
+		return true
+	}
+	for i in 0 ..< len(out) {
+		if out[i] != {} {
+			vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, st.descriptor_pool, 1, &out[i])
+			out[i] = {}
+		}
+	}
+	return false
 }
 
 // Retained layer
@@ -343,6 +383,7 @@ ui_layer_destroy :: proc(st: ^UI_Render_State) {
 	if l.set != {} {
 		sets := [1]vk.DescriptorSet{l.set}
 		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, st.descriptor_pool, 1, &sets[0])
+		ui_pool_note_freed()
 		l.set = {}
 	}
 	if l.view != {} do vk.DestroyImageView(BF_GPU_STATE.vulkan.device, l.view, nil)
@@ -729,6 +770,7 @@ ui_backdrop_destroy :: proc(st: ^UI_Render_State) {
 	if st.backdrop_sets[0] != {} {
 		sets := st.backdrop_sets
 		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, st.descriptor_pool, MAX_FRAMES_IN_FLIGHT, &sets[0])
+		ui_pool_note_freed(MAX_FRAMES_IN_FLIGHT)
 		st.backdrop_sets = {}
 	}
 	if bd.sampler != {} do vk.DestroySampler(BF_GPU_STATE.vulkan.device, bd.sampler, nil)
@@ -891,6 +933,7 @@ ui_placeholder_destroy :: proc(st: ^UI_Render_State) {
 	if st.placeholder_set != {} {
 		sets := [1]vk.DescriptorSet{st.placeholder_set}
 		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, st.descriptor_pool, 1, &sets[0])
+		ui_pool_note_freed()
 		st.placeholder_set = {}
 	}
 	if st.placeholder_view != {} do vk.DestroyImageView(BF_GPU_STATE.vulkan.device, st.placeholder_view, nil)
@@ -945,6 +988,7 @@ ui_placeholder_ensure :: proc(st: ^UI_Render_State) -> bool {
 	if !ui_backdrop_init_layout(&image, 1) {
 		sets := [1]vk.DescriptorSet{set}
 		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, st.descriptor_pool, 1, &sets[0])
+		ui_pool_note_freed()
 		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, view, nil)
 		vulkan_destroy_image_now(&image)
 		return false
@@ -1209,6 +1253,7 @@ ui_destroy_gpu_texture :: proc(tex: ^UI_GPU_Texture) {
 	if tex == nil do return
 	if tex.set != {} {
 		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, UI_RENDER.descriptor_pool, 1, &tex.set)
+		ui_pool_note_freed()
 	}
 	if tex.view != {} {
 		vk.DestroyImageView(BF_GPU_STATE.vulkan.device, tex.view, nil)
@@ -1221,6 +1266,7 @@ ui_destroy_external_texture :: proc(ext: ^UI_External_Texture) {
 	if ext == nil do return
 	if ext.set != {} {
 		vk.FreeDescriptorSets(BF_GPU_STATE.vulkan.device, UI_RENDER.descriptor_pool, 1, &ext.set)
+		ui_pool_note_freed()
 	}
 	// The view belongs to the preview target producer, not the UI overlay.
 	ext^ = {}
@@ -1267,8 +1313,8 @@ ui_ensure_texture :: proc(id: u32, width, height: i32) -> (gpu: UI_GPU_Texture, 
 		if existing.width == width && existing.height == height {
 			return existing, !existing.initialized
 		}
-		gpu = existing
-		ui_destroy_gpu_texture(&gpu)
+		ui_destroy_gpu_texture(&existing)
+		delete_key(&st.textures, id)
 	}
 
 	desc := image_description_default(
