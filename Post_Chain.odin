@@ -863,17 +863,22 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		log.warn("[BF_GPU/Vulkan] post chain: GTAO raw target unavailable; GTAO disabled")
 	}
 
-	// Half-res screen-space god-ray mask and blurred result (optional).
-	godray_mask, godray_mask_ok := post_chain_create_target(
-		hdr_format, ao_extent, {.Color_Attachment, .Sampled})
-	godray, godray_ok := post_chain_create_target(
-		hdr_format, ao_extent, {.Color_Attachment, .Sampled})
-	if !godray_mask_ok || !godray_ok {
-		log.warn("[BF_GPU/Vulkan] post chain: god-ray targets unavailable; god rays disabled")
-		post_chain_destroy_target(&godray_mask)
-		post_chain_destroy_target(&godray)
-		godray_mask = {}
-		godray = {}
+	// Half-res screen-space god-ray mask and blurred result (optional). Low tier
+	// never records the pass, so skip the targets and their memory.
+	godray_mask, godray: Post_Target
+	if !gpu_low_tier() {
+		gm, gm_ok := post_chain_create_target(
+			hdr_format, ao_extent, {.Color_Attachment, .Sampled})
+		g, g_ok := post_chain_create_target(
+			hdr_format, ao_extent, {.Color_Attachment, .Sampled})
+		godray_mask, godray = gm, g
+		if !gm_ok || !g_ok {
+			log.warn("[BF_GPU/Vulkan] post chain: god-ray targets unavailable; god rays disabled")
+			post_chain_destroy_target(&godray_mask)
+			post_chain_destroy_target(&godray)
+			godray_mask = {}
+			godray = {}
+		}
 	}
 
 	ldr_format := vk_to_image_format(BF_GPU_STATE.vulkan.swapchain.format)
@@ -922,15 +927,23 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		}
 	}
 
-	// Precipitation overlay composited after AO; failure falls back to drawing
-	// precipitation into HDR (darkened by AO as before).
-	precip, precip_ok := post_chain_create_target(
-		hdr_format,
-		Image_Extent_2D{width = extent.width, height = extent.height},
-		{.Color_Attachment, .Sampled},
-	)
-	if !precip_ok {
-		log.warn("[BF_GPU/Vulkan] post chain: precipitation target unavailable; using HDR path")
+	// Precipitation overlay composited after AO; low tier draws precipitation
+	// directly into HDR (the fallback path) to save a full-res target. Alpha is
+	// the overlay's coverage mask, so the overlay target needs an alpha-capable
+	// format: the B10G11R11 HDR format has no alpha channel and samples as 1.0,
+	// which would replace the whole scene with the overlay.
+	precip: Post_Target
+	if !gpu_low_tier() {
+		created, ok := post_chain_create_target(
+			.R16G16B16A16_Sfloat,
+			Image_Extent_2D{width = extent.width, height = extent.height},
+			{.Color_Attachment, .Sampled},
+		)
+		if ok {
+			precip = created
+		} else {
+			log.warn("[BF_GPU/Vulkan] post chain: precipitation target unavailable; using HDR path")
+		}
 	}
 
 	sampler_desc := sampler_description_default()
@@ -999,19 +1012,23 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		st.post_depth_sampler = depth_sampler
 	}
 
-	// Full-res analytic height-fog target. Keeping it at render resolution
+	// Full-res analytic height-fog target. Low tier never runs froxel fog, so
+	// Composite computes height fog inline instead of paying for a full-res
+	// target and extra pass. On higher tiers keeping it at render resolution
 	// avoids half-res depth/silhouette mismatches that bleed ground fog into sky
-	// pixels at terrain edges. A failure keeps the inline Composite path.
-	fog_extent := Image_Extent_2D{width = extent.width, height = extent.height}
+	// pixels at terrain edges; a failure also keeps the inline Composite path.
 	fog_target: Post_Target
-	if created, ok := post_chain_create_target(
-		.R16G16B16A16_Sfloat,
-		fog_extent,
-		{.Color_Attachment, .Sampled},
-	); ok {
-		fog_target = created
-	} else {
-		log.warn("[BF_GPU/Vulkan] post chain: analytic fog target unavailable; inline fallback")
+	if !gpu_low_tier() {
+		fog_extent := Image_Extent_2D{width = extent.width, height = extent.height}
+		if created, ok := post_chain_create_target(
+			.R16G16B16A16_Sfloat,
+			fog_extent,
+			{.Color_Attachment, .Sampled},
+		); ok {
+			fog_target = created
+		} else {
+			log.warn("[BF_GPU/Vulkan] post chain: analytic fog target unavailable; inline fallback")
+		}
 	}
 	st.fog = fog_target
 
@@ -1553,7 +1570,10 @@ post_chain_build_pipelines :: proc() -> bool {
 	precip_desc.blend_enable = true
 	precip_desc.depth_test = false
 	precip_desc.depth_write = false
-	precip_formats := [1]vk.Format{hdr_format}
+	// When no overlay target exists the pass renders into HDR, so the pipeline
+	// must match the HDR attachment format.
+	precip_format := st.precip.format != .UNDEFINED ? st.precip.format : st.hdr.format
+	precip_formats := [1]vk.Format{precip_format}
 	precip_desc.color_formats = precip_formats[:]
 	precip_desc.depth_format = .UNDEFINED
 	precip_pipeline := vulkan_create_graphics_pipeline(&precip_desc)
@@ -1596,42 +1616,46 @@ post_chain_build_pipelines :: proc() -> bool {
 	st.pipeline_precip = precip_pipeline
 
 	// Optional half-res screen-space god-ray pass; a failure disables just the
-	// god-ray overlay.
-	if godray_shader := vulkan_backend_compile_shader_impl(
-		cstring_source("Passes/Post/GodRays.frag"), cstring_source("fragment"),
-	); godray_shader != nil {
-		godray_desc := common
-		godray_desc.name = "BF_GPU.Post.GodRays"
-		godray_desc.fragment_shader = godray_shader
-		godray_formats := [1]vk.Format{hdr_format}
-		godray_desc.color_formats = godray_formats[:]
-		godray_desc.depth_format = .UNDEFINED
-		if godray_pipeline := vulkan_create_graphics_pipeline(&godray_desc); godray_pipeline != nil {
-			st.post_godrays_shader = godray_shader
-			st.pipeline_godrays = godray_pipeline
-		} else {
-			vulkan_backend_destroy_shader_impl(godray_shader)
-			log.warn("[BF_GPU/Vulkan] post chain: god-ray pipeline unavailable")
+	// god-ray overlay. Low tier uses Composite inline instead.
+	if !gpu_low_tier() {
+		if godray_shader := vulkan_backend_compile_shader_impl(
+			cstring_source("Passes/Post/GodRays.frag"), cstring_source("fragment"),
+		); godray_shader != nil {
+			godray_desc := common
+			godray_desc.name = "BF_GPU.Post.GodRays"
+			godray_desc.fragment_shader = godray_shader
+			godray_formats := [1]vk.Format{hdr_format}
+			godray_desc.color_formats = godray_formats[:]
+			godray_desc.depth_format = .UNDEFINED
+			if godray_pipeline := vulkan_create_graphics_pipeline(&godray_desc); godray_pipeline != nil {
+				st.post_godrays_shader = godray_shader
+				st.pipeline_godrays = godray_pipeline
+			} else {
+				vulkan_backend_destroy_shader_impl(godray_shader)
+				log.warn("[BF_GPU/Vulkan] post chain: god-ray pipeline unavailable")
+			}
 		}
 	}
 
 	// Optional spatial analytic height-fog pass; a failure keeps the inline
-	// composite path.
-	if fog_shader := vulkan_backend_compile_shader_impl(
-		cstring_source("Passes/Post/AnalyticFog.frag"), cstring_source("fragment"),
-	); fog_shader != nil {
-		fog_desc := common
-		fog_desc.name = "BF_GPU.Post.AnalyticFog"
-		fog_desc.fragment_shader = fog_shader
-		fog_formats := [1]vk.Format{.R16G16B16A16_SFLOAT}
-		fog_desc.color_formats = fog_formats[:]
-		fog_desc.depth_format = .UNDEFINED
-		if fog_pipeline := vulkan_create_graphics_pipeline(&fog_desc); fog_pipeline != nil {
-			st.post_analytic_fog_shader = fog_shader
-			st.pipeline_analytic_fog = fog_pipeline
-		} else {
-			vulkan_backend_destroy_shader_impl(fog_shader)
-			log.warn("[BF_GPU/Vulkan] post chain: analytic fog pipeline unavailable; inline fallback")
+	// composite path. Low tier always uses the inline path.
+	if !gpu_low_tier() {
+		if fog_shader := vulkan_backend_compile_shader_impl(
+			cstring_source("Passes/Post/AnalyticFog.frag"), cstring_source("fragment"),
+		); fog_shader != nil {
+			fog_desc := common
+			fog_desc.name = "BF_GPU.Post.AnalyticFog"
+			fog_desc.fragment_shader = fog_shader
+			fog_formats := [1]vk.Format{.R16G16B16A16_SFLOAT}
+			fog_desc.color_formats = fog_formats[:]
+			fog_desc.depth_format = .UNDEFINED
+			if fog_pipeline := vulkan_create_graphics_pipeline(&fog_desc); fog_pipeline != nil {
+				st.post_analytic_fog_shader = fog_shader
+				st.pipeline_analytic_fog = fog_pipeline
+			} else {
+				vulkan_backend_destroy_shader_impl(fog_shader)
+				log.warn("[BF_GPU/Vulkan] post chain: analytic fog pipeline unavailable; inline fallback")
+			}
 		}
 	}
 
@@ -1879,7 +1903,7 @@ post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame
 	post_chain_transition_color(cmd, target.image, target.layout, .COLOR_ATTACHMENT_OPTIMAL)
 	target.layout = .COLOR_ATTACHMENT_OPTIMAL
 
-	post_chain_begin_rendering(cmd, target.view, .COLOR_ATTACHMENT_OPTIMAL, st.render_extent, clear)
+	post_chain_begin_rendering(cmd, target.view, .COLOR_ATTACHMENT_OPTIMAL, st.render_extent, clear, !use_overlay)
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
 	post_chain_set_viewport(cmd, st.render_extent)
 	bind_set := st.post_sets[slot]
@@ -2238,6 +2262,8 @@ post_chain_begin_rendering :: proc(
 	// Swapchain targets are not custom-clear-compressible, so the GPU only
 	// fast-clears all-0 or all-1. Composite/FXAA write fullscreen; colour never shows.
 	clear: [4]f32 = {0, 0, 0, 1},
+	// Preserve existing contents (e.g. precipitation drawn into HDR).
+	load: bool = false,
 ) {
 	attachment := vk.RenderingAttachmentInfo {
 		sType       = .RENDERING_ATTACHMENT_INFO,
@@ -2247,6 +2273,7 @@ post_chain_begin_rendering :: proc(
 		storeOp     = .STORE,
 		clearValue  = vk.ClearValue{color = vk.ClearColorValue{float32 = clear}},
 	}
+	if load do attachment.loadOp = .LOAD
 	info := vk.RenderingInfo {
 		sType                = .RENDERING_INFO,
 		renderArea           = vk.Rect2D{offset = {0, 0}, extent = extent},

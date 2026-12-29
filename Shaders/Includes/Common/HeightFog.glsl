@@ -51,6 +51,33 @@ float bf_fog_optical_depth(
     return density0 * (1.0 - exp(-k * span)) / k;
 }
 
+// Integrates the base height fog only along the part of the ray inside the
+// flat-map terrain footprint, weighting density by the same edge fade the
+// weather medium uses. Rays that exit the footprint stop accumulating fog
+// instead of dragging a lifted slab across the empty sky past the border.
+float bf_fog_optical_depth_footprint(
+    FrameGlobalContext w, vec3 eye, vec3 dir, float distance,
+    float density, float falloff, float base, float start, float maxDist
+) {
+    float spanStart = max(start, 0.0);
+    float spanEnd = maxDist > 0.0 ? min(distance, maxDist) : distance;
+    if (density <= 0.0 || spanEnd <= spanStart) return 0.0;
+    float tEnter, tExit;
+    if (!bf_weather_footprint_span(w, eye, dir, spanStart, spanEnd, tEnter, tExit)) return 0.0;
+    const int COVERAGE_SEGMENTS = 6;
+    float stepLen = (tExit - tEnter) / float(COVERAGE_SEGMENTS);
+    float od = 0.0;
+    for (int i = 0; i < COVERAGE_SEGMENTS; ++i) {
+        float s0 = tEnter + stepLen * float(i);
+        float s1 = (i == COVERAGE_SEGMENTS - 1) ? tExit : s0 + stepLen;
+        float coverage = bf_weather_ground_coverage(w, eye.xz + dir.xz * (0.5 * (s0 + s1)));
+        if (coverage <= 0.0) continue;
+        od += bf_fog_optical_depth(
+            eye.y, dir.y, s1, density * coverage, falloff, base, s0, s1);
+    }
+    return od;
+}
+
 // Single-cascade rotated 4-tap shadowing for the analytic fog path so low-tier
 // and blended height fog still show coarse light shafts.
 float bf_fog_shadow_tap(
@@ -196,11 +223,14 @@ vec4 bf_height_fog_term(
     }
     float rayStart = max(ctx.data.fogStart, 0.0);
     float rayEnd = fogMax > 0.0 ? min(distance, fogMax) : distance;
-    // Flat-map base height fog fades outside the terrain footprint along the
-    // same rays the weather medium uses, preventing a lifted fog slab past the
-    // map edge.
-    float baseCoverage = bf_weather_ray_coverage(ctx.data, cam.eye.xyz, dir, rayStart, rayEnd);
-    if ((driftIntensity > 0.001 || squallIntensity > 0.001 || rainSpray > 0.001) && rayEnd > rayStart) {
+    // Flat-map fog and weather media live on the terrain footprint: clip the
+    // analytic ray at the map border so no lifted slab extends past the edge.
+    float weatherStart = rayStart;
+    float weatherEnd = rayEnd;
+    bool hasFootprint = bf_weather_footprint_span(
+        ctx.data, cam.eye.xyz, dir, rayStart, rayEnd, weatherStart, weatherEnd);
+    if (hasFootprint &&
+        (driftIntensity > 0.001 || squallIntensity > 0.001 || rainSpray > 0.001)) {
         float driftLift = bf_weather_gust_lift(driftIntensity, weatherSpeed);
         float squallLift = bf_weather_gust_lift(squallIntensity, weatherSpeed);
         float sprayLift = bf_weather_gust_lift(rainSpray, weatherSpeed);
@@ -211,14 +241,14 @@ vec4 bf_height_fog_term(
         float sprayHeight = (1.4 + 3.2 * rainSpray) * (1.0 + 0.80 * sprayLift);
         float sprayFalloff = max(2.5 / max(sprayHeight, 0.1), 0.02);
         const int WEATHER_SAMPLES = 3;
-        float span = (rayEnd - rayStart) / float(WEATHER_SAMPLES);
+        float span = (weatherEnd - weatherStart) / float(WEATHER_SAMPLES);
         float driftSum = 0.0;
         float squallSum = 0.0;
         float spraySum = 0.0;
         float driftHeight = max(ctx.data.weatherDriftHeight, 0.1);
         for (int i = 0; i < WEATHER_SAMPLES; ++i) {
-            float s0 = rayStart + span * float(i);
-            float s1 = (i == WEATHER_SAMPLES - 1) ? rayEnd : s0 + span;
+            float s0 = weatherStart + span * float(i);
+            float s1 = (i == WEATHER_SAMPLES - 1) ? weatherEnd : s0 + span;
             vec3 samplePos = cam.eye.xyz + dir * (0.5 * (s0 + s1));
             if (bf_weather_sheltered(ctx.data, samplePos)) continue;
             float coverage = bf_weather_ground_coverage(ctx.data, samplePos.xz);
@@ -282,9 +312,9 @@ vec4 bf_height_fog_term(
     }
     float weatherDensity = driftDensity + squallDensity + sprayDensity;
 
-    float od = bf_fog_optical_depth(
-        cam.eye.y, dir.y, distance,
-        density * baseCoverage, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
+    float od = bf_fog_optical_depth_footprint(
+        ctx.data, cam.eye.xyz, dir, distance,
+        density, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
         ctx.data.fogStart, fogMax);
     if (aerosolDensity > 0.0) {
         od += bf_fog_optical_depth(

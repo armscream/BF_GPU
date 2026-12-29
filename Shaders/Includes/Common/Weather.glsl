@@ -626,21 +626,52 @@ float bf_weather_ground_coverage(FrameGlobalContext w, vec2 worldXZ) {
     return smoothstep(0.0, BF_WEATHER_GROUND_EDGE_FADE_M, edgeDist);
 }
 
-// Ray-averaged terrain coverage for the analytic base height fog layer. Flat
-// maps fade the lifted ground-fog base out past the terrain footprint; tiled
-// and terrain-less maps stay full.
-float bf_weather_ray_coverage(
-    FrameGlobalContext w, vec3 origin, vec3 dir, float start, float end
+// Clip a world-space ray to the flat-map terrain footprint in XZ. Returns false
+// when the ray never enters the footprint within [start, end]. Flat maps own
+// the whole authored terrain array, so fog and weather media stop at the map
+// border instead of dragging a slab across the empty sky past the edge. Tiled
+// maps upload a camera-centred window with terrain continuing beyond it, and
+// terrain-less maps keep full coverage, so both return the unclipped span.
+bool bf_weather_footprint_span(
+    FrameGlobalContext w, vec3 origin, vec3 dir, float start, float end,
+    out float tEnter, out float tExit
 ) {
-    if (w.terrainHeightValid == 0u || w.terrainHeightWindow != 0u) return 1.0;
-    float span = end - start;
-    if (span <= 1e-4) return bf_weather_ground_coverage(w, origin.xz + dir.xz * start);
-    float acc = 0.0;
-    for (int i = 0; i < 3; ++i) {
-        float t = start + span * (float(i) + 0.5) / 3.0;
-        acc += bf_weather_ground_coverage(w, origin.xz + dir.xz * t);
+    tEnter = start;
+    tExit = end;
+    if (w.terrainHeightValid == 0u || w.terrainHeightWindow != 0u) return end > start;
+    float cellSize = max(w.terrainHeightCellSize, 1e-4);
+    float cells = float(w.terrainHeightCells);
+    if (cells <= 0.0) return end > start;
+    float minX = w.terrainHeightOriginX;
+    float minZ = w.terrainHeightOriginZ;
+    float maxX = minX + cells * cellSize;
+    float maxZ = minZ + cells * cellSize;
+    float t0 = start;
+    float t1 = end;
+    if (abs(dir.x) < 1e-6) {
+        if (origin.x < minX || origin.x > maxX) return false;
+    } else {
+        float inv = 1.0 / dir.x;
+        float ta = (minX - origin.x) * inv;
+        float tb = (maxX - origin.x) * inv;
+        if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
+        t0 = max(t0, ta);
+        t1 = min(t1, tb);
     }
-    return acc / 3.0;
+    if (abs(dir.z) < 1e-6) {
+        if (origin.z < minZ || origin.z > maxZ) return false;
+    } else {
+        float inv = 1.0 / dir.z;
+        float ta = (minZ - origin.z) * inv;
+        float tb = (maxZ - origin.z) * inv;
+        if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
+        t0 = max(t0, ta);
+        t1 = min(t1, tb);
+    }
+    if (t1 <= t0) return false;
+    tEnter = max(t0, start);
+    tExit = min(t1, end);
+    return tExit > tEnter;
 }
 
 #endif
