@@ -191,6 +191,19 @@ indirect_count_record_traditional :: proc(
 	draw_count := u32(len(BF_GPU_STATE.module.gpu.indirect_commands))
 	if draw_count == 0 do return true
 	if draw_count > 1024 do draw_count = 1024
+	// Sparse fallback callers (shadow / overdraw) have no compact class push,
+	// so publish the caller's block before the draw; without it the vertex
+	// shader reads a null frame context.
+	if push_layout != {} && push_pc != nil {
+		vk.CmdPushConstants(
+			cmd_buffer,
+			push_layout,
+			{.VERTEX, .FRAGMENT},
+			0,
+			TR_PC_BYTE_SIZE,
+			cast([^]u8)push_pc,
+		)
+	}
 	vk.CmdDrawIndexedIndirect(
 		cmd_buffer,
 		indirect_entry.buffer,

@@ -530,7 +530,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		compute_used := frame_recorder_compute_used(&FRAME_RECORDER)
 		compute_end_begin := time.tick_now()
 		if !vulkan_end_command_buffer(compute_cmd) do return vulkan_frame_fail("end-compute-cmd")
-		end_cmd_ns += u64(time.duration_nanoseconds(time.tick_since(compute_end_begin)))
+		record_ns += u64(time.duration_nanoseconds(time.tick_since(compute_end_begin)))
 		if compute_used {
 			compute_submit_begin := time.tick_now()
 			if !vulkan_submit_compute(frame) do return vulkan_frame_fail("submit-compute")

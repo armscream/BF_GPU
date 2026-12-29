@@ -239,9 +239,8 @@ vulkan_imposter_fill :: proc(gpu: ^GPU_Scene, out: [^]Gpu_Billboard_Instance) ->
 // It is a no-op when nothing is pinned or the pass is unavailable.
 vulkan_imposter_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_State) {
 	if cmd == {} || frame_ctx == nil do return
-	if !vulkan_imposter_initialized() {
-		if !vulkan_imposter_init() do return
-	}
+	// Built at renderer init; never compile the pipeline from a frame pass.
+	if !vulkan_imposter_initialized() do return
 	st := &VULKAN_IMPOSTER
 	// The pipeline bakes the multisample count; skip a frame if an AA change has
 	// not rebuilt us yet (the AA switch tears the pass down for a lazy re-init).

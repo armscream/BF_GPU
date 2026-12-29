@@ -315,6 +315,13 @@ vulkan_traditional_init :: proc() -> bool {
 	// Optional shadow map. Failure only loses the shadow term.
 	vulkan_shadow_init()
 
+	// Build the billboard/imposter proxy pass up front. Compiling its pipeline
+	// lazily from a frame pass (frames already in flight) crashes the NVIDIA
+	// driver's background compiler thread on the current driver.
+	if !vulkan_imposter_init() {
+		log.warn("[BF_GPU/Vulkan] imposter: billboard proxy pass unavailable")
+	}
+
 	VULKAN_TRADITIONAL_STATE.initialized = true
 	VULKAN_TRADITIONAL_STATE.selection_outline_count = 0
 	log.info("[BF_GPU/Vulkan] traditional indirect renderer initialized")

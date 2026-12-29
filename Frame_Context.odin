@@ -394,9 +394,6 @@ GCTX_ADDRESS_FIELDS := []Gctx_Address_Field {
 	{.Model_Sparse_Map, offset_of(Gpu_Frame_Global_Context, model_sparse_map_buffer_addr)},
 	{.Model_Count, offset_of(Gpu_Frame_Global_Context, model_count_buffer_addr)},
 	{.Model_Visible_Index, offset_of(Gpu_Frame_Global_Context, model_visible_index_buffer_addr)},
-	{.Animation_Address, offset_of(Gpu_Frame_Global_Context, animation_address_buffer_addr)},
-	{.Animation_Pool, offset_of(Gpu_Frame_Global_Context, animation_buffer_addr)},
-	{.Animation_Sparse_Map, offset_of(Gpu_Frame_Global_Context, animation_sparse_map_buffer_addr)},
 	{.Material_Pool, offset_of(Gpu_Frame_Global_Context, material_buffer_addr)},
 	{.Material_Lookup, offset_of(Gpu_Frame_Global_Context, material_lookup_buffer_addr)},
 	{.Pipeline_Lookup, offset_of(Gpu_Frame_Global_Context, pipeline_lookup_buffer_addr)},
@@ -451,6 +448,12 @@ refresh_frame_addresses :: proc(state: ^Frame_Context_State) {
 	for entry in GCTX_ADDRESS_FIELDS {
 		(cast(^u64)(base + entry.offset))^ = state.buffers[entry.kind].device_addr
 	}
+	// Legacy animation tables are never populated (skinning/rig passes replaced
+	// them). Keep their addresses zero so shaders skip the lookups instead of
+	// reading uninitialised device memory through a live grant address.
+	fc.animation_address_buffer_addr = 0
+	fc.animation_buffer_addr = 0
+	fc.animation_sparse_map_buffer_addr = 0
 }
 
 // Translates runtime settings and frame counts into the FrameGlobalContext scalars.

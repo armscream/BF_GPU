@@ -3791,7 +3791,6 @@ loader_build_allocations :: proc(
 	}
 	append(&gpu.model_allocations.data, model_alloc)
 	append(&gpu.model_instance_scales, max_instances_per_entity)
-	append(&gpu.model_instance_table_counts, u32(len(instances)))
 	// CPU bridge mirror: only materialise the host copy when the bridge is
 	// active; the GPU path reads the device buffer.
 	instance_base: u32 = INVALID_INDEX
