@@ -314,7 +314,7 @@ vec3 bf_terrain_ambient_diffuse(FrameContextBuffer ctx, vec3 N, vec3 diffuse_col
 
 vec3 bf_terrain_ambient_specular(
     FrameContextBuffer ctx, vec3 N, vec3 V, float NoV,
-    vec3 F0, float roughness, float ao
+    vec3 F0, float roughness, float ao, float water
 ) {
     bool proceduralSky = (ctx.data.skyFlags & 2u) != 0u;
     uint envIdx = ctx.data.activeEnvironmentIndex;
@@ -335,7 +335,17 @@ vec3 bf_terrain_ambient_specular(
     }
     vec2 ab = texture(bfBrdfLut, vec2(clamp(NoV, 0.001, 1.0), clamp(roughness, 0.0, 1.0))).rg;
     float spec_ao = clamp(pow(NoV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    return prefiltered * (F0 * ab.x + ab.y) * spec_ao * ambient_scale;
+    vec3 spec = prefiltered * (F0 * ab.x + ab.y) * spec_ao * ambient_scale;
+    if (water > 0.0) {
+        // Standing water mirrors the sky with Fresnel; a sharp probe reflection
+        // reads far more clearly than the diffuse-like split-sum term.
+        vec3 waterSky = proceduralSky
+            ? prefiltered
+            : bf_env_cube(bfEnvironment, envIdx, R, 0.0) * ambient_scale;
+        float fresnel = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
+        spec = mix(spec, waterSky * fresnel, clamp(water, 0.0, 1.0));
+    }
+    return spec;
 }
 
 #endif

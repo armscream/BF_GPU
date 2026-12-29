@@ -23,6 +23,7 @@ layout(location = 0) out vec2 outUV;
 layout(location = 1) out vec4 outColor;
 layout(location = 2) out float outViewDepth;
 layout(location = 3) flat out float outShape;
+layout(location = 4) flat out float outSeed;
 
 const vec2 PRECIP_CORNERS[6] = vec2[6](
     vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0),
@@ -48,6 +49,7 @@ void main() {
     outColor = vec4(0.0);
     outViewDepth = 0.0;
     outShape = 0.0;
+    outSeed = 0.0;
 
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint precipType = ctx.data.weatherPrecipType;
@@ -61,40 +63,64 @@ void main() {
     vec3 eye = cam.eye.xyz;
     float time = ctx.data.weatherTime;
 
-    // Mode 1: ground splash ripples where rain/sleet lands. Each instance runs a
-    // short deterministic cycle at a hashed point around the camera.
-    if (pc.mode == 1u) {
+    // Mode 1: upward impact splash billboards on exposed ground. Mode 2:
+    // expanding ripple rings on standing water only. Both anchor each cycle to
+    // a world-space site wrapped around the camera, so they stay fixed where
+    // they land instead of travelling with the view.
+    if (pc.mode == 1u || pc.mode == 2u) {
         if ((precipType != BF_PRECIP_RAIN && precipType != BF_PRECIP_SLEET &&
              precipType != BF_PRECIP_HAIL) || intensity <= 0.0) {
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
             return;
         }
+        bool ripple = pc.mode == 2u;
         uint idx = gl_InstanceIndex;
-        float rate = precipType == BF_PRECIP_RAIN ? 1.7 :
-                     (precipType == BF_PRECIP_HAIL ? 1.4 : 1.15);
-        float cycleF = time * rate + precip_unit(idx * 5u + 311u, 0u);
+        float rate = ripple
+            ? (precipType == BF_PRECIP_RAIN ? 1.25 : (precipType == BF_PRECIP_HAIL ? 1.05 : 0.95))
+            : (precipType == BF_PRECIP_RAIN ? 1.70 : (precipType == BF_PRECIP_HAIL ? 1.40 : 1.15));
+        // Match the volume rain/snow box footprint so impact sites land where
+        // the visible drops hit the ground.
+        float span = precipType == BF_PRECIP_RAIN ? 28.0 :
+                     (precipType == BF_PRECIP_HAIL ? 24.0 : 30.0);
+        uint seedBase = ripple ? 733u : 311u;
+        float cycleF = time * rate + precip_unit(idx * 5u + seedBase, 0u);
         float cycleIdx = floor(cycleF);
         float phase = fract(cycleF);
-        uint spawnSeed = idx * 131u + uint(cycleIdx) * 977u + precipType * 37u;
-        float radius = precipType == BF_PRECIP_RAIN ? 9.0 :
-                       (precipType == BF_PRECIP_HAIL ? 8.0 : 11.0);
-        vec2 offs = vec2(
-            (precip_unit(spawnSeed, 1u) - 0.5) * 2.0 * radius,
-            (precip_unit(spawnSeed, 2u) - 0.5) * 2.0 * radius);
-        vec2 splashXZ = eye.xz + offs;
+        uint spawnSeed = idx * 131u + uint(cycleIdx) * 977u + precipType * 37u +
+                         (ripple ? 53u : 0u);
+        vec2 worldXZ = vec2(precip_unit(spawnSeed, 1u), precip_unit(spawnSeed, 2u)) * span;
+        vec2 rel = mod(worldXZ - eye.xz + span * 0.5, span) - span * 0.5;
+        vec2 splashXZ = eye.xz + rel;
+
+        // Same drifting rain-curtain density field as the volume drops so
+        // splashes and ripples cluster in the same curtains.
+        float fieldGust;
+        vec3 field = bf_wind_field_sample(ctx, eye.xz, fieldGust);
+        vec2 meanWind = field.xy;
+        float meanSpeed = length(meanWind);
+        vec2 flowDir = meanSpeed > 1e-4 ? meanWind / meanSpeed : vec2(1.0, 0.0);
+        vec2 patchPos = splashXZ - flowDir * (time * max(meanSpeed * 0.6, 1.2));
+        float patchA = bf_weather_value_noise(patchPos / 9.0 + vec2(3.1, 7.4), 719);
+        float patchB = bf_weather_value_noise(patchPos / 4.0 + vec2(11.2, 2.8), 733);
+        float localDensity = clamp(
+            0.35 + 1.10 * (0.65 * patchA + 0.35 * patchB) +
+            0.25 * clamp(ctx.data.weatherStorm, 0.0, 1.0), 0.0, 1.0);
+        float densityHash = precip_unit(spawnSeed, 9u);
+        float densityGate = smoothstep(densityHash - 0.15, densityHash + 0.25, localDensity);
+        if (densityGate <= 0.01) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+        }
         float coverage = bf_weather_ground_coverage(ctx.data, splashXZ);
         if (coverage <= 0.0) {
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
             return;
         }
-        vec3 center = vec3(splashXZ.x, bf_weather_ground_height(ctx.data, splashXZ) + 0.02, splashXZ.y);
+        vec3 center = vec3(splashXZ.x, bf_weather_ground_height(ctx.data, splashXZ) + 0.01, splashXZ.y);
         if (bf_weather_sheltered(ctx.data, center)) {
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
             return;
         }
-        // Mild splashes land on any exposed ground; standing water turns them
-        // into stronger, larger puddle ripples. Mirror the surface puddle mask
-        // (patch noise, flatness and pooling) to tell the two apart.
         vec3 groundN = vec3(0.0, 1.0, 0.0);
         if (ctx.data.terrainHeightValid != 0u) {
             const float E = 0.5;
@@ -109,29 +135,52 @@ void main() {
         float waterNoise = bf_weather_cover_noise(
             center, puddleWind, 5.6, 2.9, vec2(9.4, 5.1), 677);
         float pool = bf_weather_puddle_mask(ctx.data, center, groundN, waterNoise);
+        if (ripple && pool <= 0.10) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+        }
         float puddle = smoothstep(0.02, 0.50, pool);
-        float mod = clamp(
+        float modulation = clamp(
             intensity * bf_weather_precip_modulation(ctx.data, center.xz, time), 0.0, 1.0);
-        float size = mix(mix(0.035, 0.12, phase), mix(0.07, 0.30, phase), puddle);
         vec2 corner = PRECIP_CORNERS[gl_VertexIndex % 6u];
-        vec3 pos = center + vec3(corner.x * size, 0.0, corner.y * size);
-        float dist = length(pos - eye);
-        float nearFade = smoothstep(0.8, 2.0, dist);
-        float edge = max(abs(offs.x) / radius, abs(offs.y) / radius);
-        float edgeFade = 1.0 - smoothstep(0.70, 1.0, edge);
-        float lifeFade = smoothstep(0.0, 0.10, phase) * (1.0 - smoothstep(0.72, 1.0, phase));
-        float fade = nearFade * edgeFade * lifeFade * coverage *
-                     clamp(0.35 + 0.65 * mod, 0.0, 1.0) * mix(0.55, 1.0, puddle);
-
-        float daylight = bf_atmo_precip_light_scale(ctx);
-        outUV = corner;
+        float edge = max(abs(rel.x), abs(rel.y)) / (span * 0.5);
+        float edgeFade = 1.0 - smoothstep(0.86, 1.0, edge);
+        float lifeFade = smoothstep(0.0, 0.08, phase) * (1.0 - smoothstep(0.72, 1.0, phase));
         vec3 splashColour = precipType == BF_PRECIP_HAIL
-            ? vec3(0.80, 0.88, 0.96)
-            : vec3(0.74, 0.82, 0.94);
-        float splashAlpha = mix(0.26, 0.58, puddle);
-        outColor = vec4(splashColour * daylight, splashAlpha * fade);
-        // 2.x = mild ground splash, 3.x = puddle ripple (fragment chooses style).
-        outShape = (puddle > 0.5 ? 3.0 : 2.0) + phase;
+            ? vec3(0.86, 0.92, 1.00)
+            : vec3(0.80, 0.88, 0.98);
+        float daylight = bf_atmo_precip_light_scale(ctx);
+        vec3 pos;
+        if (ripple) {
+            float size = mix(0.13, 0.42, sqrt(phase)) * mix(0.75, 1.15, precip_unit(spawnSeed, 6u));
+            vec3 ref = abs(groundN.y) > 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+            vec3 tangent = normalize(cross(ref, groundN));
+            vec3 bitangent = cross(groundN, tangent);
+            pos = center + tangent * (corner.x * size) + bitangent * (corner.y * size) +
+                  groundN * 0.015;
+            float fade = edgeFade * lifeFade * coverage * densityGate * clamp(pool, 0.0, 1.0) *
+                         clamp(0.30 + 0.70 * modulation, 0.0, 1.0);
+            outColor = vec4(splashColour * daylight, 0.62 * fade);
+            outShape = 2.0 + phase;
+        } else {
+            float size = mix(0.24, 0.48, precip_unit(spawnSeed, 6u)) * mix(0.85, 1.45, puddle);
+            float height = size * mix(1.0, 1.40, precip_unit(spawnSeed, 7u)) * mix(0.95, 1.35, puddle);
+            vec3 fwd = vec3(eye.x - center.x, 0.0, eye.z - center.z);
+            float fl = length(fwd);
+            fwd = fl > 1e-4 ? fwd / fl : vec3(0.0, 0.0, 1.0);
+            vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), fwd));
+            pos = center + right * (corner.x * size * 0.5) +
+                  vec3(0.0, 1.0, 0.0) * ((corner.y * 0.5 + 0.5) * height);
+            float dist = length(pos - eye);
+            float nearFade = smoothstep(0.5, 1.5, dist);
+            float fade = nearFade * edgeFade * lifeFade * coverage * densityGate *
+                         clamp(0.30 + 0.70 * modulation, 0.0, 1.0) * mix(0.65, 1.0, puddle);
+            outColor = vec4(splashColour * daylight, mix(0.50, 0.78, puddle) * fade);
+            // 4.x = mild upward splash, 6.x = puddle impact splash.
+            outShape = 4.0 + (puddle > 0.5 ? 2.0 : 0.0) + phase;
+        }
+        outSeed = precip_unit(spawnSeed, 8u);
+        outUV = corner;
         outViewDepth = -(cam.view * vec4(pos, 1.0)).z;
         gl_Position = cam.viewProjVulkan * vec4(pos, 1.0);
         return;

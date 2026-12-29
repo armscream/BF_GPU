@@ -585,13 +585,16 @@ POST_FLAG_FXAA_SHARPEN :: u32(1 << 9)
 WEATHER_PRECIP_MAX_INSTANCES :: u32(16384)
 WEATHER_PRECIP_LOW_TIER_INSTANCES :: u32(3072)
 WEATHER_PRECIP_SPLASH_MAX_INSTANCES :: u32(1536)
+WEATHER_PRECIP_PUDDLE_RIPPLE_MAX_INSTANCES :: u32(512)
 
-// weather_precip_splash_count scales ground splash ripples to rain/sleet/hail
-// intensity. Low tier skips them entirely.
+// weather_precip_splash_count scales the upward impact splash billboards with
+// the same intensity/storm density curve as the volume drops. Low tier skips
+// them entirely.
 weather_precip_splash_count :: proc(
 	precip_type: u32,
 	intensity: f32,
 	low_tier: bool,
+	storm: f32 = 1.0,
 ) -> u32 {
 	if low_tier do return 0
 	if precip_type != u32(Core.Precip_Type.Rain) &&
@@ -600,9 +603,32 @@ weather_precip_splash_count :: proc(
 		return 0
 	}
 	if !(intensity > 0.15) do return 0
-	scale := clamp((intensity - 0.15) / 0.85, 0.0, 1.0)
-	count := u32(math.ceil(f32(WEATHER_PRECIP_SPLASH_MAX_INSTANCES) * scale))
+	scale := f32(math.pow(f64(clamp(intensity, 0.0, 1.0)), 0.75)) *
+		(0.55 + 0.45 * clamp(storm, 0.0, 1.0))
+	count := u32(math.ceil(f32(WEATHER_PRECIP_SPLASH_MAX_INSTANCES) * clamp(scale, 0.0, 1.0)))
 	return max(count, u32(16))
+}
+
+// weather_precip_puddle_ripple_count budgets the flat standing-water ripple
+// rings with the same intensity/storm curve; the vertex shader gates every
+// ring on the puddle mask.
+weather_precip_puddle_ripple_count :: proc(
+	precip_type: u32,
+	intensity: f32,
+	low_tier: bool,
+	storm: f32 = 1.0,
+) -> u32 {
+	if low_tier do return 0
+	if precip_type != u32(Core.Precip_Type.Rain) &&
+	   precip_type != u32(Core.Precip_Type.Sleet) &&
+	   precip_type != u32(Core.Precip_Type.Hail) {
+		return 0
+	}
+	if !(intensity > 0.15) do return 0
+	scale := f32(math.pow(f64(clamp(intensity, 0.0, 1.0)), 0.75)) *
+		(0.55 + 0.45 * clamp(storm, 0.0, 1.0))
+	count := u32(math.ceil(f32(WEATHER_PRECIP_PUDDLE_RIPPLE_MAX_INSTANCES) * clamp(scale, 0.0, 1.0)))
+	return max(count, u32(8))
 }
 
 // weather_precip_instance_count scales the procedural precip draw to the day's
@@ -2014,11 +2040,19 @@ post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame
 	}
 	vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Precip)), transmute([^]u8)&pc)
 	vk.CmdDraw(cmd, 6, count, 0, 0)
-	splash_count := weather_precip_splash_count(precip_type, intensity, gpu_low_tier())
+	splash_count := weather_precip_splash_count(
+		precip_type, intensity, gpu_low_tier(), fc.weather_storm)
 	if splash_count > 0 {
 		pc.mode = 1
 		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Precip)), transmute([^]u8)&pc)
 		vk.CmdDraw(cmd, 6, splash_count, 0, 0)
+		ripple_count := weather_precip_puddle_ripple_count(
+			precip_type, intensity, gpu_low_tier(), fc.weather_storm)
+		if ripple_count > 0 {
+			pc.mode = 2
+			vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Precip)), transmute([^]u8)&pc)
+			vk.CmdDraw(cmd, 6, ripple_count, 0, 0)
+		}
 	}
 	vk.CmdEndRendering(cmd)
 

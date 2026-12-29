@@ -194,7 +194,7 @@ float bf_weather_puddle_mask(FrameGlobalContext w, vec3 worldPos, vec3 N, float 
     // Coverage grows with standing water: a thin film spreads into broad pools
     // as rain accumulates, instead of only popping in at near-max puddles.
     float threshold = mix(0.80, 0.48, puddles);
-    float mask = smoothstep(threshold - 0.10, threshold + 0.16, waterNoise) *
+    float mask = smoothstep(threshold - 0.07, threshold + 0.10, waterNoise) *
                  clamp(puddles * 1.9, 0.0, 1.0);
     if (mask <= 0.0) return 0.0;
     // Gentle slopes can still hold water; only steep faces shed it.
@@ -203,7 +203,9 @@ float bf_weather_puddle_mask(FrameGlobalContext w, vec3 worldPos, vec3 N, float 
     return clamp(mask * flatness * bf_weather_puddle_lowspot(w, worldPos), 0.0, 1.0);
 }
 
-void bf_weather_surface_response(
+// Returns the standing-water coverage (0..1) so shading can add the strong
+// grazing sky reflection that makes puddles read as water instead of dark paint.
+float bf_weather_surface_response(
     FrameGlobalContext w,
     vec3 worldPos,
     inout vec3 N,
@@ -215,7 +217,7 @@ void bf_weather_surface_response(
     float puddles = clamp(w.weatherPuddles, 0.0, 1.0);
     float dustCover = clamp(w.weatherDustCover, 0.0, 1.0);
     float snowCover = clamp(w.weatherSnowCover, 0.0, 1.0);
-    if (wet <= 0.0 && puddles <= 0.0 && dustCover <= 0.0 && snowCover <= 0.0) return;
+    if (wet <= 0.0 && puddles <= 0.0 && dustCover <= 0.0 && snowCover <= 0.0) return 0.0;
     vec3 n = normalize(N);
     bool sheltered = bf_weather_sheltered(w, worldPos);
 
@@ -243,21 +245,22 @@ void bf_weather_surface_response(
         albedo *= mix(1.0, 0.68, damp);
         roughness = clamp(mix(roughness, min(roughness * 0.28, 0.10), damp), 0.045, 1.0);
     }
+    float pool = 0.0;
     if (puddles > 0.0 && !sheltered) {
-        float pool = bf_weather_puddle_mask(w, worldPos, n, waterNoise);
+        pool = bf_weather_puddle_mask(w, worldPos, n, waterNoise);
         if (pool > 0.0) {
-            albedo = mix(albedo, albedo * 0.48 + vec3(0.012, 0.018, 0.024), pool * 0.90);
-            roughness = mix(roughness, 0.03, pool);
+            // Dark, cool standing water; the shading adds the mirror-sky
+            // reflection and rain ripples on top of this body colour.
+            albedo = mix(albedo, vec3(0.014, 0.020, 0.026) + albedo * 0.08, pool * 0.95);
+            roughness = mix(roughness, 0.015, pool);
             metallic = mix(metallic, 0.0, pool);
-            // Standing water gets a faint wind/rain ripple normal so puddles
-            // catch highlights and read as water rather than flat dark paint.
             vec2 p = worldPos.xz;
             float t = w.weatherTime;
             float ph1 = dot(p, vec2(0.82, 0.37)) * 7.0 + t * 4.5 + waterNoise * 4.0;
             float ph2 = dot(p, vec2(-0.35, 0.93)) * 11.0 - t * 5.3 + waterNoise * 9.0;
             vec2 rippleGrad = vec2(0.82, 0.37) * cos(ph1) * 7.0 +
                               vec2(-0.35, 0.93) * cos(ph2) * 11.0;
-            N = normalize(N + vec3(-rippleGrad.x, 0.0, -rippleGrad.y) * (0.008 * pool));
+            N = normalize(N + vec3(-rippleGrad.x, 0.0, -rippleGrad.y) * (0.014 * pool));
         }
     }
     float upMask = smoothstep(0.15, 0.70, n.y);
@@ -278,6 +281,7 @@ void bf_weather_surface_response(
             metallic = mix(metallic, 0.0, snow);
         }
     }
+    return pool;
 }
 
 // True when the world position is sheltered by the automatic sheared roof

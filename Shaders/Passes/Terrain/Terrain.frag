@@ -262,7 +262,7 @@ void main() {
     float metallic = 0.0;
     vec3 albedo = colour;
     FrameContextBuffer ctxRef = pc.terrain.frame_global_context_buffer_addr;
-    bf_weather_surface_response(ctxRef.data, v_world, normal, albedo, roughness, metallic);
+    float water = bf_weather_surface_response(ctxRef.data, v_world, normal, albedo, roughness, metallic);
     float NoV = max(dot(normal, viewDir), 1e-4);
     float alphaR = roughness * roughness;
     vec3 F0 = vec3(0.04);
@@ -273,7 +273,7 @@ void main() {
         		0.0, vec3(0.0), vec3(0.0),
         		int(pc.terrain.shadow_pcf_taps), pc.terrain.shadow_enabled != 0u);
     vec3 ambient = bf_terrain_ambient_diffuse(ctxRef, normal, albedo, 1.0);
-    vec3 specAmbient = bf_terrain_ambient_specular(ctxRef, normal, viewDir, NoV, F0, roughness, 1.0);
+    vec3 specAmbient = bf_terrain_ambient_specular(ctxRef, normal, viewDir, NoV, F0, roughness, 1.0, water);
     colour = direct + ambient + specAmbient;
 
     // Splatmap view: keep the normal lit surface and add the layer overlay. Base

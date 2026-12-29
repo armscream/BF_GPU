@@ -403,7 +403,7 @@ void main() {
     roughness = clamp(roughness, 0.045, 1.0);
     metallic  = clamp(metallic, 0.0, 1.0);
     vec3 surfaceAlbedo = albedo.rgb;
-    bf_weather_surface_response(ctxRef.data, inWorldPos, n, surfaceAlbedo, roughness, metallic);
+    float water = bf_weather_surface_response(ctxRef.data, inWorldPos, n, surfaceAlbedo, roughness, metallic);
     albedo.rgb = surfaceAlbedo;
     NoV = max(dot(n, V), 1e-4);
 
@@ -629,6 +629,15 @@ void main() {
 		ambient_scale = 1.0;
 	}
     vec3 specular_env = prefiltered * (F0 * ab.x + ab.y) * spec_ao * ambient_scale;
+    if (water > 0.0) {
+        // Standing water mirrors the sky with Fresnel instead of reading as
+        // dark paint; use a sharp probe reflection for the mirror term.
+        vec3 waterSky = proceduralSky
+            ? prefiltered
+            : bf_env_cube(bfEnvironment, envIdx, R, 0.0) * ambient_scale;
+        float fresnel = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
+        specular_env = mix(specular_env, waterSky * fresnel, clamp(water, 0.0, 1.0));
+    }
 
     vec3 emissive = mat.emissiveColor * mat.emissiveIntensity;
     if (mat.emissiveIntensity > 0.0 && HAS_EMISSIVE_TEX(mat)) {

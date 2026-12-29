@@ -22,25 +22,55 @@ layout(location = 0) in vec2 inUV;
 layout(location = 1) in vec4 inColor;
 layout(location = 2) in float inViewDepth;
 layout(location = 3) flat in float inShape;
+layout(location = 4) flat in float inSeed;
 
 layout(location = 0) out vec4 outColor;
+
+float precip_hash1(float x) {
+    return fract(sin(x * 12.9898) * 43758.5453);
+}
 
 void main() {
     bool splash = inShape >= 1.5;
     float alpha;
-    if (splash) {
-        bool puddle = inShape >= 2.5;
-        float life = clamp(inShape - (puddle ? 3.0 : 2.0), 0.0, 1.0);
-        float r = length(inUV);
-        float ringR = mix(0.18, puddle ? 0.90 : 0.78, sqrt(life));
-        float ringWidth = puddle ? 0.13 : 0.20;
-        float ring = 1.0 - smoothstep(0.0, ringWidth, abs(r - ringR));
-        float inner = (1.0 - smoothstep(0.0, max(ringR, 1e-3), r)) * (puddle ? 0.18 : 0.10);
-        if (puddle) {
-            // Standing-water ripple: a tighter second ring follows the first.
-            ring += (1.0 - smoothstep(0.0, 0.10, abs(r - ringR * 0.55))) * 0.5;
+    if (inShape >= 4.0) {
+        // Upward impact splash: a short crown spout with droplets arcing out of
+        // the hit point. The billboard faces the camera and is anchored at the
+        // world-space landing site.
+        bool puddle = inShape >= 6.0;
+        float life = clamp(inShape - (puddle ? 6.0 : 4.0), 0.0, 1.0);
+        float x = inUV.x * 0.5;
+        float y = inUV.y * 0.5 + 0.5;
+        float scale = puddle ? 1.25 : 1.0;
+        float drops = 0.0;
+        for (int j = 0; j < 5; ++j) {
+            float sj = float(j);
+            float h1 = precip_hash1(sj * 17.31 + inSeed * 91.7);
+            float h2 = precip_hash1(sj * 7.13 + inSeed * 53.1 + 3.1);
+            float h3 = precip_hash1(sj * 3.71 + inSeed * 29.7 + 9.7);
+            float launch = 0.22 * h1;
+            float t = clamp((life - launch) / max(1.0 - launch, 1e-3), 0.0, 1.0);
+            float rise = mix(0.55, 1.0, h2);
+            float py = max((rise * t - 0.55 * t * t) * 0.78 * scale, 0.0);
+            float px = (h3 * 2.0 - 1.0) * (0.10 + 0.42 * t) * scale;
+            float radius = mix(0.10, 0.024, t) * (puddle ? 1.35 : 1.0);
+            vec2 d = vec2(x - px, y - py);
+            drops = max(drops, 1.0 - smoothstep(radius * 0.45, radius, length(d)));
         }
-        alpha = (ring + inner) * (1.0 - smoothstep(0.92, 1.0, r));
+        float crownW = mix(0.025, 0.12, life) * scale;
+        float crownH = mix(0.10, 0.42, sqrt(life)) * scale;
+        float crown = (1.0 - smoothstep(0.0, crownW, abs(x))) *
+                      (1.0 - smoothstep(crownH * 0.55, crownH, y));
+        alpha = clamp(max(drops, crown * 0.75), 0.0, 1.0);
+    } else if (splash) {
+        // Puddle ripple: thin concentric rings expanding across standing water.
+        float life = clamp(inShape - 2.0, 0.0, 1.0);
+        float r = length(inUV);
+        float ringR = mix(0.08, 0.92, sqrt(life));
+        float ringW = mix(0.10, 0.045, life);
+        float ring = 1.0 - smoothstep(0.0, ringW, abs(r - ringR));
+        float ripple = (1.0 - smoothstep(0.0, ringW * 0.8, abs(r - ringR * 0.55))) * 0.45;
+        alpha = max(ring, ripple) * (1.0 - smoothstep(0.90, 1.0, r)) * (1.0 - 0.55 * life);
     } else if (inShape > 0.5) {
         float radial = length(inUV);
         alpha = 1.0 - smoothstep(0.15, 1.0, radial);
@@ -61,10 +91,11 @@ void main() {
         float sceneRaw = texture(precipDepth, gl_FragCoord.xy / screen).r;
         if (sceneRaw < 1.0) {
             float sceneLinear = ConvertDepthToLinear(sceneRaw, cam.params.x, cam.params.y);
-            // Splash quads sit on the ground plane so their depth gap to the
-            // surface is tiny; a tighter fade keeps them visible on the ground.
+            // Splashes sit just above the ground/water plane; only reject a
+            // meaningful depth penetration behind terrain so the near-ground
+            // rings and low droplets stay visible.
             soft = splash
-                ? smoothstep(-0.02, 0.12, sceneLinear - inViewDepth)
+                ? smoothstep(-0.06, 0.0, sceneLinear - inViewDepth)
                 : smoothstep(0.0, 0.45, sceneLinear - inViewDepth);
         }
     }
