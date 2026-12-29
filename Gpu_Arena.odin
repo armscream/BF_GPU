@@ -84,6 +84,8 @@ GPU_Arena :: struct {
 	buffer:          vk.Buffer,
 	allocation:      vma.Allocation,
 	device_address:  vk.DeviceAddress,
+	// Persistent host mapping on UMA for direct asset uploads.
+	mapped:          rawptr,
 	capacity:        u64,
 	used:            u64,
 	peak_used:       u64,
@@ -150,6 +152,7 @@ gpu_arena_create_backing :: proc(
 	buffer: vk.Buffer,
 	allocation: vma.Allocation,
 	address: vk.DeviceAddress,
+	mapped: rawptr,
 	result: vk.Result,
 ) {
 	// Arenas are written by the upload pass and read by shaders on the graphics
@@ -167,7 +170,14 @@ gpu_arena_create_backing :: proc(
 		pQueueFamilyIndices   = &sharing_families[0] if sharing_count > 0 else nil,
 	}
 	alloc_info: vma.AllocationCreateInfo
-	alloc_info.usage = .GPU_ONLY
+	uma_direct := vulkan_uma_direct_uploads()
+	if uma_direct {
+		alloc_info.usage = .AUTO_PREFER_DEVICE
+		alloc_info.requiredFlags = {.HOST_VISIBLE}
+		alloc_info.flags = {.MAPPED, .HOST_ACCESS_SEQUENTIAL_WRITE}
+	} else {
+		alloc_info.usage = .GPU_ONLY
+	}
 
 	result = vma.CreateBuffer(
 		BF_GPU_STATE.vulkan.allocator,
@@ -178,6 +188,14 @@ gpu_arena_create_backing :: proc(
 		nil,
 	)
 	if result != .SUCCESS do return
+	if uma_direct {
+		info := vma.AllocationInfo{}
+		vma.GetAllocationInfo(BF_GPU_STATE.vulkan.allocator, allocation, &info)
+		mapped = info.pMappedData
+		if mapped == nil {
+			_ = vma.MapMemory(BF_GPU_STATE.vulkan.allocator, allocation, &mapped)
+		}
+	}
 
 	addr_info := vk.BufferDeviceAddressInfo {
 		sType  = .BUFFER_DEVICE_ADDRESS_INFO,
@@ -204,7 +222,7 @@ gpu_arena_init :: proc(arena: ^GPU_Arena, class: GPU_Resource_Class, capacity: u
 	arena.coalesce_count = 0
 	arena.free_list = make([dynamic]GPU_Arena_Block, 0, 16, context.allocator)
 
-	buffer, allocation, address, result := gpu_arena_create_backing(capacity)
+	buffer, allocation, address, mapped, result := gpu_arena_create_backing(capacity)
 	if result != .SUCCESS {
 		log.errorf("[BF_GPU/Arena] CreateBuffer failed for class %v: %v", class, result)
 		delete(arena.free_list)
@@ -213,6 +231,7 @@ gpu_arena_init :: proc(arena: ^GPU_Arena, class: GPU_Resource_Class, capacity: u
 	arena.buffer = buffer
 	arena.allocation = allocation
 	arena.device_address = address
+	arena.mapped = mapped
 
 	append(&arena.free_list, GPU_Arena_Block{offset = 0, size = capacity})
 	arena.initialized = true
@@ -230,6 +249,7 @@ gpu_arena_destroy :: proc(arena: ^GPU_Arena) {
 	arena.buffer = vk.Buffer{}
 	arena.allocation = nil
 	arena.device_address = 0
+	arena.mapped = nil
 	arena.capacity = 0
 	arena.used = 0
 	arena.peak_used = 0
@@ -385,7 +405,7 @@ gpu_arena_grow :: proc(arena: ^GPU_Arena, new_capacity: u64) -> bool {
 	if arena == nil || !arena.initialized do return false
 	if new_capacity <= arena.capacity do return true
 
-	new_buf, new_alloc, new_addr, res := gpu_arena_create_backing(new_capacity)
+	new_buf, new_alloc, new_addr, new_mapped, res := gpu_arena_create_backing(new_capacity)
 	if res != .SUCCESS {
 		log.errorf("[BF_GPU/Arena] grow CreateBuffer failed: %v", res)
 		return false
@@ -436,6 +456,7 @@ gpu_arena_grow :: proc(arena: ^GPU_Arena, new_capacity: u64) -> bool {
 	arena.buffer         = new_buf
 	arena.allocation     = new_alloc
 	arena.device_address = new_addr
+	arena.mapped         = new_mapped
 	arena.capacity       = new_capacity
 	arena.grow_count     += 1
 

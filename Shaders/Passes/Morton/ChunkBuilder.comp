@@ -1,7 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference2 : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
@@ -17,9 +16,13 @@
 // One workgroup builds exactly one chunk of CHUNK_SIZE (32) instances, so the
 // workgroup size is intentionally fixed at CHUNK_SIZE rather than sized to the
 // device wavefront: a wave-sized (64) workgroup would span two chunks while
-// only `gl_WorkGroupID.x` is written, dropping half the entries. The subgroup
-// reduction below is over the 32 active lanes and stays correct on wave64.
+// only `gl_WorkGroupID.x` is written, dropping half the entries. Bounds reduce
+// through shared memory instead of subgroupMin so any subgroup size (8/16/32/
+// 64) yields the full chunk bounds.
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared vec3 sChunkMin[32];
+shared vec3 sChunkMax[32];
 
 #include "../../Includes/PushConstants/ChunkBuilderPC.glsl"
 
@@ -96,10 +99,18 @@ void main() {
         }
     }
 
-    vec3 macroMin = subgroupMin(localMin);
-    vec3 macroMax = subgroupMax(localMax);
+    sChunkMin[threadId] = localMin;
+    sChunkMax[threadId] = localMax;
+    barrier();
 
     if (threadId == 0) {
+        vec3 macroMin = sChunkMin[0];
+        vec3 macroMax = sChunkMax[0];
+        for (uint i = 1u; i < CHUNK_SIZE; ++i) {
+            macroMin = min(macroMin, sChunkMin[i]);
+            macroMax = max(macroMax, sChunkMax[i]);
+        }
+
         // The final chunk may be partially filled. Compute from chunkId so this
         // does not depend on the workgroup size matching CHUNK_SIZE.
         uint firstEntity = chunkId * CHUNK_SIZE;

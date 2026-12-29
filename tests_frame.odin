@@ -66,6 +66,31 @@ frame_context_swaps_per_slot_buffers :: proc(t: ^testing.T) {
 }
 
 @(test)
+uma_buffer_host_ptr_respects_arena_offset_and_bounds :: proc(t: ^testing.T) {
+	backing: [96]u8
+	arena := GPU_Arena{mapped = rawptr(&backing[0])}
+	entry := Vulkan_Buffer {
+		arena        = &arena,
+		arena_offset = 16,
+		arena_size   = 32,
+		size         = 32,
+		mapped       = rawptr(&backing[0]),
+	}
+	// Arena handles address arena.mapped + arena_offset, not their own mapped.
+	p := vulkan_buffer_host_ptr(&entry, 8, 16)
+	testing.expect(t, p == rawptr(&backing[24]))
+	testing.expect(t, vulkan_buffer_host_ptr(&entry, 0, 32) != nil)
+	testing.expect(t, vulkan_buffer_host_ptr(&entry, 17, 16) == nil)
+	testing.expect(t, vulkan_buffer_host_ptr(&entry, 32, 1) == nil)
+
+	own_backing: [16]u8
+	own := Vulkan_Buffer{mapped = rawptr(&own_backing[0]), size = 16}
+	testing.expect(t, vulkan_buffer_host_ptr(&own, 4, 8) == rawptr(&own_backing[4]))
+	testing.expect(t, vulkan_buffer_host_ptr(&own, 8, 9) == nil)
+	testing.expect(t, vulkan_buffer_host_ptr(&Vulkan_Buffer{}, 0, 1) == nil)
+}
+
+@(test)
 gpu_buffer_duplication_policy :: proc(t: ^testing.T) {
 	testing.expect(t, gpu_buffer_is_per_slot(Gpu_Buffer_Kind.Transform_Pool))
 	testing.expect(t, gpu_buffer_is_per_slot(Gpu_Buffer_Kind.Global_Indirect_Command))

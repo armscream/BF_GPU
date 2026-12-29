@@ -1,10 +1,12 @@
-// Hierarchical-Z depth pyramid for GPU occlusion culling. RGBA32F mip chain
-// over the main camera view: channel 0 = max linearized depth (occlusion test),
-// channel 1 = min linearized depth (unused). Rebuilt at the end of a frame from
-// the traditional pass depth so next frame's culling samples a complete pyramid
-// (a moving camera can miss a newly exposed object for one frame). Stays in
-// GENERAL forever: imageStore and sampler reads share the layout, so only memory
-// barriers sit between levels. Cleared to (1,1,0,0) so frame 1 culls nothing.
+// Hierarchical-Z depth pyramid for GPU occlusion culling. RG32F mip chain
+// (RGBA32F fallback when RG32F storage is unsupported) over the main camera
+// view: channel 0 = max linearized opaque depth (occlusion test), channel 1 =
+// min linearized transparent depth (not sampled by culling). Rebuilt at the
+// end of a frame from the traditional pass depth so next frame's culling
+// samples a complete pyramid (a moving camera can miss a newly exposed object
+// for one frame). Stays in GENERAL forever: imageStore and sampler reads share
+// the layout, so only memory barriers sit between levels. Cleared to (1,1,0,0)
+// so frame 1 culls nothing.
 
 package BF_GPU
 
@@ -62,6 +64,7 @@ Vulkan_Hiz_State :: struct {
 
 	extent:    Image_Extent_2D,
 	mip_count: u32,
+	format:    Image_Format,
 
 	lin_pipeline:  rawptr,
 	lin_shader:    rawptr,
@@ -442,6 +445,12 @@ vulkan_hiz_mip_extent :: proc(extent: Image_Extent_2D, mip: u32) -> Image_Extent
 	}
 }
 
+@(private)
+vulkan_hiz_format :: proc() -> Image_Format {
+	if vulkan_format_supports_storage(.R32G32_Sfloat) do return .R32G32_Sfloat
+	return .R32G32B32A32_Sfloat
+}
+
 // Builds one pyramid per frame slot, shared per-mip views, clamp/nearest
 // sampler and descriptors, clears to no occlusion and binds slot N's pyramid
 // into slot N's per-pass descriptor set.
@@ -452,6 +461,7 @@ vulkan_hiz_create_resources :: proc() -> bool {
 	if extent.width == 0 || extent.height == 0 do return false
 
 	state.extent = Image_Extent_2D{width = extent.width, height = extent.height}
+	state.format = vulkan_hiz_format()
 	mip_count := vulkan_derive_mip_count(extent.width, extent.height)
 	state.mip_count = min(mip_count, HIZ_MAX_MIP_COUNT)
 	// BF_GPU_HIZ_MIPS caps pyramid depth for A/B tuning; shallower rejects less
@@ -515,7 +525,7 @@ vulkan_hiz_create_slot_resources :: proc(slot: ^Vulkan_Hiz_Slot, index: int) -> 
 	state := &VULKAN_HIZ_STATE
 
 	desc := image_description_default(
-		.R32G32B32A32_Sfloat,
+		state.format,
 		state.extent,
 		{.Sampled, .Storage, .Transfer_Dst},
 	)
@@ -537,7 +547,7 @@ vulkan_hiz_create_slot_resources :: proc(slot: ^Vulkan_Hiz_Slot, index: int) -> 
 	sampled_desc := image_view_description_default(
 		slot.handle,
 		.View_2D,
-		.R32G32B32A32_Sfloat,
+		state.format,
 	)
 	sampled_desc.mip_count = state.mip_count
 	view, view_ok := vulkan_create_image_view_for_image(entry, sampled_desc)
@@ -553,7 +563,7 @@ vulkan_hiz_create_slot_resources :: proc(slot: ^Vulkan_Hiz_Slot, index: int) -> 
 		mip_desc := image_view_description_default(
 			slot.handle,
 			.View_2D,
-			.R32G32B32A32_Sfloat,
+			state.format,
 		)
 		mip_desc.base_mip = m
 		mip_desc.mip_count = 1

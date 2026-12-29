@@ -5,6 +5,7 @@ package BF_GPU
 
 import "core:testing"
 import "core:sync"
+import vk "vendor:vulkan"
 
 // Tests that assign the package-global BF_GPU_STATE.vulkan.profile run in the parallel
 // test runner, so serialise them.
@@ -72,9 +73,59 @@ gpu_profile_integrated_intel_opts_out_of_descriptor_buffer :: proc(t: ^testing.T
 	// Integrated parts skip the fresh Hi-Z prepass and stay on the temporal
 	// pyramid.
 	testing.expect(t, !gpu_profile_prefers_fresh_hiz_prepass(p))
-	// Subgroup sizes below 32 are clamped up; the workgroup stays a power of
-	// two.
-	testing.expect_value(t, p.preferred_compute_workgroup, u32(32))
+	// Integrated parts keep their native subgroup width (down to 8) and stay
+	// on the 16 KiB shared-sort floor even with 64 KiB available.
+	testing.expect(t, !p.prefer_big_shared_sort)
+	testing.expect_value(t, p.preferred_compute_workgroup, u32(16))
+}
+
+@(test)
+gpu_profile_workgroup_tracks_igpu_subgroups_and_override :: proc(t: ^testing.T) {
+	// Integrated Intel iGPUs report 8/16-wide subgroups; do not pad them to 32.
+	testing.expect_value(t, gpu_profile_workgroup(8, true, 0), u32(8))
+	testing.expect_value(t, gpu_profile_workgroup(16, true, 0), u32(16))
+	testing.expect_value(t, gpu_profile_workgroup(4, true, 0), u32(8))
+	// Discrete families keep the historical 32 floor.
+	testing.expect_value(t, gpu_profile_workgroup(16, false, 0), u32(32))
+	testing.expect_value(t, gpu_profile_workgroup(64, false, 0), u32(64))
+	// BF_GPU_WORKGROUP still wins for A/B runs.
+	testing.expect_value(t, gpu_profile_workgroup(16, true, 32), u32(32))
+	testing.expect_value(t, gpu_profile_workgroup(32, false, 8), u32(8))
+}
+
+@(test)
+morton_auto_disabled_for_low_tier_unless_forced :: proc(t: ^testing.T) {
+	sync.mutex_lock(&GPU_PROFILE_TEST_MUTEX)
+	defer sync.mutex_unlock(&GPU_PROFILE_TEST_MUTEX)
+
+	prev_profile := BF_GPU_STATE.vulkan.profile
+	prev_settings := BF_GPU_STATE.module.settings
+	prev_read := GPU_LOW_TIER_OVERRIDE_READ
+	prev_set := GPU_LOW_TIER_OVERRIDE_SET
+	prev_value := GPU_LOW_TIER_OVERRIDE
+	defer {
+		BF_GPU_STATE.vulkan.profile = prev_profile
+		BF_GPU_STATE.module.settings = prev_settings
+		GPU_LOW_TIER_OVERRIDE_READ = prev_read
+		GPU_LOW_TIER_OVERRIDE_SET = prev_set
+		GPU_LOW_TIER_OVERRIDE = prev_value
+	}
+	GPU_LOW_TIER_OVERRIDE_READ = true
+	GPU_LOW_TIER_OVERRIDE_SET = false
+
+	BF_GPU_STATE.vulkan.profile = gpu_profile_resolve(PCI_INTEL, 0x9A60, true, true, false, 64 * 1024, 16, true)
+	BF_GPU_STATE.module.settings = {}
+	BF_GPU_STATE.module.settings.morton_clustering = true
+	BF_GPU_STATE.module.settings.morton_auto = true
+	testing.expect(t, !vulkan_morton_wanted())
+	// BF_GPU_MORTON=1 clears morton_auto and still forces Morton on low tier.
+	BF_GPU_STATE.module.settings.morton_auto = false
+	testing.expect(t, vulkan_morton_wanted())
+
+	// Discrete devices keep the measured auto mode.
+	BF_GPU_STATE.vulkan.profile = gpu_profile_resolve(PCI_NVIDIA, RTX_3080_ID, false, true, true, 48 * 1024, 32, true)
+	BF_GPU_STATE.module.settings.morton_auto = true
+	testing.expect(t, vulkan_morton_wanted())
 }
 
 @(test)
@@ -103,6 +154,38 @@ gpu_profile_fastpath_toggle_disables_accelerators :: proc(t: ^testing.T) {
 	// Workgroup sizing is a correctness/perf hint, not an accelerator, so it
 	// is still resolved when the fast path is off.
 	testing.expect_value(t, p.preferred_compute_workgroup, u32(32))
+}
+
+@(test)
+physical_device_selection_prefers_discrete_over_igpu :: proc(t: ^testing.T) {
+	testing.expect(
+		t,
+		physical_device_type_score(vk.PhysicalDeviceType.DISCRETE_GPU) >
+			physical_device_type_score(vk.PhysicalDeviceType.INTEGRATED_GPU),
+	)
+	testing.expect(
+		t,
+		physical_device_type_score(vk.PhysicalDeviceType.INTEGRATED_GPU) >
+			physical_device_type_score(vk.PhysicalDeviceType.VIRTUAL_GPU),
+	)
+	testing.expect(
+		t,
+		physical_device_type_score(vk.PhysicalDeviceType.VIRTUAL_GPU) >
+			physical_device_type_score(vk.PhysicalDeviceType.CPU),
+	)
+	testing.expect(t, physical_device_is_non_discrete(vk.PhysicalDeviceType.INTEGRATED_GPU))
+	testing.expect(t, physical_device_is_non_discrete(vk.PhysicalDeviceType.CPU))
+	testing.expect(t, !physical_device_is_non_discrete(vk.PhysicalDeviceType.DISCRETE_GPU))
+}
+
+@(test)
+physical_device_override_matches_index_or_name :: proc(t: ^testing.T) {
+	testing.expect(t, physical_device_override_matches("1", 1, "Any GPU"))
+	testing.expect(t, !physical_device_override_matches("1", 0, "Any GPU"))
+	testing.expect(t, physical_device_override_matches("radeon", 0, "AMD Radeon 780M"))
+	testing.expect(t, physical_device_override_matches("780m", 0, "AMD Radeon 780M"))
+	testing.expect(t, !physical_device_override_matches("nvidia", 0, "AMD Radeon 780M"))
+	testing.expect(t, !physical_device_override_matches("", 0, "AMD Radeon 780M"))
 }
 
 @(test)
@@ -156,5 +239,9 @@ morton_shared_capacity_follows_profile :: proc(t: ^testing.T) {
 
 	// The fast-path kill switch drops back to the 16 KiB floor.
 	BF_GPU_STATE.vulkan.profile = gpu_profile_resolve(PCI_NVIDIA, RTX_3080_ID, false, true, true, 48 * 1024, 32, false)
+	testing.expect_value(t, vulkan_morton_shared_capacity(), u32(2048))
+
+	// Integrated parts stay on the floor even with 64 KiB shared memory.
+	BF_GPU_STATE.vulkan.profile = gpu_profile_resolve(PCI_INTEL, 0x9A60, true, true, false, 64 * 1024, 16, true)
 	testing.expect_value(t, vulkan_morton_shared_capacity(), u32(2048))
 }

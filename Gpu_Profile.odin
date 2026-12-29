@@ -82,6 +82,22 @@ gpu_workgroup_override :: proc() -> u32 {
 	return u32(min(n, 1024))
 }
 
+// Wavefront-aware compute workgroup: snap the subgroup size to a power of two
+// in [min, 256]. Discrete families keep a 32-wide floor; integrated GPUs keep
+// their native width down to 8 (Intel iGPU subgroups are commonly 8/16) so one
+// workgroup does not span extra subgroups. BF_GPU_WORKGROUP overrides for A/B.
+gpu_profile_workgroup :: proc(subgroup_size: u32, integrated: bool, override: u32) -> u32 {
+	wg := subgroup_size
+	if wg == 0 do wg = 32
+	min_wg: u32 = 32
+	if integrated do min_wg = 8
+	if wg < min_wg do wg = min_wg
+	if wg > 256 do wg = 256
+	wg = gpu_floor_pow2(wg)
+	if override > 0 do wg = override
+	return wg
+}
+
 // Rounds n down to a power of two (0 stays 0).
 @(private)
 gpu_floor_pow2 :: proc(n: u32) -> u32 {
@@ -175,8 +191,9 @@ gpu_profile_resolve :: proc(
 
 	// Big shared-memory sort: each element is a key + value pair (8 bytes).
 	// 32 KiB reaches MORTON_MAX_TRANSFORMS (4096) instead of the 16 KiB Vulkan
-	// minimum (2048).
-	if fastpath && max_compute_shared_memory >= 32 * 1024 {
+	// minimum (2048). Integrated GPUs stay on the 16 KiB floor to keep shared
+	// memory occupancy low; forced Morton still works through the global sort.
+	if fastpath && !integrated && max_compute_shared_memory >= 32 * 1024 {
 		p.prefer_big_shared_sort = true
 	}
 
@@ -189,17 +206,11 @@ gpu_profile_resolve :: proc(
 		}
 	}
 
-	// Wavefront-aware compute workgroup: snap the reported subgroup size to a
-	// power of two in [32, 256]. 32 for NVIDIA, 64 for AMD GCN.
-	wg := subgroup_size
-	if wg == 0 do wg = 32
-	if wg < 32 do wg = 32
-	if wg > 256 do wg = 256
-	wg = gpu_floor_pow2(wg)
-	if override := gpu_workgroup_override(); override > 0 {
-		wg = override
-	}
-	p.preferred_compute_workgroup = wg
+	p.preferred_compute_workgroup = gpu_profile_workgroup(
+		subgroup_size,
+		integrated,
+		gpu_workgroup_override(),
+	)
 
 	return p
 }

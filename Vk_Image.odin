@@ -78,6 +78,7 @@ image_format_to_vk :: proc(format: Image_Format) -> vk.Format {
 	case .R16G16B16A16_Sfloat:   return .R16G16B16A16_SFLOAT
 	case .B10G11R11_Ufloat:      return .B10G11R11_UFLOAT_PACK32
 	case .R32G32B32A32_Sfloat:   return .R32G32B32A32_SFLOAT
+	case .R32G32_Sfloat:         return .R32G32_SFLOAT
 	case .R32_Sfloat:            return .R32_SFLOAT
 	case .D32_Sfloat:            return .D32_SFLOAT
 	case .D24_Unorm_S8_Uint:     return .D24_UNORM_S8_UINT
@@ -133,6 +134,7 @@ vk_to_image_format :: proc(format: vk.Format) -> Image_Format {
 	case .R16G16B16A16_SFLOAT:return .R16G16B16A16_Sfloat
 	case .B10G11R11_UFLOAT_PACK32: return .B10G11R11_Ufloat
 	case .R32G32B32A32_SFLOAT:return .R32G32B32A32_Sfloat
+	case .R32G32_SFLOAT:      return .R32G32_Sfloat
 	case .R32_SFLOAT:         return .R32_Sfloat
 	case .D32_SFLOAT:         return .D32_Sfloat
 	case .D24_UNORM_S8_UINT:  return .D24_Unorm_S8_Uint

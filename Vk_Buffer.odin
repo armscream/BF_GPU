@@ -7,6 +7,7 @@ import vma "../../dependencies/odin-vma"
 import "core:fmt"
 import "core:log"
 import "core:mem"
+import "core:os"
 import "core:sort"
 import vk "vendor:vulkan"
 
@@ -19,12 +20,80 @@ Vulkan_Buffer :: struct {
 	allocation:     vma.Allocation,
 	size:           vk.DeviceSize,
 	device_address: vk.DeviceAddress,
+	// Host mapping for UMA direct uploads; nil on discrete or for arena handles
+	// (which use arena.mapped).
+	mapped:         rawptr,
 	// Host-side usage for upload attribution in diagnostics; zero if none.
 	usage_flags:    Gpu_Buffer_Usage,
 	// Arena backref (nil when this owns its own VkBuffer).
 	arena:          ^GPU_Arena,
 	arena_offset:   vk.DeviceSize,
 	arena_size:     vk.DeviceSize,
+}
+
+// Integrated GPUs share memory with the host, so newly allocated GPU_ONLY
+// buffers can be host-visible and mapped to let fresh asset/arena ranges skip
+// the staging copy. BF_GPU_UMA_DIRECT=0 disables it for A/B runs.
+@(private)
+UMA_DIRECT_ENV_READ: bool
+@(private)
+UMA_DIRECT_DISABLED: bool
+@(private)
+UMA_DIRECT_WRITE_LOGGED: bool
+
+// One-time log so a runtime session can confirm the direct path was exercised.
+// fmt rather than log: upload runs on a DAG worker whose context.logger is silent.
+vulkan_uma_direct_write_note :: proc(bytes: u64) {
+	if UMA_DIRECT_WRITE_LOGGED do return
+	UMA_DIRECT_WRITE_LOGGED = true
+	fmt.printfln("[BF_GPU/UMA] direct host upload active (first write: %d bytes)", bytes)
+}
+
+vulkan_uma_direct_uploads :: proc() -> bool {
+	if !BF_GPU_STATE.vulkan.integrated_gpu do return false
+	if !UMA_DIRECT_ENV_READ {
+		UMA_DIRECT_ENV_READ = true
+		env := os.get_env_alloc("BF_GPU_UMA_DIRECT", context.temp_allocator)
+		switch string(env) {
+		case "0", "off", "false":
+			UMA_DIRECT_DISABLED = true
+		}
+
+	}
+	return !UMA_DIRECT_DISABLED
+}
+
+// Returns a CPU pointer to [offset, offset+size) inside a mapped allocation, or
+// nil when the range is not directly host-writable.
+vulkan_buffer_host_ptr :: proc(entry: ^Vulkan_Buffer, offset, size: u64) -> rawptr {
+	if entry == nil do return nil
+	base: rawptr
+	limit: u64
+	if entry.arena != nil {
+		if entry.arena.mapped == nil do return nil
+		base = rawptr(uintptr(entry.arena.mapped) + uintptr(entry.arena_offset))
+		limit = u64(entry.arena_size)
+	} else {
+		if entry.mapped == nil do return nil
+		base = entry.mapped
+		limit = u64(entry.size)
+	}
+	if offset > limit || size > limit - offset do return nil
+	return rawptr(uintptr(base) + uintptr(offset))
+}
+
+// Publishes a host write into a mapped allocation. No-op for coherent memory.
+vulkan_buffer_host_flush :: proc(entry: ^Vulkan_Buffer, offset, size: u64) {
+	if entry == nil || entry.allocation == nil || size == 0 do return
+	if BF_GPU_STATE.vulkan.allocator == nil do return
+	base: u64 = 0
+	if entry.arena != nil do base = u64(entry.arena_offset)
+	_ = vma.FlushAllocation(
+		BF_GPU_STATE.vulkan.allocator,
+		entry.allocation,
+		vk.DeviceSize(base + offset),
+		vk.DeviceSize(size),
+	)
 }
 
 Gpu_Buffer_Description :: struct {
@@ -1186,6 +1255,22 @@ vulkan_upload_scene :: proc(
 			}
 			dst_base := entry.arena != nil ? entry.arena_offset : vk.DeviceSize(0)
 
+			// UMA direct upload: the arena range belongs to a model that is not
+			// published as ready yet, so no in-flight submission references it.
+			if direct_ptr := vulkan_buffer_host_ptr(entry, pending.offset, remaining); direct_ptr != nil {
+				vulkan_uma_direct_write_note(remaining)
+				src := rawptr(uintptr(raw_data(pending.data)) + uintptr(pending.offset))
+				mem.copy(direct_ptr, src, int(remaining))
+				vulkan_buffer_host_flush(entry, pending.offset, remaining)
+				asset_bytes += remaining
+				asset_copies += 1
+				pending.offset = total
+				model_upload_release(gpu, pending.ready_model, true)
+				delete(pending.data, gpu.allocator)
+				pending.data = nil
+				continue
+			}
+
 			if !ring_ready {
 				// No persistent ring: staging must outlive submission. Using the current
 				// timeline value (one submit early) freed it before the GPU read it.
@@ -1806,6 +1891,7 @@ vulkan_create_buffer :: proc(
 	size: vk.DeviceSize,
 	usage: vk.BufferUsageFlags,
 	memory_usage: vma.MemoryUsage,
+	host_direct: bool = false,
 ) -> (
 	Vulkan_Buffer,
 	bool,
@@ -1828,6 +1914,10 @@ vulkan_create_buffer :: proc(
 	}
 	allocation_info := vma.AllocationCreateInfo {usage = usage_mode}
 	allocation_info.requiredFlags = {}
+	if host_direct {
+		allocation_info.requiredFlags = {.HOST_VISIBLE}
+		allocation_info.flags = {.MAPPED, .HOST_ACCESS_SEQUENTIAL_WRITE}
+	}
 
 	vk_result := vma.CreateBuffer(BF_GPU_STATE.vulkan.allocator, create_info, allocation_info, &result.buffer, &result.allocation, nil)
 	if vk_result != .SUCCESS {
@@ -1836,6 +1926,14 @@ vulkan_create_buffer :: proc(
 	}
 
 	result.size = size
+	if host_direct {
+		info := vma.AllocationInfo{}
+		vma.GetAllocationInfo(BF_GPU_STATE.vulkan.allocator, result.allocation, &info)
+		result.mapped = info.pMappedData
+		if result.mapped == nil {
+			_ = vma.MapMemory(BF_GPU_STATE.vulkan.allocator, result.allocation, &result.mapped)
+		}
+	}
 
 	// Querying a buffer without SHADER_DEVICE_ADDRESS is a validation error.
 	if .SHADER_DEVICE_ADDRESS in usage {

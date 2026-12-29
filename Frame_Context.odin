@@ -53,6 +53,7 @@ Image_Format :: enum {
 	R16G16B16A16_Sfloat,
 	B10G11R11_Ufloat,
 	R32G32B32A32_Sfloat,
+	R32G32_Sfloat,
 	R32_Sfloat,
 	D32_Sfloat,
 	D24_Unorm_S8_Uint,

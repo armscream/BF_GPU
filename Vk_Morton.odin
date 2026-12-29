@@ -77,11 +77,20 @@ vulkan_morton_initialized :: proc() -> bool {
 	return VULKAN_MORTON_STATE.initialized
 }
 
+// Whether settings and the device profile want Morton at all, before the
+// pipeline is initialised. Auto mode keeps integrated/low-tier GPUs on the
+// direct model walk; BF_GPU_MORTON=1 sets morton_auto false and still forces it.
+vulkan_morton_wanted :: proc() -> bool {
+	if !BF_GPU_STATE.module.settings.morton_clustering do return false
+	if BF_GPU_STATE.module.settings.morton_auto && gpu_low_tier() do return false
+	return true
+}
+
 // Configured for this device, independent of transform count; active is the
 // per-frame decision, sampled after the upload pass.
 vulkan_morton_enabled :: proc() -> bool {
 	if !VULKAN_MORTON_STATE.initialized do return false
-	return BF_GPU_STATE.module.settings.morton_clustering
+	return vulkan_morton_wanted()
 }
 
 // Static instances owned by BF_ECS chunk path when the scene has chunk
@@ -255,12 +264,30 @@ vulkan_morton_autotune_begin_frame :: proc(frame_index: u64) {
 	gpu := &BF_GPU_STATE.module.gpu
 
 	if !BF_GPU_STATE.module.settings.morton_auto {
-		if !st.reported {
+		// Forced-on waits for the deferred init so it reports the real state
+		// instead of "enabled=false clusters=0" on the first frame.
+		if !st.reported && (vulkan_morton_initialized() || !vulkan_morton_wanted()) {
 			st.reported = true
 			fmt.printfln("[BF_GPU/MORTON] forced: enabled=%v clusters=%d",
 				vulkan_morton_enabled(), vulkan_morton_cluster_count())
 		}
 		st.current = vulkan_morton_enabled()
+		return
+	}
+
+	if !vulkan_morton_wanted() {
+		st.phase = .Settled
+		st.frames_in_phase = 0
+		st.use_morton = false
+		st.current = false
+		st.signature_valid = false
+		if !st.reported {
+			st.reported = true
+			fmt.printfln(
+				"[BF_GPU/MORTON] auto disabled (lowTier=%v); BF_GPU_MORTON=1 forces Morton",
+				gpu_low_tier(),
+			)
+		}
 		return
 	}
 

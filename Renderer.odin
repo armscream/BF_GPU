@@ -317,13 +317,56 @@ renderer_a_b_overrides :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Se
 // world chunk; when a legacy project has no chunk edge the authored metre value
 // is used unchanged.
 @(private)
-apply_terrain_view_fraction :: proc(s: ^GPU_Runtime_Settings, preset: Core.Quality_Preset) {
+apply_terrain_view_fraction :: proc(
+	s: ^GPU_Runtime_Settings,
+	preset: Core.Quality_Preset,
+	low_tier := false,
+) {
 	fraction := Core.terrain_view_distance_fraction(preset)
 	if fraction <= 0 do fraction = 1.0
+	if low_tier {
+		low_fraction := Core.terrain_view_distance_fraction(.Low)
+		if low_fraction > 0 do fraction = min(fraction, low_fraction)
+	}
 	if s.terrain_view_distance_chunks > 0 && s.terrain_view_chunk_edge > 0 {
 		s.terrain_view_distance = s.terrain_view_distance_chunks * fraction * s.terrain_view_chunk_edge
 	} else if s.terrain_view_distance > 0 {
 		s.terrain_view_distance *= fraction
+	}
+}
+
+// Caps the expensive knobs on a low-tier device even when an explicit preset
+// was authored or selected. Preset labels stay as requested (diagnostics/UI).
+@(private)
+apply_low_tier_caps :: proc(s: ^GPU_Runtime_Settings) {
+	if s == nil do return
+	s.render_scale = min(render_scale_sanitize(s.render_scale), LOW_TIER_RENDER_SCALE_MAX)
+	s.shadow_pcf_taps = min(s.shadow_pcf_taps, LOW_TIER_SHADOW_TAPS_MAX)
+	s.depth_prepass = false
+	if s.terrain_quality != u8(Core.Terrain_Quality.Off) {
+		s.terrain_quality = u8(Core.Terrain_Quality.Low)
+	}
+	s.terrain_lod_bias = min(s.terrain_lod_bias, LOW_TIER_TERRAIN_LOD_BIAS)
+}
+
+// Runtime-side companion to the preset caps: also clamps terrain distance from
+// the authored chunk count without compounding a previous fraction.
+@(private)
+apply_low_tier_settings_budget :: proc(s: ^GPU_Runtime_Settings) {
+	if s == nil || !gpu_low_tier() do return
+	apply_low_tier_caps(s)
+	if s.terrain_view_distance_chunks > 0 && s.terrain_view_chunk_edge > 0 {
+		fraction := Core.terrain_view_distance_fraction(.Low)
+		if fraction > 0 {
+			budget := s.terrain_view_distance_chunks * fraction * s.terrain_view_chunk_edge
+			if s.terrain_view_distance <= 0 || s.terrain_view_distance > budget {
+				s.terrain_view_distance = budget
+			}
+		}
+	}
+	if s.terrain_view_distance > 0 &&
+	   (s.shadow_max_distance <= 0 || s.shadow_max_distance > s.terrain_view_distance) {
+		s.shadow_max_distance = s.terrain_view_distance
 	}
 }
 
@@ -343,7 +386,7 @@ apply_quality_preset_values :: proc(s: ^GPU_Runtime_Settings, preset: Core.Quali
 	if s.terrain_view_distance_chunks > 0 && s.terrain_view_chunk_edge > 0 {
 		s.terrain_view_distance = s.terrain_view_distance_chunks * s.terrain_view_chunk_edge
 	}
-	apply_terrain_view_fraction(s, resolved)
+	apply_terrain_view_fraction(s, resolved, low_tier)
 
 	switch resolved {
 	case .Low:
@@ -381,6 +424,7 @@ apply_quality_preset_values :: proc(s: ^GPU_Runtime_Settings, preset: Core.Quali
 		s.terrain_lod_bias = 0
 	case .Auto, .Custom:
 	}
+	if low_tier do apply_low_tier_caps(s)
 	s.post = post_settings_for_profile(s.post)
 	if s.terrain_view_distance > 0 &&
 	   (s.shadow_max_distance <= 0 || s.shadow_max_distance > s.terrain_view_distance) {
@@ -2170,7 +2214,7 @@ renderer_deferred_pipelines_step :: proc() {
 		return
 	}
 
-	if !vulkan_morton_initialized() && s.settings.morton_clustering && !s.gpu.cpu_visibility {
+	if !vulkan_morton_initialized() && vulkan_morton_wanted() && !s.gpu.cpu_visibility {
 		count := vulkan_morton_cluster_count()
 		// Forced mode must honour even a small cluster set; auto mode only
 		// pays for the sort when there is enough work for it to be measured.
@@ -2449,6 +2493,7 @@ renderer_apply_settings :: proc(settings: GPU_Runtime_Settings) {
 	}
 	sanitized = renderer_a_b_overrides(sanitized)
 	sanitized.post = post_settings_for_profile(sanitized.post)
+	apply_low_tier_settings_budget(&sanitized)
 
 	BF_GPU_STATE.module.settings = sanitized
 	// Activation feeds settings before the renderer exists; skip restart warnings then.

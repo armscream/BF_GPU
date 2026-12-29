@@ -6,6 +6,7 @@ import "core:log"
 import "core:mem"
 import "core:os"
 import "core:strconv"
+import "core:strings"
 import sdl "vendor:sdl3"
 import vk "vendor:vulkan"
 
@@ -722,6 +723,51 @@ vulkan_create_instance :: proc() -> bool {
 	return true
 }
 
+// Candidate ordering for physical device selection. Discrete parts rank above
+// integrated/virtual/software ones so a hybrid laptop does not silently run
+// on the iGPU when the discrete device is also suitable.
+@(private)
+Physical_Device_Candidate :: struct {
+	device:         vk.PhysicalDevice,
+	index:          u32,
+	score:          int,
+	override_match: bool,
+	used:           bool,
+}
+
+@(private)
+physical_device_type_score :: proc(type: vk.PhysicalDeviceType) -> int {
+	#partial switch type {
+	case .DISCRETE_GPU:   return 4
+	case .INTEGRATED_GPU: return 3
+	case .VIRTUAL_GPU:    return 2
+	case .OTHER:          return 1
+	case .CPU:            return 0
+	}
+	return 0
+}
+
+@(private)
+physical_device_is_non_discrete :: proc(type: vk.PhysicalDeviceType) -> bool {
+	return type == .INTEGRATED_GPU || type == .VIRTUAL_GPU || type == .CPU
+}
+
+@(private)
+physical_device_override_matches :: proc(override: string, index: int, device_name: string) -> bool {
+	if len(override) == 0 do return false
+	if wanted, ok := strconv.parse_int(override); ok do return wanted == index
+	haystack := strings.to_lower(device_name, context.temp_allocator)
+	needle := strings.to_lower(override, context.temp_allocator)
+	return strings.index(haystack, needle) >= 0
+}
+
+@(private)
+physical_device_candidate_precedes :: proc(a, b: Physical_Device_Candidate) -> bool {
+	if a.override_match != b.override_match do return a.override_match
+	if a.score != b.score do return a.score > b.score
+	return a.index < b.index
+}
+
 vulkan_pick_physical_device :: proc() -> bool {
 	count: u32
 	result := vk.EnumeratePhysicalDevices(BF_GPU_STATE.vulkan.instance, &count, nil)
@@ -736,49 +782,85 @@ vulkan_pick_physical_device :: proc() -> bool {
 	result = vk.EnumeratePhysicalDevices(BF_GPU_STATE.vulkan.instance, &count, raw_data(devices))
 	if result != .SUCCESS do return false
 
-	for device in devices {
-		if vulkan_device_is_suitable(device) {
-			BF_GPU_STATE.vulkan.physical_device = device
-			props: vk.PhysicalDeviceProperties
-			vk.GetPhysicalDeviceProperties(device, &props)
-			BF_GPU_STATE.vulkan.integrated_gpu = props.deviceType == .INTEGRATED_GPU
-
-			subgroup_props := vk.PhysicalDeviceSubgroupProperties {
-				sType = .PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
-			}
-			props2 := vk.PhysicalDeviceProperties2 {
-				sType = .PHYSICAL_DEVICE_PROPERTIES_2,
-				pNext = &subgroup_props,
-			}
-			vk.GetPhysicalDeviceProperties2(device, &props2)
-			BF_GPU_STATE.vulkan.subgroup_supported_operations = subgroup_props.supportedOperations
-
-			// Resolve the architecture profile now; the async-compute decision
-			// below feeds queue creation in vulkan_create_device.
-			BF_GPU_STATE.vulkan.profile = gpu_profile_resolve(
-				u32(props.vendorID),
-				u32(props.deviceID),
-				BF_GPU_STATE.vulkan.integrated_gpu,
-				BF_GPU_STATE.vulkan.descriptor_buffer_available,
-				BF_GPU_STATE.vulkan.dedicated_compute_queue_available,
-				props.limits.maxComputeSharedMemorySize,
-				subgroup_props.subgroupSize,
-				gpu_fastpath_enabled(),
-			)
-			vulkan_gpu_profile_log()
-
-			// Auto-enable async compute when the project left the choice open
-			// and the profile recommends it. renderer_init sets auto_enable=false
-			// when BF_GPU_ASYNC_COMPUTE explicitly requests off.
-			if BF_GPU_STATE.vulkan.async_compute_auto_enable && BF_GPU_STATE.vulkan.profile.prefer_async_compute {
-				BF_GPU_STATE.vulkan.async_compute_requested = true
-				log.info("[BF_GPU/Vulkan] async compute auto-enabled by GPU profile; BF_GPU_ASYNC_COMPUTE=0 disables")
-			}
-			return true
+	override := string(os.get_env_alloc("BF_GPU_DEVICE", context.temp_allocator))
+	candidates := make([]Physical_Device_Candidate, len(devices))
+	defer delete(candidates)
+	any_override_match := false
+	for device, i in devices {
+		props: vk.PhysicalDeviceProperties
+		vk.GetPhysicalDeviceProperties(device, &props)
+		name := string(cstring(&props.deviceName[0]))
+		override_match := physical_device_override_matches(override, i, name)
+		any_override_match = any_override_match || override_match
+		candidates[i] = Physical_Device_Candidate {
+			device         = device,
+			index          = u32(i),
+			score          = physical_device_type_score(props.deviceType),
+			override_match = override_match,
 		}
 	}
-	log.error("[BF_GPU/Vulkan] no suitable Vulkan device found")
-	return false
+	if len(override) > 0 && !any_override_match {
+		log.warnf("[BF_GPU/Vulkan] BF_GPU_DEVICE=%s matched no physical device; using default preference", override)
+	}
+
+	chosen: ^Physical_Device_Candidate
+	for _ in 0 ..< len(candidates) {
+		best := -1
+		for candidate, i in candidates {
+			if candidate.used do continue
+			if best < 0 || physical_device_candidate_precedes(candidate, candidates[best]) {
+				best = i
+			}
+		}
+		if best < 0 do break
+		candidates[best].used = true
+		if !vulkan_device_is_suitable(candidates[best].device) do continue
+		chosen = &candidates[best]
+		break
+	}
+	if chosen == nil {
+		log.error("[BF_GPU/Vulkan] no suitable Vulkan device found")
+		return false
+	}
+
+	device := chosen.device
+	BF_GPU_STATE.vulkan.physical_device = device
+	props: vk.PhysicalDeviceProperties
+	vk.GetPhysicalDeviceProperties(device, &props)
+	BF_GPU_STATE.vulkan.integrated_gpu = physical_device_is_non_discrete(props.deviceType)
+
+	subgroup_props := vk.PhysicalDeviceSubgroupProperties {
+		sType = .PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+	}
+	props2 := vk.PhysicalDeviceProperties2 {
+		sType = .PHYSICAL_DEVICE_PROPERTIES_2,
+		pNext = &subgroup_props,
+	}
+	vk.GetPhysicalDeviceProperties2(device, &props2)
+	BF_GPU_STATE.vulkan.subgroup_supported_operations = subgroup_props.supportedOperations
+
+	// Resolve the architecture profile now; the async-compute decision
+	// below feeds queue creation in vulkan_create_device.
+	BF_GPU_STATE.vulkan.profile = gpu_profile_resolve(
+		u32(props.vendorID),
+		u32(props.deviceID),
+		BF_GPU_STATE.vulkan.integrated_gpu,
+		BF_GPU_STATE.vulkan.descriptor_buffer_available,
+		BF_GPU_STATE.vulkan.dedicated_compute_queue_available,
+		props.limits.maxComputeSharedMemorySize,
+		subgroup_props.subgroupSize,
+		gpu_fastpath_enabled(),
+	)
+	vulkan_gpu_profile_log()
+
+	// Auto-enable async compute when the project left the choice open
+	// and the profile recommends it. renderer_init sets auto_enable=false
+	// when BF_GPU_ASYNC_COMPUTE explicitly requests off.
+	if BF_GPU_STATE.vulkan.async_compute_auto_enable && BF_GPU_STATE.vulkan.profile.prefer_async_compute {
+		BF_GPU_STATE.vulkan.async_compute_requested = true
+		log.info("[BF_GPU/Vulkan] async compute auto-enabled by GPU profile; BF_GPU_ASYNC_COMPUTE=0 disables")
+	}
+	return true
 }
 //* DEVICE QUERIES
 vulkan_device_is_suitable :: proc(device: vk.PhysicalDevice) -> bool {
@@ -2218,7 +2300,7 @@ vulkan_backend_create_asset_buffer :: proc(
 	}
 	// Asset uploads always need Transfer_Dst.
 	if .TRANSFER_DST not_in vk_usage do vk_usage += {.TRANSFER_DST}
-	vbuf, ok := vulkan_create_buffer(vk.DeviceSize(size), vk_usage, .GPU_ONLY)
+	vbuf, ok := vulkan_create_buffer(vk.DeviceSize(size), vk_usage, .GPU_ONLY, vulkan_uma_direct_uploads())
 	if !ok {
 		return Gpu_Buffer_Handle(0)
 	}
@@ -2244,6 +2326,14 @@ vulkan_backend_upload_buffer :: proc(handle: Gpu_Buffer_Handle, data: rawptr, si
 	kind := entry.usage_flags != {} ? diag_kind_from_usage(entry.usage_flags) : .Unknown
 	diag_record_upload_bandwidth_with_kind(kind, BF_GPU_STATE.module.frame_ctx.frame_idx, size)
 	diag_record_upload_count_with_kind(kind, BF_GPU_STATE.module.frame_ctx.frame_idx)
+	// UMA direct path: callers upload freshly created asset buffers, so no
+	// in-flight submission references this range yet.
+	if direct_ptr := vulkan_buffer_host_ptr(entry, 0, size); direct_ptr != nil {
+		vulkan_uma_direct_write_note(size)
+		mem.copy(direct_ptr, data, int(size))
+		vulkan_buffer_host_flush(entry, 0, size)
+		return true
+	}
 	// Fast path into the persistent upload ring; else transient staging.
 	slot := u32(BF_GPU_STATE.vulkan.frame_index)
 	src_buffer, src_offset, src_ptr, ring_ok := vulkan_upload_ring_alloc(slot, size, 4)
@@ -3019,7 +3109,7 @@ vulkan_format_block_metrics :: proc(format: vk.Format) -> (block_w, block_h, blo
 		return 1, 1, 2
 	case .R16_UNORM:
 		return 1, 1, 2
-	case .R16G16B16A16_SFLOAT:
+	case .R16G16B16A16_SFLOAT, .R32G32_SFLOAT:
 		return 1, 1, 8
 	case .R32G32B32A32_SFLOAT:
 		return 1, 1, 16

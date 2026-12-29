@@ -19,7 +19,8 @@ struct ShadowCascadeData {
     // x = active cascade count, y = tan(angular_radius) * softness,
     // z = cascade blend band (fraction), w = maximum PCSS radius in UV.
     vec4 params;
-    // x = 1 / shadow map size (texel size in UV), y = shadow map size.
+    // x = 1 / shadow map size (texel size in UV), y = shadow map size,
+    // z = 1 when the low-tier 4/2 PCSS kernel is active.
     vec4 params2;
 };
 
@@ -141,6 +142,10 @@ float bf_sample_directional_shadow(
     float rs = sin(angle);
     int taps = bf_pcss_taps(uint(pcfTaps));
     int blockerTaps = max(taps / 2, 4);
+    if (scb.data.params2.z > 0.5) {
+        taps = 4;
+        blockerTaps = 2;
+    }
 
     float blockerSum = 0.0;
     float blockerCount = 0.0;

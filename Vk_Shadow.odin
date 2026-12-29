@@ -15,10 +15,10 @@ import mth "../../Core/BF_Math"
 import vma "../../dependencies/odin-vma"
 import vk "vendor:vulkan"
 
-// Low-tier devices use a quarter of the high-tier map memory (32 vs 128 MiB
-// for both maps across all cascade layers).
+// Low-tier devices use 1/16 of the high-tier map memory (8 vs 128 MiB for
+// both maps across all cascade layers).
 SHADOW_MAP_SIZE_HIGH :: 2048
-SHADOW_MAP_SIZE_LOW  :: 1024
+SHADOW_MAP_SIZE_LOW  :: 512
 
 // Same direction as the key light in Traditional.frag (toward the light). Kept
 // side-lit: near-vertical sun degrades to a roof-height map and occludes facades.
@@ -700,7 +700,8 @@ shadow_write_cascade_data :: proc(slot: int) -> bool {
 		BF_GPU_STATE.module.settings.shadow_blend_band,
 		16.0 * inv_map_size,
 	}
-	data.params2 = mth.Vec4{inv_map_size, f32(st.map_size), 0, 0}
+	low_tier: f32 = gpu_low_tier() ? 1.0 : 0.0
+	data.params2 = mth.Vec4{inv_map_size, f32(st.map_size), low_tier, 0}
 	_ = vma.FlushAllocation(
 		BF_GPU_STATE.vulkan.allocator,
 		st.cascade_buffers[slot].allocation,

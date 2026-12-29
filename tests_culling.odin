@@ -647,6 +647,11 @@ shadow_quality_maps_to_cascades_and_pcss_taps :: proc(t: ^testing.T) {
 	testing.expect_value(t, shadow_pcss_taps_for_quality(1), u32(8))
 	testing.expect_value(t, shadow_pcss_taps_for_quality(4), u32(12))
 	testing.expect_value(t, shadow_pcss_taps_for_quality(9), u32(16))
+	// Low-tier replaces the 8/4 kernel with 4/2; discrete stays unchanged.
+	testing.expect_value(t, shadow_pcss_taps_for_quality(0, true), u32(0))
+	testing.expect_value(t, shadow_pcss_taps_for_quality(1, true), LOW_TIER_PCSS_TAPS)
+	testing.expect_value(t, LOW_TIER_PCSS_TAPS, u32(4))
+	testing.expect_value(t, LOW_TIER_PCSS_BLOCKER_TAPS, u32(2))
 }
 
 @(test)

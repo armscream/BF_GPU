@@ -145,7 +145,12 @@ vulkan_traditional_render_extent :: proc() -> vk.Extent2D {
 	extent := BF_GPU_STATE.vulkan.swapchain.extent
 	if extent.width == 0 || extent.height == 0 do return extent
 
-	scale := render_scale_sanitize(BF_GPU_STATE.module.settings.render_scale)
+	scale := low_tier_effective_render_scale(
+		BF_GPU_STATE.module.settings.render_scale,
+		BF_GPU_STATE.vulkan.swapchain.extent.width,
+		BF_GPU_STATE.vulkan.swapchain.extent.height,
+		gpu_low_tier(),
+	)
 	if scale < 0.999 {
 		extent = vk.Extent2D {
 			width  = max(u32(f32(extent.width) * scale + 0.5), 1),

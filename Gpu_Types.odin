@@ -1574,8 +1574,9 @@ Gpu_Shadow_Cascade_Data :: struct {
 	// x = active cascade count, y = tan(angular_radius) * softness,
 	// z = cascade blend band (fraction), w = maximum PCSS radius in UV.
 	params:         mth.Vec4,
-	// x = 1 / shadow map size (texels in UV), y = shadow map size.
-	params2:        mth.Vec4,
+	    // x = 1 / shadow map size (texels in UV), y = shadow map size,
+	    // z = 1 when the low-tier PCSS kernel is active.
+	    params2:        mth.Vec4,
 }
 
 // Traditional shading flag bits (must match Traditional.frag).
@@ -1777,12 +1778,16 @@ shadow_cascade_count_for_taps :: proc(taps: u32) -> u32 {
 	}
 }
 
-// Per-pixel PCSS tap count for the same preset; keep in sync with pcss_taps()
-// in Traditional.frag.
-shadow_pcss_taps_for_quality :: proc(taps: u32) -> u32 {
+// Per-pixel PCSS tap count for the same preset; keep in sync with
+// bf_pcss_taps() in ShadowCascade.glsl. Low-tier devices swap the Low kernel
+// for 4 visible / 2 blocker taps.
+LOW_TIER_PCSS_TAPS         :: u32(4)
+LOW_TIER_PCSS_BLOCKER_TAPS :: u32(2)
+
+shadow_pcss_taps_for_quality :: proc(taps: u32, low_tier := false) -> u32 {
 	switch taps {
 	case 0: return 0
-	case 1: return 8
+	case 1: return low_tier ? LOW_TIER_PCSS_TAPS : 8
 	case 4: return 12
 	case:  return 16
 	}
@@ -1810,6 +1815,30 @@ shadow_blend_band_sanitize :: proc(band: f32) -> f32 {
 render_scale_sanitize :: proc(scale: f32) -> f32 {
 	if !(scale > 0) do return 1.0
 	return clamp(scale, RENDER_SCALE_MIN, 1.0)
+}
+
+// Low-tier budget caps. Explicit presets keep their requested tier label, but
+// on integrated/low devices these knobs cannot exceed the Low preset values
+// unless BF_GPU_LOW_TIER=0 disables the classification.
+LOW_TIER_RENDER_SCALE_MAX :: f32(0.75)
+LOW_TIER_SHADOW_TAPS_MAX  :: u32(1)
+LOW_TIER_TERRAIN_LOD_BIAS :: f32(-2)
+
+// Internal pixel budget for low-tier rendering; 1440p/4K swapchains shrink the
+// effective scale further instead of rendering millions of iGPU fill pixels.
+LOW_TIER_RENDER_PIXEL_BUDGET :: u64(1600 * 900)
+
+low_tier_effective_render_scale :: proc(
+	scale: f32,
+	width, height: u32,
+	low_tier: bool,
+) -> f32 {
+	s := render_scale_sanitize(scale)
+	if !low_tier || width == 0 || height == 0 do return s
+	pixels := u64(width) * u64(height)
+	if pixels == 0 do return s
+	budget_scale := f32(math.sqrt(f64(LOW_TIER_RENDER_PIXEL_BUDGET) / f64(pixels)))
+	return min(s, render_scale_sanitize(budget_scale))
 }
 
 // Pass + material descriptors extensions hand to BF_GPU's

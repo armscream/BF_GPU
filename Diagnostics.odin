@@ -876,7 +876,7 @@ diag_record_pipeline_audit :: proc(scene: ^Render_Scene, gpu: ^GPU_Scene, store:
 		t.vsync_mode        = u32(gpu.settings.vsync)
 		t.frame_rate_limit  = gpu.settings.frame_rate_limit
 		t.shadow_pcf_taps   = gpu.settings.shadow_pcf_taps
-		t.shadow_pcss_taps  = shadow_pcss_taps_for_quality(gpu.settings.shadow_pcf_taps)
+		t.shadow_pcss_taps  = shadow_pcss_taps_for_quality(gpu.settings.shadow_pcf_taps, gpu_low_tier())
 		if VULKAN_SHADOW_STATE.initialized {
 			t.shadow_cascades         = VULKAN_SHADOW_STATE.cascade_count
 			t.shadow_texel_world      = VULKAN_SHADOW_STATE.texel_worlds[0]

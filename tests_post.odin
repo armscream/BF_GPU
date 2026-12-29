@@ -745,6 +745,65 @@ quality_preset_applies_low_tier_budget :: proc(t: ^testing.T) {
 }
 
 @(test)
+low_tier_caps_explicit_quality_preset :: proc(t: ^testing.T) {
+	s: GPU_Runtime_Settings
+	s.post = post_settings_default()
+	s.terrain_view_distance_chunks = 80
+	s.terrain_view_chunk_edge = 64
+	s.render_scale = 1.0
+	s.shadow_pcf_taps = 9
+	s.depth_prepass = true
+	s.terrain_lod_bias = 0
+
+	apply_quality_preset_values(&s, .High, true)
+	// Requested tier label is preserved, but the low-tier budget caps the knobs.
+	testing.expect_value(t, s.quality_preset, Core.Quality_Preset.High)
+	testing.expect_value(t, s.quality_preset_resolved, Core.Quality_Preset.High)
+	testing.expect_value(t, s.render_scale, LOW_TIER_RENDER_SCALE_MAX)
+	testing.expect_value(t, s.shadow_pcf_taps, LOW_TIER_SHADOW_TAPS_MAX)
+	testing.expect_value(t, s.depth_prepass, false)
+	testing.expect_value(t, s.terrain_quality, u8(Core.Terrain_Quality.Low))
+	testing.expect_value(t, s.terrain_lod_bias, LOW_TIER_TERRAIN_LOD_BIAS)
+	testing.expectf(
+		t, math.abs(s.terrain_view_distance - 80.0 * 0.35 * 64.0) < 1e-3,
+		"terrain view distance = %v", s.terrain_view_distance,
+	)
+
+	// The same preset on a discrete device keeps the authored budget.
+	discrete := GPU_Runtime_Settings{
+		post = post_settings_default(),
+		terrain_view_distance_chunks = 80,
+		terrain_view_chunk_edge = 64,
+		render_scale = 1.0,
+		shadow_pcf_taps = 9,
+		depth_prepass = true,
+	}
+	apply_quality_preset_values(&discrete, .High, false)
+	testing.expect_value(t, discrete.render_scale, f32(1.0))
+	testing.expect_value(t, discrete.shadow_pcf_taps, u32(4))
+	testing.expect_value(t, discrete.depth_prepass, true)
+	testing.expect_value(t, discrete.terrain_lod_bias, f32(0))
+}
+
+@(test)
+low_tier_render_scale_respects_pixel_budget :: proc(t: ^testing.T) {
+	// Below the budget the configured scale is untouched.
+	testing.expect_value(t, low_tier_effective_render_scale(0.75, 1366, 768, true), f32(0.75))
+	// 1080p is under budget at 0.75 but shrinks when a higher scale is requested.
+	testing.expect_value(t, low_tier_effective_render_scale(0.75, 1920, 1080, true), f32(0.75))
+	at_1080 := low_tier_effective_render_scale(1.0, 1920, 1080, true)
+	testing.expect(t, at_1080 > 0.75 && at_1080 < 1.0)
+	// 1440p/4K render fewer internal pixels than the configured fraction.
+	at_1440 := low_tier_effective_render_scale(1.0, 2560, 1440, true)
+	testing.expect(t, at_1440 < 0.7 && at_1440 > 0.55)
+	at_4k := low_tier_effective_render_scale(1.0, 3840, 2160, true)
+	testing.expect(t, at_4k < 0.5 && at_4k > 0.4)
+	// A scale below the budget keeps its configured value, and high tier is unchanged.
+	testing.expect_value(t, low_tier_effective_render_scale(0.4, 3840, 2160, true), f32(0.4))
+	testing.expect_value(t, low_tier_effective_render_scale(1.0, 3840, 2160, false), f32(1.0))
+}
+
+@(test)
 low_tier_post_profile_clamps_expensive_paths :: proc(t: ^testing.T) {
 	old_read := GPU_LOW_TIER_OVERRIDE_READ
 	old_set := GPU_LOW_TIER_OVERRIDE_SET
