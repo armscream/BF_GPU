@@ -123,6 +123,7 @@ extension_host_vtable_init :: proc() {
 	h.aux_view_supported    = extension_host_aux_view_supported
 	h.view_panes_active     = extension_host_view_panes_active
 	h.wait_idle              = extension_host_wait_idle
+	h.alloc_params           = extension_host_alloc_params
 	EXTENSION_HOST_STATE.host_ready = true
 }
 
@@ -477,7 +478,7 @@ extension_host_pipeline_bind :: proc(cmd: vk.CommandBuffer, pipeline: rawptr, fr
 	if cmd == {} || pipeline == nil do return false
 	p, layout := vulkan_pipeline_vk(pipeline)
 	if p == {} || layout == {} do return false
-	vk.CmdBindPipeline(cmd, .GRAPHICS, p)
+	vulkan_cmd_bind_graphics(cmd, p)
 	if frame_slot >= 0 && frame_slot < MAX_FRAMES_IN_FLIGHT {
 		vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, frame_slot)
 	}
@@ -498,6 +499,15 @@ extension_host_push_constants :: proc(
 	return true
 }
 
+// Copies an extension parameter block into the current frame slot's scratch
+// memory so it can be referenced from an 8-byte push constant.
+extension_host_alloc_params :: proc(data: rawptr, size: u32) -> u64 {
+	if data == nil || size == 0 do return 0
+	addr, ok := vulkan_param_scratch_copy(data, int(size))
+	if !ok do return 0
+	return addr
+}
+
 extension_host_draw_fullscreen :: proc(
 	cmd: vk.CommandBuffer,
 	pipeline: rawptr,
@@ -508,7 +518,7 @@ extension_host_draw_fullscreen :: proc(
 	if cmd == {} || pipeline == nil do return false
 	p, layout := vulkan_pipeline_vk(pipeline)
 	if p == {} || layout == {} do return false
-	vk.CmdBindPipeline(cmd, .GRAPHICS, p)
+	vulkan_cmd_bind_graphics(cmd, p)
 	if frame_slot >= 0 && frame_slot < MAX_FRAMES_IN_FLIGHT {
 		vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, frame_slot)
 	}
@@ -780,7 +790,7 @@ extension_host_target_info :: proc(handle: Extension_Target_Handle, out: ^Extens
 			view           = trad.depth_image_view,
 			sample_view    = trad.depth_sample_view,
 			extent         = vulkan_traditional_render_extent(),
-			format         = .D32_Sfloat_S8_Uint,
+			format         = .D24_Unorm_S8_Uint,
 			vk_format      = trad.depth_format,
 			layout         = .DEPTH_STENCIL_READ_ONLY_OPTIMAL,
 			bindless_index = idx,
@@ -1016,7 +1026,7 @@ extension_host_core_format :: proc(name: cstring, out: ^Image_Format) -> bool {
 		out^ = post_chain_hdr_format()
 		return true
 	case "depth":
-		out^ = .D32_Sfloat_S8_Uint
+		out^ = .D24_Unorm_S8_Uint
 		return true
 	}
 	return false
@@ -1700,23 +1710,13 @@ extension_host_composite_view :: proc(desc: ^Extension_Composite_Desc) -> bool {
 		param2                           = desc.display_px_ratio > 0.0 ? desc.display_px_ratio : 1.0,
 		exposure                         = exposure,
 		tonemap                          = u32(settings.tonemap),
-		color_saturation                 = settings.color_saturation,
-		color_contrast                   = settings.color_contrast,
-		color_brightness                 = settings.color_brightness,
-		color_gamma                      = settings.color_gamma,
-		vignette_intensity               = settings.vignette_intensity,
-		vignette_radius                  = settings.vignette_radius,
-		color_tint_r                     = settings.color_tint[0],
-		color_tint_g                     = settings.color_tint[1],
-		color_tint_b                     = settings.color_tint[2],
-		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(int(BF_GPU_STATE.vulkan.frame_index)),
 	}
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline_composite)
 	if pipeline == {} || layout == {} {
 		vk.CmdEndRendering(cmd)
 		return false
 	}
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	post_chain_draw_fullscreen(cmd, layout, set, PC)
 	vk.CmdEndRendering(cmd)
 	_ = extension_target_barrier(cmd, desc.dest_target, .SHADER_READ_ONLY_OPTIMAL)
@@ -1860,17 +1860,7 @@ post_chain_pc_for_frame :: proc() -> PC_Post_Pass {
 	fc := &BF_GPU_STATE.module.frame_ctx
 	return PC_Post_Pass {
 		frame_global_context_buffer_addr = fc.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
-		tonemap        = u32(settings.tonemap),
-		color_saturation = settings.color_saturation,
-		color_contrast = settings.color_contrast,
-		color_brightness = settings.color_brightness,
-		color_gamma = settings.color_gamma,
-		vignette_intensity = settings.vignette_intensity,
-		vignette_radius = settings.vignette_radius,
-		color_tint_r = settings.color_tint[0],
-		color_tint_g = settings.color_tint[1],
-		color_tint_b = settings.color_tint[2],
-		shadow_cascade_buffer_addr = vulkan_shadow_cascade_buffer_addr(int(BF_GPU_STATE.vulkan.frame_index)),
+		tonemap = u32(settings.tonemap),
 	}
 }
 

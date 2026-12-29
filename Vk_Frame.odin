@@ -251,6 +251,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 
 	// Reset the upload ring slot; the timeline wait proved the GPU consumed it.
 	vulkan_upload_ring_reset_slot(u32(BF_GPU_STATE.vulkan.frame_index))
+	vulkan_param_scratch_reset_slot(u32(BF_GPU_STATE.vulkan.frame_index))
 
 	// Slow-path diagnostics: rate-limited internally.
 	diag_maybe_tick(BF_GPU_STATE.module.frame_ctx.frame_idx)
@@ -656,7 +657,7 @@ vulkan_submit_compute :: proc(frame: ^Vulkan_Frame) -> bool {
 	signal_value := BF_GPU_STATE.vulkan.compute_timeline_value
 
 	wait_semaphores: [4]vk.Semaphore
-	wait_stages: [4]vk.PipelineStageFlags
+	wait_stages: [4]vk.PipelineStageFlags2
 	wait_values: [4]u64
 	wait_count: u32 = 0
 	// Serialise behind the previous graphics submission: per-slot buffers are
@@ -695,32 +696,41 @@ vulkan_submit_compute :: proc(frame: ^Vulkan_Frame) -> bool {
 		wait_count += 1
 	}
 
-	signal_semaphores: [1]vk.Semaphore
-	signal_semaphores[0] = BF_GPU_STATE.vulkan.compute_timeline
-	signal_values := [1]u64{signal_value}
-	command_buffers := [1]vk.CommandBuffer{frame.compute_command_buffer}
-
-	timeline_info := vk.TimelineSemaphoreSubmitInfo {
-		sType                     = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
-		waitSemaphoreValueCount   = wait_count,
-		pWaitSemaphoreValues      = &wait_values[0] if wait_count > 0 else nil,
-		signalSemaphoreValueCount = 1,
-		pSignalSemaphoreValues    = &signal_values[0],
+	wait_infos: [4]vk.SemaphoreSubmitInfo
+	for i in 0 ..< wait_count {
+		wait_infos[i] = vk.SemaphoreSubmitInfo {
+			sType     = .SEMAPHORE_SUBMIT_INFO,
+			semaphore = wait_semaphores[i],
+			value     = wait_values[i],
+			stageMask = wait_stages[i],
+		}
 	}
-	submit_info := vk.SubmitInfo {
-		sType                = .SUBMIT_INFO,
-		pNext                = &timeline_info,
-		waitSemaphoreCount   = wait_count,
-		pWaitSemaphores      = &wait_semaphores[0] if wait_count > 0 else nil,
-		pWaitDstStageMask    = &wait_stages[0] if wait_count > 0 else nil,
-		commandBufferCount   = 1,
-		pCommandBuffers      = &command_buffers[0],
-		signalSemaphoreCount = 1,
-		pSignalSemaphores    = &signal_semaphores[0],
+	signal_info := [1]vk.SemaphoreSubmitInfo {
+		{
+			sType     = .SEMAPHORE_SUBMIT_INFO,
+			semaphore = BF_GPU_STATE.vulkan.compute_timeline,
+			value     = signal_value,
+			stageMask = {.ALL_COMMANDS},
+		},
 	}
-	result := vk.QueueSubmit(BF_GPU_STATE.vulkan.compute_queue, 1, &submit_info, {})
+	cmd_info := [1]vk.CommandBufferSubmitInfo {
+		{
+			sType         = .COMMAND_BUFFER_SUBMIT_INFO,
+			commandBuffer = frame.compute_command_buffer,
+		},
+	}
+	submit_info := vk.SubmitInfo2 {
+		sType                    = .SUBMIT_INFO_2,
+		waitSemaphoreInfoCount   = wait_count,
+		pWaitSemaphoreInfos      = &wait_infos[0] if wait_count > 0 else nil,
+		commandBufferInfoCount   = 1,
+		pCommandBufferInfos      = &cmd_info[0],
+		signalSemaphoreInfoCount = 1,
+		pSignalSemaphoreInfos    = &signal_info[0],
+	}
+	result := vk.QueueSubmit2(BF_GPU_STATE.vulkan.compute_queue, 1, &submit_info, {})
 	if result != .SUCCESS {
-		log.errorf("[BF_GPU/Vulkan] compute vkQueueSubmit failed: %v", result)
+		log.errorf("[BF_GPU/Vulkan] compute vkQueueSubmit2 failed: %v", result)
 		BF_GPU_STATE.vulkan.compute_timeline_value -= 1
 		BF_GPU_STATE.vulkan.last_record_fail_code = i32(result)
 		return false
@@ -749,16 +759,16 @@ vulkan_submit_graphics :: proc(frame: ^Vulkan_Frame, image_index: u32, compute_w
 		signal_count = 1
 	} else {
 		signal_semaphores[0] = BF_GPU_STATE.vulkan.swapchain.render_finished[image_index]
+		signal_values[0] = 0
 		signal_semaphores[1] = BF_GPU_STATE.vulkan.graphics_timeline
 		signal_values[1] = signal_value
 		signal_count = 2
 	}
-	command_buffers := [1]vk.CommandBuffer{frame.command_buffer}
 
 	// Wait list: WSI acquire, transfer timeline (asset uploads), compute timeline.
 	// Arrays are sized to 5 so dedicated paths can populate higher indices.
 	wait_semaphores: [5]vk.Semaphore
-	wait_stages: [5]vk.PipelineStageFlags
+	wait_stages: [5]vk.PipelineStageFlags2
 	wait_values: [5]u64
 	wait_count: u32 = 0
 	if !render_probe_no_acquire_wait() {
@@ -803,28 +813,42 @@ vulkan_submit_graphics :: proc(frame: ^Vulkan_Frame, image_index: u32, compute_w
 		wait_count += 1
 	}
 
-	timeline_info := vk.TimelineSemaphoreSubmitInfo {
-		sType                     = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
-		waitSemaphoreValueCount   = wait_count,
-		pWaitSemaphoreValues      = &wait_values[0],
-		signalSemaphoreValueCount = signal_count,
-		pSignalSemaphoreValues    = &signal_values[0],
+	wait_infos: [5]vk.SemaphoreSubmitInfo
+	for i in 0 ..< wait_count {
+		wait_infos[i] = vk.SemaphoreSubmitInfo {
+			sType     = .SEMAPHORE_SUBMIT_INFO,
+			semaphore = wait_semaphores[i],
+			value     = wait_values[i],
+			stageMask = wait_stages[i],
+		}
 	}
-
-	submit_info := vk.SubmitInfo {
-		sType                = .SUBMIT_INFO,
-		pNext                = &timeline_info,
-		waitSemaphoreCount   = wait_count,
-		pWaitSemaphores      = &wait_semaphores[0],
-		pWaitDstStageMask    = &wait_stages[0],
-		commandBufferCount   = 1,
-		pCommandBuffers      = &command_buffers[0],
-		signalSemaphoreCount = signal_count,
-		pSignalSemaphores    = &signal_semaphores[0],
+	signal_infos: [2]vk.SemaphoreSubmitInfo
+	for i in 0 ..< signal_count {
+		signal_infos[i] = vk.SemaphoreSubmitInfo {
+			sType     = .SEMAPHORE_SUBMIT_INFO,
+			semaphore = signal_semaphores[i],
+			value     = signal_values[i],
+			stageMask = {.ALL_COMMANDS},
+		}
 	}
-	result := vk.QueueSubmit(BF_GPU_STATE.vulkan.graphics_queue, 1, &submit_info, {})
+	cmd_info := [1]vk.CommandBufferSubmitInfo {
+		{
+			sType         = .COMMAND_BUFFER_SUBMIT_INFO,
+			commandBuffer = frame.command_buffer,
+		},
+	}
+	submit_info := vk.SubmitInfo2 {
+		sType                    = .SUBMIT_INFO_2,
+		waitSemaphoreInfoCount   = wait_count,
+		pWaitSemaphoreInfos      = &wait_infos[0] if wait_count > 0 else nil,
+		commandBufferInfoCount   = 1,
+		pCommandBufferInfos      = &cmd_info[0],
+		signalSemaphoreInfoCount = signal_count,
+		pSignalSemaphoreInfos    = &signal_infos[0],
+	}
+	result := vk.QueueSubmit2(BF_GPU_STATE.vulkan.graphics_queue, 1, &submit_info, {})
 	if result != .SUCCESS {
-		log.errorf("[BF_GPU/Vulkan] vkQueueSubmit failed: %v", result)
+		log.errorf("[BF_GPU/Vulkan] vkQueueSubmit2 failed: %v", result)
 		// Do not leave the counter in an inconsistent state
 		BF_GPU_STATE.vulkan.graphics_timeline_value -= 1
 		BF_GPU_STATE.vulkan.last_record_fail_code = i32(result)
@@ -845,13 +869,10 @@ vulkan_submit_graphics_and_wait :: proc(cmd: vk.CommandBuffer) -> bool {
 	if BF_GPU_STATE.vulkan.graphics_timeline == cast(vk.Semaphore)0 do return false
 
 	value := BF_GPU_STATE.vulkan.graphics_timeline_value + 1
-	signal_semaphores := [1]vk.Semaphore{BF_GPU_STATE.vulkan.graphics_timeline}
-	signal_values := [1]u64{value}
-	command_buffers := [1]vk.CommandBuffer{cmd}
 
 	wait_semaphores: [2]vk.Semaphore
 	wait_values: [2]u64
-	wait_stages: [2]vk.PipelineStageFlags
+	wait_stages: [2]vk.PipelineStageFlags2
 	wait_count: u32
 	if BF_GPU_STATE.vulkan.dedicated_transfer_queue_available &&
 	   BF_GPU_STATE.vulkan.transfer_timeline != cast(vk.Semaphore)0 {
@@ -870,25 +891,39 @@ vulkan_submit_graphics_and_wait :: proc(cmd: vk.CommandBuffer) -> bool {
 		wait_count += 1
 	}
 
-	timeline_info := vk.TimelineSemaphoreSubmitInfo {
-		sType                     = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
-		waitSemaphoreValueCount   = wait_count,
-		pWaitSemaphoreValues      = &wait_values[0] if wait_count > 0 else nil,
-		signalSemaphoreValueCount = 1,
-		pSignalSemaphoreValues    = &signal_values[0],
+	wait_infos: [2]vk.SemaphoreSubmitInfo
+	for i in 0 ..< wait_count {
+		wait_infos[i] = vk.SemaphoreSubmitInfo {
+			sType     = .SEMAPHORE_SUBMIT_INFO,
+			semaphore = wait_semaphores[i],
+			value     = wait_values[i],
+			stageMask = wait_stages[i],
+		}
 	}
-	submit_info := vk.SubmitInfo {
-		sType                = .SUBMIT_INFO,
-		pNext                = &timeline_info,
-		waitSemaphoreCount   = wait_count,
-		pWaitSemaphores      = &wait_semaphores[0] if wait_count > 0 else nil,
-		pWaitDstStageMask    = &wait_stages[0] if wait_count > 0 else nil,
-		commandBufferCount   = 1,
-		pCommandBuffers      = &command_buffers[0],
-		signalSemaphoreCount = 1,
-		pSignalSemaphores    = &signal_semaphores[0],
+	signal_info := [1]vk.SemaphoreSubmitInfo {
+		{
+			sType     = .SEMAPHORE_SUBMIT_INFO,
+			semaphore = BF_GPU_STATE.vulkan.graphics_timeline,
+			value     = value,
+			stageMask = {.ALL_COMMANDS},
+		},
 	}
-	if vk.QueueSubmit(BF_GPU_STATE.vulkan.graphics_queue, 1, &submit_info, {}) != .SUCCESS {
+	cmd_info := [1]vk.CommandBufferSubmitInfo {
+		{
+			sType         = .COMMAND_BUFFER_SUBMIT_INFO,
+			commandBuffer = cmd,
+		},
+	}
+	submit_info := vk.SubmitInfo2 {
+		sType                    = .SUBMIT_INFO_2,
+		waitSemaphoreInfoCount   = wait_count,
+		pWaitSemaphoreInfos      = &wait_infos[0] if wait_count > 0 else nil,
+		commandBufferInfoCount   = 1,
+		pCommandBufferInfos      = &cmd_info[0],
+		signalSemaphoreInfoCount = 1,
+		pSignalSemaphoreInfos    = &signal_info[0],
+	}
+	if vk.QueueSubmit2(BF_GPU_STATE.vulkan.graphics_queue, 1, &submit_info, {}) != .SUCCESS {
 		return false
 	}
 	BF_GPU_STATE.vulkan.graphics_timeline_value = value
@@ -904,15 +939,13 @@ vulkan_submit_transfer :: proc(transfer_cmd: vk.CommandBuffer) -> bool {
 
 	BF_GPU_STATE.vulkan.transfer_timeline_value += 1
 	signal_value := BF_GPU_STATE.vulkan.transfer_timeline_value
-	signal_semaphores := [1]vk.Semaphore{BF_GPU_STATE.vulkan.transfer_timeline}
-	signal_values := [1]u64{signal_value}
 
 	// Order the transfer behind the last submitted graphics frame: asset
 	// destinations may still be read by the previous frame. The wait is on the
 	// host-submitted value, so it never blocks the CPU.
 	wait_semaphores: [2]vk.Semaphore
 	wait_values: [2]u64
-	wait_stages: [2]vk.PipelineStageFlags
+	wait_stages: [2]vk.PipelineStageFlags2
 	wait_count: u32
 	if BF_GPU_STATE.vulkan.graphics_timeline != cast(vk.Semaphore)0 {
 		wait_semaphores[wait_count] = BF_GPU_STATE.vulkan.graphics_timeline
@@ -929,30 +962,41 @@ vulkan_submit_transfer :: proc(transfer_cmd: vk.CommandBuffer) -> bool {
 		wait_count += 1
 	}
 
-	timeline_info := vk.TimelineSemaphoreSubmitInfo {
-		sType                     = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
-		waitSemaphoreValueCount   = wait_count,
-		pWaitSemaphoreValues      = &wait_values[0] if wait_count > 0 else nil,
-		signalSemaphoreValueCount = 1,
-		pSignalSemaphoreValues    = &signal_values[0],
+	wait_infos: [2]vk.SemaphoreSubmitInfo
+	for i in 0 ..< wait_count {
+		wait_infos[i] = vk.SemaphoreSubmitInfo {
+			sType     = .SEMAPHORE_SUBMIT_INFO,
+			semaphore = wait_semaphores[i],
+			value     = wait_values[i],
+			stageMask = wait_stages[i],
+		}
 	}
-
-	command_buffers := [1]vk.CommandBuffer{transfer_cmd}
-
-	submit_info := vk.SubmitInfo {
-		sType                 = .SUBMIT_INFO,
-		pNext                 = &timeline_info,
-		waitSemaphoreCount    = wait_count,
-		pWaitSemaphores       = &wait_semaphores[0] if wait_count > 0 else nil,
-		pWaitDstStageMask     = &wait_stages[0] if wait_count > 0 else nil,
-		commandBufferCount    = 1,
-		pCommandBuffers       = &command_buffers[0],
-		signalSemaphoreCount  = 1,
-		pSignalSemaphores     = &signal_semaphores[0],
+	signal_info := [1]vk.SemaphoreSubmitInfo {
+		{
+			sType     = .SEMAPHORE_SUBMIT_INFO,
+			semaphore = BF_GPU_STATE.vulkan.transfer_timeline,
+			value     = signal_value,
+			stageMask = {.ALL_COMMANDS},
+		},
 	}
-	result := vk.QueueSubmit(BF_GPU_STATE.vulkan.transfer_queue, 1, &submit_info, {})
+	cmd_info := [1]vk.CommandBufferSubmitInfo {
+		{
+			sType         = .COMMAND_BUFFER_SUBMIT_INFO,
+			commandBuffer = transfer_cmd,
+		},
+	}
+	submit_info := vk.SubmitInfo2 {
+		sType                    = .SUBMIT_INFO_2,
+		waitSemaphoreInfoCount   = wait_count,
+		pWaitSemaphoreInfos      = &wait_infos[0] if wait_count > 0 else nil,
+		commandBufferInfoCount   = 1,
+		pCommandBufferInfos      = &cmd_info[0],
+		signalSemaphoreInfoCount = 1,
+		pSignalSemaphoreInfos    = &signal_info[0],
+	}
+	result := vk.QueueSubmit2(BF_GPU_STATE.vulkan.transfer_queue, 1, &submit_info, {})
 	if result != .SUCCESS {
-		log.errorf("[BF_GPU/Vulkan] transfer QueueSubmit failed: %v", result)
+		log.errorf("[BF_GPU/Vulkan] transfer vkQueueSubmit2 failed: %v", result)
 		BF_GPU_STATE.vulkan.transfer_timeline_value -= 1
 		return false
 	}

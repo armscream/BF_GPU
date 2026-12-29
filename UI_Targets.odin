@@ -503,7 +503,7 @@ ui_target_record :: proc(t: ^GPU_UI_Target, image_index: u32) -> bool {
 		return vulkan_end_command_buffer(cmd)
 	}
 
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 
 	viewport := vk.Viewport {
 		x = 0, y = 0,
@@ -533,7 +533,7 @@ ui_target_record :: proc(t: ^GPU_UI_Target, image_index: u32) -> bool {
 		gpu_tex, found := UI_RENDER.textures[command.texture]
 		if !found || gpu_tex.set == {} do continue
 		sets := [2]vk.DescriptorSet{gpu_tex.set, backdrop_set}
-		vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 2, &sets[0], 0, nil)
+		vulkan_descriptor_bind_classic_sets(cmd, .GRAPHICS, layout, 0, 2, &sets[0])
 		vk.CmdDrawIndexed(cmd, command.index_count, 1, command.index_offset, 0, 0)
 	}
 
@@ -603,27 +603,44 @@ ui_target_render :: proc(t: ^GPU_UI_Target) {
 		return
 	}
 
-	wait_semaphores := [1]vk.Semaphore{t.acquire}
-	wait_stages := [1]vk.PipelineStageFlags{{.COLOR_ATTACHMENT_OUTPUT}}
-	signal_semaphores := [1]vk.Semaphore{t.render_finished[image_index]}
-	command_buffers := [1]vk.CommandBuffer{t.command_buffer}
+	wait_info := [1]vk.SemaphoreSubmitInfo {
+		{
+			sType     = .SEMAPHORE_SUBMIT_INFO,
+			semaphore = t.acquire,
+			value     = 0,
+			stageMask = {.COLOR_ATTACHMENT_OUTPUT},
+		},
+	}
+	signal_info := [1]vk.SemaphoreSubmitInfo {
+		{
+			sType     = .SEMAPHORE_SUBMIT_INFO,
+			semaphore = t.render_finished[image_index],
+			value     = 0,
+			stageMask = {.ALL_COMMANDS},
+		},
+	}
+	cmd_info := [1]vk.CommandBufferSubmitInfo {
+		{
+			sType         = .COMMAND_BUFFER_SUBMIT_INFO,
+			commandBuffer = t.command_buffer,
+		},
+	}
 
-	submit := vk.SubmitInfo {
-		sType                = .SUBMIT_INFO,
-		waitSemaphoreCount   = 1,
-		pWaitSemaphores      = &wait_semaphores[0],
-		pWaitDstStageMask    = &wait_stages[0],
-		commandBufferCount   = 1,
-		pCommandBuffers      = &command_buffers[0],
-		signalSemaphoreCount = 1,
-		pSignalSemaphores    = &signal_semaphores[0],
+	submit := vk.SubmitInfo2 {
+		sType                    = .SUBMIT_INFO_2,
+		waitSemaphoreInfoCount   = 1,
+		pWaitSemaphoreInfos      = &wait_info[0],
+		commandBufferInfoCount   = 1,
+		pCommandBufferInfos      = &cmd_info[0],
+		signalSemaphoreInfoCount = 1,
+		pSignalSemaphoreInfos    = &signal_info[0],
 	}
 
 	if vk.ResetFences(BF_GPU_STATE.vulkan.device, 1, &t.fence) != .SUCCESS {
 		return
 	}
-	if vk.QueueSubmit(BF_GPU_STATE.vulkan.graphics_queue, 1, &submit, t.fence) != .SUCCESS {
-		log.warn("[BF_GPU] popup: vkQueueSubmit failed")
+	if vk.QueueSubmit2(BF_GPU_STATE.vulkan.graphics_queue, 1, &submit, t.fence) != .SUCCESS {
+		log.warn("[BF_GPU] popup: vkQueueSubmit2 failed")
 		ui_target_gpu_destroy(t)
 		return
 	}
@@ -631,7 +648,7 @@ ui_target_render :: proc(t: ^GPU_UI_Target) {
 	present := vk.PresentInfoKHR {
 		sType              = .PRESENT_INFO_KHR,
 		waitSemaphoreCount = 1,
-		pWaitSemaphores    = &signal_semaphores[0],
+		pWaitSemaphores    = &signal_info[0].semaphore,
 		swapchainCount     = 1,
 		pSwapchains        = &t.swapchain,
 		pImageIndices      = &image_index,

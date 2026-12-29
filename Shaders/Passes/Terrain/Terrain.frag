@@ -89,15 +89,18 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     uint shadow_enabled;
 };
 
-layout(push_constant) uniform PushConstants {
-    TerrainRootBuffer terrain;
+layout(buffer_reference, std430) readonly restrict buffer TerrainParamsBuffer {
     vec2 eye_xy;
-    mat4 viewProj;
-    uint vertexCount;
     float eye_z;
-    uvec2 pad2;
+    uint debug_view;
+    mat4 viewProj;
     vec4 material0; // xyz base colour, w grid spacing (m)
     vec4 material1; // x grid strength, yzw sun dir
+};
+
+layout(push_constant) uniform PushConstants {
+    TerrainRootBuffer terrain;
+    TerrainParamsBuffer params;
 } pc;
 
 layout(location = 0) in vec2 v_uv;
@@ -180,7 +183,7 @@ void main() {
 
     vec3 normal = terrain_macro_normal(v_normal, v_macro_normal);
 
-    vec3 base = pc.material0.rgb;
+    vec3 base = pc.params.material0.rgb;
 
     // World-aligned prototype grid. The fwidth term anti-aliases each line band
     // against its own pixel footprint. A single sample cannot resolve a grid once
@@ -188,18 +191,18 @@ void main() {
     // lattice over distant terrain. Band-limit each family by its on-screen
     // period so it fades out while still resolvable; the per-axis fade keeps the
     // still-resolvable family at grazing angles instead of hiding the whole grid.
-    float spacing = max(pc.material0.a, 0.001);
+    float spacing = max(pc.params.material0.a, 0.001);
     vec2 coord = v_uv / spacing;
     vec2 footprint = max(fwidth(coord), vec2(1e-6)); // cells per pixel
     vec2 line = 1.0 - min(abs(fract(coord - 0.5) - 0.5) / footprint, vec2(1.0));
     vec2 fade = smoothstep(vec2(8.0), vec2(24.0), 1.0 / footprint); // period, px
     float grid = max(line.x * fade.x, line.y * fade.y);
-    vec3 colour = mix(base, base * 0.55, clamp(grid * pc.material1.x, 0.0, 1.0));
+    vec3 colour = mix(base, base * 0.55, clamp(grid * pc.params.material1.x, 0.0, 1.0));
 
     // Geometry debug views come from the viewport's view-mode picker. The
     // screen-space / complexity views are resolved by the composite and leave
     // the surface lit. Albedo (3) and Unlit (17) keep the gridded base colour.
-    uint dbg = pc.pad2.x;
+    uint dbg = pc.params.debug_view;
     if (dbg != 0u && dbg != 19u) {
         if (dbg == 1u)      colour = vec3(1.0);        // Wireframe
         else if (dbg == 2u) colour = normal * 0.5 + 0.5; // Normals
@@ -254,7 +257,7 @@ void main() {
 
     // Shared PBR lighting: directional sun + cascade PCSS + Forward+ clusters,
     // then the sky irradiance probe (procedural) or the environment IBL (HDRI).
-    vec3 viewDir = normalize(vec3(pc.eye_xy.x, pc.eye_xy.y, pc.eye_z) - v_world);
+    vec3 viewDir = normalize(vec3(pc.params.eye_xy.x, pc.params.eye_xy.y, pc.params.eye_z) - v_world);
     float roughness = 0.86;
     float metallic = 0.0;
     vec3 albedo = colour;

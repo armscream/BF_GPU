@@ -13,16 +13,15 @@
 #include "../../Includes/Common/IndirectCommand.glsl"
 #include "../../Includes/Common/Animation.glsl"
 
-// One workgroup builds exactly one chunk of CHUNK_SIZE (32) instances, so the
-// workgroup size is intentionally fixed at CHUNK_SIZE rather than sized to the
-// device wavefront: a wave-sized (64) workgroup would span two chunks while
-// only `gl_WorkGroupID.x` is written, dropping half the entries. Bounds reduce
+// One workgroup builds exactly one chunk of CHUNK_SIZE (32) instances. The
+// workgroup is a multiple of 64 to satisfy local-size tuning rules; threads
+// beyond CHUNK_SIZE participate only in the shared-memory barrier. Bounds reduce
 // through shared memory instead of subgroupMin so any subgroup size (8/16/32/
 // 64) yields the full chunk bounds.
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-shared vec3 sChunkMin[32];
-shared vec3 sChunkMax[32];
+shared vec3 sChunkMin[CHUNK_SIZE];
+shared vec3 sChunkMax[CHUNK_SIZE];
 
 #include "../../Includes/PushConstants/ChunkBuilderPC.glsl"
 
@@ -33,11 +32,11 @@ layout(push_constant) uniform PushConstants {
 void main() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
 
-    uint globalId = gl_GlobalInvocationID.x;
     uint chunkId = gl_WorkGroupID.x;
     uint threadId = gl_LocalInvocationID.x;
+    uint globalId = chunkId * CHUNK_SIZE + threadId;
 
-    if (globalId == 0) {
+    if (chunkId == 0 && threadId == 0) {
         // clusterCount is the dynamic prefix when the static/dynamic split is
         // active, and the full transform count in the chunkless case.
         uint chunkCount = (pc.clusterCount + CHUNK_SIZE - 1) / CHUNK_SIZE;
@@ -51,8 +50,9 @@ void main() {
     vec3 localMax = BOUNDS_INIT_MAX;
 
     // Chunks are built from the sorted live prefix; padding entries sort last
-    // and are never read here.
-    if (globalId < pc.clusterCount) {
+    // and are never read here. Only CHUNK_SIZE threads own chunk entries; the
+    // remaining lanes still reach the barrier below.
+    if (threadId < CHUNK_SIZE && globalId < pc.clusterCount) {
         uvec2 packed = GET_MORTON_PACKED(ctx.data.mortonKeysBufferAddr, globalId);
         uint transformDenseIndex = MORTON_PACKED_VALUE(packed);
 
@@ -99,8 +99,10 @@ void main() {
         }
     }
 
-    sChunkMin[threadId] = localMin;
-    sChunkMax[threadId] = localMax;
+    if (threadId < CHUNK_SIZE) {
+        sChunkMin[threadId] = localMin;
+        sChunkMax[threadId] = localMax;
+    }
     barrier();
 
     if (threadId == 0) {

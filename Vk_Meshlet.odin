@@ -294,7 +294,7 @@ vulkan_record_meshlet_passes :: proc(
 		log.error("[BF_GPU/Vulkan] meshlet: pipeline or layout is nil")
 		return false
 	}
-	vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd_buffer, pipeline)
 
 	pc := PC_Traditional_Meshlet_Pass {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,

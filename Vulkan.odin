@@ -22,6 +22,8 @@ BF_GPU_REQUIRED_DEVICE_EXTENSIONS := []cstring {
 @(private)
 BF_GPU_OPTIONAL_DEVICE_EXTENSIONS := []cstring {
 	"VK_EXT_memory_budget",
+	"VK_EXT_memory_priority",
+	"VK_EXT_pageable_device_local_memory",
 	"VK_KHR_fragment_shading_rate",
 	"VK_EXT_descriptor_buffer",
 	"VK_EXT_graphics_pipeline_library",
@@ -61,6 +63,10 @@ Vulkan_Context :: struct {
 	integrated_gpu:          bool,
 	// VK_EXT_memory_budget present; allocator uses it for budget-aware placement.
 	memory_budget_available: bool,
+	// VK_EXT_memory_priority present with feature; VMA sets VkMemoryPriorityAllocateInfoEXT.
+	memory_priority_available: bool,
+	// VK_EXT_pageable_device_local_memory present (depends on memory priority).
+	pageable_device_local_memory_available: bool,
 	// Resolved once at device creation; zero means not resolved (baseline).
 	profile:                 Gpu_Profile,
 	queues:                  Vulkan_Queue_Family,
@@ -69,6 +75,8 @@ Vulkan_Context :: struct {
 	transfer_queue:          vk.Queue,
 	present_queue:           vk.Queue,
 	surface:                 vk.SurfaceKHR,
+	// VK_KHR_get_surface_capabilities2 instance extension enabled.
+	surface_capabilities2_available: bool,
 	swapchain:               Vulkan_Swapchain,
 	allocator:               vma.Allocator,
 	graphics_timeline:       vk.Semaphore,
@@ -250,6 +258,11 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 	}
 	if !vulkan_create_sync_objects() {
 		log.error("[BF_GPU/Vulkan] sync object creation failed")
+		vulkan_shutdown(frame)
+		return false
+	}
+	if !vulkan_fill_init() {
+		log.error("[BF_GPU/Vulkan] fill source buffer creation failed")
 		vulkan_shutdown(frame)
 		return false
 	}
@@ -438,6 +451,7 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	vulkan_meshlet_shutdown()
 	preview_render_shutdown()
 	vulkan_ui_shutdown()
+	capture_shutdown()
 
 	vulkan_pipeline_map_clear()
 	vulkan_shader_cache_shutdown()
@@ -477,7 +491,12 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 			vk.DestroySemaphore(BF_GPU_STATE.vulkan.device, BF_GPU_STATE.vulkan.transfer_timeline, nil)
 		}
 	}
-	// Asset transfer ring before device teardown.
+	// Asset upload and transfer pools before device teardown.
+	if BF_GPU_STATE.vulkan.device != nil && ASSET_UPLOAD_POOL != {} {
+		vk.DestroyCommandPool(BF_GPU_STATE.vulkan.device, ASSET_UPLOAD_POOL, nil)
+	}
+	ASSET_UPLOAD_POOL = {}
+	ASSET_UPLOAD_POOL_FAMILY = ~u32(0)
 	if BF_GPU_STATE.vulkan.device != nil && ASSET_TRANSFER_POOL != {} {
 		vk.DestroyCommandPool(BF_GPU_STATE.vulkan.device, ASSET_TRANSFER_POOL, nil)
 	}
@@ -496,8 +515,21 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 
 	// Nil frame (partial-init failure) still releases buffer objects and leaves
 	// Frame_Context_State handles to renderer teardown.
-	vulkan_destroy_renderer_buffers(frame)
-	// Drain anything else in the map.
+	if frame != nil {
+		vulkan_destroy_renderer_buffers(frame)
+	}
+	// Release any entries whose owners did not destroy them before teardown.
+	// Arena suballocations share their backing buffer, which gpu_arena_shutdown_all
+	// frees below, so only their map entries are released here.
+	if BF_GPU_STATE.vulkan.allocator != nil {
+		for _, entry in VULKAN_BUFFER_MAP {
+			if entry == nil do continue
+			if entry.arena == nil && entry.buffer != {} {
+				vma.DestroyBuffer(BF_GPU_STATE.vulkan.allocator, entry.buffer, entry.allocation)
+			}
+			free(entry)
+		}
+	}
 	clear(&VULKAN_BUFFER_MAP)
 	VULKAN_BUFFER_NEXT_ID = 1
 
@@ -505,8 +537,11 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	gpu_arena_shutdown_all()
 
 	if BF_GPU_STATE.vulkan.allocator != nil {
-		// Upload ring must die before VMA; image pools outlive their images.
+		// Upload ring must die before VMA; image/buffer pools outlive their resources.
 		vulkan_image_pools_shutdown()
+		vulkan_buffer_pools_shutdown()
+		vulkan_fill_shutdown()
+		vulkan_param_scratch_shutdown()
 		vulkan_upload_ring_shutdown()
 		vma.DestroyAllocator(BF_GPU_STATE.vulkan.allocator)
 		BF_GPU_STATE.vulkan.allocator = nil
@@ -671,6 +706,23 @@ physical_device_accessor :: proc() -> vk.PhysicalDevice {
 	return BF_GPU_STATE.vulkan.physical_device
 }
 
+@(private)
+vulkan_instance_extension_available :: proc(name: cstring, layer: cstring = nil) -> bool {
+	count: u32
+	if vk.EnumerateInstanceExtensionProperties(layer, &count, nil) != .SUCCESS || count == 0 {
+		return false
+	}
+	props := make([]vk.ExtensionProperties, count)
+	defer delete(props)
+	if vk.EnumerateInstanceExtensionProperties(layer, &count, raw_data(props)) != .SUCCESS {
+		return false
+	}
+	for &p in props {
+		if cstring(&p.extensionName[0]) == name do return true
+	}
+	return false
+}
+
 vulkan_create_instance :: proc() -> bool {
 	app_info := vk.ApplicationInfo {
 		sType              = .APPLICATION_INFO,
@@ -694,15 +746,34 @@ vulkan_create_instance :: proc() -> bool {
 	sdl_extensions := window_vulkan_instance_extensions()
 	debug_extensions := vulkan_debug_utils_extension_names()
 
-	total_extensions := len(sdl_extensions) + len(debug_extensions)
-	extensions := make([]cstring, total_extensions)
-	defer delete(extensions)
-	copy(extensions, sdl_extensions)
-	for ext, i in debug_extensions {
-		extensions[len(sdl_extensions) + i] = ext
+	validation_layers := vulkan_validation_layer_names()
+
+	// Optional instance extensions: modern surface queries.
+	surface_caps2_ext := vulkan_instance_extension_available("VK_KHR_get_surface_capabilities2")
+	surface_caps2_names := []cstring{"VK_KHR_get_surface_capabilities2"} if surface_caps2_ext else ([]cstring{})
+	BF_GPU_STATE.vulkan.surface_capabilities2_available = surface_caps2_ext
+
+	// Legacy detection flags classic descriptor sets/samplers even though the
+	// replacement (VK_EXT_descriptor_heap) cannot be targeted by the current
+	// shader toolchain. Limit those advisories to replacement extensions the app
+	// actually enables, as the layer message recommends. Respect an explicit
+	// environment override (env outranks the Vulkan Configurator settings file).
+	if len(validation_layers) > 0 {
+		if _, has := os.lookup_env_alloc("VK_KHRONOS_VALIDATION_LEGACY_DETECTION_MODE", context.temp_allocator); !has {
+			_ = os.set_env("VK_KHRONOS_VALIDATION_LEGACY_DETECTION_MODE", "ONLY_ENABLED")
+		}
 	}
 
-	validation_layers := vulkan_validation_layer_names()
+	total_extensions := len(sdl_extensions) + len(debug_extensions) +
+		len(surface_caps2_names)
+	extensions := make([]cstring, total_extensions)
+	defer delete(extensions)
+	offset := 0
+	copy(extensions[offset:], sdl_extensions)
+	offset += len(sdl_extensions)
+	copy(extensions[offset:], debug_extensions)
+	offset += len(debug_extensions)
+	copy(extensions[offset:], surface_caps2_names)
 
 	create_info := vk.InstanceCreateInfo {
 		sType                      = .INSTANCE_CREATE_INFO,
@@ -773,6 +844,16 @@ physical_device_candidate_precedes :: proc(a, b: Physical_Device_Candidate) -> b
 	return a.index < b.index
 }
 
+// Query physical device properties through the Vulkan 1.1 command: the legacy
+// vkGetPhysicalDeviceProperties is flagged by the legacy detection layer.
+vulkan_get_physical_device_properties :: proc(device: vk.PhysicalDevice) -> vk.PhysicalDeviceProperties {
+	props2 := vk.PhysicalDeviceProperties2 {
+		sType = .PHYSICAL_DEVICE_PROPERTIES_2,
+	}
+	vk.GetPhysicalDeviceProperties2(device, &props2)
+	return props2.properties
+}
+
 vulkan_pick_physical_device :: proc() -> bool {
 	count: u32
 	result := vk.EnumeratePhysicalDevices(BF_GPU_STATE.vulkan.instance, &count, nil)
@@ -792,8 +873,7 @@ vulkan_pick_physical_device :: proc() -> bool {
 	defer delete(candidates)
 	any_override_match := false
 	for device, i in devices {
-		props: vk.PhysicalDeviceProperties
-		vk.GetPhysicalDeviceProperties(device, &props)
+		props := vulkan_get_physical_device_properties(device)
 		name := string(cstring(&props.deviceName[0]))
 		override_match := physical_device_override_matches(override, i, name)
 		any_override_match = any_override_match || override_match
@@ -830,8 +910,7 @@ vulkan_pick_physical_device :: proc() -> bool {
 
 	device := chosen.device
 	BF_GPU_STATE.vulkan.physical_device = device
-	props: vk.PhysicalDeviceProperties
-	vk.GetPhysicalDeviceProperties(device, &props)
+	props := vulkan_get_physical_device_properties(device)
 	BF_GPU_STATE.vulkan.integrated_gpu = physical_device_is_non_discrete(props.deviceType)
 
 	subgroup_props := vk.PhysicalDeviceSubgroupProperties {
@@ -968,15 +1047,34 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []
 		sType = .PHYSICAL_DEVICE_FEATURES_2,
 		pNext = &features11,
 	}
-	// Only chain descriptor_buffer features when extension is exposed; querying
+	// Only chain extension feature structs when the extension is exposed; querying
 	// an unsupported feature struct is a validation error on strict drivers.
 	descriptor_buffer_features := vk.PhysicalDeviceDescriptorBufferFeaturesEXT {
 		sType = .PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
 	}
 	descriptor_buffer_ext := device_extension_present(extensions, "VK_EXT_descriptor_buffer")
-	if descriptor_buffer_ext {
-		features13.pNext = &descriptor_buffer_features
+	memory_priority_ext := device_extension_present(extensions, "VK_EXT_memory_priority")
+	pageable_ext := device_extension_present(extensions, "VK_EXT_pageable_device_local_memory") && memory_priority_ext
+	memory_priority_features := vk.PhysicalDeviceMemoryPriorityFeaturesEXT {
+		sType = .PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
 	}
+	pageable_features := vk.PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT {
+		sType = .PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT,
+	}
+	feature_chain: rawptr = nil
+	if memory_priority_ext {
+		memory_priority_features.pNext = feature_chain
+		feature_chain = &memory_priority_features
+	}
+	if pageable_ext {
+		pageable_features.pNext = feature_chain
+		feature_chain = &pageable_features
+	}
+	if descriptor_buffer_ext {
+		descriptor_buffer_features.pNext = feature_chain
+		feature_chain = &descriptor_buffer_features
+	}
+	features13.pNext = feature_chain
 	vk.GetPhysicalDeviceFeatures2(device, &features2)
 	if !features13.dynamicRendering {
 		log.error("[BF_GPU/Vulkan] Dynamic rendering is required but not supported")
@@ -1105,12 +1203,17 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []
 	BF_GPU_STATE.vulkan.shader_storage_image_extended_formats_available = features2.features.shaderStorageImageExtendedFormats == true
 	BF_GPU_STATE.vulkan.shader_storage_image_multisample_available = features2.features.shaderStorageImageMultisample == true
 	BF_GPU_STATE.vulkan.robust_buffer_access_available = features2.features.robustBufferAccess == true
+	BF_GPU_STATE.vulkan.memory_priority_available = memory_priority_ext && memory_priority_features.memoryPriority == true
+	BF_GPU_STATE.vulkan.pageable_device_local_memory_available = pageable_ext && BF_GPU_STATE.vulkan.memory_priority_available && pageable_features.pageableDeviceLocalMemory == true
+	if BF_GPU_STATE.vulkan.memory_priority_available {
+		log.info("[BF_GPU/Vulkan] VK_EXT_memory_priority available (pageableDeviceLocalMemory=%v)", BF_GPU_STATE.vulkan.pageable_device_local_memory_available)
+	}
 
 	// Descriptor-buffer is the optional bindless path; otherwise descriptor-indexing
 	// + UPDATE_AFTER_BIND sets.
 	BF_GPU_STATE.vulkan.descriptor_buffer_available = descriptor_buffer_ext && descriptor_buffer_features.descriptorBuffer == true
 	if BF_GPU_STATE.vulkan.descriptor_buffer_available {
-		log.info("[BF_GPU/Vulkan] VK_EXT_descriptor_buffer available; profile defaults the buffer backend when recommended (BF_GPU_DESCRIPTOR_BUFFER=0 forces sets)")
+		log.info("[BF_GPU/Vulkan] VK_EXT_descriptor_buffer available (opt-in via BF_GPU_DESCRIPTOR_BUFFER=1; default is descriptor sets)")
 	} else if descriptor_buffer_ext {
 		log.warn("[BF_GPU/Vulkan] VK_EXT_descriptor_buffer present but descriptorBuffer feature unavailable; using descriptor sets")
 	}
@@ -1118,14 +1221,16 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []
 
 	// Non-graphics transfer family enables async asset streaming.
 	queue_count: u32
-	vk.GetPhysicalDeviceQueueFamilyProperties(device, &queue_count, nil)
+	vk.GetPhysicalDeviceQueueFamilyProperties2(device, &queue_count, nil)
 	if queue_count > 0 {
-		qprops := make([]vk.QueueFamilyProperties, queue_count)
+		qprops := make([]vk.QueueFamilyProperties2, queue_count)
 		defer delete(qprops)
-		vk.GetPhysicalDeviceQueueFamilyProperties(device, &queue_count, raw_data(qprops))
+		for &qp in qprops do qp.sType = .QUEUE_FAMILY_PROPERTIES_2
+		vk.GetPhysicalDeviceQueueFamilyProperties2(device, &queue_count, raw_data(qprops))
 		BF_GPU_STATE.vulkan.dedicated_transfer_queue_available = false
 		BF_GPU_STATE.vulkan.dedicated_compute_queue_available = false
-		for qp in qprops {
+		for qp2 in qprops {
+			qp := qp2.queueFamilyProperties
 			if .TRANSFER in qp.queueFlags && .GRAPHICS not_in qp.queueFlags && .COMPUTE not_in qp.queueFlags {
 				BF_GPU_STATE.vulkan.dedicated_transfer_queue_available = true
 			}
@@ -1151,6 +1256,18 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []
 	bool,
 ) {
 	capabilities := vk.SurfaceCapabilitiesKHR{}
+	if BF_GPU_STATE.vulkan.surface_capabilities2_available {
+		info := vk.PhysicalDeviceSurfaceInfo2KHR {
+			sType   = .PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+			surface = surface,
+		}
+		caps2 := vk.SurfaceCapabilities2KHR {
+			sType = .SURFACE_CAPABILITIES_2_KHR,
+		}
+		if vk.GetPhysicalDeviceSurfaceCapabilities2KHR(device, &info, &caps2) == .SUCCESS {
+			return caps2.surfaceCapabilities, true
+		}
+	}
 	result := vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(
 		device,
 		surface,
@@ -1166,6 +1283,23 @@ vulkan_query_surface_formats :: proc(
 	device: vk.PhysicalDevice,
 	surface: vk.SurfaceKHR,
 ) -> ([]vk.SurfaceFormatKHR, bool) {
+	if BF_GPU_STATE.vulkan.surface_capabilities2_available {
+		info := vk.PhysicalDeviceSurfaceInfo2KHR {
+			sType   = .PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+			surface = surface,
+		}
+		count: u32
+		if vk.GetPhysicalDeviceSurfaceFormats2KHR(device, &info, &count, nil) == .SUCCESS && count > 0 {
+			formats2 := make([]vk.SurfaceFormat2KHR, count)
+			defer delete(formats2)
+			for &f in formats2 do f.sType = .SURFACE_FORMAT_2_KHR
+			if vk.GetPhysicalDeviceSurfaceFormats2KHR(device, &info, &count, raw_data(formats2)) == .SUCCESS {
+				formats := make([]vk.SurfaceFormatKHR, count)
+				for f, i in formats2 do formats[i] = f.surfaceFormat
+				return formats, true
+			}
+		}
+	}
 	count: u32
 	result := vk.GetPhysicalDeviceSurfaceFormatsKHR(device, surface, &count, nil)
 	if result != .SUCCESS || count == 0 {
@@ -1265,20 +1399,29 @@ vulkan_choose_swapchain_extent :: proc(
 	capabilities: vk.SurfaceCapabilitiesKHR,
 	width, height: u32,
 ) -> vk.Extent2D {
+	min_w := max(capabilities.minImageExtent.width, 1)
+	min_h := max(capabilities.minImageExtent.height, 1)
+	max_w := max(capabilities.maxImageExtent.width, min_w)
+	max_h := max(capabilities.maxImageExtent.height, min_h)
+
 	// A caller-supplied size wins over capabilities.currentExtent: the surface
 	// can already report a newer size than the frame's UI snapshot during a live
 	// resize, and the swapchain must match the frame the UI laid out.
+	extent: vk.Extent2D
 	if width > 0 && height > 0 {
-		return vk.Extent2D {
-			width  = clamp(width, capabilities.minImageExtent.width, capabilities.maxImageExtent.width),
-			height = clamp(height, capabilities.minImageExtent.height, capabilities.maxImageExtent.height),
+		extent = vk.Extent2D {
+			width  = clamp(width, min_w, max_w),
+			height = clamp(height, min_h, max_h),
 		}
+	} else if capabilities.currentExtent.width != 0xFFFFFFFF {
+		extent = capabilities.currentExtent
 	}
-	if capabilities.currentExtent.width != 0xFFFFFFFF do return capabilities.currentExtent
-	return vk.Extent2D {
-		width  = clamp(width, capabilities.minImageExtent.width, capabilities.maxImageExtent.width),
-		height = clamp(height, capabilities.minImageExtent.height, capabilities.maxImageExtent.height),
+	// Minimised windows report a 0x0 current extent; vkCreateSwapchainKHR
+	// rejects that (VUID 01689) and every subsequent frame fails to recreate.
+	if extent.width == 0 || extent.height == 0 {
+		extent = vk.Extent2D{width = min_w, height = min_h}
 	}
+	return extent
 }
 vulkan_create_swapchain :: proc() -> bool {
 	device := BF_GPU_STATE.vulkan.physical_device
@@ -1531,14 +1674,16 @@ vulkan_find_queue_families :: proc(device: vk.PhysicalDevice) -> Vulkan_Queue_Fa
 	result := Vulkan_Queue_Family{}
 	count: u32
 
-	vk.GetPhysicalDeviceQueueFamilyProperties(device, &count, nil)
-	properties := make([]vk.QueueFamilyProperties, count)
+	vk.GetPhysicalDeviceQueueFamilyProperties2(device, &count, nil)
+	properties := make([]vk.QueueFamilyProperties2, count)
 	defer delete(properties)
+	for &qp in properties do qp.sType = .QUEUE_FAMILY_PROPERTIES_2
 
-	vk.GetPhysicalDeviceQueueFamilyProperties(device, &count, raw_data(properties))
+	vk.GetPhysicalDeviceQueueFamilyProperties2(device, &count, raw_data(properties))
 
 	// First pass: dedicated non-graphics compute/transfer families.
-	for props, i in properties {
+	for props2, i in properties {
+		props := props2.queueFamilyProperties
 		family := u32(i)
 
 		has_graphics := .GRAPHICS in props.queueFlags
@@ -1557,7 +1702,8 @@ vulkan_find_queue_families :: proc(device: vk.PhysicalDevice) -> Vulkan_Queue_Fa
 
 	// Second pass: graphics + present + missing compute/transfer, falling back
 	// to graphics rather than rejecting the device.
-	for props, i in properties {
+	for props2, i in properties {
+		props := props2.queueFamilyProperties
 		family := u32(i)
 		if .GRAPHICS in props.queueFlags {
 			if !result.has_graphics {
@@ -1583,7 +1729,8 @@ vulkan_find_queue_families :: proc(device: vk.PhysicalDevice) -> Vulkan_Queue_Fa
 	}
 
 	// Third pass: prefer non-graphics compute/transfer so work lands on a less-loaded queue.
-	for props, i in properties {
+	for props2, i in properties {
+		props := props2.queueFamilyProperties
 		family := u32(i)
 		if .COMPUTE in props.queueFlags && family != result.graphics {
 			if result.compute == result.graphics {
@@ -1614,6 +1761,17 @@ vulkan_create_device :: proc() -> bool {
 	// Required extensions enabled unconditionally; optional only when exposed.
 	extensions := vulkan_device_extension_properties(BF_GPU_STATE.vulkan.physical_device)
 	defer delete(extensions)
+	// Descriptor-buffer is opt-in; only enable the extension when the backend is
+	// actually selected so unused legacy extensions stay off the device.
+	descriptor_buffer_opt_in := false
+	if BF_GPU_STATE.vulkan.descriptor_buffer_available {
+		env := os.get_env_alloc("BF_GPU_DESCRIPTOR_BUFFER", context.temp_allocator)
+		descriptor_buffer_opt_in = descriptor_backend_select(
+			true,
+			BF_GPU_STATE.vulkan.profile.prefer_descriptor_buffer,
+			string(env),
+		) == .Buffer
+	}
 	enabled_extensions: [dynamic]cstring
 	defer delete(enabled_extensions)
 	for extension in BF_GPU_REQUIRED_DEVICE_EXTENSIONS {
@@ -1621,6 +1779,13 @@ vulkan_create_device :: proc() -> bool {
 	}
 	for extension in BF_GPU_OPTIONAL_DEVICE_EXTENSIONS {
 		if !device_extension_present(extensions, extension) do continue
+		if string(extension) == "VK_EXT_descriptor_buffer" && !descriptor_buffer_opt_in {
+			continue
+		}
+		if string(extension) == "VK_EXT_pageable_device_local_memory" && !device_extension_present(extensions, "VK_EXT_memory_priority") {
+			// Pageable device-local memory depends on memory priority.
+			continue
+		}
 		if string(extension) == "VK_EXT_graphics_pipeline_library" {
 			// GPL requires its companion extension.
 			if !device_extension_present(extensions, "VK_KHR_pipeline_library") {
@@ -1633,18 +1798,24 @@ vulkan_create_device :: proc() -> bool {
 	}
 
 	// robustness2 bounds bad streamed accesses to zero instead of crashing the
-	// device; only requested when the driver reports the feature.
-	robustness2_support := vk.PhysicalDeviceRobustness2FeaturesEXT {
-		sType = .PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+	// device; only requested when the driver reports the feature. Prefer the
+	// promoted KHR extension name when both are exposed.
+	robustness2_khr := device_extension_present(extensions, "VK_KHR_robustness2")
+	robustness2_ext := device_extension_present(extensions, "VK_EXT_robustness2")
+	robustness2_support := vk.PhysicalDeviceRobustness2FeaturesKHR {
+		sType = .PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR,
 	}
-	robustness2_query := vk.PhysicalDeviceFeatures2 {
-		sType = .PHYSICAL_DEVICE_FEATURES_2,
-		pNext = &robustness2_support,
-	}
-	vk.GetPhysicalDeviceFeatures2(BF_GPU_STATE.vulkan.physical_device, &robustness2_query)
-	robustness2_enabled := device_extension_present(extensions, "VK_EXT_robustness2") && robustness2_support.robustBufferAccess2 == true
-	if robustness2_enabled {
-		append(&enabled_extensions, "VK_EXT_robustness2")
+	robustness2_enabled := false
+	if robustness2_khr || robustness2_ext {
+		robustness2_query := vk.PhysicalDeviceFeatures2 {
+			sType = .PHYSICAL_DEVICE_FEATURES_2,
+			pNext = &robustness2_support,
+		}
+		vk.GetPhysicalDeviceFeatures2(BF_GPU_STATE.vulkan.physical_device, &robustness2_query)
+		robustness2_enabled = robustness2_support.robustBufferAccess2 == true
+		if robustness2_enabled {
+			append(&enabled_extensions, "VK_KHR_robustness2" if robustness2_khr else "VK_EXT_robustness2")
+		}
 	}
 
 	// Aftermath is opt-in and only configures devices that expose the NV
@@ -1746,9 +1917,12 @@ vulkan_create_device :: proc() -> bool {
 	}
 
 	// Pre-1.1 features via pEnabledFeatures; 1.2/1.3 structs chain via pNext.
-	robust_ba := BF_GPU_STATE.vulkan.robust_buffer_access_available
-	if env := os.get_env_alloc("BF_GPU_NO_ROBUST", context.temp_allocator); len(env) > 0 {
-		robust_ba = false
+	// Robust buffer access is opt-in: it adds bounds-check overhead on every
+	// buffer access, and shaders already bounds-check streamed data. Set
+	// BF_GPU_ROBUST=1 to force it on when debugging out-of-range reads.
+	robust_ba := false
+	if env := os.get_env_alloc("BF_GPU_ROBUST", context.temp_allocator); len(env) > 0 && env[0] != '0' {
+		if BF_GPU_STATE.vulkan.robust_buffer_access_available do robust_ba = true
 	}
 	features_v10 := vk.PhysicalDeviceFeatures {
 		robustBufferAccess                   = b32(robust_ba),
@@ -1804,7 +1978,7 @@ vulkan_create_device :: proc() -> bool {
 
 	// Descriptor-buffer chain only when enabled, plain feature only.
 	descriptor_buffer_features: vk.PhysicalDeviceDescriptorBufferFeaturesEXT
-	descriptor_buffer_enabled := device_extension_present(extensions, "VK_EXT_descriptor_buffer")
+	descriptor_buffer_enabled := descriptor_buffer_opt_in
 	if descriptor_buffer_enabled {
 		descriptor_buffer_features = vk.PhysicalDeviceDescriptorBufferFeaturesEXT {
 			sType            = .PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
@@ -1813,17 +1987,42 @@ vulkan_create_device :: proc() -> bool {
 		descriptor_buffer_features.pNext = var_chain
 		var_chain = &descriptor_buffer_features
 	}
-	// Robustness2 feature chain, prepended when enabled.
-	robustness2_features: vk.PhysicalDeviceRobustness2FeaturesEXT
+	// Robustness2 feature chain, prepended when enabled. nullDescriptor does not
+	// depend on core robustBufferAccess, so it stays available in the default path.
+	robustness2_features: vk.PhysicalDeviceRobustness2FeaturesKHR
 	if robustness2_enabled {
-		robustness2_features = vk.PhysicalDeviceRobustness2FeaturesEXT {
-			sType               = .PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
-			robustBufferAccess2 = true,
+		robustness2_features = vk.PhysicalDeviceRobustness2FeaturesKHR {
+			sType               = .PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR,
+			robustBufferAccess2 = b32(robust_ba),
 			robustImageAccess2  = true,
 			nullDescriptor      = true,
 		}
 		robustness2_features.pNext = var_chain
 		var_chain = &robustness2_features
+	}
+	// Memory priority / pageable device-local memory chain when queried available.
+	memory_priority_enabled := BF_GPU_STATE.vulkan.memory_priority_available &&
+		device_extension_present(extensions, "VK_EXT_memory_priority")
+	pageable_enabled := BF_GPU_STATE.vulkan.pageable_device_local_memory_available &&
+		memory_priority_enabled &&
+		device_extension_present(extensions, "VK_EXT_pageable_device_local_memory")
+	memory_priority_features: vk.PhysicalDeviceMemoryPriorityFeaturesEXT
+	if memory_priority_enabled {
+		memory_priority_features = vk.PhysicalDeviceMemoryPriorityFeaturesEXT {
+			sType          = .PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
+			memoryPriority = true,
+		}
+		memory_priority_features.pNext = var_chain
+		var_chain = &memory_priority_features
+	}
+	pageable_features: vk.PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT
+	if pageable_enabled {
+		pageable_features = vk.PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT {
+			sType                   = .PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT,
+			pageableDeviceLocalMemory = true,
+		}
+		pageable_features.pNext = var_chain
+		var_chain = &pageable_features
 	}
 	aftermath_diag_config: vk.DeviceDiagnosticsConfigCreateInfoNV
 	if aftermath_diag_enabled {
@@ -1862,7 +2061,14 @@ vulkan_create_device :: proc() -> bool {
 		return false
 	}
 	if robustness2_enabled {
-		log.info("[BF_GPU/Vulkan] VK_EXT_robustness2 enabled (robustBufferAccess2, robustImageAccess2, nullDescriptor)")
+		log.infof(
+			"[BF_GPU/Vulkan] VK_%s_robustness2 enabled (robustBufferAccess2=%v, robustImageAccess2, nullDescriptor)",
+			"KHR" if robustness2_khr else "EXT",
+			robust_ba,
+		)
+	}
+	if memory_priority_enabled {
+		log.infof("[BF_GPU/Vulkan] VK_EXT_memory_priority enabled (pageable=%v)", pageable_enabled)
 	}
 
 	vk.load_proc_addresses_device(BF_GPU_STATE.vulkan.device)
@@ -1885,8 +2091,7 @@ vulkan_create_device :: proc() -> bool {
 		BF_GPU_STATE.vulkan.mesh_shader_supported,
 	)
 	if BF_GPU_STATE.vulkan.physical_device != nil {
-		props := vk.PhysicalDeviceProperties{}
-		vk.GetPhysicalDeviceProperties(BF_GPU_STATE.vulkan.physical_device, &props)
+		props := vulkan_get_physical_device_properties(BF_GPU_STATE.vulkan.physical_device)
 		log.infof("[BF_GPU/Vulkan] Device: %s (api %d.%d.%d)", cstring(&props.deviceName[0]),
 			props.apiVersion >> 22, (props.apiVersion >> 12) & 0x3FF, props.apiVersion & 0xFFF)
 		driver_props := vk.PhysicalDeviceDriverProperties {
@@ -2057,6 +2262,9 @@ vulkan_create_allocator :: proc() -> bool {
 	if BF_GPU_STATE.vulkan.memory_budget_available {
 		flags |= {.EXT_MEMORY_BUDGET}
 	}
+	if BF_GPU_STATE.vulkan.memory_priority_available {
+		flags |= {.EXT_MEMORY_PRIORITY}
+	}
 	create_info := vma.AllocatorCreateInfo {
 		flags            = flags,
 		instance         = BF_GPU_STATE.vulkan.instance,
@@ -2079,6 +2287,9 @@ vulkan_create_allocator :: proc() -> bool {
 	}
 	if !vulkan_upload_ring_init(ring_slot_bytes, MAX_FRAMES_IN_FLIGHT) {
 		log.error("[BF_GPU/Vulkan] upload ring creation failed")
+		return false
+	}
+	if !vulkan_param_scratch_init() {
 		return false
 	}
 	// Dedicated staging pool for defrag; falls back to default pools.
@@ -2195,9 +2406,6 @@ vulkan_register_backend :: proc() {
 
 vulkan_unregister_backend :: proc() {
 	unregister_gpu_backend()
-
-	clear(&VULKAN_BUFFER_MAP)
-	VULKAN_BUFFER_NEXT_ID = 1
 }
 
 

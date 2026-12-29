@@ -1830,6 +1830,10 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	fc.sky_time_of_day = atmo.time_of_day
 	fc.sky_moon_intensity = weather.moon_intensity
 	fc.sky_moon_phase = weather.moon_phase
+	moon_dir := Core.atmosphere_moon_direction(atmo, s.weather_climate, weather.moon_phase)
+	fc.sky_moon_dir_x = moon_dir[0]
+	fc.sky_moon_dir_y = moon_dir[1]
+	fc.sky_moon_dir_z = moon_dir[2]
 	fc.sky_visibility = Core.weather_effective_visibility(weather, s.weather_surface.snow_cover)
 	wind := Core.atmosphere_wind_vector(atmo)
 	fc.sky_wind_x = wind[0]

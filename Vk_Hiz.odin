@@ -77,6 +77,10 @@ Vulkan_Hiz_State :: struct {
 
 	command_pool: vk.CommandPool,
 
+	// Constant {1,1,0,0} source for the initial pyramid clear; copies avoid
+	// vkCmdClearColorImage, which is discouraged for regular images.
+	clear_buffer:     Vulkan_Buffer,
+
 	camera_cut_count:      u64,
 	last_camera_cut:       bool,
 
@@ -476,6 +480,41 @@ vulkan_hiz_create_resources :: proc() -> bool {
 		if !vulkan_hiz_create_slot_resources(&slot, i) do return false
 	}
 
+	// Fill buffer for the initial pyramid clear: uniform texel pattern so any
+	// mip region can copy from offset 0.
+	tone_bytes: u64 = 8
+	if state.format == .R32G32B32A32_Sfloat do tone_bytes = 16
+	fill_size := u64(state.extent.width) * u64(state.extent.height) * tone_bytes
+	fill_buf, fill_ok := vulkan_create_buffer(vk.DeviceSize(fill_size), {.TRANSFER_SRC}, .CPU_TO_GPU, true)
+	if !fill_ok || fill_buf.mapped == nil {
+		if fill_ok do vulkan_destroy_buffer_now(&fill_buf)
+		log.error("[BF_GPU/Vulkan] hiz: clear fill buffer creation failed")
+		return false
+	}
+	texel_count := int(u64(state.extent.width) * u64(state.extent.height))
+	if tone_bytes == 8 {
+		dst := cast([^]f32)fill_buf.mapped
+		for i in 0 ..< texel_count {
+			dst[i * 2 + 0] = 1.0
+			dst[i * 2 + 1] = 1.0
+		}
+	} else {
+		dst := cast([^]f32)fill_buf.mapped
+		for i in 0 ..< texel_count {
+			dst[i * 4 + 0] = 1.0
+			dst[i * 4 + 1] = 1.0
+			dst[i * 4 + 2] = 0.0
+			dst[i * 4 + 3] = 0.0
+		}
+	}
+	_ = vma.FlushAllocation(
+		BF_GPU_STATE.vulkan.allocator,
+		fill_buf.allocation,
+		0,
+		vk.DeviceSize(vk.WHOLE_SIZE),
+	)
+	state.clear_buffer = fill_buf
+
 	// Nearest filtering: linear would underestimate the stored maximum and cull
 	// visible geometry. max_lod must cover every level or textureLod clamps to 0.
 	sampler_desc := Sampler_Description {
@@ -620,6 +659,7 @@ vulkan_hiz_destroy_resources :: proc() {
 		vk.DestroySampler(BF_GPU_STATE.vulkan.device, state.sampler, nil)
 		state.sampler = {}
 	}
+	vulkan_destroy_buffer_now(&state.clear_buffer)
 	vulkan_descriptor_buffer_release_hiz()
 	state.extent = {}
 	state.mip_count = 0
@@ -884,17 +924,7 @@ vulkan_hiz_clear_pyramid :: proc() -> bool {
 	defer vk.FreeCommandBuffers(BF_GPU_STATE.vulkan.device, state.command_pool, 1, &cmd)
 	if !vulkan_begin_command_buffer(cmd) do return false
 
-	range := vk.ImageSubresourceRange {
-		aspectMask     = {.COLOR},
-		baseMipLevel   = 0,
-		levelCount     = state.mip_count,
-		baseArrayLayer = 0,
-		layerCount     = 1,
-	}
-
-	clear := vk.ClearColorValue {
-		float32 = [4]f32{1.0, 1.0, 0.0, 0.0},
-	}
+	if state.clear_buffer.buffer == {} do return false
 
 	for &slot in state.slots {
 		if slot.image == {} do continue
@@ -907,11 +937,33 @@ vulkan_hiz_clear_pyramid :: proc() -> bool {
 			{.TRANSFER},
 			{.TRANSFER_WRITE},
 			.UNDEFINED,
-			.GENERAL,
+			.TRANSFER_DST_OPTIMAL,
 			mip_count = state.mip_count,
 		)
 
-		vk.CmdClearColorImage(cmd, slot.image, .GENERAL, &clear, 1, &range)
+		for m in 0 ..< state.mip_count {
+			mip_extent := vulkan_hiz_mip_extent(state.extent, m)
+			region := vk.BufferImageCopy {
+				bufferOffset      = 0,
+				bufferRowLength   = mip_extent.width,
+				bufferImageHeight = mip_extent.height,
+				imageSubresource = vk.ImageSubresourceLayers {
+					aspectMask     = {.COLOR},
+					mipLevel       = m,
+					baseArrayLayer = 0,
+					layerCount     = 1,
+				},
+				imageExtent = vk.Extent3D{width = mip_extent.width, height = mip_extent.height, depth = 1},
+			}
+			vk.CmdCopyBufferToImage(
+				cmd,
+				state.clear_buffer.buffer,
+				slot.image,
+				.TRANSFER_DST_OPTIMAL,
+				1,
+				&region,
+			)
+		}
 
 		vulkan_image_barrier(
 			cmd,
@@ -920,7 +972,7 @@ vulkan_hiz_clear_pyramid :: proc() -> bool {
 			{.TRANSFER_WRITE},
 			{.COMPUTE_SHADER},
 			{.SHADER_READ, .SHADER_WRITE},
-			.GENERAL,
+			.TRANSFER_DST_OPTIMAL,
 			.GENERAL,
 			mip_count = state.mip_count,
 		)
@@ -1003,7 +1055,7 @@ vulkan_hiz_record :: proc(
 		if descriptor_backend == .Buffer {
 			vulkan_descriptor_buffer_bind_hiz(cmd_buffer, .COMPUTE, lin_layout, 2, slot.lin_offset)
 		} else {
-			vk.CmdBindDescriptorSets(cmd_buffer, .COMPUTE, lin_layout, 2, 1, &slot.lin_set, 0, nil)
+			vulkan_descriptor_bind_classic_sets(cmd_buffer, .COMPUTE, lin_layout, 2, 1, &slot.lin_set)
 		}
 		lin_pc := PC_Hiz_Linearize_Depth {
 			frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
@@ -1019,15 +1071,13 @@ vulkan_hiz_record :: proc(
 			if descriptor_backend == .Buffer {
 				vulkan_descriptor_buffer_bind_hiz(cmd_buffer, .COMPUTE, down_layout, 2, slot.down_offsets[m - 1])
 			} else {
-				vk.CmdBindDescriptorSets(
+				vulkan_descriptor_bind_classic_sets(
 					cmd_buffer,
 					.COMPUTE,
 					down_layout,
 					2,
 					1,
 					&slot.down_sets[m - 1],
-					0,
-					nil,
 				)
 			}
 			in_extent := vulkan_hiz_mip_extent(state.extent, m - 1)

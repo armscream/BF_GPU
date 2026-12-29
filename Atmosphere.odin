@@ -337,6 +337,7 @@ atmo_build_compute :: proc(
 		compute_shader         = shader,
 		push_constant_size     = push_size,
 		descriptor_set_layouts = layouts[:],
+		uses_classic_sets      = true,
 	}
 	pipeline := vulkan_create_compute_pipeline(&desc)
 	if pipeline == nil {
@@ -376,7 +377,8 @@ vulkan_atmosphere_init :: proc() -> bool {
 
 	// Dummy fallbacks are bound when the real LUTs fail to build.
 	dummy2d, d2_ok := atmo_create_target(1, 1, 1, .View_2D)
-	dummy3d, d3_ok := atmo_create_target(1, 1, 1, .View_3D)
+	// A 3D view needs a 3D image (depth > 1), so the dummy is 1x1x2.
+	dummy3d, d3_ok := atmo_create_target(1, 1, 2, .View_3D)
 	if !d2_ok || !d3_ok {
 		atmo_destroy_target(&dummy2d)
 		atmo_destroy_target(&dummy3d)
@@ -437,6 +439,7 @@ vulkan_atmosphere_init :: proc() -> bool {
 			compute_shader         = shader,
 			push_constant_size     = u32(size_of(PC_Atmosphere)),
 			descriptor_set_layouts = layout_arr[:],
+			uses_classic_sets      = true,
 		}
 		p := vulkan_create_compute_pipeline(&desc)
 		if p == nil {
@@ -486,6 +489,7 @@ vulkan_atmosphere_init :: proc() -> bool {
 			name               = "BF_GPU.CloudShadow",
 			compute_shader     = shader_cloud,
 			push_constant_size = u32(size_of(PC_Atmosphere)),
+			uses_classic_sets  = true,
 		}
 		if cp := vulkan_create_compute_pipeline(&cdesc); cp != nil {
 			st.shader_cloud_shadow = shader_cloud
@@ -569,7 +573,7 @@ atmo_dispatch :: proc(
 	st := atmo_state()
 	sets := [1]vk.DescriptorSet{st.set}
 	vk.CmdBindPipeline(cmd, .COMPUTE, vk_pipeline)
-	vk.CmdBindDescriptorSets(cmd, .COMPUTE, layout, 0, 1, &sets[0], 0, nil)
+	vulkan_descriptor_bind_classic_sets(cmd, .COMPUTE, layout, 0, 1, &sets[0])
 	pc_copy := pc
 	vk.CmdPushConstants(cmd, layout, {.COMPUTE}, 0, u32(size_of(PC_Atmosphere)), transmute([^]u8)&pc_copy)
 	vk.CmdDispatch(cmd, max(gx, 1), max(gy, 1), max(gz, 1))

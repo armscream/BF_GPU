@@ -106,7 +106,7 @@ struct GpuRigInstance {
 layout(buffer_reference, std430) readonly restrict buffer RigInstanceBuffer { GpuRigInstance data[]; };
 layout(buffer_reference, std430) readonly restrict buffer RigBonePoseBuffer { mat4 data[]; };
 
-layout(push_constant) uniform PushConstants {
+layout(buffer_reference, std430) readonly restrict buffer SkinPalettePC {
     SkinModelBuffer models;
     SkinClipBuffer clips;
     SkinInstanceBuffer instances;
@@ -119,7 +119,11 @@ layout(push_constant) uniform PushConstants {
     uint rig_gpu_enabled;
     uint rig_bone_valid;
     uint rig_cpu_valid;
-} pc;
+};
+
+layout(push_constant) uniform PushConstants {
+    SkinPalettePC pc;
+};
 
 mat4 quat_to_mat4(vec4 q) {
     float x = q.x, y = q.y, z = q.z, w = q.w;

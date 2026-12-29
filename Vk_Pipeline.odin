@@ -228,6 +228,10 @@ Compute_Pipeline_Description :: struct {
 	specialization_entries: []vk.SpecializationMapEntry,
 	specialization_data:    rawptr,
 	specialization_size:    int,
+	// Layouts are NOT descriptor-buffer layouts (atmosphere LUTs, CMAA2,
+	// CORTAO); the pipeline must not carry DESCRIPTOR_BUFFER_EXT or mixing it
+	// with CmdBindDescriptorSets invalidates descriptor buffers mid-command-buffer.
+	uses_classic_sets: bool,
 }
 
 
@@ -293,6 +297,7 @@ pipeline_key_compute :: proc(d: ^Compute_Pipeline_Description) -> u64 {
 		h = hash_combine_u64(h, u64(cast(uintptr)layout))
 	}
 	// Specialization constants materially change the compiled pipeline.
+	h = hash_combine_u64(h, u64(d.uses_classic_sets))
 	h = hash_combine_u64(h, u64(len(d.specialization_entries)))
 	for entry in d.specialization_entries {
 		h = hash_combine_u64(h, u64(entry.constantID))
@@ -855,7 +860,9 @@ vulkan_build_compute_pipeline :: proc(
 	bool,
 ) {
 	pipeline_flags: vk.PipelineCreateFlags
-	if vulkan_descriptor_backend() == .Buffer do pipeline_flags += {.DESCRIPTOR_BUFFER_EXT}
+	if vulkan_descriptor_backend() == .Buffer && !d.uses_classic_sets {
+		pipeline_flags += {.DESCRIPTOR_BUFFER_EXT}
+	}
 
 	create_info := vk.ComputePipelineCreateInfo {
 		sType              = .COMPUTE_PIPELINE_CREATE_INFO,

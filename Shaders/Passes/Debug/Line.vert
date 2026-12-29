@@ -22,14 +22,19 @@ layout(buffer_reference, std430) readonly restrict buffer DebugLineBuffer {
     DebugLineVertex data[];
 };
 
-layout(push_constant) uniform PushConstants {
+// Reached through an 8-byte push pointer to keep the pipeline layout small.
+layout(buffer_reference, std430) readonly restrict buffer DebugLinePC {
     DebugLineBuffer vertices;
     uvec2 pad0;
     mat4 viewProj;
     uint vertexCount;
     uint pad1;
     uvec2 pad2;
-} pc;
+};
+
+layout(push_constant) uniform PushConstants {
+    DebugLinePC pc;
+};
 
 layout(location = 0) out vec3 outColor;
 

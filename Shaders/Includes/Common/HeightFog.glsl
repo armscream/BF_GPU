@@ -343,7 +343,7 @@ vec4 bf_height_fog_term(
     vec3 keyRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
     bool proceduralSky = (ctx.data.skyFlags & 2u) != 0u;
     Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
-    bool moonKey = proceduralSky && atmo.sunDir.y <= 0.02;
+    bool moonKey = proceduralSky && atmo.sunDir.y <= 0.02 && atmo.moonDir.y > 0.02;
     if (moonKey) {
         keyL = bf_atmo_moon_dir(atmo);
         keyRadiance = bf_atmo_moon_radiance(atmo) * bf_atmo_night_factor(atmo);

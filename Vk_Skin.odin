@@ -58,7 +58,7 @@ vulkan_skin_init :: proc() -> bool {
 	desc := Compute_Pipeline_Description {
 		name                   = SKIN_PALETTE_SHADER_PATH,
 		compute_shader         = shader,
-		push_constant_size     = u32(size_of(PC_Skin_Palette)),
+		push_constant_size     = u32(size_of(u64)), // scratch param pointer
 		descriptor_set_layouts = vulkan_descriptor_pipeline_layouts(),
 	}
 	pipeline := vulkan_create_compute_pipeline(&desc)
@@ -113,7 +113,7 @@ vulkan_skin_record :: proc(
 
 	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
-		vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 0, 3, fid)
+		vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 0, 3, fid, true)
 	}
 
 	pc := PC_Skin_Palette {
@@ -144,7 +144,9 @@ vulkan_skin_record :: proc(
 		}
 	}
 	if vulkan_rig_initialized() do pc.rig_gpu_enabled = 1
-	vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, u32(size_of(PC_Skin_Palette)), cast([^]u8)&pc)
+	if !vulkan_push_scratch_params(cmd_buffer, layout, {.COMPUTE}, &pc, size_of(PC_Skin_Palette)) {
+		return false
+	}
 
 	groups_x := (gpu.skin_max_joints + SKIN_PALETTE_LOCAL_SIZE - 1) / SKIN_PALETTE_LOCAL_SIZE
 	if groups_x == 0 do groups_x = 1

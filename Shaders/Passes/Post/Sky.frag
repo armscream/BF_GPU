@@ -131,6 +131,10 @@ void main() {
     Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
     uint mode = ctx.data.skyMode;
     float altitude = max(eye.y, 0.0);
+    // Per-pixel planet horizon: rays below the local horizon are occluded, so
+    // discs and halos are cut off naturally as they set instead of snapping off
+    // when their centre crosses dir.y = 0.
+    float horizonVisibility = bf_atmo_view_hits_planet(altitude, dir) ? 0.0 : 1.0;
     // Direct sun carries cloud-cover attenuation; the sky/cloud deck scale by
     // the recovered solar illuminance so overcast stays a bright grey ceiling.
     vec3 sunRadiance = bf_atmo_scaled_sun_radiance(atmo);
@@ -151,7 +155,8 @@ void main() {
     // Meteorologically dim moonlit fill; dense cloud cover attenuates it too so
     // overcast nights stay dark instead of glowing above the ground.
     float cloudNight = bf_atmo_night_factor(atmo);
-    cloudSun += bf_atmo_moon_radiance(atmo) * BF_ATMO_MOON_CLOUD_SCALE * cloudNight;
+    cloudSun += bf_atmo_moon_radiance(atmo) * BF_ATMO_MOON_CLOUD_SCALE * cloudNight *
+                bf_atmo_moon_up(atmo);
 
     vec3 sky;
     if (mode == 2u) {
@@ -219,20 +224,24 @@ void main() {
             vec3 moonDir = bf_atmo_moon_dir(atmo);
             float md = dot(dir, moonDir);
             float moonDisc = smoothstep(0.99982, 0.99993, md);
-            float moonHalo = pow(max(md, 0.0), 4000.0) * 0.15;
+            float moonHalo = pow(max(md, 0.0), 4000.0) * 0.15 * bf_atmo_moon_up(atmo);
             if (moonDisc + moonHalo > 0.0) {
-                // Simple phase: shadow a disc offset along a time-of-day axis.
+                // Lunar phase from the sphere terminator: the projected normal
+                // across the disc dotted with the sun direction in the moon's
+                // frame (phase 0 = new/moon-lit side away, pi = full).
                 float phaseAngle = bf_atmo_moon_phase_angle(atmo);
                 vec3 side = normalize(cross(moonDir, vec3(0.0, 1.0, 0.0)) + vec3(1e-4));
-                float shadowAxis = dot(dir - moonDir, side) * 180.0;
-                float phaseDark = smoothstep(-0.2, 0.9, shadowAxis) * (0.5 + 0.5 * sin(phaseAngle));
-                float lit = clamp(1.0 - phaseDark, 0.12, 1.0);
+                float x = clamp(dot(dir - moonDir, side) / 0.019, -1.0, 1.0);
+                float z = sqrt(max(1.0 - x * x, 0.0));
+                float lit = smoothstep(-0.02, 0.08, x * sin(phaseAngle) - z * cos(phaseAngle));
+                // Clamp to the horizon transmittance so the setting moon keeps
+                // its sunset colour while the sliver clears the horizon.
                 vec3 moonTrans = bf_transmittance_lookup(
-                    atmoTransmittanceLut, cameraRadius, clamp(moonDir.y, -1.0, 1.0));
+                    atmoTransmittanceLut, cameraRadius, max(moonDir.y, 0.0));
                 float moonI = max(atmo.moonIntensity, 0.0);
-                vec3 moonCol = vec3(0.82, 0.88, 1.0) * (2.4 * lit * moonI);
-                sky += (moonCol * moonDisc + vec3(0.55, 0.65, 0.9) * (moonHalo * moonI)) *
-                       moonTrans * night * horizonFade * cloudTrans * (1.0 - overcast);
+                vec3 moonCol = vec3(0.82, 0.88, 1.0) * (2.4 * moonI);
+                sky += (moonCol * moonDisc * lit + vec3(0.55, 0.65, 0.9) * (moonHalo * moonI)) *
+                       moonTrans * night * horizonVisibility * cloudTrans * (1.0 - overcast);
             }
         }
 
@@ -277,11 +286,24 @@ void main() {
             // removes the disc and tightens the aureole to a faint halo.
             float sunVisible = cloudTrans * (1.0 - overcast);
             float haloScale = mix(1.0, 0.35, overcast);
-            sky += sunRadiance * BF_ATMO_SUN_HALO_SCALE * haloProfile * haloScale * sunVisible * skyGapGain;
+            sky += sunRadiance * BF_ATMO_SUN_HALO_SCALE * haloProfile * haloScale * sunVisible *
+                   skyGapGain * horizonVisibility;
             // Keep a minimum contrast against the local sky so exposure and
             // tonemap compression cannot erode the disc below its minimum size.
             sky += max(sunDiscRadiance, sky * 4.0) * sunShape *
-                   cloudTrans * sunVisible;
+                   cloudTrans * sunVisible * horizonVisibility;
+        }
+
+        // Lightning lights the sky and cloud deck like a flash: broad sheet
+        // glow plus a directional lobe around the seeded strike.
+        float flashIntensity = clamp(ctx.data.weatherLightning, 0.0, 1.0);
+        if (flashIntensity > 0.001) {
+            vec3 flashColour = bf_weather_lightning_colour(ctx.data.weatherLightningSeed);
+            vec3 flashDir = bf_weather_lightning_light_dir(ctx.data, eye, eye);
+            float facing = clamp(dot(dir, flashDir), 0.0, 1.0);
+            float sheet = 0.10 + 0.75 * pow(facing, 3.0) + 0.35 * pow(facing, 16.0);
+            sky += flashColour * (flashIntensity * BF_WEATHER_LIGHTNING_SKY_SCALE * sheet *
+                                  (0.25 + 0.85 * clouds.a));
         }
     } else {
         sky = textureLod(skyEnvironment, dir, 0.0).rgb;

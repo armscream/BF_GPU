@@ -183,7 +183,7 @@ preview_viewport_create_target :: proc(vp: ^Preview_Viewport) -> bool {
 	}
 
 	depth_desc := image_description_default(
-		.D32_Sfloat,
+		.D24_Unorm_S8_Uint,
 		extent,
 		{.Depth_Stencil_Attachment},
 	)
@@ -194,7 +194,7 @@ preview_viewport_create_target :: proc(vp: ^Preview_Viewport) -> bool {
 		vulkan_destroy_image_now(&color_image)
 		return false
 	}
-	depth_view_desc := image_view_description_default(Gpu_Image_Handle(1), .View_2D, .D32_Sfloat)
+	depth_view_desc := image_view_description_default(Gpu_Image_Handle(1), .View_2D, .D24_Unorm_S8_Uint)
 	depth_view, depth_view_ok := vulkan_create_image_view_for_image(&depth_image, depth_view_desc)
 	if !depth_view_ok {
 		vulkan_destroy_image_now(&depth_image)
@@ -277,12 +277,12 @@ preview_render_ensure_pipeline :: proc() -> bool {
 		},
 	}
 	formats := [1]vk.Format {image_format_to_vk(.R8G8B8A8_Unorm)}
-	depth_format := image_format_to_vk(.D32_Sfloat)
+	depth_format := image_format_to_vk(.D24_Unorm_S8_Uint)
 	desc := Graphics_Pipeline_Description {
 		name                   = "BF_GPU.Preview",
 		vertex_shader          = vert,
 		fragment_shader        = frag,
-		push_constant_size     = u32(size_of(Preview_Push_Constants)),
+		push_constant_size     = u32(size_of(u64)), // scratch param pointer
 		descriptor_set_layouts = nil,
 		color_formats          = formats[:],
 		depth_format           = depth_format,
@@ -415,7 +415,7 @@ preview_render_record :: proc(cmd: vk.CommandBuffer) -> bool {
 			.COLOR_ATTACHMENT_OPTIMAL,
 			{.COLOR},
 		)
-		depth_old: vk.ImageLayout = vp.depth_ready ? .DEPTH_ATTACHMENT_OPTIMAL : .UNDEFINED
+		depth_old: vk.ImageLayout = vp.depth_ready ? .DEPTH_STENCIL_ATTACHMENT_OPTIMAL : .UNDEFINED
 		vulkan_image_barrier(
 			cmd,
 			vp.depth_image.image,
@@ -424,8 +424,8 @@ preview_render_record :: proc(cmd: vk.CommandBuffer) -> bool {
 			{.EARLY_FRAGMENT_TESTS, .LATE_FRAGMENT_TESTS},
 			{.DEPTH_STENCIL_ATTACHMENT_READ, .DEPTH_STENCIL_ATTACHMENT_WRITE},
 			depth_old,
-			.DEPTH_ATTACHMENT_OPTIMAL,
-			{.DEPTH},
+			.DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+			{.DEPTH, .STENCIL},
 		)
 
 		clear := vp.clear_colour
@@ -440,7 +440,7 @@ preview_render_record :: proc(cmd: vk.CommandBuffer) -> bool {
 		depth_attachment := vk.RenderingAttachmentInfo {
 			sType       = .RENDERING_ATTACHMENT_INFO,
 			imageView   = vp.depth_view,
-			imageLayout = .DEPTH_ATTACHMENT_OPTIMAL,
+			imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
 			loadOp      = .CLEAR,
 			storeOp     = .DONT_CARE,
 			clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
@@ -452,6 +452,7 @@ preview_render_record :: proc(cmd: vk.CommandBuffer) -> bool {
 			colorAttachmentCount = 1,
 			pColorAttachments    = &color_attachment,
 			pDepthAttachment     = &depth_attachment,
+			pStencilAttachment   = &depth_attachment,
 		}
 		vk.CmdBeginRendering(cmd, &rendering)
 
@@ -471,24 +472,18 @@ preview_render_record :: proc(cmd: vk.CommandBuffer) -> bool {
 		if actor != nil && actor.alive && actor.visible && actor.ready &&
 		   actor.vertex_buffer.buffer != {} && actor.index_buffer.buffer != {} &&
 		   actor.index_count > 0 && actor.palette_buffer.device_address != 0 {
-			vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline.pipeline)
+			vulkan_cmd_bind_graphics(cmd, pipeline.pipeline)
 			pc := Preview_Push_Constants {
 				view_proj    = preview_viewport_view_proj(vp),
 				palette_addr = u64(actor.palette_buffer.device_address),
 			}
-			vk.CmdPushConstants(
-				cmd,
-				pipeline.layout,
-				{.VERTEX},
-				0,
-				u32(size_of(pc)),
-				&pc,
-			)
-			offsets := [1]vk.DeviceSize{0}
-			buffers := [1]vk.Buffer{actor.vertex_buffer.buffer}
-			vk.CmdBindVertexBuffers(cmd, 0, 1, &buffers[0], &offsets[0])
-			vk.CmdBindIndexBuffer(cmd, actor.index_buffer.buffer, 0, .UINT32)
-			vk.CmdDrawIndexed(cmd, actor.index_count, 1, 0, 0, 0)
+			if vulkan_push_scratch_params(cmd, pipeline.layout, {.VERTEX}, &pc, size_of(pc)) {
+				offsets := [1]vk.DeviceSize{0}
+				buffers := [1]vk.Buffer{actor.vertex_buffer.buffer}
+				vk.CmdBindVertexBuffers(cmd, 0, 1, &buffers[0], &offsets[0])
+				vk.CmdBindIndexBuffer(cmd, actor.index_buffer.buffer, 0, .UINT32)
+				vk.CmdDrawIndexed(cmd, actor.index_count, 1, 0, 0, 0)
+			}
 		}
 
 		vk.CmdEndRendering(cmd)

@@ -409,7 +409,12 @@ Post_Chain_State :: struct {
 	fog: Post_Target,
 	// Per-slot static-set variant with binding 19 redirected off the
 	// precipitation overlay, used while that overlay is the render target.
+	// Bindings 15/16 are redirected off the god-ray targets as well, so the
+	// mask pass can use this set while it renders into godray_mask.
 	post_aux_sets: [POST_STATIC_SET_COUNT]vk.DescriptorSet,
+	// Per-slot static-set variant with binding 15 redirected off the god-ray
+	// result, used by the blur pass while it renders into godray.
+	post_godray_sets: [POST_STATIC_SET_COUNT]vk.DescriptorSet,
 	// Empty when anti-aliasing is not an Msaa* mode or sample count is unsupported.
 	// Traditional pass renders into it and resolves into `hdr`.
 	hdr_msaa: Post_Target,
@@ -472,6 +477,9 @@ FROXEL_GRID_HEIGHT :: u32(72)
 FROXEL_GRID_SLICES :: u32(64)
 
 // Mirrors Shaders/Includes/PushConstants/PostPassPC.glsl.
+// Colour grading and the shadow cascade address live in FrameGlobalContext;
+// the block stays 48 bytes so the single post set layout fits the small-layout
+// budget.
 PC_Post_Pass :: struct {
 	frame_global_context_buffer_addr: u64,
 	exposure_state_buffer_addr:       u64,
@@ -484,23 +492,9 @@ PC_Post_Pass :: struct {
 	flags:                            u32,
 	// Core.Debug_View ordinal composite branches on (0 = Off).
 	debug_view:                       u32,
-	color_saturation:                 f32,
-	color_contrast:                   f32,
-	color_brightness:                 f32,
-	color_gamma:                      f32,
-	vignette_intensity:               f32,
-	vignette_radius:                  f32,
-	color_tint_r:                     f32,
-	color_tint_g:                     f32,
-	color_tint_b:                     f32,
-	// Upscale sharpening strength (0 = off); FXAA uses it as an RCAS-style
-	// unsharp mask on the scaled resolve.
-	sharpen:                          f32,
-	// Directional shadow cascades for analytic-fog shadowing.
-	shadow_cascade_buffer_addr:      u64,
 }
 
-#assert(size_of(PC_Post_Pass) == 96)
+#assert(size_of(PC_Post_Pass) == 48)
 
 // Push-constant block shared by the exposure histogram / adaptation compute pair.
 PC_Exposure :: struct {
@@ -518,7 +512,6 @@ PC_Exposure :: struct {
 // Push constants for the froxel fog compute pass.
 PC_Froxel :: struct {
 	frame_global_context_buffer_addr: u64,
-	shadow_cascade_buffer_addr:       u64,
 	froxel_buffer_addr:               u64,
 	width:                            u32,
 	height:                           u32,
@@ -528,7 +521,7 @@ PC_Froxel :: struct {
 	_pad:                             u32,
 }
 
-#assert(size_of(PC_Froxel) == 48)
+#assert(size_of(PC_Froxel) == 40)
 
 // Spatial froxel filter push constants; matches FroxelFilter.comp.
 PC_FroxelFilter :: struct {
@@ -584,6 +577,8 @@ POST_FLAG_FXAA_SHARPEN_ONLY :: u32(1 << 5)
 POST_FLAG_GODRAYS_ACTIVE :: u32(1 << 6)
 POST_FLAG_ANALYTIC_FOG_ACTIVE :: u32(1 << 7)
 POST_FLAG_PRECIP_TARGET_ACTIVE :: u32(1 << 8)
+// FXAA upscale sharpening pass (uses the fixed 0.35 RCAS-style strength).
+POST_FLAG_FXAA_SHARPEN :: u32(1 << 9)
 
 // Precip instanced billboard budgets (rain/sleet/snow share the budget; snow
 // uses fewer, larger flakes). Storm headroom lets heavy storms thicken rain.
@@ -852,10 +847,9 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		width  = max(1, extent.width / 2),
 		height = max(1, extent.height / 2),
 	}
+	// AO stays a pure color/sampled target; CORTAO writes its own storage
+	// target and the composite still samples the active result as AO.
 	ao_usage := Image_Usage{.Color_Attachment, .Sampled}
-	if !gpu_low_tier() && vulkan_format_supports_storage(.R8_Unorm) {
-		ao_usage += {.Storage}
-	}
 	ao, ao_ok := post_chain_create_target(.R8_Unorm, ao_extent, ao_usage, "Post.AO")
 	if !ao_ok {
 		post_chain_destroy_target(&bloom)
@@ -1044,6 +1038,8 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	}
 	st.fog = fog_target
 
+	post_chain_init_target_layouts()
+
 	// First creation mints fresh slots; recreation transfers old ones.
 	if register_bindless {
 		if vulkan_descriptor_bind_texture(st.hdr.handle, st.hdr.view, .SHADER_READ_ONLY_OPTIMAL) == INVALID_DESCRIPTOR_INDEX {
@@ -1062,6 +1058,56 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		}
 	}
 	return true
+}
+
+// post_chain_init_target_layouts moves freshly created targets to
+// SHADER_READ_ONLY_OPTIMAL. Optional passes (god rays, analytic fog, overdraw)
+// can be skipped in a frame, and the composite set samples their bindings
+// anyway; an UNDEFINED layout descriptor is invalid if such a pass ever reads
+// it before the target's first write.
+@(private)
+post_chain_init_target_layouts :: proc() {
+	st := &BF_GPU_STATE.vulkan.post_chain
+	targets := [?]^Post_Target{
+		&st.hdr, &st.bloom, &st.ao, &st.ao_raw, &st.ldr, &st.hdr_msaa,
+		&st.overdraw, &st.precip, &st.fog, &st.godray_mask, &st.godray,
+	}
+	need := false
+	for t in targets {
+		if t.image != {} && t.layout == .UNDEFINED do need = true
+	}
+	if !need do return
+
+	pool := vulkan_asset_upload_pool()
+	if pool == {} do return
+	cmd: vk.CommandBuffer
+	alloc_info := vk.CommandBufferAllocateInfo {
+		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+		commandPool        = pool,
+		level              = .PRIMARY,
+		commandBufferCount = 1,
+	}
+	if vk.AllocateCommandBuffers(BF_GPU_STATE.vulkan.device, &alloc_info, &cmd) != .SUCCESS do return
+	defer vk.FreeCommandBuffers(BF_GPU_STATE.vulkan.device, pool, 1, &cmd)
+
+	if !vulkan_begin_command_buffer(cmd) do return
+	for t in targets {
+		if t.image == {} || t.layout != .UNDEFINED do continue
+		// Initialise through the render-target layout first: UNDEFINED straight to
+		// a sampled layout is flagged by best practices.
+		post_chain_transition_color(cmd, t.image, .UNDEFINED, .COLOR_ATTACHMENT_OPTIMAL)
+		post_chain_transition_color(cmd, t.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+	}
+	if !vulkan_end_command_buffer(cmd) do return
+	if !vulkan_submit_graphics_and_wait(cmd) {
+		log.warn("[BF_GPU/Vulkan] post chain: target layout initialisation submit failed")
+		return
+	}
+	for t in targets {
+		if t.image != {} && t.layout == .UNDEFINED {
+			t.layout = .SHADER_READ_ONLY_OPTIMAL
+		}
+	}
 }
 
 @(private)
@@ -1185,11 +1231,11 @@ post_chain_create_static :: proc() -> bool {
 	}
 
 	pool_size := [1]vk.DescriptorPoolSize {
-		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = u32(POST_STATIC_SET_COUNT * POST_STATIC_BINDING_COUNT * 2)},
+		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = u32(POST_STATIC_SET_COUNT * POST_STATIC_BINDING_COUNT * 3)},
 	}
 	pool_info := vk.DescriptorPoolCreateInfo {
 		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
-		maxSets       = POST_STATIC_SET_COUNT * 2,
+		maxSets       = POST_STATIC_SET_COUNT * 3,
 		poolSizeCount = 1,
 		pPoolSizes    = &pool_size[0],
 	}
@@ -1217,6 +1263,11 @@ post_chain_create_static :: proc() -> bool {
 		post_chain_destroy_static()
 		return false
 	}
+	if vk.AllocateDescriptorSets(BF_GPU_STATE.vulkan.device, &alloc_info, &st.post_godray_sets[0]) != .SUCCESS {
+		log.error("[BF_GPU/Vulkan] post static: god-ray set allocation failed")
+		post_chain_destroy_static()
+		return false
+	}
 	return true
 }
 
@@ -1233,6 +1284,7 @@ post_chain_destroy_static :: proc() {
 	st.post_static_layout = {}
 	st.post_sets = {}
 	st.post_aux_sets = {}
+	st.post_godray_sets = {}
 	st.set_cache_valid = {}
 }
 
@@ -1260,6 +1312,10 @@ post_chain_write_sets :: proc(slot: int) {
 	if depth_view == {} do depth_view = st.hdr.view
 
 	ao_view := st.ao.view
+	if BF_GPU_STATE.module.settings.post.ao_mode == .Cortao &&
+	   !gpu_low_tier() && vulkan_cortao_available() && st.cortao.ao_out.view != {} {
+		ao_view = st.cortao.ao_out.view
+	}
 	if ao_view == {} do ao_view = st.hdr.view
 	effective_gtao := BF_GPU_STATE.module.settings.post.ao_mode == .GTAO
 	when ODIN_DEBUG {
@@ -1367,12 +1423,16 @@ post_chain_write_sets :: proc(slot: int) {
 		}
 	}
 	// Auxiliary set: redirect binding 19 off the overlay target so the
-	// precipitation pass never samples the image it renders into.
+	// precipitation pass never samples the image it renders into, and
+	// bindings 15/16 off the god-ray targets for the god-ray mask pass.
 	if st.post_aux_sets[slot] != {} {
 		aux_infos := infos
-		aux_infos[19] = vk.DescriptorImageInfo {
+		hdr_info := vk.DescriptorImageInfo {
 			sampler = sampler, imageView = st.hdr.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL,
 		}
+		aux_infos[15] = hdr_info
+		aux_infos[16] = hdr_info
+		aux_infos[19] = hdr_info
 		for i in 0 ..< POST_STATIC_BINDING_COUNT {
 			writes[i] = vk.WriteDescriptorSet {
 				sType           = .WRITE_DESCRIPTOR_SET,
@@ -1381,6 +1441,26 @@ post_chain_write_sets :: proc(slot: int) {
 				descriptorCount = 1,
 				descriptorType  = .COMBINED_IMAGE_SAMPLER,
 				pImageInfo      = &aux_infos[i],
+			}
+		}
+		vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, POST_STATIC_BINDING_COUNT, &writes[0], 0, nil)
+	}
+	// God-ray set: redirect binding 15 off the blur result so the blur pass
+	// never samples the image it renders into; binding 16 still samples the
+	// mask.
+	if st.post_godray_sets[slot] != {} {
+		godray_infos := infos
+		godray_infos[15] = vk.DescriptorImageInfo {
+			sampler = sampler, imageView = st.hdr.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL,
+		}
+		for i in 0 ..< POST_STATIC_BINDING_COUNT {
+			writes[i] = vk.WriteDescriptorSet {
+				sType           = .WRITE_DESCRIPTOR_SET,
+				dstSet          = st.post_godray_sets[slot],
+				dstBinding      = u32(i),
+				descriptorCount = 1,
+				descriptorType  = .COMBINED_IMAGE_SAMPLER,
+				pImageInfo      = &godray_infos[i],
 			}
 		}
 		vk.UpdateDescriptorSets(BF_GPU_STATE.vulkan.device, POST_STATIC_BINDING_COUNT, &writes[0], 0, nil)
@@ -1838,7 +1918,7 @@ cstring_source :: proc(value: string) -> cstring {
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= POST_STATIC_SET_COUNT do return
 
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 	})
@@ -1860,7 +1940,7 @@ post_chain_draw_editor_grid :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Con
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= POST_STATIC_SET_COUNT do return
 
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 	})
@@ -1875,7 +1955,7 @@ post_chain_draw_fullscreen :: proc(
 ) {
 	if set != {} {
 		sets := [1]vk.DescriptorSet{set}
-		vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
+		vulkan_descriptor_bind_classic_sets(cmd, .GRAPHICS, layout, 0, 1, &sets[0])
 	}
 	pc_copy := pc
 	vk.CmdPushConstants(
@@ -1918,7 +1998,7 @@ post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame
 	target.layout = .COLOR_ATTACHMENT_OPTIMAL
 
 	post_chain_begin_rendering(cmd, target.view, .COLOR_ATTACHMENT_OPTIMAL, st.render_extent, clear, !use_overlay)
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	post_chain_set_viewport(cmd, st.render_extent)
 	bind_set := st.post_sets[slot]
 	if use_overlay && st.post_aux_sets[slot] != {} {
@@ -1927,7 +2007,7 @@ post_chain_record_precipitation :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame
 		bind_set = st.post_aux_sets[slot]
 	}
 	sets := [1]vk.DescriptorSet{bind_set}
-	vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
+	vulkan_descriptor_bind_classic_sets(cmd, .GRAPHICS, layout, 0, 1, &sets[0])
 	pc := PC_Precip {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		mode                             = 0,
@@ -1970,9 +2050,11 @@ post_chain_record_godrays :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Conte
 	post_chain_transition_color(cmd, st.godray_mask.image, st.godray_mask.layout, .COLOR_ATTACHMENT_OPTIMAL)
 	st.godray_mask.layout = .COLOR_ATTACHMENT_OPTIMAL
 	post_chain_begin_rendering(cmd, st.godray_mask.view, .COLOR_ATTACHMENT_OPTIMAL, st.godray_mask.extent, {0, 0, 0, 0})
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	post_chain_set_viewport(cmd, st.godray_mask.extent)
-	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
+	mask_set := st.post_aux_sets[slot]
+	if mask_set == {} do mask_set = st.post_sets[slot]
+	post_chain_draw_fullscreen(cmd, layout, mask_set, PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_addr,
 		param                            = 0.0,
 	})
@@ -1983,9 +2065,11 @@ post_chain_record_godrays :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Conte
 	post_chain_transition_color(cmd, st.godray.image, st.godray.layout, .COLOR_ATTACHMENT_OPTIMAL)
 	st.godray.layout = .COLOR_ATTACHMENT_OPTIMAL
 	post_chain_begin_rendering(cmd, st.godray.view, .COLOR_ATTACHMENT_OPTIMAL, st.godray.extent, {0, 0, 0, 0})
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	post_chain_set_viewport(cmd, st.godray.extent)
-	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
+	blur_set := st.post_godray_sets[slot]
+	if blur_set == {} do blur_set = st.post_sets[slot]
+	post_chain_draw_fullscreen(cmd, layout, blur_set, PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_addr,
 		param                            = 1.0,
 	})
@@ -2087,7 +2171,7 @@ post_chain_record :: proc(
 		bloom_pipeline, bloom_layout := vulkan_pipeline_vk(st.pipeline_bloom)
 		slot := int(BF_GPU_STATE.vulkan.frame_index)
 		post_chain_begin_rendering(cmd, st.bloom.view, .COLOR_ATTACHMENT_OPTIMAL, st.bloom.extent)
-		vk.CmdBindPipeline(cmd, .GRAPHICS, bloom_pipeline)
+		vulkan_cmd_bind_graphics(cmd, bloom_pipeline)
 		post_chain_set_viewport(cmd, st.bloom.extent)
 		post_chain_draw_fullscreen(cmd, bloom_layout, st.post_sets[slot], PC_Post_Pass {
 			frame_global_context_buffer_addr = frame_addr,
@@ -2162,7 +2246,7 @@ post_chain_record :: proc(
 	display_px_per_target_px := f32(max(BF_GPU_STATE.vulkan.swapchain.extent.height, 1)) /
 		f32(max(composite_extent.height, 1))
 	post_chain_begin_rendering(cmd, composite_view, .COLOR_ATTACHMENT_OPTIMAL, composite_extent, {0, 0, 0, 0})
-	vk.CmdBindPipeline(cmd, .GRAPHICS, composite_pipeline)
+	vulkan_cmd_bind_graphics(cmd, composite_pipeline)
 	post_chain_set_viewport(cmd, composite_extent)
 	post_chain_draw_fullscreen(cmd, composite_layout, st.post_sets[slot], PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_addr,
@@ -2173,16 +2257,6 @@ post_chain_record :: proc(
 		tonemap                          = u32(settings.tonemap),
 		flags                            = flags,
 		debug_view                       = debug_view_ordinal(),
-		color_saturation                 = settings.color_saturation,
-		color_contrast                   = settings.color_contrast,
-		color_brightness                 = settings.color_brightness,
-		color_gamma                      = settings.color_gamma,
-		vignette_intensity               = settings.vignette_intensity,
-		vignette_radius                  = settings.vignette_radius,
-		color_tint_r                     = settings.color_tint[0],
-		color_tint_g                     = settings.color_tint[1],
-		color_tint_b                     = settings.color_tint[2],
-		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(slot),
 	})
 	vk.CmdEndRendering(cmd)
 
@@ -2362,7 +2436,7 @@ post_chain_record_ssao :: proc(cmd: vk.CommandBuffer, frame_addr: u64) {
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline_ssao)
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	post_chain_begin_rendering(cmd, st.ao.view, .COLOR_ATTACHMENT_OPTIMAL, st.ao.extent)
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	post_chain_set_viewport(cmd, st.ao.extent)
 	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_addr,
@@ -2405,7 +2479,7 @@ post_chain_record_gtao :: proc(cmd: vk.CommandBuffer, frame_addr: u64, settings:
 	st.ao_raw.layout = .COLOR_ATTACHMENT_OPTIMAL
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline_gtao)
 	post_chain_begin_rendering(cmd, st.ao_raw.view, .COLOR_ATTACHMENT_OPTIMAL, st.ao_raw.extent)
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	post_chain_set_viewport(cmd, st.ao_raw.extent)
 	post_chain_draw_fullscreen_gtao(cmd, layout, st.post_sets[slot], pc)
 	vk.CmdEndRendering(cmd)
@@ -2416,7 +2490,7 @@ post_chain_record_gtao :: proc(cmd: vk.CommandBuffer, frame_addr: u64, settings:
 	st.ao.layout = .COLOR_ATTACHMENT_OPTIMAL
 	denoise_pipeline, denoise_layout := vulkan_pipeline_vk(st.pipeline_gtao_denoise)
 	post_chain_begin_rendering(cmd, st.ao.view, .COLOR_ATTACHMENT_OPTIMAL, st.ao.extent)
-	vk.CmdBindPipeline(cmd, .GRAPHICS, denoise_pipeline)
+	vulkan_cmd_bind_graphics(cmd, denoise_pipeline)
 	post_chain_set_viewport(cmd, st.ao.extent)
 	post_chain_draw_fullscreen_gtao(cmd, denoise_layout, st.post_sets[slot], pc)
 	vk.CmdEndRendering(cmd)
@@ -2433,7 +2507,7 @@ post_chain_draw_fullscreen_gtao :: proc(
 ) {
 	if set != {} {
 		sets := [1]vk.DescriptorSet{set}
-		vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
+		vulkan_descriptor_bind_classic_sets(cmd, .GRAPHICS, layout, 0, 1, &sets[0])
 	}
 	pc_copy := pc
 	// Layout declares push range for every bound stage; fullscreen vertex shader
@@ -2455,19 +2529,19 @@ post_chain_record_fxaa :: proc(
 	swap_extent := BF_GPU_STATE.vulkan.swapchain.extent
 	clip := scene_clip_rect(swap_extent)
 	post_chain_begin_rendering_rect(cmd, BF_GPU_STATE.vulkan.swapchain.image_views[image_index], .COLOR_ATTACHMENT_OPTIMAL, clip, {0, 0, 0, 0})
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	post_chain_set_viewport_rect(cmd, clip)
 	scaled_fxaa := st.render_extent.width != swap_extent.width ||
 		st.render_extent.height != swap_extent.height
 	flags: u32 = BF_GPU_STATE.vulkan.profile.discrete ? 0 : POST_FLAG_FXAA_LOW
 	if sharpen_only do flags |= POST_FLAG_FXAA_SHARPEN_ONLY
+	if scaled_fxaa do flags |= POST_FLAG_FXAA_SHARPEN
 	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_addr,
 		param  = 1.0 / f32(max(st.render_extent.width, 1)),
 		param2 = 1.0 / f32(max(st.render_extent.height, 1)),
 		// Integrated GPUs use the shorter FXAA edge search.
 		flags  = flags,
-		sharpen = scaled_fxaa ? 0.35 : 0.0,
 	})
 	vk.CmdEndRendering(cmd)
 	vulkan_transition_swapchain_to_present(cmd, image_index)
@@ -2610,7 +2684,6 @@ post_chain_record_froxel :: proc(
 
 	pc := PC_Froxel {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
-		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(slot),
 		froxel_buffer_addr               = st.froxel_grid_addr,
 		width                            = FROXEL_GRID_WIDTH,
 		height                           = FROXEL_GRID_HEIGHT,
@@ -2704,12 +2777,11 @@ post_chain_record_analytic_fog :: proc(
 	st.fog.layout = .COLOR_ATTACHMENT_OPTIMAL
 	post_chain_begin_rendering(
 		cmd, st.fog.view, .COLOR_ATTACHMENT_OPTIMAL, st.fog.extent, {0.0, 0.0, 0.0, 1.0})
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	post_chain_set_viewport(cmd, st.fog.extent)
 	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		param                            = blend,
-		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(slot),
 	})
 	vk.CmdEndRendering(cmd)
 	post_chain_transition_color(

@@ -15,7 +15,7 @@ layout(push_constant) uniform PushConstants {
     AtmospherePC pc;
 };
 
-layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 6) uniform sampler2D skyViewLut;
 
@@ -34,6 +34,7 @@ float sh_basis(int i, vec3 d) {
 }
 
 void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     SkyIrradianceBuffer outBuf = ctx.data.skyIrradianceBufferAddr;
     if (!BF_BUFFER_PRESENT(outBuf)) return;

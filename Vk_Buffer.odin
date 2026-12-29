@@ -898,8 +898,11 @@ vulkan_pool_reserve :: proc(
 vulkan_device_local_budget :: proc() -> (used: u64, budget: u64, ok: bool) {
 	if BF_GPU_STATE.vulkan.allocator == nil || BF_GPU_STATE.vulkan.physical_device == nil do return 0, 0, false
 
-	mem: vk.PhysicalDeviceMemoryProperties
-	vk.GetPhysicalDeviceMemoryProperties(BF_GPU_STATE.vulkan.physical_device, &mem)
+	mem2 := vk.PhysicalDeviceMemoryProperties2 {
+		sType = .PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+	}
+	vk.GetPhysicalDeviceMemoryProperties2(BF_GPU_STATE.vulkan.physical_device, &mem2)
+	mem := mem2.memoryProperties
 
 	budgets: [vk.MAX_MEMORY_HEAPS]vma.Budget
 	vma.GetHeapBudgets(BF_GPU_STATE.vulkan.allocator, &budgets[0])
@@ -998,6 +1001,28 @@ vulkan_upload_scene :: proc(
 	frame.frame_ctx.vt_feedback_buffer_addr = vulkan_vt_feedback_addr(int(BF_GPU_STATE.vulkan.frame_index))
 	frame.frame_ctx.vt_page_table_buffer_addr = vulkan_vt_page_table_addr(int(BF_GPU_STATE.vulkan.frame_index))
 	frame.frame_ctx.vt_residency_buffer_addr = vulkan_vt_residency_addr(int(BF_GPU_STATE.vulkan.frame_index))
+
+	// Per-frame shadow and post routing for the compact traditional/post PC.
+	fid := int(BF_GPU_STATE.vulkan.frame_index)
+	frame.frame_ctx.shadow_cascade_buffer_addr = vulkan_shadow_cascade_buffer_addr(fid)
+	frame.frame_ctx.shadow_pcf_taps = BF_GPU_STATE.module.settings.shadow_pcf_taps
+	frame.frame_ctx.shadow_enabled = VULKAN_SHADOW_STATE.initialized && VULKAN_SHADOW_STATE.pipeline != nil ? 1 : 0
+	if indirect_count_compaction_active(frame) {
+		frame.frame_ctx.compact_descriptor_buffer_addr =
+			frame.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command_Descriptor].device_addr
+	} else {
+		frame.frame_ctx.compact_descriptor_buffer_addr = 0
+	}
+	post := post_settings_sanitize(BF_GPU_STATE.module.settings.post)
+	frame.frame_ctx.post_color_saturation = post.color_saturation
+	frame.frame_ctx.post_color_contrast = post.color_contrast
+	frame.frame_ctx.post_color_brightness = post.color_brightness
+	frame.frame_ctx.post_color_gamma = post.color_gamma
+	frame.frame_ctx.post_vignette_intensity = post.vignette_intensity
+	frame.frame_ctx.post_vignette_radius = post.vignette_radius
+	frame.frame_ctx.post_color_tint_r = post.color_tint[0]
+	frame.frame_ctx.post_color_tint_g = post.color_tint[1]
+	frame.frame_ctx.post_color_tint_b = post.color_tint[2]
 	if !VT_FB_ADDR_LOGGED {
 		VT_FB_ADDR_LOGGED = true
 		fmt.printfln(
@@ -1423,7 +1448,7 @@ vulkan_upload_scene :: proc(
 	for reset in counter_resets {
 		if entry, found := VULKAN_BUFFER_MAP[frame.buffers[reset.kind].handle];
 		   found && entry != nil && entry.buffer != {} {
-			vk.CmdFillBuffer(cmd_buffer, entry.buffer, 0, reset.size, 0)
+			vulkan_cmd_fill_buffer(cmd_buffer, entry.buffer, 0, reset.size, 0)
 			frame_recorder_buffer_barrier(
 				cmd_buffer,
 				entry.buffer,
@@ -1470,6 +1495,7 @@ vulkan_begin_command_buffer :: proc(cmd_buffer: vk.CommandBuffer) -> bool {
 	}
 	// Reset discards the descriptor buffer binding, so invalidate bind-elision.
 	vulkan_descriptor_buffer_bind_cache_invalidate(cmd_buffer)
+	vulkan_cmd_bind_cache_reset(cmd_buffer)
 	begin_info := vk.CommandBufferBeginInfo {
 		sType = .COMMAND_BUFFER_BEGIN_INFO,
 	}
@@ -1889,6 +1915,64 @@ vulkan_resource_sharing :: proc() -> (mode: vk.SharingMode, count: u32, families
 	return .EXCLUSIVE, 0, families
 }
 
+// GPU-resident device-local buffers are split into priority buckets so render
+// and storage data outrank transfer-only or host-visible allocations when
+// VK_EXT_pageable_device_local_memory evicts memory.
+@(private)
+BUFFER_POOLS: [32][3]vma.Pool
+
+@(private)
+BUFFER_POOL_PRIORITIES: [3]f32 = {0.25, 0.5, 1.0}
+
+@(private)
+vulkan_buffer_priority_bucket :: proc(usage: vk.BufferUsageFlags, memory_usage: vma.MemoryUsage, host_direct: bool) -> int {
+	if host_direct || memory_usage == .CPU_ONLY || memory_usage == .CPU_TO_GPU || memory_usage == .GPU_TO_CPU {
+		return 0
+	}
+	if .STORAGE_BUFFER in usage || .VERTEX_BUFFER in usage || .INDEX_BUFFER in usage || .INDIRECT_BUFFER in usage {
+		return 2
+	}
+	if .TRANSFER_SRC in usage || .TRANSFER_DST in usage {
+		return 0
+	}
+	return 1
+}
+
+@(private)
+vulkan_buffer_pool_for :: proc(create_info: vk.BufferCreateInfo, alloc_info: vma.AllocationCreateInfo, bucket: int) -> vma.Pool {
+	if BF_GPU_STATE.vulkan.allocator == nil do return nil
+	mem_type: u32
+	if vma.FindMemoryTypeIndexForBufferInfo(BF_GPU_STATE.vulkan.allocator, create_info, alloc_info, &mem_type) != .SUCCESS {
+		return nil
+	}
+	if int(mem_type) >= len(BUFFER_POOLS) do return nil
+	bucket_index := clamp(bucket, 0, len(BUFFER_POOLS[0]) - 1)
+	if BUFFER_POOLS[mem_type][bucket_index] != nil do return BUFFER_POOLS[mem_type][bucket_index]
+	pool_info := vma.PoolCreateInfo {
+		memoryTypeIndex = mem_type,
+		priority        = BUFFER_POOL_PRIORITIES[bucket_index],
+	}
+	pool: vma.Pool
+	if vma.CreatePool(BF_GPU_STATE.vulkan.allocator, pool_info, &pool) != .SUCCESS {
+		return nil
+	}
+	BUFFER_POOLS[mem_type][bucket_index] = pool
+	return pool
+}
+
+vulkan_buffer_pools_shutdown :: proc() {
+	if BF_GPU_STATE.vulkan.allocator == nil {
+		BUFFER_POOLS = {}
+		return
+	}
+	for i in 0 ..< len(BUFFER_POOLS) {
+		for b in 0 ..< len(BUFFER_POOLS[i]) {
+			if BUFFER_POOLS[i][b] != nil do vma.DestroyPool(BF_GPU_STATE.vulkan.allocator, BUFFER_POOLS[i][b])
+		}
+	}
+	BUFFER_POOLS = {}
+}
+
 vulkan_create_buffer :: proc(
 	size: vk.DeviceSize,
 	usage: vk.BufferUsageFlags,
@@ -1899,11 +1983,19 @@ vulkan_create_buffer :: proc(
 	bool,
 ) {
 	result := Vulkan_Buffer{}
+	original_usage := memory_usage
 	// AUTO_PREFER_DEVICE allows host-visible device-local memory on UMA / ReBAR;
 	// GPU_ONLY is deprecated and equivalent on discrete GPUs.
 	usage_mode := memory_usage
 	if usage_mode == .GPU_ONLY {
 		usage_mode = .AUTO_PREFER_DEVICE
+	}
+	// Mapped host buffers must not probe the device-local host-visible heap:
+	// CPU_TO_GPU prefers DEVICE_LOCAL, and on discrete GPUs with a small BAR
+	// window a large request fails OOM before VMA falls back to system memory.
+	// CPU_ONLY guarantees coherent host-visible memory without the preference.
+	if usage_mode == .CPU_TO_GPU {
+		usage_mode = .CPU_ONLY
 	}
 	sharing_mode, sharing_count, sharing_families := vulkan_resource_sharing()
 	create_info := vk.BufferCreateInfo {
@@ -1914,11 +2006,20 @@ vulkan_create_buffer :: proc(
 		queueFamilyIndexCount = sharing_count,
 		pQueueFamilyIndices   = &sharing_families[0] if sharing_count > 0 else nil,
 	}
-	allocation_info := vma.AllocationCreateInfo {usage = usage_mode}
+	bucket := vulkan_buffer_priority_bucket(usage, original_usage, host_direct)
+	allocation_info := vma.AllocationCreateInfo {
+		usage = usage_mode,
+		priority = BUFFER_POOL_PRIORITIES[bucket],
+	}
 	allocation_info.requiredFlags = {}
 	if host_direct {
 		allocation_info.requiredFlags = {.HOST_VISIBLE}
 		allocation_info.flags = {.MAPPED, .HOST_ACCESS_SEQUENTIAL_WRITE}
+	}
+	if BF_GPU_STATE.vulkan.memory_priority_available && original_usage == .GPU_ONLY && !host_direct {
+		if pool := vulkan_buffer_pool_for(create_info, allocation_info, bucket); pool != nil {
+			allocation_info.pool = pool
+		}
 	}
 
 	vk_result := vma.CreateBuffer(BF_GPU_STATE.vulkan.allocator, create_info, allocation_info, &result.buffer, &result.allocation, nil)

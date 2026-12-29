@@ -57,15 +57,8 @@ VULKAN_SHADER_NEXT_ID: u64 = 1
 @(private)
 VULKAN_PIPELINE_CACHE: vk.PipelineCache
 
-// Each worker gets its own cache (seeded from the persisted blob) so pipeline
-// creation never shares an externally-synchronised cache object; caches merge
-// back into VULKAN_PIPELINE_CACHE after workers join. TLS flag distinguishes a
-// local cache from the global one because null is a valid cache handle.
-@(private, thread_local)
-VULKAN_PIPELINE_CACHE_TLS_SET: bool
-@(private, thread_local)
-VULKAN_PIPELINE_CACHE_TLS: vk.PipelineCache
-
+// One cache for the whole device. VkPipelineCache is internally synchronized by
+// default (no EXTERNALLY_SYNCHRONIZED flag), so workers can share it directly.
 @(private)
 VULKAN_PIPELINE_CACHE_FILE_FALLBACK :: "bin/shader_cache/pipeline.cache"
 
@@ -184,44 +177,7 @@ vulkan_pipeline_cache_shutdown :: proc() {
 }
 
 vulkan_pipeline_cache_get :: proc() -> vk.PipelineCache {
-	if VULKAN_PIPELINE_CACHE_TLS_SET do return VULKAN_PIPELINE_CACHE_TLS
 	return VULKAN_PIPELINE_CACHE
-}
-
-// Null handle is valid: the worker compiles without a cache.
-vulkan_pipeline_cache_create_local :: proc(initial_data: []byte) -> vk.PipelineCache {
-	if BF_GPU_STATE.vulkan.device == nil do return {}
-
-	create_info := vk.PipelineCacheCreateInfo {
-		sType           = .PIPELINE_CACHE_CREATE_INFO,
-		initialDataSize = len(initial_data),
-		pInitialData    = raw_data(initial_data) if len(initial_data) > 0 else nil,
-	}
-	cache: vk.PipelineCache
-	if vk.CreatePipelineCache(BF_GPU_STATE.vulkan.device, &create_info, nil, &cache) != .SUCCESS {
-		return {}
-	}
-	return cache
-}
-
-// Call after every worker has joined.
-vulkan_pipeline_cache_merge_sources :: proc(sources: []vk.PipelineCache) {
-	if BF_GPU_STATE.vulkan.device == nil do return
-
-	live: [16]vk.PipelineCache
-	count := 0
-	for cache in sources {
-		if cache == {} do continue
-		if count >= len(live) do break
-		live[count] = cache
-		count += 1
-	}
-	if count > 0 && VULKAN_PIPELINE_CACHE != {} {
-		_ = vk.MergePipelineCaches(BF_GPU_STATE.vulkan.device, VULKAN_PIPELINE_CACHE, u32(count), &live[0])
-	}
-	for i in 0 ..< count {
-		vk.DestroyPipelineCache(BF_GPU_STATE.vulkan.device, live[i], nil)
-	}
 }
 
 vulkan_load_pipeline_cache_file :: proc() -> ([]byte, int) {

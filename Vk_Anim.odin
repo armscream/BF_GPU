@@ -209,7 +209,7 @@ vulkan_anim_record :: proc(
 		desc := Compute_Pipeline_Description {
 			name                   = ANIM_STATE_SHADER_PATH,
 			compute_shader         = shader,
-			push_constant_size     = u32(size_of(PC_Anim_State)),
+			push_constant_size     = u32(size_of(u64)), // scratch param pointer
 			descriptor_set_layouts = nil,
 		}
 		pipeline := vulkan_create_compute_pipeline(&desc)
@@ -317,7 +317,9 @@ vulkan_anim_record :: proc(
 			graph_count = u32(len(gpu.anim_graphs)),
 			time        = gpu_skin_now(gpu),
 		}
-		vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, u32(size_of(PC_Anim_State)), cast([^]u8)&pc)
+		if !vulkan_push_scratch_params(cmd_buffer, layout, {.COMPUTE}, &pc, size_of(PC_Anim_State)) {
+			return false
+		}
 
 		groups := (count + ANIM_BLEND_LOCAL_SIZE - 1) / ANIM_BLEND_LOCAL_SIZE
 		if groups == 0 do groups = 1

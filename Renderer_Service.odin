@@ -537,6 +537,7 @@ renderer_service_weather_preview_settings :: proc(out: ^Core.Weather_Preview_Set
 	next.dust = clamp(next.dust, 0.0, 1.0)
 	if u8(next.precip_type) > u8(Core.Precip_Type.Hail) do next.precip_type = .None
 	next.precip_intensity = clamp(next.precip_intensity, 0.0, 1.0)
+	next.temperature_c = clamp(next.temperature_c, Core.WEATHER_THERMAL_MIN_C, Core.WEATHER_THERMAL_MAX_C)
 	next.lightning = clamp(next.lightning, 0.0, 1.0)
 	next.wetness = clamp(next.wetness, 0.0, 1.0)
 	next.snow_cover = clamp(next.snow_cover, 0.0, 1.0)

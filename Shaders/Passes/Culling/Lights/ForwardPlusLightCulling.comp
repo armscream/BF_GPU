@@ -30,7 +30,7 @@
 // is additive, so a correct two-level cull is pixel-identical to the
 // single-level scan.
 
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 1) const uint CULL_WORKGROUP = 64u;
 
 #include "../../../Includes/PushConstants/LightCullingPC.glsl"

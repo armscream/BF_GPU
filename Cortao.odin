@@ -92,6 +92,9 @@ Cortao_State :: struct {
 	packed_layout:     vk.ImageLayout,
 	// Temporary raw occlusion, R8_UNORM, storage-written and sampled.
 	raw_ao:            Post_Target,
+	// Final filtered AO, R8_UNORM storage-written and sampled. Kept separate
+	// from the color-render-target AO so no render target needs STORAGE_BIT.
+	ao_out:            Post_Target,
 
 	// 24x24x16 R16_UNORM occluder lookup table.
 	lut_handle: Gpu_Image_Handle,
@@ -123,9 +126,11 @@ vulkan_format_supports_storage :: proc(format: Image_Format) -> bool {
 	if BF_GPU_STATE.vulkan.physical_device == nil do return false
 	vkf := image_format_to_vk(format)
 	if vkf == .UNDEFINED do return false
-	props: vk.FormatProperties
-	vk.GetPhysicalDeviceFormatProperties(BF_GPU_STATE.vulkan.physical_device, vkf, &props)
-	feat := props.optimalTilingFeatures
+	props2 := vk.FormatProperties2 {
+		sType = .FORMAT_PROPERTIES_2,
+	}
+	vk.GetPhysicalDeviceFormatProperties2(BF_GPU_STATE.vulkan.physical_device, vkf, &props2)
+	feat := props2.formatProperties.optimalTilingFeatures
 	return .STORAGE_IMAGE in feat && .SAMPLED_IMAGE in feat
 }
 
@@ -156,6 +161,7 @@ cortao_destroy_targets :: proc() {
 		vulkan_destroy_image_now(&st.packed_image)
 	}
 	post_chain_destroy_target(&st.raw_ao)
+	post_chain_destroy_target(&st.ao_out)
 	st.packed_layout = .UNDEFINED
 	st.width = 0
 	st.height = 0
@@ -173,10 +179,9 @@ vulkan_cortao_destroy_targets :: proc() {
 cortao_write_set :: proc() -> bool {
 	st := cortao_state()
 	st.set_valid = false
-	if st.set == {} || st.packed_full_view == {} || st.raw_ao.view == {} do return false
+	if st.set == {} || st.packed_full_view == {} || st.raw_ao.view == {} || st.ao_out.view == {} do return false
 
 	chain := &BF_GPU_STATE.vulkan.post_chain
-	if chain.ao.view == {} do return false
 	depth_view := VULKAN_TRADITIONAL_STATE.depth_sample_view
 	if depth_view == {} do depth_view = VULKAN_TRADITIONAL_STATE.depth_image_view
 	if depth_view == {} do return false
@@ -208,7 +213,7 @@ cortao_write_set :: proc() -> bool {
 	infos[7] = {sampler = st.packed_sampler, imageView = st.packed_full_view, imageLayout = .GENERAL}
 	infos[8] = {sampler = st.lut_sampler, imageView = st.lut_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL}
 	infos[9] = {sampler = raw_sampler, imageView = st.raw_ao.view, imageLayout = .GENERAL}
-	infos[10] = {sampler = {}, imageView = chain.ao.view, imageLayout = .GENERAL}
+	infos[10] = {sampler = {}, imageView = st.ao_out.view, imageLayout = .GENERAL}
 
 	writes: [11]vk.WriteDescriptorSet
 	for i in 0 ..< 11 {
@@ -283,6 +288,18 @@ cortao_create_targets :: proc() -> bool {
 	}
 	st.raw_ao = raw
 	st.raw_ao.layout = .UNDEFINED
+	ao_out, ao_out_ok := post_chain_create_target(
+		.R8_Unorm,
+		Image_Extent_2D{width = w, height = h},
+		{.Sampled, .Storage},
+		"Cortao.AOOut",
+	)
+	if !ao_out_ok {
+		cortao_destroy_targets()
+		return false
+	}
+	st.ao_out = ao_out
+	st.ao_out.layout = .UNDEFINED
 	st.packed_layout = .UNDEFINED
 	st.width = w
 	st.height = h
@@ -326,6 +343,7 @@ cortao_build_pipeline :: proc(
 		compute_shader         = shader,
 		push_constant_size     = push_size,
 		descriptor_set_layouts = layouts[:],
+		uses_classic_sets      = true,
 	}
 	pipeline := vulkan_create_compute_pipeline(&desc)
 	if pipeline == nil {
@@ -493,7 +511,7 @@ vulkan_cortao_init :: proc() -> bool {
 		u32(size_of(PC_Cortao_Prepass)), &st.shader_prepass, &st.pipeline_prepass,
 	) && cortao_build_pipeline(
 		"BF_GPU.CortaoMain", "Passes/Post/CortaoMain.comp",
-		u32(size_of(PC_Cortao_Main)), &st.shader_main, &st.pipeline_main,
+		u32(size_of(u64)), &st.shader_main, &st.pipeline_main, // scratch param pointer
 	) && cortao_build_pipeline(
 		"BF_GPU.CortaoFilter", "Passes/Post/CortaoFilter.comp",
 		u32(size_of(PC_Cortao_Filter)), &st.shader_filter, &st.pipeline_filter,
@@ -585,7 +603,6 @@ vulkan_cortao_record :: proc(
 	if cmd == {} || frame_ctx == nil do return false
 	if gpu_low_tier() do return false
 
-	chain := &BF_GPU_STATE.vulkan.post_chain
 	frame_addr := frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
 	if frame_addr == 0 do return false
 
@@ -619,8 +636,7 @@ vulkan_cortao_record :: proc(
 
 	cortao_transition_general(cmd, st.packed_image.image, &st.packed_layout, st.mip_count, 1)
 	cortao_transition_general(cmd, st.raw_ao.image, &st.raw_ao.layout, 1, 1)
-	chain_ao_layout := &chain.ao.layout
-	cortao_transition_general(cmd, chain.ao.image, chain_ao_layout, 1, 1)
+	cortao_transition_general(cmd, st.ao_out.image, &st.ao_out.layout, 1, 1)
 
 	pipeline_prepass, layout_prepass := vulkan_pipeline_vk(st.pipeline_prepass)
 	pipeline_main, layout_main := vulkan_pipeline_vk(st.pipeline_main)
@@ -642,7 +658,7 @@ vulkan_cortao_record :: proc(
 		far_z                            = far_z,
 	}
 	vk.CmdBindPipeline(cmd, .COMPUTE, pipeline_prepass)
-	vk.CmdBindDescriptorSets(cmd, .COMPUTE, layout_prepass, 0, 1, &sets[0], 0, nil)
+	vulkan_descriptor_bind_classic_sets(cmd, .COMPUTE, layout_prepass, 0, 1, &sets[0])
 	vk.CmdPushConstants(cmd, layout_prepass, {.COMPUTE}, 0, u32(size_of(pc_pre)), transmute([^]u8)&pc_pre)
 	vk.CmdDispatch(cmd, (st.width + 7) / 8, (st.height + 7) / 8, 1)
 	post_chain_compute_barrier(cmd)
@@ -665,12 +681,14 @@ vulkan_cortao_record :: proc(
 		power                            = settings.ao_power,
 	}
 	vk.CmdBindPipeline(cmd, .COMPUTE, pipeline_main)
-	vk.CmdBindDescriptorSets(cmd, .COMPUTE, layout_main, 0, 1, &sets[0], 0, nil)
-	vk.CmdPushConstants(cmd, layout_main, {.COMPUTE}, 0, u32(size_of(pc_main)), transmute([^]u8)&pc_main)
+	vulkan_descriptor_bind_classic_sets(cmd, .COMPUTE, layout_main, 0, 1, &sets[0])
+	if !vulkan_push_scratch_params(cmd, layout_main, {.COMPUTE}, &pc_main, size_of(pc_main)) {
+		return false
+	}
 	vk.CmdDispatch(cmd, (st.width + 15) / 16, (st.height + 15) / 16, 1)
 	post_chain_compute_barrier(cmd)
 
-	// Filter: spatial edge-aware blur into the post chain AO target.
+	// Filter: spatial edge-aware blur into CORTAO's sampled AO target.
 	pc_filter := PC_Cortao_Filter {
 		width              = st.width,
 		height             = st.height,
@@ -678,18 +696,18 @@ vulkan_cortao_record :: proc(
 		normal_sensitivity = CORTAO_FILTER_NORMAL_SENSITIVITY,
 	}
 	vk.CmdBindPipeline(cmd, .COMPUTE, pipeline_filter)
-	vk.CmdBindDescriptorSets(cmd, .COMPUTE, layout_filter, 0, 1, &sets[0], 0, nil)
+	vulkan_descriptor_bind_classic_sets(cmd, .COMPUTE, layout_filter, 0, 1, &sets[0])
 	vk.CmdPushConstants(cmd, layout_filter, {.COMPUTE}, 0, u32(size_of(pc_filter)), transmute([^]u8)&pc_filter)
 	vk.CmdDispatch(cmd, (st.width + 7) / 8, (st.height + 7) / 8, 1)
 
 	// Publish AO to the composite fragment shader.
 	vulkan_image_barrier(
-		cmd, chain.ao.image,
+		cmd, st.ao_out.image,
 		{.COMPUTE_SHADER}, {.SHADER_WRITE},
 		{.FRAGMENT_SHADER, .COMPUTE_SHADER}, {.SHADER_READ},
 		.GENERAL, .SHADER_READ_ONLY_OPTIMAL,
 		{.COLOR}, 0, 1, 0, 1,
 	)
-	chain.ao.layout = .SHADER_READ_ONLY_OPTIMAL
+	st.ao_out.layout = .SHADER_READ_ONLY_OPTIMAL
 	return true
 }

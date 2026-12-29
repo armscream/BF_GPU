@@ -48,7 +48,7 @@
 // neighbour imbalance.
 #define TERRAIN_MORPH_SCAN_MARGIN 8
 
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 // std430 mirror of BF_GPU/Terrain.odin Terrain_Cull_Chunk (64 bytes: the ivec4 page
 // gives the struct a 16-byte alignment but the members total 64, so the array stride
@@ -75,7 +75,7 @@ layout(buffer_reference, std430) readonly  buffer TerrainHeightBuffer { float da
 layout(buffer_reference, std430) writeonly buffer TerrainChunkBuffer  { TerrainChunk data[]; };
 layout(buffer_reference, std430) buffer            TerrainCountBuffer  { uint value; };
 
-struct TerrainBuildPC {
+layout(buffer_reference, std430) readonly buffer TerrainBuildPC {
     TerrainHeightBuffer heights;
     TerrainChunkBuffer chunks;
     TerrainCountBuffer count;

@@ -180,14 +180,11 @@ gpu_profile_resolve :: proc(
 		subgroup_size             = subgroup_size,
 	}
 
-	// Descriptor buffer: default-on for capable modern discrete families.
-	// Pascal / GCN / integrated keep the well-trodden descriptor-set path.
-	if fastpath && descriptor_buffer_capable && !integrated {
-		#partial switch family {
-		case .Nvidia_Ampere, .Nvidia_Turing, .AMD_RDNA, .Intel_Xe:
-			p.prefer_descriptor_buffer = true
-		}
-	}
+	// Descriptor buffer stays opt-in (BF_GPU_DESCRIPTOR_BUFFER=1): the
+	// descriptor-set path avoids the LargePipelineLayout cost warnings and
+	// keeps a single descriptor management path across all vendors.
+	// Capability is still recorded for diagnostics and explicit overrides.
+	_ = descriptor_buffer_capable
 
 	// Big shared-memory sort: each element is a key + value pair (8 bytes).
 	// 32 KiB reaches MORTON_MAX_TRANSFORMS (4096) instead of the 16 KiB Vulkan

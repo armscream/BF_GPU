@@ -6,31 +6,21 @@
 
 #include "../SharedGpuTypes.glsl"
 
-// Offsets matter: the cascade-buffer address must land on 32 to match the
-// host struct. The per-cascade matrices live in a storage buffer so the push
-// constant stays small enough for the 128-byte minimum limit.
+// Shadow controls, cascade address and compact-descriptor routing live in
+// FrameGlobalContext. This pushes only the per-draw words so three bound sets
+// plus the push range stay within the small-layout budget.
 struct TraditionalMeshletPassPC {
     FrameContextBuffer frameGlobalContextBufferAddr;
     uint baseDescriptorOffset;
     uint materialRenderType;
     uint disableConeCulling;
-    // 1 = a shadow map was rendered this frame and may be sampled,
-    // 0 = no shadow term. The map itself is a static array binding (set 2).
-    uint shadowEnabled;
     // 0 = swapchain shading, 1 = shadow-map depth only.
     uint renderMode;
-    // Shadow quality preset (0/1/4/9). Selects the PCSS tap count.
-    uint shadowPcfTaps;
-    // Device address of Gpu_Shadow_Cascade_Data (see ShadowCascade.glsl).
-    ShadowCascadeBuffer shadowCascadeBufferAddr;
     // Cascade index the shadow vertex pass renders into.
     uint shadowCascadeIndex;
     // Entity id to shade instead of the instance-buffer entry, or
     // INVALID_INDEX. Used by the sorted transparent per-instance draws.
     uint overrideEntity;
-    // Device address of the compact draw-descriptor index buffer, or 0 when
-    // the indirect draw consumes the sparse candidate commands directly.
-    CompactDescriptorIndexBuffer compactDescriptorBufferAddr;
     // Geometry debug view selector (Core.Debug_View ordinal); 0 = Off.
     uint debugView;
     // Traditional shading toggles (BF_SHADING_*).

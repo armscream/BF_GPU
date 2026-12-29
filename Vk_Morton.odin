@@ -642,11 +642,11 @@ vulkan_morton_bind :: proc(
 	p, layout := vulkan_pipeline_vk(pipeline)
 	if p == {} || layout == {} do return {}, false
 	vk.CmdBindPipeline(cmd, .COMPUTE, p)
-	vulkan_descriptor_bind_sets(cmd, .COMPUTE, layout, 2, 1, frame_index)
+	vulkan_descriptor_bind_sets(cmd, .COMPUTE, layout, 2, 1, frame_index, true)
 	return layout, true
 }
 
-// Orders previous compute writes before vkCmdFillBuffer rewrites the buffers.
+// Orders previous compute writes before the sentinel clear rewrites the buffers.
 @(private)
 vulkan_morton_barrier_compute_to_transfer :: proc(cmd: vk.CommandBuffer) {
 	barrier := vk.MemoryBarrier2 {
@@ -715,8 +715,8 @@ vulkan_morton_build :: proc(
 	sort_bytes := vk.DeviceSize(sort_count) * 8
 	if keys_buffer != {} && values_buffer != {} {
 		vulkan_morton_barrier_compute_to_transfer(cmd_buffer)
-		vk.CmdFillBuffer(cmd_buffer, keys_buffer, 0, sort_bytes, 0xFFFFFFFF)
-		vk.CmdFillBuffer(cmd_buffer, values_buffer, vk.DeviceSize(MORTON_COUNTER_INDEX) * 4, 4, 0)
+		vulkan_cmd_fill_buffer(cmd_buffer, keys_buffer, 0, sort_bytes, 0xFFFFFFFF)
+		vulkan_cmd_fill_buffer(cmd_buffer, values_buffer, vk.DeviceSize(MORTON_COUNTER_INDEX) * 4, 4, 0)
 		vulkan_morton_barrier_transfer_to_compute(cmd_buffer)
 	}
 

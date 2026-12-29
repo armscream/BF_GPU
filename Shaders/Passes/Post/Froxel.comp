@@ -19,7 +19,6 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(push_constant) uniform PushConstants {
     FrameContextBuffer frameGlobalContextBufferAddr;
-    ShadowCascadeBuffer shadowCascadeBufferAddr;
     FroxelGridBuffer froxelBufferAddr;
     uint width;
     uint height;
@@ -259,7 +258,7 @@ void main() {
     sunDir = normalize(sunDir);
     vec3 sunRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
     if (dot(sunRadiance, sunRadiance) < 1e-4) sunRadiance = vec3(1.0);
-    bool moonKey = (ctx.data.skyFlags & 2u) != 0u && atmo.sunDir.y <= 0.02;
+    bool moonKey = (ctx.data.skyFlags & 2u) != 0u && atmo.sunDir.y <= 0.02 && atmo.moonDir.y > 0.02;
     if (moonKey) {
         sunDir = bf_atmo_moon_dir(atmo);
         sunRadiance = bf_atmo_moon_radiance(atmo) * bf_atmo_night_factor(atmo);
@@ -292,7 +291,7 @@ void main() {
     float phase = bf_atmo_two_lobe_phase(mu, baseAniso);
     float shadow = 1.0;
     if (!moonKey) {
-        shadow = froxel_shadow(worldPos, depth, pc.shadowCascadeBufferAddr);
+        shadow = froxel_shadow(worldPos, depth, ctx.data.shadowCascadeBufferAddr);
     }
     if ((ctx.data.skyFlags & 4u) != 0u) {
         shadow *= bf_cloud_shadow_visibility(ctx, worldPos, sunDir, atmo);

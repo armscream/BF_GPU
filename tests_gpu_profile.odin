@@ -35,7 +35,7 @@ gpu_profile_rtx_3080_takes_modern_fast_paths :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.vendor, Gpu_Vendor.Nvidia)
 	testing.expect_value(t, p.family, Gpu_Family.Nvidia_Ampere)
 	testing.expect(t, p.discrete)
-	testing.expect(t, p.prefer_descriptor_buffer)
+	testing.expect(t, !p.prefer_descriptor_buffer)
 	testing.expect(t, p.prefer_big_shared_sort)
 	testing.expect(t, p.prefer_async_compute)
 	testing.expect_value(t, p.preferred_compute_workgroup, u32(32))
@@ -58,7 +58,7 @@ gpu_profile_amd_uses_wavefront_sized_workgroup :: proc(t: ^testing.T) {
 	p := gpu_profile_resolve(PCI_AMD, RX_6800_ID, false, true, true, 64 * 1024, 64, true)
 	testing.expect_value(t, p.vendor, Gpu_Vendor.AMD)
 	testing.expect_value(t, p.family, Gpu_Family.AMD_RDNA)
-	testing.expect(t, p.prefer_descriptor_buffer)
+	testing.expect(t, !p.prefer_descriptor_buffer)
 	testing.expect(t, p.prefer_async_compute)
 	testing.expect_value(t, p.preferred_compute_workgroup, u32(64))
 }

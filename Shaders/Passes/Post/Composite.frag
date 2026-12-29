@@ -179,6 +179,7 @@ vec4 bf_froxel_sample(FrameContextBuffer ctx, vec2 uv, float viewDepth, float ne
     return mix(v0, v1, fz);
 }
 
+vec3 bf_light_complexity() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     if (!BF_BUFFER_PRESENT(ctx.data.forwardPlusClusterRangeBufferAddr) || ctx.data.tileSize == 0u ||
         ctx.data.clusterSliceCount == 0u) {
@@ -256,16 +257,11 @@ vec3 bf_lightning_effect(
             havePrev = false;
         }
     }
-    float core = 1.0 - smoothstep(0.6, 2.0, minDist);
-    float glow = exp(-minDist / 12.0) * 0.28;
-    float halo = 0.0;
-    vec4 topClip = cam.viewProjVulkan * vec4(anchor.x, topY, anchor.z, 1.0);
-    if (topClip.w > 1e-4) {
-        vec2 topP = (topClip.xy / topClip.w * 0.5 + 0.5) * screenSize;
-        float d = length(pixel - topP);
-        halo = exp(-d / max(0.12 * min(screenSize.x, screenSize.y), 1.0)) * 0.28;
-    }
-    float strength = core * 1.8 + glow + halo;
+    // Crisp emissive bolt with a tight blue-white glow; the scene lighting flash
+    // is handled by the sky/surface/fog shaders so this only draws the strike.
+    float core = 1.0 - smoothstep(0.7, 2.4, minDist);
+    float glow = exp(-minDist / 7.0) * 0.22;
+    float strength = core * 1.8 + glow;
     return bf_weather_lightning_colour(seed) * (intensity * strength);
 }
 
@@ -429,13 +425,13 @@ void main() {
         scene = scene * analyticFog.a + analyticFog.rgb;
     } else if (!froxel_active) {
         vec4 fog = bf_height_fog_term(
-            sampleUV, sceneDepth, fogCtx, 1.0, pc.shadowCascadeBufferAddr,
+            sampleUV, sceneDepth, fogCtx, 1.0, fogCtx.data.shadowCascadeBufferAddr,
             compositeShadow, compositeShadowDynamic);
         scene = scene * fog.a + fog.rgb;
     } else if (fogCtx.data.fogHeightFogBlend > 0.0) {
         vec4 fog = bf_height_fog_term(
             sampleUV, sceneDepth, fogCtx, fogCtx.data.fogHeightFogBlend,
-            pc.shadowCascadeBufferAddr, compositeShadow, compositeShadowDynamic);
+            fogCtx.data.shadowCascadeBufferAddr, compositeShadow, compositeShadowDynamic);
         scene = scene * fog.a + fog.rgb;
     }
     if (godrays_active) {
@@ -458,19 +454,19 @@ void main() {
 
     // Display-referred colour grading. The neutral values take the same path as
     // the pre-grading composite so default output stays byte-identical.
-    if (pc.colorSaturation != 1.0 || pc.colorContrast != 1.0 ||
-        pc.colorBrightness != 0.0 || pc.colorGamma != 1.0 ||
-        pc.vignetteIntensity > 0.0 ||
-        pc.colorTintR != 1.0 || pc.colorTintG != 1.0 || pc.colorTintB != 1.0) {
-        color *= vec3(pc.colorTintR, pc.colorTintG, pc.colorTintB);
-        color += vec3(pc.colorBrightness);
-        color = (color - vec3(0.5)) * pc.colorContrast + vec3(0.5);
+    if (fogCtx.data.postColorSaturation != 1.0 || fogCtx.data.postColorContrast != 1.0 ||
+        fogCtx.data.postColorBrightness != 0.0 || fogCtx.data.postColorGamma != 1.0 ||
+        fogCtx.data.postVignetteIntensity > 0.0 ||
+        fogCtx.data.postColorTintR != 1.0 || fogCtx.data.postColorTintG != 1.0 || fogCtx.data.postColorTintB != 1.0) {
+        color *= vec3(fogCtx.data.postColorTintR, fogCtx.data.postColorTintG, fogCtx.data.postColorTintB);
+        color += vec3(fogCtx.data.postColorBrightness);
+        color = (color - vec3(0.5)) * fogCtx.data.postColorContrast + vec3(0.5);
         float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-        color = mix(vec3(luma), color, pc.colorSaturation);
-        color = pow(max(color, vec3(0.0)), vec3(1.0 / max(pc.colorGamma, 0.01)));
+        color = mix(vec3(luma), color, fogCtx.data.postColorSaturation);
+        color = pow(max(color, vec3(0.0)), vec3(1.0 / max(fogCtx.data.postColorGamma, 0.01)));
         float d = length(outUV * 2.0 - vec2(1.0)) * 0.70710678;
-        float vig = smoothstep(clamp(pc.vignetteRadius, 0.0, 0.99), 1.0, d);
-        color *= 1.0 - clamp(pc.vignetteIntensity, 0.0, 1.0) * vig;
+        float vig = smoothstep(clamp(fogCtx.data.postVignetteRadius, 0.0, 0.99), 1.0, d);
+        color *= 1.0 - clamp(fogCtx.data.postVignetteIntensity, 0.0, 1.0) * vig;
         color = clamp(color, 0.0, 1.0);
     }
     // Lightning is a post-process effect applied after tonemapping, so it reads

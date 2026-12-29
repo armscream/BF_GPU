@@ -92,8 +92,9 @@ void main() {
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
             return;
         }
-        // Splashes only appear on standing water: mirror the surface puddle mask
-        // (patch noise, flatness and depression) so dry terrain stays dry.
+        // Mild splashes land on any exposed ground; standing water turns them
+        // into stronger, larger puddle ripples. Mirror the surface puddle mask
+        // (patch noise, flatness and pooling) to tell the two apart.
         vec3 groundN = vec3(0.0, 1.0, 0.0);
         if (ctx.data.terrainHeightValid != 0u) {
             const float E = 0.5;
@@ -108,13 +109,10 @@ void main() {
         float waterNoise = bf_weather_cover_noise(
             center, puddleWind, 5.6, 2.9, vec2(9.4, 5.1), 677);
         float pool = bf_weather_puddle_mask(ctx.data, center, groundN, waterNoise);
-        if (pool <= 0.02) {
-            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-            return;
-        }
+        float puddle = smoothstep(0.02, 0.50, pool);
         float mod = clamp(
             intensity * bf_weather_precip_modulation(ctx.data, center.xz, time), 0.0, 1.0);
-        float size = mix(0.05, 0.26, phase);
+        float size = mix(mix(0.035, 0.12, phase), mix(0.07, 0.30, phase), puddle);
         vec2 corner = PRECIP_CORNERS[gl_VertexIndex % 6u];
         vec3 pos = center + vec3(corner.x * size, 0.0, corner.y * size);
         float dist = length(pos - eye);
@@ -122,16 +120,18 @@ void main() {
         float edge = max(abs(offs.x) / radius, abs(offs.y) / radius);
         float edgeFade = 1.0 - smoothstep(0.70, 1.0, edge);
         float lifeFade = smoothstep(0.0, 0.10, phase) * (1.0 - smoothstep(0.72, 1.0, phase));
-        float fade = nearFade * edgeFade * lifeFade * coverage * clamp(pool, 0.0, 1.0) *
-                     clamp(0.35 + 0.65 * mod, 0.0, 1.0);
+        float fade = nearFade * edgeFade * lifeFade * coverage *
+                     clamp(0.35 + 0.65 * mod, 0.0, 1.0) * mix(0.55, 1.0, puddle);
 
         float daylight = bf_atmo_precip_light_scale(ctx);
         outUV = corner;
         vec3 splashColour = precipType == BF_PRECIP_HAIL
             ? vec3(0.80, 0.88, 0.96)
             : vec3(0.74, 0.82, 0.94);
-        outColor = vec4(splashColour * daylight, 0.55 * fade);
-        outShape = 2.0 + phase;
+        float splashAlpha = mix(0.26, 0.58, puddle);
+        outColor = vec4(splashColour * daylight, splashAlpha * fade);
+        // 2.x = mild ground splash, 3.x = puddle ripple (fragment chooses style).
+        outShape = (puddle > 0.5 ? 3.0 : 2.0) + phase;
         outViewDepth = -(cam.view * vec4(pos, 1.0)).z;
         gl_Position = cam.viewProjVulkan * vec4(pos, 1.0);
         return;

@@ -485,7 +485,7 @@ void main() {
             vec3 L = normalize(light.directionIntensity.xyz);
             float NoL = max(dot(n, L), 0.0);
             float shadow = (light.flags.y != 0u)
-                ? bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, pc.shadowCascadeBufferAddr, inWorldPos, n, NoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u)
+                ? bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr, inWorldPos, n, NoL, viewDepth, gl_FragCoord.xy, int(ctxRef.data.shadowPcfTaps), ctxRef.data.shadowEnabled != 0u)
                 : 1.0;
             if ((ctxRef.data.skyFlags & 4u) != 0u) {
                 shadow *= bf_cloud_shadow_visibility(
@@ -503,7 +503,7 @@ void main() {
         // Composite.frag; the resolved sun radiance is zero there.
         bool moonKey = proceduralSky && atmo.sunDir.y <= 0.02;
         if (!moonKey) {
-            float shadow_sun = bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, pc.shadowCascadeBufferAddr, inWorldPos, n, keyNoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u);
+            float shadow_sun = bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr, inWorldPos, n, keyNoL, viewDepth, gl_FragCoord.xy, int(ctxRef.data.shadowPcfTaps), ctxRef.data.shadowEnabled != 0u);
             if ((ctxRef.data.skyFlags & 4u) != 0u) {
                 shadow_sun *= bf_cloud_shadow_visibility(ctxRef, inWorldPos, keyL, atmo);
             }
@@ -516,11 +516,11 @@ void main() {
         // fitted to the moon once moonKey is set, so it can shadow this term too.
         if (proceduralSky && moonNight > 0.001) {
             vec3 moonL = bf_atmo_moon_dir(atmo);
-            vec3 moonRad = bf_atmo_moon_radiance(atmo) * moonNight;
+            vec3 moonRad = bf_atmo_moon_radiance(atmo) * moonNight * bf_atmo_moon_up(atmo);
             float moonShadow = 1.0;
             if (moonKey) {
                 float moonNoL = max(dot(n, moonL), 0.0);
-                moonShadow = bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, pc.shadowCascadeBufferAddr, inWorldPos, n, moonNoL, viewDepth, gl_FragCoord.xy, int(pc.shadowPcfTaps), pc.shadowEnabled != 0u);
+                moonShadow = bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr, inWorldPos, n, moonNoL, viewDepth, gl_FragCoord.xy, int(ctxRef.data.shadowPcfTaps), ctxRef.data.shadowEnabled != 0u);
             }
             if ((ctxRef.data.skyFlags & 4u) != 0u) {
                 moonRad *= bf_cloud_shadow_visibility(ctxRef, inWorldPos, moonL, atmo);
@@ -636,14 +636,28 @@ void main() {
             mat.emissiveTexture, uv, vec4(0.0)).rgb;
     }
 
+    // Lightning flash: a brief blue-white light from the strike's cloud anchor
+    // plus a soft fill so shaded faces brighten instead of overlaying grey.
+    vec3 lightning = vec3(0.0);
+    if (ctxRef.data.weatherLightning > 0.001) {
+        vec3 flashRad = bf_weather_lightning_surface_light(ctxRef.data);
+        vec3 flashEye;
+        if (bf_weather_camera_eye(ctxRef.data, flashEye)) {
+            vec3 flashL = bf_weather_lightning_light_dir(ctxRef.data, flashEye, inWorldPos);
+            lightning = eval_direct_light(
+                n, V, NoV, flashL, flashRad, diffuse_color, F0, metallic, alphaR, 1.0);
+        }
+        lightning += diffuse_color * flashRad * 0.18;
+    }
+
     // Scene-referred output: exposure and ACES live in the composite pass so
     // the bloom chain operates on linear radiance.
-    vec3 color = direct + ambient + specular_env + emissive;
+    vec3 color = direct + ambient + specular_env + emissive + lightning;
 
     // Premultiplied alpha: the reflection term is already an opaque
     // contribution, while the lit albedo is attenuated by the source alpha.
     if (IS_TRANSPARENT(mat)) {
-        vec3 premul = (direct + ambient + emissive) * alpha + specular_env;
+        vec3 premul = (direct + ambient + emissive + lightning) * alpha + specular_env;
         outColor = vec4(premul, alpha);
     } else {
         // Only opted-in materials emit <1 alpha; every other opaque fragment

@@ -20,7 +20,7 @@
 // (no intra-dispatch reset race).
 
 // Wavefront-sized via specialization constant (constant_id = 0).
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 // Shadow caster regions appended after the material regions (see
 // Gpu_Types.odin COMPACT_CLASS_SHADOW_*).
@@ -49,8 +49,9 @@ struct DrawGroup {
 layout(buffer_reference, std430) readonly restrict buffer DrawGroupBuffer { DrawGroup data[]; };
 
 // Addresses are typed buffer references (the same 8 bytes as the host u64
-// fields), so the shader needs no 64-bit integer capability.
-layout(push_constant) uniform PushConstants {
+// fields), so the shader needs no 64-bit integer capability. The block is
+// reached through an 8-byte push pointer to keep the pipeline layout small.
+layout(buffer_reference, std430) readonly restrict buffer DrawCompactionPC {
     VkDrawIndexedIndirectBuffer indirectCommandBufferAddr;
     VkDrawIndexedIndirectBuffer compactCommandBufferAddr;
     CompactDescriptorIndexBuffer compactDescriptorBufferAddr;
@@ -58,7 +59,11 @@ layout(push_constant) uniform PushConstants {
     DrawGroupBuffer drawGroupBufferAddr;
     uint groupCount;
     uint compactClassCapacity;
-} pc;
+};
+
+layout(push_constant) uniform PushConstants {
+    DrawCompactionPC pc;
+};
 
 void main() {
     uint group = gl_GlobalInvocationID.x;

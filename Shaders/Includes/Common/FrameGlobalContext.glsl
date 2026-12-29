@@ -19,6 +19,7 @@
 #include "Model.glsl"
 #include "MortonPacked.glsl"
 #include "StaticChunk.glsl"
+#include "ShadowCascade.glsl"
 #include "Transform.glsl"
 
 // Virtual-texture feedback SSBO. data[0]=count (atomically incremented),
@@ -539,6 +540,30 @@ struct FrameGlobalContext {
 	    float weatherRoofSlopeX;
 	    float weatherRoofSlopeZ;
 	    float weatherRoofRefY;
+
+	    // Per-frame shadow controls and routing shared by traditional and post
+	    // passes.
+	    CompactDescriptorIndexBuffer compactDescriptorBufferAddr;
+	    ShadowCascadeBuffer shadowCascadeBufferAddr;
+	    uint shadowPcfTaps;
+	    uint shadowEnabled;
+
+	    // Display-referred colour grading applied by the composite this frame.
+	    float postColorSaturation;
+	    float postColorContrast;
+	    float postColorBrightness;
+	    float postColorGamma;
+	    float postVignetteIntensity;
+	    float postVignetteRadius;
+	    float postColorTintR;
+	    float postColorTintG;
+	    float postColorTintB;
+	    // Moon direction (world space, pointing toward the moon) for the active
+	    // day clock and lunar phase.
+	    float skyMoonDirX;
+	    float skyMoonDirY;
+	    float skyMoonDirZ;
+	    float skyMoonDirPad;
 	};
 
 #ifndef __cplusplus

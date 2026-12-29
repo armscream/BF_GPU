@@ -1,4 +1,4 @@
-// Cascaded directional shadow map and PCSS receiver data. D32_SFLOAT array of
+// Cascaded directional shadow map and PCSS receiver data. D24_UNORM_S8_UINT array of
 // SHADOW_CASCADE_MAX layers; cascades fit the camera frustum slices with a
 // practical split scheme, snap centres to light-space texel grid, and render the
 // compact caster list once per cascade. Traditional.vert is reused with
@@ -134,7 +134,7 @@ shadow_create_map :: proc(
 	ok: bool,
 ) {
 	desc := image_description_default(
-		.D32_Sfloat,
+		.D24_Unorm_S8_Uint,
 		{width = size, height = size},
 		{.Depth_Stencil_Attachment, .Sampled, .Transfer_Src},
 	)
@@ -154,12 +154,12 @@ shadow_create_map :: proc(
 		return
 	}
 
-	array_desc := image_view_description_default(handle, .View_2D_Array, .D32_Sfloat)
+	array_desc := image_view_description_default(handle, .View_2D_Array, .D24_Unorm_S8_Uint)
 	array_desc.base_mip = 0
 	array_desc.mip_count = 1
 	array_desc.base_layer = 0
 	array_desc.layer_count = SHADOW_CASCADE_MAX
-	av, array_ok := vulkan_create_image_view_for_image(img_entry, array_desc)
+	av, array_ok := vulkan_create_image_view_for_image(img_entry, array_desc, {.DEPTH})
 	if !array_ok || av == {} {
 		log.error("[BF_GPU/Vulkan] shadow: array view creation failed")
 		shadow_destroy_map(handle, {}, {})
@@ -169,7 +169,7 @@ shadow_create_map :: proc(
 	array_view = av
 
 	for i in 0 ..< SHADOW_CASCADE_MAX {
-		view_desc := image_view_description_default(handle, .View_2D, .D32_Sfloat)
+		view_desc := image_view_description_default(handle, .View_2D, .D24_Unorm_S8_Uint)
 		view_desc.base_mip = 0
 		view_desc.mip_count = 1
 		view_desc.base_layer = u32(i)
@@ -285,6 +285,47 @@ vulkan_shadow_init :: proc() -> bool {
 	st.maps_cleared         = false
 	st.map_size             = map_size
 
+	// The post-chain descriptor set samples both maps as SHADER_READ_ONLY even
+	// before the first shadow pass writes them; prime their layout so early
+	// frames never bind an UNDEFINED-layout descriptor.
+	if pool := vulkan_asset_upload_pool(); pool != {} {
+		cmd: vk.CommandBuffer
+		alloc_info := vk.CommandBufferAllocateInfo {
+			sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+			commandPool        = pool,
+			level              = .PRIMARY,
+			commandBufferCount = 1,
+		}
+		if vk.AllocateCommandBuffers(BF_GPU_STATE.vulkan.device, &alloc_info, &cmd) == .SUCCESS {
+			defer vk.FreeCommandBuffers(BF_GPU_STATE.vulkan.device, pool, 1, &cmd)
+			if vulkan_begin_command_buffer(cmd) {
+				for image in ([2]vk.Image{static_image, dynamic_image}) {
+					// Initialise through the depth-attachment layout first: a direct
+					// UNDEFINED -> SHADER_READ_ONLY_OPTIMAL transition is flagged by
+					// best practices.
+					vulkan_image_barrier(
+						cmd, image,
+						{.TOP_OF_PIPE}, {},
+						{.FRAGMENT_SHADER, .COMPUTE_SHADER}, {},
+						.UNDEFINED, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL, {.DEPTH, .STENCIL},
+						layer_count = SHADOW_CASCADE_MAX,
+					)
+					vulkan_image_barrier(
+						cmd, image,
+						{.FRAGMENT_SHADER, .COMPUTE_SHADER}, {},
+						{.FRAGMENT_SHADER, .COMPUTE_SHADER}, {.SHADER_READ},
+						.DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL, {.DEPTH, .STENCIL},
+						layer_count = SHADOW_CASCADE_MAX,
+					)
+				}
+				if vulkan_end_command_buffer(cmd) && vulkan_submit_graphics_and_wait(cmd) {
+					st.static_layout = .SHADER_READ_ONLY_OPTIMAL
+					st.dynamic_layout = .SHADER_READ_ONLY_OPTIMAL
+				}
+			}
+		}
+	}
+
 	st.initialized    = true
 	log.infof(
 		"[BF_GPU/Vulkan] shadow maps ready (%d² x %d cascades, static+dynamic, bindless=0x%08X)",
@@ -317,7 +358,7 @@ vulkan_shadow_build_pipeline :: proc() -> bool {
 		push_constant_size     = TR_PC_BYTE_SIZE,
 		descriptor_set_layouts = vulkan_descriptor_pipeline_layouts(),
 		color_formats          = nil,
-		depth_format           = .D32_SFLOAT,
+		depth_format           = .D24_UNORM_S8_UINT,
 		depth_test             = true,
 		depth_write            = true,
 		// Non-zero factors enable depthBiasEnable so the per-cascade
@@ -456,7 +497,12 @@ shadow_light_direction :: proc() -> (d: mth.Vec3, ok: bool) {
 		if sun := BF_GPU_STATE.module.resolved_sun_dir; sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2] > 1e-6 {
 			d = sun
 			if BF_GPU_STATE.module.procedural_sky && sun[1] <= 0.02 {
-				d = Core.atmosphere_moon_direction(sun)
+				mod := &BF_GPU_STATE.module
+				moon := Core.atmosphere_moon_direction(
+					mod.effective_atmosphere, mod.weather_climate, mod.weather.moon_phase)
+				// Only fit the cascades to the moon while it is actually above the
+				// horizon; a moon below it lights nothing.
+				if moon[1] > 0.02 do d = moon
 			}
 		}
 	}
@@ -728,7 +774,7 @@ shadow_transition_map :: proc(
 			{.TOP_OF_PIPE}, {},
 			{.EARLY_FRAGMENT_TESTS, .LATE_FRAGMENT_TESTS},
 			{.DEPTH_STENCIL_ATTACHMENT_WRITE, .DEPTH_STENCIL_ATTACHMENT_READ},
-			.UNDEFINED, target, {.DEPTH},
+			.UNDEFINED, target, {.DEPTH, .STENCIL},
 			layer_count = SHADOW_CASCADE_MAX,
 		)
 	} else {
@@ -744,7 +790,7 @@ shadow_transition_map :: proc(
 		}
 		vulkan_image_barrier(
 			cmd, image, src_stage, src_access, dst_stage, dst_access,
-			from, target, {.DEPTH}, layer_count = SHADOW_CASCADE_MAX,
+			from, target, {.DEPTH, .STENCIL}, layer_count = SHADOW_CASCADE_MAX,
 		)
 	}
 	layout^ = target
@@ -757,13 +803,13 @@ shadow_clear_map_layers :: proc(
 	layout: ^vk.ImageLayout,
 	render_views: [SHADOW_CASCADE_MAX]vk.ImageView,
 ) {
-	shadow_transition_map(cmd, image, layout, .DEPTH_ATTACHMENT_OPTIMAL)
+	shadow_transition_map(cmd, image, layout, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
 	map_size := VULKAN_SHADOW_STATE.map_size
 	for cascade in 0 ..< SHADOW_CASCADE_MAX {
 		depth_attachment := vk.RenderingAttachmentInfo {
 			sType       = .RENDERING_ATTACHMENT_INFO,
 			imageView   = render_views[cascade],
-			imageLayout = .DEPTH_ATTACHMENT_OPTIMAL,
+			imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
 			loadOp      = .CLEAR,
 			storeOp     = .STORE,
 			clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
@@ -778,6 +824,7 @@ shadow_clear_map_layers :: proc(
 			colorAttachmentCount = 0,
 			pColorAttachments    = nil,
 			pDepthAttachment     = &depth_attachment,
+			pStencilAttachment   = &depth_attachment,
 		}
 		vk.CmdBeginRendering(cmd, &rendering_info)
 		vk.CmdEndRendering(cmd)
@@ -1049,7 +1096,7 @@ vulkan_shadow_record :: proc(
 	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT do return false
 	if !shadow_write_cascade_data(fid) do return false
-	cascade_buffer_addr := st.cascade_buffers[fid].device_address
+
 
 	map_size := st.map_size
 	viewport := vk.Viewport {
@@ -1068,20 +1115,28 @@ vulkan_shadow_record :: proc(
 	recorded := false
 
 	if any_static {
-		shadow_transition_map(cmd_buffer, st.image, &st.static_layout, .DEPTH_ATTACHMENT_OPTIMAL)
-		vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, pipeline)
+		shadow_transition_map(cmd_buffer, st.image, &st.static_layout, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+	}
+	if any_dynamic {
+		shadow_transition_map(cmd_buffer, st.dynamic_image, &st.dynamic_layout, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+	}
+	if any_static || any_dynamic {
+		vulkan_cmd_bind_graphics(cmd_buffer, pipeline)
 		vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
 		vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
 		vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
 		if ib := traditional_index_buffer(); ib != {} {
 			vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
 		}
+	}
+
+	if any_static {
 		for i in 0 ..< int(count) {
 			if !static_needs[i] do continue
 			depth_attachment := vk.RenderingAttachmentInfo {
 				sType       = .RENDERING_ATTACHMENT_INFO,
 				imageView   = st.render_views[i],
-				imageLayout = .DEPTH_ATTACHMENT_OPTIMAL,
+				imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
 				loadOp      = .CLEAR,
 				storeOp     = .STORE,
 				clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
@@ -1096,6 +1151,7 @@ vulkan_shadow_record :: proc(
 				colorAttachmentCount = 0,
 				pColorAttachments    = nil,
 				pDepthAttachment     = &depth_attachment,
+				pStencilAttachment   = &depth_attachment,
 			}
 			vk.CmdBeginRendering(cmd_buffer, &rendering_info)
 			texel := st.texel_worlds[i]
@@ -1104,51 +1160,29 @@ vulkan_shadow_record :: proc(
 			pc := PC_Traditional_Meshlet_Pass {
 				frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 				render_mode                      = TR_MODE_SHADOW,
-				shadow_enabled                   = 0,
-				shadow_cascade_buffer_addr       = u64(cascade_buffer_addr),
 				shadow_cascade_index             = u32(i),
 				override_entity                  = INVALID_INDEX,
 			}
 			if compaction_active {
-				pc.compact_descriptor_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command_Descriptor].device_addr
 				if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_STATIC, layout, &pc) {
 					recorded = true
 				}
 			} else if indirect_count_record_traditional(cmd_buffer, frame_ctx, TR_DRAW_CLASS_ALL, layout, &pc) {
 				recorded = true
 			}
-			if terrain_mesh_record_shadow(cmd_buffer, st.light_view_projs[i]) {
-				recorded = true
-			}
-			vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, pipeline)
-			vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
-			vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
-			vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
-			if ib := traditional_index_buffer(); ib != {} {
-				vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
-			}
 			vk.CmdEndRendering(cmd_buffer)
 			st.static_layer_valid[i] = true
 			st.diag_static_updates += 1
 		}
-		shadow_transition_map(cmd_buffer, st.image, &st.static_layout, .SHADER_READ_ONLY_OPTIMAL)
 	}
 
 	if any_dynamic {
-		shadow_transition_map(cmd_buffer, st.dynamic_image, &st.dynamic_layout, .DEPTH_ATTACHMENT_OPTIMAL)
-		vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, pipeline)
-		vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
-		vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
-		vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
-		if ib := traditional_index_buffer(); ib != {} {
-			vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
-		}
 		for i in 0 ..< int(count) {
 			if !dynamic_needs[i] do continue
 			depth_attachment := vk.RenderingAttachmentInfo {
 				sType       = .RENDERING_ATTACHMENT_INFO,
 				imageView   = st.dynamic_render_views[i],
-				imageLayout = .DEPTH_ATTACHMENT_OPTIMAL,
+				imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
 				loadOp      = .CLEAR,
 				storeOp     = .STORE,
 				clearValue  = vk.ClearValue{depthStencil = vk.ClearDepthStencilValue{depth = 1.0, stencil = 0}},
@@ -1163,6 +1197,7 @@ vulkan_shadow_record :: proc(
 				colorAttachmentCount = 0,
 				pColorAttachments    = nil,
 				pDepthAttachment     = &depth_attachment,
+				pStencilAttachment   = &depth_attachment,
 			}
 			vk.CmdBeginRendering(cmd_buffer, &rendering_info)
 			texel := st.texel_worlds[i]
@@ -1171,13 +1206,10 @@ vulkan_shadow_record :: proc(
 			pc := PC_Traditional_Meshlet_Pass {
 				frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 				render_mode                      = TR_MODE_SHADOW,
-				shadow_enabled                   = 0,
-				shadow_cascade_buffer_addr       = u64(cascade_buffer_addr),
 				shadow_cascade_index             = u32(i),
 				override_entity                  = INVALID_INDEX,
 			}
 			if compaction_active {
-				pc.compact_descriptor_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command_Descriptor].device_addr
 				// Cascade 0 refreshes every frame with every dynamic class; cascade 1
 				// skips fronds (every 2 frames); cascade 2 draws only foliage (every 4
 				// frames). Farther cascades have no dynamic layer.
@@ -1201,6 +1233,39 @@ vulkan_shadow_record :: proc(
 			st.diag_dynamic_updates += 1
 		}
 		shadow_transition_map(cmd_buffer, st.dynamic_image, &st.dynamic_layout, .SHADER_READ_ONLY_OPTIMAL)
+	}
+
+	// Terrain casters use a separate shadow pipeline. Reopen each updated static
+	// cascade with LOAD so the terrain pipeline is bound once for all cascades.
+	if any_static {
+		for i in 0 ..< int(count) {
+			if !static_needs[i] do continue
+			depth_attachment := vk.RenderingAttachmentInfo {
+				sType       = .RENDERING_ATTACHMENT_INFO,
+				imageView   = st.render_views[i],
+				imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+				loadOp      = .LOAD,
+				storeOp     = .STORE,
+			}
+			rendering_info := vk.RenderingInfo {
+				sType = .RENDERING_INFO,
+				renderArea = vk.Rect2D {
+					offset = vk.Offset2D{x = 0, y = 0},
+					extent = vk.Extent2D{width = map_size, height = map_size},
+				},
+				layerCount           = 1,
+				colorAttachmentCount = 0,
+				pColorAttachments    = nil,
+				pDepthAttachment     = &depth_attachment,
+				pStencilAttachment   = &depth_attachment,
+			}
+			vk.CmdBeginRendering(cmd_buffer, &rendering_info)
+			if terrain_mesh_record_shadow(cmd_buffer, st.light_view_projs[i]) {
+				recorded = true
+			}
+			vk.CmdEndRendering(cmd_buffer)
+		}
+		shadow_transition_map(cmd_buffer, st.image, &st.static_layout, .SHADER_READ_ONLY_OPTIMAL)
 	}
 
 	st.valid_this_frame = st.maps_cleared

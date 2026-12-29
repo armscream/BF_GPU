@@ -1362,9 +1362,34 @@ Gpu_Frame_Global_Context :: struct {
 	weather_roof_slope_x:          f32,
 	weather_roof_slope_z:          f32,
 	weather_roof_ref_y:            f32,
+
+	// Per-frame shadow controls and routing shared by traditional and post
+	// passes; avoids repeating them in every push-constant block.
+	compact_descriptor_buffer_addr: u64,
+	shadow_cascade_buffer_addr:      u64,
+	shadow_pcf_taps:                u32,
+	shadow_enabled:                 u32,
+
+	// Display-referred colour grading applied by the composite this frame.
+	post_color_saturation:          f32,
+	post_color_contrast:            f32,
+	post_color_brightness:          f32,
+	post_color_gamma:               f32,
+	post_vignette_intensity:        f32,
+	post_vignette_radius:           f32,
+	post_color_tint_r:              f32,
+	post_color_tint_g:              f32,
+	post_color_tint_b:              f32,
+
+	// Moon direction (world space, pointing toward the moon) for the active day
+	// clock and lunar phase; mirrors bf_atmo_moon_dir in Atmosphere.glsl.
+	sky_moon_dir_x:                 f32,
+	sky_moon_dir_y:                 f32,
+	sky_moon_dir_z:                 f32,
+	_sky_moon_dir_pad:              f32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 2096)
+#assert(size_of(Gpu_Frame_Global_Context) == 2176)
 #assert(offset_of(Gpu_Frame_Global_Context, forward_plus_full_pool) == 1872)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_time) == 1880)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_ambient_temp_c) == 1884)
@@ -1413,6 +1438,12 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, weather_roof_slope_x) == 2084)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_roof_slope_z) == 2088)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_roof_ref_y) == 2092)
+#assert(offset_of(Gpu_Frame_Global_Context, compact_descriptor_buffer_addr) == 2096)
+#assert(offset_of(Gpu_Frame_Global_Context, shadow_cascade_buffer_addr) == 2104)
+#assert(offset_of(Gpu_Frame_Global_Context, shadow_pcf_taps) == 2112)
+#assert(offset_of(Gpu_Frame_Global_Context, shadow_enabled) == 2116)
+#assert(offset_of(Gpu_Frame_Global_Context, post_color_saturation) == 2120)
+#assert(offset_of(Gpu_Frame_Global_Context, post_color_tint_b) == 2152)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_buffer_addr) == 1840)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_origin_x) == 1848)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_size) == 1860)
@@ -1525,32 +1556,17 @@ PC_Traditional_Meshlet_Pass :: struct {
 	base_descriptor_offset:           u32,
 	material_render_type:             u32,
 	disable_cone_culling:             u32,
-	// 1 = a shadow map was rendered this frame and may be sampled, 0 = shade
-	// without a shadow term. The map itself is a static array binding.
-	shadow_enabled:                   u32,
 	// 0 = swapchain shading, 1 = shadow-map depth only.
 	render_mode:                      u32,
-	// Shadow quality preset (0/1/4/9). Selects the PCSS tap count; the
-	// cascade count comes from shadow_cascade_count_for_taps.
-	shadow_pcf_taps:                  u32,
-	// Device address of the per-frame Gpu_Shadow_Cascade_Data array. The
-	// vertex shader indexes viewProj by shadow_cascade_index; the fragment
-	// shader reads every cascade for selection and PCSS.
-	shadow_cascade_buffer_addr:       u64,
 	shadow_cascade_index:             u32,
 	// Entity id to shade for this draw instead of the one in the instance
 	// buffer. The sorted transparent pass issues per-instance draws, so it
 	// bypasses the culled instance ranges. INVALID_INDEX = read the buffer.
 	override_entity:                  u32,
-	// Device address of the compact draw-descriptor index buffer, or 0 when
-	// the indirect draw consumes the sparse candidate command list directly
-	// (compaction unavailable / CPU visibility bridge).
-	compact_descriptor_buffer_addr:   u64,
 	// Geometry debug view selector (Core.Debug_View ordinal), 0 = Off. Only
 	// non-zero in DEBUG builds; RELEASE always pushes 0.
 	debug_view:                       u32,
-	// Traditional shading toggles (TR_SHADING_*). Was padding; the layout is
-	// unchanged, so shader and host stay in sync.
+	// Traditional shading toggles (TR_SHADING_*).
 	shading_flags:                    u32,
 }
 
@@ -1589,7 +1605,9 @@ TR_SHADING_BINDLESS_BYPASS :: u32(1 << 1)
 // hard-discarding, so the sample mask comes from the coverage.
 TR_SHADING_ALPHA_TO_COVERAGE :: u32(1 << 2)
 
-#assert(size_of(PC_Traditional_Meshlet_Pass) == 64)
+#assert(size_of(PC_Traditional_Meshlet_Pass) == 40)
+// Shadow cascade address/taps/enabled and compact descriptor routing live in
+// Gpu_Frame_Global_Context to keep this block inside the 3-set layout budget.
 
 // Push-constant block for DrawCompaction.comp; the pass reads the sparse
 // candidate command buffer via the host-built draw group table and writes the

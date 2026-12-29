@@ -111,7 +111,7 @@ struct GpuSkinInstance {
 };
 layout(buffer_reference, std430) restrict buffer SkinInstanceBuffer { GpuSkinInstance data[]; };
 
-layout(push_constant) uniform PushConstants {
+layout(buffer_reference, std430) readonly restrict buffer AnimStatePC {
     AnimGraphBuffer graphs;
     AnimInputBuffer inputs;
     AnimStateBuffer states;
@@ -122,7 +122,11 @@ layout(push_constant) uniform PushConstants {
     uint pad0;
     float time;
     float pad1;
-} pc;
+};
+
+layout(push_constant) uniform PushConstants {
+    AnimStatePC pc;
+};
 
 struct Pose {
     uint clip[SKIN_MAX_BLEND_CLIPS];

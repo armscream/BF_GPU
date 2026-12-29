@@ -59,7 +59,8 @@ float bf_cloud_shadow_visibility(
     // Only the active key light direction uses the grids; other lights and
     // points outside both windows fall back to unshadowed instead of evaluating
     // multi-layer cloud FBM per fragment/cell.
-    vec3 keyDir = a.sunDir.y <= 0.02 ? bf_atmo_moon_dir(a) : a.sunDir;
+    vec3 moonDir = bf_atmo_moon_dir(a);
+    vec3 keyDir = (a.sunDir.y <= 0.02 && moonDir.y > 0.02) ? moonDir : a.sunDir;
     if (dot(lightDir, keyDir) <= 0.75) return 1.0;
     float value = bf_cloud_shadow_grid_value(ctx, worldPos, true);
     if (value >= 0.0) return value;

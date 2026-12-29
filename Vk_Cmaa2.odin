@@ -305,6 +305,7 @@ cmaa2_build_pipelines :: proc() -> bool {
 		compute_shader         = st.shader_edges,
 		push_constant_size     = u32(size_of(PC_CMAA2)),
 		descriptor_set_layouts = layouts[:],
+		uses_classic_sets      = true,
 	}
 	st.pipeline_edges = vulkan_create_compute_pipeline(&edges_desc)
 
@@ -494,7 +495,7 @@ cmaa2_dispatch :: proc(cmd: vk.CommandBuffer, pipeline: rawptr, set: vk.Descript
 
 	vk.CmdBindPipeline(cmd, .COMPUTE, vk_pipeline)
 	sets := [1]vk.DescriptorSet{set}
-	vk.CmdBindDescriptorSets(cmd, .COMPUTE, layout, 0, 1, &sets[0], 0, nil)
+	vulkan_descriptor_bind_classic_sets(cmd, .COMPUTE, layout, 0, 1, &sets[0])
 	vk.CmdPushConstants(cmd, layout, {.COMPUTE}, 0, u32(size_of(PC_CMAA2)), transmute([^]u8)pc)
 	vk.CmdDispatch(cmd, max(groups_x, 1), max(groups_y, 1), 1)
 	return true
@@ -539,7 +540,7 @@ vulkan_cmaa2_record :: proc(cmd: vk.CommandBuffer, image_index: u32, _frame_addr
 
 	// Reset the candidate and deferred-proposal counters. A transfer fill cannot
 	// race a dispatch.
-	vk.CmdFillBuffer(cmd, sl.control.buffer, 0, vk.DeviceSize(2 * size_of(u32)), 0)
+	vulkan_cmd_fill_buffer(cmd, sl.control.buffer, 0, vk.DeviceSize(2 * size_of(u32)), 0)
 	cmaa2_barrier(cmd, {.TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
 
 	// The edge pass samples scene depth in compute when silhouette edges are on.
@@ -577,9 +578,9 @@ vulkan_cmaa2_record :: proc(cmd: vk.CommandBuffer, image_index: u32, _frame_addr
 		clip,
 		{0, 0, 0, 0},
 	)
-	vk.CmdBindPipeline(cmd, .GRAPHICS, resolve_pipeline)
+	vulkan_cmd_bind_graphics(cmd, resolve_pipeline)
 	sets := [1]vk.DescriptorSet{sl.set}
-	vk.CmdBindDescriptorSets(cmd, .GRAPHICS, resolve_layout, 0, 1, &sets[0], 0, nil)
+	vulkan_descriptor_bind_classic_sets(cmd, .GRAPHICS, resolve_layout, 0, 1, &sets[0])
 	pc_copy := pc
 	vk.CmdPushConstants(cmd, resolve_layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_CMAA2)), transmute([^]u8)&pc_copy)
 	post_chain_set_viewport_rect(cmd, clip)

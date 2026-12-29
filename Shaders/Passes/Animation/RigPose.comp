@@ -183,7 +183,7 @@ struct GpuRigQueryResult {
 };
 layout(buffer_reference, std430) readonly restrict buffer QueryResultBuffer { GpuRigQueryResult data[]; };
 
-layout(push_constant) uniform PushConstants {
+layout(buffer_reference, std430) readonly restrict buffer RigPosePC {
     RigGraphBuffer graphs;
     ChainBoneBuffer chains;
     RigInstanceBuffer instances;
@@ -201,7 +201,11 @@ layout(push_constant) uniform PushConstants {
     uint query_count;
     uint graph_count;
     float time;
-} pc;
+};
+
+layout(push_constant) uniform PushConstants {
+    RigPosePC pc;
+};
 
 // --- Quaternion / matrix helpers -------------------------------------------
 

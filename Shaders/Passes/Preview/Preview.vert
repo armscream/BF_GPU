@@ -14,10 +14,15 @@ layout(buffer_reference, std430) readonly restrict buffer PreviewPaletteBuffer {
     mat4 data[];
 };
 
-layout(push_constant) uniform PushConstants {
+// Reached through an 8-byte push pointer to keep the pipeline layout small.
+layout(buffer_reference, std430) readonly restrict buffer PreviewPC {
     mat4 viewProj;
     PreviewPaletteBuffer palette;
-} pc;
+};
+
+layout(push_constant) uniform PushConstants {
+    PreviewPC pc;
+};
 
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;

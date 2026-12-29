@@ -152,6 +152,8 @@ ui_descriptor_pool_create :: proc(capacity: u32) -> (pool: vk.DescriptorPool, ok
 	}
 	info := vk.DescriptorPoolCreateInfo {
 		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
+		// Sets are freed individually when UI textures/layers are released.
+		flags         = {.FREE_DESCRIPTOR_SET},
 		maxSets       = capacity,
 		poolSizeCount = 1,
 		pPoolSizes    = &pool_sizes[0],
@@ -600,7 +602,7 @@ ui_layer_paint :: proc(
 			vk.CmdEndRendering(cmd)
 			return false
 		}
-		vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+		vulkan_cmd_bind_graphics(cmd, pipeline)
 
 		viewport := vk.Viewport {
 			x = 0, y = 0,
@@ -629,7 +631,7 @@ ui_layer_paint :: proc(
 				tex_set, found := ui_texture_set(st, command.texture)
 				if !found do continue
 				sets := [2]vk.DescriptorSet {tex_set, st.backdrop_sets[slot]}
-				vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 2, &sets[0], 0, nil)
+				vulkan_descriptor_bind_classic_sets(cmd, .GRAPHICS, layout, 0, 2, &sets[0])
 				vk.CmdDrawIndexed(cmd, command.index_count, 1, command.index_offset, 0, 0)
 			}
 		}
@@ -690,7 +692,7 @@ ui_layer_composite :: proc(cmd: vk.CommandBuffer, image_index: u32, st: ^UI_Rend
 		pColorAttachments    = &attachment,
 	}
 	vk.CmdBeginRendering(cmd, &info)
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 
 	viewport := vk.Viewport {
 		x = 0, y = 0,
@@ -713,7 +715,7 @@ ui_layer_composite :: proc(cmd: vk.CommandBuffer, image_index: u32, st: ^UI_Rend
 	vk.CmdSetScissor(cmd, 0, 1, &scissor)
 
 	sets := [1]vk.DescriptorSet {l.set}
-	vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
+	vulkan_descriptor_bind_classic_sets(cmd, .GRAPHICS, layout, 0, 1, &sets[0])
 	vk.CmdDraw(cmd, 3, 1, 0, 0)
 	vk.CmdEndRendering(cmd)
 }
@@ -755,11 +757,20 @@ ui_backdrop_init_layout :: proc(image: ^Vulkan_Image, mips: u32) -> bool {
 	defer vk.FreeCommandBuffers(BF_GPU_STATE.vulkan.device, pool, 1, &cmd)
 
 	if !vulkan_begin_command_buffer(cmd) do return false
+	// Initialise through GENERAL first: a direct UNDEFINED -> read-only transition
+	// is flagged by best practices, and these images are not render targets.
 	frame_recorder_image_barrier(
 		cmd, image.image,
 		{aspectMask = {.COLOR}, levelCount = mips, layerCount = 1},
-		.UNDEFINED, .SHADER_READ_ONLY_OPTIMAL,
+		.UNDEFINED, .GENERAL,
 		{.TOP_OF_PIPE}, {},
+		{.FRAGMENT_SHADER}, {},
+	)
+	frame_recorder_image_barrier(
+		cmd, image.image,
+		{aspectMask = {.COLOR}, levelCount = mips, layerCount = 1},
+		.GENERAL, .SHADER_READ_ONLY_OPTIMAL,
+		{.FRAGMENT_SHADER}, {},
 		{.FRAGMENT_SHADER}, {.SHADER_READ},
 	)
 	if !vulkan_end_command_buffer(cmd) do return false
@@ -1847,7 +1858,7 @@ vulkan_ui_draw :: proc(cmd: vk.CommandBuffer, image_index: u32) -> bool {
 		vk.CmdEndRendering(cmd)
 		return false
 	}
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 
 	viewport := vk.Viewport {
 		x = 0, y = 0,
@@ -1877,7 +1888,7 @@ vulkan_ui_draw :: proc(cmd: vk.CommandBuffer, image_index: u32) -> bool {
 		tex_set, found := ui_texture_set(st, command.texture)
 		if !found do continue
 		sets := [2]vk.DescriptorSet {tex_set, st.backdrop_sets[slot]}
-		vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 2, &sets[0], 0, nil)
+		vulkan_descriptor_bind_classic_sets(cmd, .GRAPHICS, layout, 0, 2, &sets[0])
 		vk.CmdDrawIndexed(cmd, command.index_count, 1, command.index_offset, 0, 0)
 	}
 

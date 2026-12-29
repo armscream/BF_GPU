@@ -24,10 +24,9 @@
 //   location 1: vec3 v_world
 //   location 2: vec3 v_normal (fragment derives the real normal)
 //
-// PC_Terrain mirrors the host struct in BF_GPU/Debug_View.odin (128 bytes). The
-// first slot is a TerrainRootBuffer reference; the generated graph fragment
-// declares a same-size buffer reference there and never reads it, so the layout
-// stays byte-compatible.
+// PC_Terrain mirrors the host struct in BF_GPU/Debug_View.odin: the root
+// header reference plus a scratch pointer to the per-draw camera/material block
+// (TerrainParamsBuffer).
 
 // Quads per quadtree leaf along one axis (mirrors TERRAIN_CHUNK_QUADS in
 // BF_GPU/Terrain.odin). A split render sub-chunk has fewer vertices but keeps its
@@ -86,15 +85,18 @@ layout(buffer_reference, std430) readonly restrict buffer TerrainRootBuffer {
     vec4 splat_params; // span, active_layer, layer_count, unused
 };
 
-layout(push_constant) uniform PushConstants {
-    TerrainRootBuffer terrain;
+layout(buffer_reference, std430) readonly restrict buffer TerrainParamsBuffer {
     vec2 eye_xy;
-    mat4 viewProj;
-    uint vertexCount;
     float eye_z;
-    uvec2 pad2;
+    uint debug_view;
+    mat4 viewProj;
     vec4 material0; // xyz base colour, w grid spacing (m)
     vec4 material1; // x grid strength, yzw sun dir
+};
+
+layout(push_constant) uniform PushConstants {
+    TerrainRootBuffer terrain;
+    TerrainParamsBuffer params;
 } pc;
 
 layout(location = 0) out vec2 v_uv;
@@ -407,7 +409,7 @@ void main() {
     // distance exactly. The world is Y-up, so the planar (XZ) eye is
     // (eye_xy.x, eye_z): the push constant packs (eye.x, eye.y) + eye.z.
     float subdivide = pc.terrain.lod.x;
-    vec2 eye_world = vec2(pc.eye_xy.x, pc.eye_z);
+    vec2 eye_world = vec2(pc.params.eye_xy.x, pc.params.eye_z);
     vec2 eye_cell = (eye_world - vec2(ox, oz)) / cell;
     float sz = max(step, 1.0) * TERRAIN_LEAF_QUADS;
     float k_own = morph_weight(vertex_dist_cells(eye_cell, gx, gz), sz, subdivide);
@@ -517,5 +519,5 @@ void main() {
     v_macro_normal = nrm_macro;
     vec3 n = nrm;
     v_normal = dot(n, n) > 1e-8 ? normalize(n) : vec3(0.0, 1.0, 0.0);
-    gl_Position = pc.viewProj * vec4(v_world, 1.0);
+    gl_Position = pc.params.viewProj * vec4(v_world, 1.0);
 }

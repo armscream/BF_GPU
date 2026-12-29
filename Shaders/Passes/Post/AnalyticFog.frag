@@ -32,6 +32,6 @@ void main() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     float depth = texture(analyticDepth, outUV).r;
     outFog = bf_height_fog_term(
-        outUV, depth, ctx, pc.param, pc.shadowCascadeBufferAddr,
+        outUV, depth, ctx, pc.param, ctx.data.shadowCascadeBufferAddr,
         analyticShadow, analyticShadowDynamic);
 }

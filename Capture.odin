@@ -139,6 +139,17 @@ capture_ensure_buffer :: proc() -> bool {
 	return true
 }
 
+// capture_shutdown releases the one-shot readback buffer during renderer
+// teardown so the capture path leaves no leaked VkBuffer behind.
+capture_shutdown :: proc() {
+	if CAPTURE_BUFFER != {} && CAPTURE_ALLOC != nil && BF_GPU_STATE.vulkan.allocator != nil {
+		vma.DestroyBuffer(BF_GPU_STATE.vulkan.allocator, CAPTURE_BUFFER, CAPTURE_ALLOC)
+	}
+	CAPTURE_BUFFER = {}
+	CAPTURE_ALLOC = nil
+	CAPTURE_STAGING = false
+}
+
 // capture_record inserts the transition + copy into the frame's command
 // buffer. Call after the shading pass leaves the image in PRESENT_SRC_KHR and
 // before vkEndCommandBuffer.

@@ -29,11 +29,17 @@ void main() {
     bool splash = inShape >= 1.5;
     float alpha;
     if (splash) {
-        float life = clamp(inShape - 2.0, 0.0, 1.0);
+        bool puddle = inShape >= 2.5;
+        float life = clamp(inShape - (puddle ? 3.0 : 2.0), 0.0, 1.0);
         float r = length(inUV);
-        float ringR = mix(0.18, 0.88, sqrt(life));
-        float ring = 1.0 - smoothstep(0.0, 0.16, abs(r - ringR));
-        float inner = (1.0 - smoothstep(0.0, ringR, r)) * 0.15;
+        float ringR = mix(0.18, puddle ? 0.90 : 0.78, sqrt(life));
+        float ringWidth = puddle ? 0.13 : 0.20;
+        float ring = 1.0 - smoothstep(0.0, ringWidth, abs(r - ringR));
+        float inner = (1.0 - smoothstep(0.0, max(ringR, 1e-3), r)) * (puddle ? 0.18 : 0.10);
+        if (puddle) {
+            // Standing-water ripple: a tighter second ring follows the first.
+            ring += (1.0 - smoothstep(0.0, 0.10, abs(r - ringR * 0.55))) * 0.5;
+        }
         alpha = (ring + inner) * (1.0 - smoothstep(0.92, 1.0, r));
     } else if (inShape > 0.5) {
         float radial = length(inUV);

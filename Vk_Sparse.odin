@@ -49,8 +49,11 @@ vulkan_sparse_vt_supported :: #force_inline proc() -> bool {
 
 @(private)
 vulkan_sparse_memory_type :: proc(bits: u32, want: vk.MemoryPropertyFlags) -> (index: u32, ok: bool) {
-	mem: vk.PhysicalDeviceMemoryProperties
-	vk.GetPhysicalDeviceMemoryProperties(BF_GPU_STATE.vulkan.physical_device, &mem)
+	mem2 := vk.PhysicalDeviceMemoryProperties2 {
+		sType = .PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+	}
+	vk.GetPhysicalDeviceMemoryProperties2(BF_GPU_STATE.vulkan.physical_device, &mem2)
+	mem := mem2.memoryProperties
 	for i in 0 ..< mem.memoryTypeCount {
 		if (bits & (u32(1) << i)) == 0 do continue
 		if (mem.memoryTypes[i].propertyFlags & want) == want {

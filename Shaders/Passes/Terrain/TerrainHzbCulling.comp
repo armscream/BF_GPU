@@ -13,7 +13,7 @@
 // pyramid covers and appends the rest to a dense args buffer, bumping a
 // GPU-resident count the draw reads through vkCmdDrawIndexedIndirectCount.
 
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 // Two vec4 per candidate: min.xyz and max.xyz.
 layout(buffer_reference, std430) readonly restrict buffer TerrainBoundsBuffer {
@@ -25,7 +25,7 @@ layout(buffer_reference, std430) writeonly buffer TerrainDebugBuffer {
     uvec4 data[];
 };
 
-struct TerrainHzbCullingPC {
+layout(buffer_reference, std430) readonly buffer TerrainHzbCullingPC {
     FrameContextBuffer frameGlobalContextBufferAddr;
     VkDrawIndexedIndirectBuffer sourceArgsAddr;
     TerrainBoundsBuffer boundsAddr;

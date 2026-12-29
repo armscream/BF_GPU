@@ -152,7 +152,7 @@ void main() {
     		}
     	}
     vec3 colour = fxaa_sample(uv);
-    if (pc.sharpen > 0.0) {
+    if ((pc.flags & BF_POST_FLAG_FXAA_SHARPEN) != 0u) {
         // RCAS-style unsharp mask on the upscaled resolve, luminance-clamped so
         // it restores edge contrast without ringing.
         vec3 n = fxaa_sample(uv + vec2(0.0, texel.y));
@@ -164,7 +164,7 @@ void main() {
         float luma = max(dot(colour, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
         float limit = 0.25 * luma;
         delta = clamp(delta, vec3(-limit), vec3(limit));
-        colour = max(colour + delta * pc.sharpen, vec3(0.0));
+        colour = max(colour + delta * 0.35, vec3(0.0));
     }
     outColor = vec4(colour, 1.0);
 }

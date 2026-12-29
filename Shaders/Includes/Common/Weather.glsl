@@ -31,6 +31,12 @@ const vec3 BF_WEATHER_DRIFT_SNOW_COLOUR = vec3(0.86, 0.92, 0.99);
 const vec3 BF_WEATHER_SQUALL_COLOUR = vec3(0.44, 0.49, 0.57);
 const vec3 BF_WEATHER_RAIN_SPRAY_COLOUR = vec3(0.54, 0.60, 0.68);
 const uint BF_WEATHER_SHELTER_MAX = 16u;
+// Lightning flash radiance scales shared by the sky, surface, fog and rain
+// paths so a strike flashes the frame instead of overlaying a flat patch.
+const float BF_WEATHER_LIGHTNING_SKY_SCALE = 1.6;
+const float BF_WEATHER_LIGHTNING_SURFACE_SCALE = 2.6;
+const float BF_WEATHER_LIGHTNING_FOG_SCALE = 0.9;
+const float BF_WEATHER_LIGHTNING_PRECIP_SCALE = 1.0;
 
 // Mirrors Core.Precip_Type ordinals.
 const uint BF_PRECIP_NONE = 0u;
@@ -164,8 +170,10 @@ float bf_weather_water_patch(vec3 worldPos, vec2 wind, float cover) {
 float bf_weather_puddle_lowspot(FrameGlobalContext w, vec3 worldPos) {
     if (w.terrainHeightValid == 0u) return 1.0;
     float h0 = bf_weather_ground_height(w, worldPos.xz);
-    float fit = 1.0 - smoothstep(0.20, 0.75, abs(worldPos.y - h0));
-    if (fit <= 0.0) return 0.0;
+    // Depressions pool water deepest. Elevated flat surfaces (roofs, platforms,
+    // props) still hold a shallow film instead of being rejected outright.
+    float fit = 1.0 - smoothstep(0.35, 1.0, abs(worldPos.y - h0));
+    if (fit <= 0.0) return 0.85;
     const float R = 2.3;
     float hs = 0.25 * (
         bf_weather_ground_height(w, worldPos.xz + vec2(R, 0.0)) +
@@ -175,18 +183,22 @@ float bf_weather_puddle_lowspot(FrameGlobalContext w, vec3 worldPos) {
     float depression = hs - h0;
     // Depressions collect the strongest pools; level ground still holds
     // visible shallow puddles under the patch mask instead of staying dry.
-    return mix(0.65, 1.0, smoothstep(0.02, 0.28, depression)) * fit;
+    float pooled = mix(0.72, 1.0, smoothstep(0.02, 0.28, depression));
+    return mix(0.85, pooled, fit);
 }
 
 // 0..1 standing-water coverage shared by surface shading and rain splashes.
 float bf_weather_puddle_mask(FrameGlobalContext w, vec3 worldPos, vec3 N, float waterNoise) {
     float puddles = clamp(w.weatherPuddles, 0.0, 1.0);
     if (puddles <= 0.0) return 0.0;
-    float mask = bf_weather_patch_from_noise(waterNoise, puddles, 0.58);
+    // Coverage grows with standing water: a thin film spreads into broad pools
+    // as rain accumulates, instead of only popping in at near-max puddles.
+    float threshold = mix(0.80, 0.48, puddles);
+    float mask = smoothstep(threshold - 0.10, threshold + 0.16, waterNoise) *
+                 clamp(puddles * 1.9, 0.0, 1.0);
     if (mask <= 0.0) return 0.0;
-    // Puddles only collect on near-horizontal ground; steeper slopes shed
-    // water instead of holding a pool.
-    float flatness = smoothstep(0.975, 0.998, normalize(N).y);
+    // Gentle slopes can still hold water; only steep faces shed it.
+    float flatness = smoothstep(0.86, 0.97, normalize(N).y);
     if (flatness <= 0.0) return 0.0;
     return clamp(mask * flatness * bf_weather_puddle_lowspot(w, worldPos), 0.0, 1.0);
 }
@@ -204,9 +216,9 @@ void bf_weather_surface_response(
     float dustCover = clamp(w.weatherDustCover, 0.0, 1.0);
     float snowCover = clamp(w.weatherSnowCover, 0.0, 1.0);
     if (wet <= 0.0 && puddles <= 0.0 && dustCover <= 0.0 && snowCover <= 0.0) return;
-    if (bf_weather_sheltered(w, worldPos)) return;
-
     vec3 n = normalize(N);
+    bool sheltered = bf_weather_sheltered(w, worldPos);
+
     float up = clamp(n.y, 0.0, 1.0);
     up = up * up * (3.0 - 2.0 * up);
     vec2 wind = vec2(w.skyWindX, w.skyWindZ);
@@ -217,16 +229,21 @@ void bf_weather_surface_response(
         waterNoise = bf_weather_cover_noise(worldPos, wind, 5.6, 2.9, vec2(9.4, 5.1), 677);
     }
     if (wet > 0.0) {
-        // Rain wets every exposed surface a little, so there is always a base
-        // specular sheen even outside the noisy damp patches.
-        float wetBase = wet * (0.45 + 0.55 * up);
-        albedo *= mix(1.0, 0.78, wetBase);
-        roughness = clamp(mix(roughness, min(roughness * 0.55, 0.24), wetBase), 0.045, 1.0);
-        float damp = bf_weather_patch_from_noise(waterNoise, wet, 0.58) * (0.55 + 0.45 * up);
-        albedo *= mix(1.0, 0.72, damp);
-        roughness = clamp(mix(roughness, min(roughness * 0.45, 0.16), damp), 0.045, 1.0);
+        // Rain wets every exposed surface, vertical faces included, so a damp
+        // specular sheen appears immediately and sharpens as it saturates.
+        // The roof heightfield cannot separate a building's exterior walls and
+        // tree canopies from the space below them, so sheltered surfaces keep a
+        // reduced damp sheen instead of going completely matte.
+        float wetAmount = sheltered ? wet * 0.55 : wet;
+        float sat = pow(wetAmount, 0.6);
+        float wetBase = sat * (0.70 + 0.30 * up);
+        albedo *= mix(1.0, 0.72, wetBase);
+        roughness = clamp(mix(roughness, min(roughness * 0.35, 0.16), wetBase), 0.045, 1.0);
+        float damp = bf_weather_patch_from_noise(waterNoise, wetAmount, 0.58) * (0.60 + 0.40 * up);
+        albedo *= mix(1.0, 0.68, damp);
+        roughness = clamp(mix(roughness, min(roughness * 0.28, 0.10), damp), 0.045, 1.0);
     }
-    if (puddles > 0.0) {
+    if (puddles > 0.0 && !sheltered) {
         float pool = bf_weather_puddle_mask(w, worldPos, n, waterNoise);
         if (pool > 0.0) {
             albedo = mix(albedo, albedo * 0.48 + vec3(0.012, 0.018, 0.024), pool * 0.90);
@@ -244,7 +261,7 @@ void bf_weather_surface_response(
         }
     }
     float upMask = smoothstep(0.15, 0.70, n.y);
-    if (dustCover > 0.0 && upMask > 0.0) {
+    if (!sheltered && dustCover > 0.0 && upMask > 0.0) {
         float dust = bf_weather_dust_patch(worldPos, wind, dustCover) * upMask;
         if (dust > 0.0) {
             vec3 dustColour = BF_WEATHER_DRIFT_DUST_COLOUR * mix(1.0, 0.62, wet);
@@ -253,7 +270,7 @@ void bf_weather_surface_response(
             metallic = mix(metallic, 0.0, dust);
         }
     }
-    if (snowCover > 0.0 && upMask > 0.0) {
+    if (!sheltered && snowCover > 0.0 && upMask > 0.0) {
         float snow = bf_weather_snow_patch(worldPos, wind, snowCover) * upMask;
         if (snow > 0.0) {
             albedo = mix(albedo, vec3(0.80, 0.84, 0.90), snow);
@@ -592,6 +609,36 @@ vec3 bf_weather_lightning_flash(float intensity, uint seed) {
     float i = clamp(intensity, 0.0, 1.0);
     if (i <= 0.0) return vec3(0.0);
     return bf_weather_lightning_colour(seed) * i;
+}
+
+// World-space direction from `worldPos` toward the active strike's cloud
+// anchor; `eye` matches the camera that anchors the seeded bolt geometry.
+vec3 bf_weather_lightning_light_dir(FrameGlobalContext w, vec3 eye, vec3 worldPos) {
+    float az, dist, lean;
+    bf_weather_lightning_bolt(w.weatherLightningSeed, az, dist, lean);
+    float topY = max(w.skyCloudLayerA[0].z, eye.y + 80.0);
+    vec3 anchor = vec3(eye.x + cos(az) * dist, topY, eye.z + sin(az) * dist);
+    vec3 d = anchor - worldPos;
+    return dot(d, d) > 1e-4 ? normalize(d) : vec3(0.0, 1.0, 0.0);
+}
+
+// Scene-referred radiance of the active lightning flash on exposed surfaces.
+vec3 bf_weather_lightning_surface_light(FrameGlobalContext w) {
+    float intensity = clamp(w.weatherLightning, 0.0, 1.0);
+    if (intensity <= 0.001) return vec3(0.0);
+    return bf_weather_lightning_colour(w.weatherLightningSeed) *
+           (intensity * BF_WEATHER_LIGHTNING_SURFACE_SCALE);
+}
+
+// Active camera eye used as the reference point for the seeded strike anchor.
+bool bf_weather_camera_eye(FrameGlobalContext w, out vec3 eye) {
+    uint dense = GET_SPARSE_INDEX(w.cameraSparseMapBufferAddr, w.activeCameraEntity);
+    if (dense == INVALID_INDEX) {
+        eye = vec3(0.0);
+        return false;
+    }
+    eye = (GET_CAMERA(w.cameraBufferAddr, dense)).eye.xyz;
+    return true;
 }
 
 // Terrain ground height under a world XZ position for per-cell drift/squall and

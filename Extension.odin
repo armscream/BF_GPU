@@ -308,4 +308,8 @@ Renderer_Extension_Host :: struct {
 	// Drains the device so an extension can safely replace resources that may
 	// still be referenced by the previous submission.
 	wait_idle:              proc(),
+	// Copies a parameter block into the renderer's per-frame scratch memory and
+	// returns its device address (0 on failure). Extensions push the address as
+	// an 8-byte push constant and read the block through a buffer reference.
+	alloc_params:           proc(data: rawptr, size: u32) -> u64,
 }

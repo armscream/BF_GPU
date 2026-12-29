@@ -44,6 +44,7 @@ layout(buffer_reference, std430) buffer FroxelGridBuffer {
 #define BF_POST_FLAG_ANALYTIC_FOG_ACTIVE (1u << 7)
 // Precipitation overlay target holds this frame's sprites (composited after AO).
 #define BF_POST_FLAG_PRECIP_TARGET_ACTIVE (1u << 8)
+#define BF_POST_FLAG_FXAA_SHARPEN (1u << 9)
 
 
 #endif

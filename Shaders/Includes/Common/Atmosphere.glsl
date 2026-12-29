@@ -2,6 +2,7 @@
 #define BF_GPU_INCLUDES_COMMON_ATMOSPHERE_GLSL
 
 #include "Wind.glsl"
+#include "Weather.glsl"
 
 // Physically based atmosphere following Hillaire's LUT-driven model:
 //   * transmittance LUT (precomputed per atmosphere)
@@ -18,6 +19,8 @@
 struct Bf_Atmosphere {
     vec3 sunDir;
     vec3 sunRadiance;
+    // Moon direction from the CPU day clock and lunar phase (world space).
+    vec3 moonDir;
     float rayleigh;
     float mie;
     float ozone;
@@ -124,6 +127,9 @@ Bf_Atmosphere bf_atmosphere_from_ctx(FrameContextBuffer ctx) {
     vec3 s = vec3(ctx.data.sunDirX, ctx.data.sunDirY, ctx.data.sunDirZ);
     a.sunDir = dot(s, s) > 1e-4 ? normalize(s) : normalize(vec3(0.55, 0.55, -0.45));
     a.sunRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
+    vec3 moon = vec3(ctx.data.skyMoonDirX, ctx.data.skyMoonDirY, ctx.data.skyMoonDirZ);
+    float moonLen = length(moon);
+    a.moonDir = moonLen > 1e-4 ? moon / moonLen : vec3(0.0, 1.0, 0.0);
     // Non-procedural skies without a resolved sun radiance still need unit
     // irradiance for their LUT/cloud scaling. Procedural skies supply their own
     // smoothly fading twilight radiance from Core.atmosphere_resolve_sun, so
@@ -166,8 +172,13 @@ vec3 bf_atmo_scaled_sun_radiance(Bf_Atmosphere a) {
 }
 
 vec3 bf_atmo_moon_dir(Bf_Atmosphere a) {
-    vec3 m = vec3(-a.sunDir.x, abs(a.sunDir.y) + 0.16, -a.sunDir.z);
-    return dot(m, m) > 1e-6 ? normalize(m) : vec3(0.0, 1.0, 0.0);
+    return a.moonDir;
+}
+
+// 0..1 ramp as the moon clears the geometric horizon. Directional moonlight
+// and the moon halo fade out while the moon is below the horizon.
+float bf_atmo_moon_up(Bf_Atmosphere a) {
+    return smoothstep(-0.02, 0.06, a.moonDir.y);
 }
 
 float bf_atmo_moon_phase_angle(Bf_Atmosphere a) {
@@ -257,7 +268,7 @@ vec3 bf_atmo_moon_radiance(Bf_Atmosphere a) {
 }
 
 bool bf_atmo_moon_key(Bf_Atmosphere a) {
-    return (a.flags & 2u) != 0u && a.sunDir.y <= 0.02;
+    return (a.flags & 2u) != 0u && a.sunDir.y <= 0.02 && a.moonDir.y > 0.0;
 }
 
 // Analytic moonlit night sky radiance. Fills the base sky behind clouds (and
@@ -269,7 +280,7 @@ vec3 bf_atmo_night_sky(vec3 dir, Bf_Atmosphere a) {
     vec3 nd = normalize(dir);
     vec3 moonDir = bf_atmo_moon_dir(a);
     float mu = clamp(dot(nd, moonDir), 0.0, 1.0);
-    float moonGlow = 0.55 + 0.45 * mu * mu;
+    float moonGlow = 0.55 + 0.45 * mu * mu * bf_atmo_moon_up(a);
     float horizon = mix(0.55, 1.0, pow(1.0 - clamp(nd.y, 0.0, 1.0), 1.5));
     float clarity = mix(0.55, 1.0, clamp(a.visibility, 0.0, 1.0));
     float overcast = bf_atmo_overcast(a);
@@ -292,15 +303,22 @@ vec3 bf_atmo_fog_inscatter_colour(FrameContextBuffer ctx, Bf_Atmosphere a, vec3 
     vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
     float nightF = bf_atmo_night_factor(a);
     float nightScale = mix(1.0, BF_ATMO_NIGHT_FOG_SCALE, nightF);
-    return (skyAmbient * 0.55 + keyRadiance * 0.06) * nightScale;
+    // Lightning lights the medium like a brief blue-white flash instead of
+    // letting the bolt read as a flat overlay.
+    vec3 flash = bf_weather_lightning_colour(ctx.data.weatherLightningSeed) *
+                 (clamp(ctx.data.weatherLightning, 0.0, 1.0) * BF_WEATHER_LIGHTNING_FOG_SCALE);
+    return (skyAmbient * 0.55 + keyRadiance * 0.06) * nightScale + flash;
 }
 
 float bf_atmo_precip_light_scale(FrameContextBuffer ctx) {
     Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
     vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
     vec3 key = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
-    if (bf_atmo_moon_key(a)) key = bf_atmo_moon_radiance(a) * bf_atmo_night_factor(a);
+    if (bf_atmo_moon_key(a)) {
+        key = bf_atmo_moon_radiance(a) * bf_atmo_night_factor(a) * bf_atmo_moon_up(a);
+    }
     float lum = dot(skyAmbient * 0.55 + key * 0.12, vec3(0.2126, 0.7152, 0.0722));
+    lum += clamp(ctx.data.weatherLightning, 0.0, 1.0) * BF_WEATHER_LIGHTNING_PRECIP_SCALE;
     bool proceduralSky = (ctx.data.skyFlags & 2u) != 0u;
     if (!proceduralSky) lum = max(lum, 0.37 * max(ctx.data.ambientStrength, 0.25));
     return clamp(lum * 0.75, 0.02, 1.35);
@@ -549,6 +567,16 @@ vec3 bf_atmo_planet_origin(float altitude) {
     return vec3(0.0, BF_PLANET_RADIUS + max(altitude, 0.0), 0.0);
 }
 
+// True when a unit view direction lies below the local geometric horizon for an
+// observer at `altitude`. Unlike a generic ray/sphere test this stays correct
+// when the observer is exactly at sea level (the ray starts on the sphere).
+bool bf_atmo_view_hits_planet(float altitude, vec3 dir) {
+    if (dir.y >= 0.0) return false;
+    float radius = BF_PLANET_RADIUS + max(altitude, 0.0);
+    float horizonSin = sqrt(max(1.0 - (BF_PLANET_RADIUS / radius) * (BF_PLANET_RADIUS / radius), 0.0));
+    return dir.y < -horizonSin;
+}
+
 // Optical depth along a ray (transmittance LUT bake). Stops at the ground or
 // the top of the atmosphere, matching Hillaire's IntegrationScatteredLuminance
 // with scattering disabled.
@@ -602,10 +630,11 @@ const float BF_ATMO_SUN_LUT_CAP_EDGE = 4.0;
 vec3 bf_atmo_sun_disc_radiance(
     vec3 sunDir, float altitude, Bf_Atmosphere a, sampler2D transLut
 ) {
+    // The disc is clipped per pixel by the planet horizon in the sky pass, so
+    // it can sink into the horizon instead of vanishing when its centre does.
+    // Use the horizon transmittance while the centre is still below the sky.
     float cameraRadius = BF_PLANET_RADIUS + max(altitude, 0.0);
-    vec3 origin = vec3(0.0, cameraRadius, 0.0);
-    if (bf_ray_sphere_nearest(origin, sunDir, BF_PLANET_RADIUS) >= 0.0) return vec3(0.0);
-    vec3 trans = bf_transmittance_lookup(transLut, cameraRadius, clamp(sunDir.y, -1.0, 1.0));
+    vec3 trans = bf_transmittance_lookup(transLut, cameraRadius, max(sunDir.y, 0.0));
     return bf_atmo_scaled_sun_radiance(a) * trans * BF_ATMO_SUN_DISC_SCALE;
 }
 
@@ -983,8 +1012,9 @@ vec4 bf_atmo_clouds(vec3 dir, vec3 eye, Bf_Atmosphere a, vec3 sunColor, out floa
     transmittance = 1.0;
     bool lowTier = (a.flags & 1u) != 0u;
     // Night clouds are moon-lit (and moon-shaded) instead of lit by the
-    // below-horizon sun direction.
-    vec3 cloudLightDir = a.sunDir.y <= 0.02 ? bf_atmo_moon_dir(a) : a.sunDir;
+    // below-horizon sun direction, but only while the moon is actually up.
+    vec3 moonDir = bf_atmo_moon_dir(a);
+    vec3 cloudLightDir = (a.sunDir.y <= 0.02 && moonDir.y > 0.02) ? moonDir : a.sunDir;
     int layers = 3;
     // Composite far/high layers first, then nearer/lower decks over them.
     vec3 premul = vec3(0.0);

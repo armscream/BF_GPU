@@ -1,8 +1,7 @@
 // BF_GPU/Vk_Pipeline_Parallel.odin
-// Parallel pipeline builds; each worker owns a private VkPipelineCache (seeded
-// from the persisted blob) and caches merge after join. Blocks until all jobs
-// finish, so descriptor arrays and specialization data can stay on the caller's
-// stack.
+// Parallel pipeline builds sharing the single internally-synchronized
+// VkPipelineCache. Blocks until all jobs finish, so descriptor arrays and
+// specialization data can stay on the caller's stack.
 
 package BF_GPU
 
@@ -19,8 +18,6 @@ Parallel_Build_Shared :: struct {
 	compute:    []Compute_Pipeline_Description,
 	results:    []rawptr,
 	next:       int,
-	caches:     [PARALLEL_PIPELINE_WORKERS]vk.PipelineCache,
-	cache_data: []byte,
 }
 
 @(private)
@@ -42,16 +39,6 @@ parallel_build_worker :: proc(w: Parallel_Build_Worker) {
 	if shared == nil do return
 	if w.slot < 0 || w.slot >= PARALLEL_PIPELINE_WORKERS do return
 
-	if len(shared.cache_data) > 0 {
-		shared.caches[w.slot] = vulkan_pipeline_cache_create_local(shared.cache_data)
-	}
-	VULKAN_PIPELINE_CACHE_TLS_SET = true
-	VULKAN_PIPELINE_CACHE_TLS = shared.caches[w.slot]
-	defer {
-		VULKAN_PIPELINE_CACHE_TLS_SET = false
-		VULKAN_PIPELINE_CACHE_TLS = {}
-	}
-
 	for {
 		i := sync.atomic_add(&shared.next, 1)
 		if i >= len(shared.results) do break
@@ -59,8 +46,7 @@ parallel_build_worker :: proc(w: Parallel_Build_Worker) {
 	}
 }
 
-// Builds `shared.results` from whichever descriptor slice is populated;
-// `cache_data` must stay alive for the call.
+// Builds `shared.results` from whichever descriptor slice is populated.
 @(private)
 parallel_build_run :: proc(shared: ^Parallel_Build_Shared) {
 	count := len(shared.results)
@@ -88,8 +74,6 @@ parallel_build_run :: proc(shared: ^Parallel_Build_Shared) {
 		thread.join(threads[i])
 		thread.destroy(threads[i])
 	}
-
-	vulkan_pipeline_cache_merge_sources(shared.caches[:workers])
 
 	// Thread creation failed: finish remaining jobs so the result set is complete.
 	if started < workers {

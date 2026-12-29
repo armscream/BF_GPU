@@ -267,7 +267,7 @@ vulkan_imposter_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Context_
 
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline)
 	if pipeline == {} || layout == {} do return
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, slot)
 
 	pc := PC_Imposter_Draw {

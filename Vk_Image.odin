@@ -55,10 +55,26 @@ VULKAN_SAMPLER_NEXT_ID:      u64 = 1
 // then stop interleaving with transient buffer blocks, so freed image memory is
 // reused by other images instead of fragmenting the general allocator. One pool
 // per memory type because depth/stencil or block-compressed formats can select a
-// different heap than colour targets. Entries are created lazily and cleared in
-// vulkan_image_pools_shutdown.
+// different heap than colour targets. Pools are also split by allocation priority
+// bucket so render targets survive pageable-memory eviction ahead of uploads.
+// Entries are created lazily and cleared in vulkan_image_pools_shutdown.
 @(private)
-IMAGE_POOLS: [32]vma.Pool
+IMAGE_POOLS: [32][3]vma.Pool
+
+// Low / default / high priority, honoured when VK_EXT_memory_priority is enabled.
+@(private)
+IMAGE_POOL_PRIORITIES: [3]f32 = {0.25, 0.5, 1.0}
+
+@(private)
+vulkan_image_priority_bucket :: proc(usage: Image_Usage) -> int {
+	if .Color_Attachment in usage || .Depth_Stencil_Attachment in usage || .Storage in usage || .Input_Attachment in usage {
+		return 2
+	}
+	if .Transfer_Dst in usage && .Sampled not_in usage {
+		return 0
+	}
+	return 1
+}
 
 // Format translation. Returns .UNDEFINED when the host-side enum has no
 // equivalent; the create path turns that into a validation failure.
@@ -109,11 +125,13 @@ image_usage_to_vk :: proc(usage: Image_Usage) -> vk.ImageUsageFlags {
 // linearly-filtered colour attachment on the HDR path (bloom samples it
 // through the shared clamp sampler).
 @(private)
-vulkan_format_supports_hdr_target :: proc(format: vk.Format) -> bool {
+	vulkan_format_supports_hdr_target :: proc(format: vk.Format) -> bool {
 	if BF_GPU_STATE.vulkan.physical_device == nil do return false
-	props: vk.FormatProperties
-	vk.GetPhysicalDeviceFormatProperties(BF_GPU_STATE.vulkan.physical_device, format, &props)
-	feat := props.optimalTilingFeatures
+	props2 := vk.FormatProperties2 {
+		sType = .FORMAT_PROPERTIES_2,
+	}
+	vk.GetPhysicalDeviceFormatProperties2(BF_GPU_STATE.vulkan.physical_device, format, &props2)
+	feat := props2.formatProperties.optimalTilingFeatures
 	return .COLOR_ATTACHMENT in feat && .SAMPLED_IMAGE in feat && .SAMPLED_IMAGE_FILTER_LINEAR in feat
 }
 
@@ -223,9 +241,7 @@ vulkan_validate_image_description :: proc(desc: Image_Description) -> cstring {
 		if .Color_Attachment in desc.usage {
 			return "depth-stencil image cannot declare Color_Attachment usage"
 		}
-		if .Sampled in desc.usage && desc.format == .D24_Unorm_S8_Uint {
-			return "D24S8 formats cannot be combined with sampled shaders in v1"
-		}
+
 	} else {
 		if .Depth_Stencil_Attachment in desc.usage {
 			return "color image cannot declare Depth_Stencil_Attachment usage"
@@ -316,23 +332,29 @@ vulkan_validate_buffer_alignment :: proc(size: u64, stride: u32) -> cstring {
 // it on first use. Returns nil (caller falls back to the default allocator
 // pools) when the memory type cannot be resolved or the pool cannot be created.
 @(private)
-vulkan_image_pool_for :: proc(create_info: vk.ImageCreateInfo, alloc_info: vma.AllocationCreateInfo) -> vma.Pool {
+vulkan_image_pool_for :: proc(create_info: vk.ImageCreateInfo, alloc_info: vma.AllocationCreateInfo, bucket: int) -> vma.Pool {
 	if BF_GPU_STATE.vulkan.allocator == nil do return nil
 	mem_type: u32
 	if vma.FindMemoryTypeIndexForImageInfo(BF_GPU_STATE.vulkan.allocator, create_info, alloc_info, &mem_type) != .SUCCESS {
 		return nil
 	}
 	if int(mem_type) >= len(IMAGE_POOLS) do return nil
-	if IMAGE_POOLS[mem_type] != nil do return IMAGE_POOLS[mem_type]
+	bucket_index := bucket
+	if !BF_GPU_STATE.vulkan.memory_priority_available do bucket_index = 1
+	bucket_index = clamp(bucket_index, 0, len(IMAGE_POOLS[0]) - 1)
+	if IMAGE_POOLS[mem_type][bucket_index] != nil do return IMAGE_POOLS[mem_type][bucket_index]
 
 	// blockSize 0 keeps VMA's automatic block sizing and still allows dedicated
 	// allocations for resources that require them.
-	pool_info := vma.PoolCreateInfo {memoryTypeIndex = mem_type}
+	pool_info := vma.PoolCreateInfo {
+		memoryTypeIndex = mem_type,
+		priority        = IMAGE_POOL_PRIORITIES[bucket_index],
+	}
 	pool: vma.Pool
 	if vma.CreatePool(BF_GPU_STATE.vulkan.allocator, pool_info, &pool) != .SUCCESS {
 		return nil
 	}
-	IMAGE_POOLS[mem_type] = pool
+	IMAGE_POOLS[mem_type][bucket_index] = pool
 	return pool
 }
 
@@ -343,8 +365,10 @@ vulkan_image_pools_shutdown :: proc() {
 		IMAGE_POOLS = {}
 		return
 	}
-	for pool in IMAGE_POOLS {
-		if pool != nil do vma.DestroyPool(BF_GPU_STATE.vulkan.allocator, pool)
+	for i in 0 ..< len(IMAGE_POOLS) {
+		for b in 0 ..< len(IMAGE_POOLS[i]) {
+			if IMAGE_POOLS[i][b] != nil do vma.DestroyPool(BF_GPU_STATE.vulkan.allocator, IMAGE_POOLS[i][b])
+		}
 	}
 	IMAGE_POOLS = {}
 }
@@ -369,6 +393,13 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 	}
 
 	sharing_mode, sharing_count, sharing_families := vulkan_resource_sharing()
+	// Render targets and depth buffers are only touched on the graphics queue;
+	// exclusive ownership avoids CONCURRENT_MODE overhead on attachment images.
+	if .Color_Attachment in desc.usage || .Depth_Stencil_Attachment in desc.usage || .Input_Attachment in desc.usage {
+		sharing_mode = .EXCLUSIVE
+		sharing_count = 0
+		sharing_families = {}
+	}
 	depth := max(desc.depth, u32(1))
 	create_info := vk.ImageCreateInfo {
 		sType                 = .IMAGE_CREATE_INFO,
@@ -391,13 +422,15 @@ vulkan_create_image :: proc(desc: Image_Description) -> (Vulkan_Image, bool) {
 		initialLayout         = .UNDEFINED,
 	}
 
+	bucket := vulkan_image_priority_bucket(desc.usage)
 	alloc_info := vma.AllocationCreateInfo {
 		// AUTO_PREFER_DEVICE keeps device-local first but allows UMA / ReBAR to
 		// place the image in host-visible device memory instead of a second heap.
 		usage         = .AUTO_PREFER_DEVICE,
 		requiredFlags = {},
+		priority      = IMAGE_POOL_PRIORITIES[bucket],
 	}
-	if pool := vulkan_image_pool_for(create_info, alloc_info); pool != nil {
+	if pool := vulkan_image_pool_for(create_info, alloc_info, bucket); pool != nil {
 		alloc_info.pool = pool
 	}
 

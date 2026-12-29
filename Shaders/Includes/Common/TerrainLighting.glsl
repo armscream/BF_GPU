@@ -206,7 +206,7 @@ vec3 bf_terrain_direct(
         // shadow map is fitted to the moon once moonKey is set.
         if (proceduralSky && moonNight > 0.001) {
             vec3 moonL = bf_atmo_moon_dir(atmo);
-            vec3 moonRad = bf_atmo_moon_radiance(atmo) * moonNight;
+            vec3 moonRad = bf_atmo_moon_radiance(atmo) * moonNight * bf_atmo_moon_up(atmo);
             float moonShadow = 1.0;
             if (moonKey) {
                 float moonNoL = max(dot(N, moonL), 0.0);
@@ -274,6 +274,19 @@ vec3 bf_terrain_direct(
                 if (bf_tl_luminance(direct) > 24.0) break;
             }
         }
+    }
+    // Lightning flash key + fill from the strike's cloud anchor.
+    if (ctx.data.weatherLightning > 0.001) {
+        vec3 flashRad = bf_weather_lightning_surface_light(ctx.data);
+        vec3 flashEye;
+        vec3 flashL = vec3(0.0, 1.0, 0.0);
+        if (bf_weather_camera_eye(ctx.data, flashEye)) {
+            flashL = bf_weather_lightning_light_dir(ctx.data, flashEye, worldPos);
+        }
+        direct += bf_tl_eval_direct(
+            N, V, noV, flashL, flashRad, diffuse_color, F0, metallic, alphaR, 1.0,
+            anisotropy, tangent, bitangent);
+        direct += diffuse_color * flashRad * 0.18;
     }
     return direct;
 }

@@ -2704,8 +2704,7 @@ vulkan_diag_init :: proc() -> bool {
 
 	// Host ns = (delta * period) / 1e6.
 	if BF_GPU_STATE.vulkan.physical_device != nil && BF_GPU_STATE.vulkan.device != nil {
-		props := vk.PhysicalDeviceProperties{}
-		vk.GetPhysicalDeviceProperties(BF_GPU_STATE.vulkan.physical_device, &props)
+		props := vulkan_get_physical_device_properties(BF_GPU_STATE.vulkan.physical_device)
 		BF_GPU_STATE.vulkan.diagnostics_gpu.timestamp_period_ns = props.limits.timestampPeriod
 	}
 

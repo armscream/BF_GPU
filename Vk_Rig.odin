@@ -63,7 +63,7 @@ vulkan_rig_init :: proc() -> bool {
 	desc := Compute_Pipeline_Description {
 		name                   = RIG_POSE_SHADER_PATH,
 		compute_shader         = shader,
-		push_constant_size     = u32(size_of(PC_Rig_Pose)),
+		push_constant_size     = u32(size_of(u64)), // scratch param pointer
 		descriptor_set_layouts = nil,
 	}
 	pipeline := vulkan_create_compute_pipeline(&desc)
@@ -109,8 +109,8 @@ vulkan_rig_barrier :: proc(cmd_buffer: vk.CommandBuffer) {
 }
 
 @(private = "file")
-vulkan_rig_push_pc :: proc(cmd: vk.CommandBuffer, layout: vk.PipelineLayout, pc: ^PC_Rig_Pose) {
-	vk.CmdPushConstants(cmd, layout, {.COMPUTE}, 0, u32(size_of(PC_Rig_Pose)), cast([^]u8)pc)
+vulkan_rig_push_pc :: proc(cmd: vk.CommandBuffer, layout: vk.PipelineLayout, pc: ^PC_Rig_Pose) -> bool {
+	return vulkan_push_scratch_params(cmd, layout, {.COMPUTE}, pc, size_of(PC_Rig_Pose))
 }
 
 vulkan_rig_record :: proc(
@@ -166,7 +166,7 @@ vulkan_rig_record :: proc(
 	// Base pass: evaluate animated world matrices into Rig_Bone_Pose.
 	if gpu.rig_max_joints > 0 && gpu.rig_bone_pose_joints > 0 {
 		pc.mode = 0
-		vulkan_rig_push_pc(cmd_buffer, layout, &pc)
+		if !vulkan_rig_push_pc(cmd_buffer, layout, &pc) do return false
 		groups_x := (gpu.rig_max_joints + RIG_POSE_LOCAL_SIZE - 1) / RIG_POSE_LOCAL_SIZE
 		if groups_x == 0 do groups_x = 1
 		vk.CmdDispatch(cmd_buffer, groups_x, gpu.skin_instance_count, 1)
@@ -179,7 +179,7 @@ vulkan_rig_record :: proc(
 	pc.mode = 1
 	for ci in 0 ..< gpu.rig_max_commands {
 		pc.command_index = ci
-		vulkan_rig_push_pc(cmd_buffer, layout, &pc)
+		if !vulkan_rig_push_pc(cmd_buffer, layout, &pc) do return false
 		vk.CmdDispatch(cmd_buffer, command_groups, 1, 1)
 		vulkan_rig_barrier(cmd_buffer)
 	}

@@ -6,6 +6,7 @@
 package BF_GPU
 
 import "base:runtime"
+import "core:fmt"
 import "core:log"
 import "core:math"
 import "core:os"
@@ -415,6 +416,7 @@ GPU_Scene :: struct {
 	// Host-only parallel to model_allocations: max GPU instances one model entity
 	// contributes per command (socket placements of a shared base mesh).
 	model_instance_scales:       [dynamic]u32,
+	model_instance_table_counts: [dynamic]u32,
 	// CPU visibility bridge mirrors: per-model base index into cpu_mesh_instances
 	// (INVALID_INDEX when the model has no placement table or the bridge is off),
 	// and the flat host copy of every model's Gpu_Mesh_Instance table.
@@ -644,6 +646,7 @@ gpu_scene_init :: proc(
 	gpu.pipeline_lookup.data = make([dynamic]u32, 0, STREAM_COMMAND_CAPACITY, allocator)
 	gpu.model_allocations.data = make([dynamic]Gpu_Model_Allocation, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.model_instance_scales = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
+	gpu.model_instance_table_counts = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.model_instance_bases = make([dynamic]u32, 0, STREAM_POOL_CAPACITY, allocator)
 	gpu.cpu_mesh_instances = make([dynamic]Gpu_Mesh_Instance, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.mesh_allocations.data = make([dynamic]Gpu_Mesh_Allocation, 0, STREAM_COMMAND_CAPACITY, allocator)
@@ -724,6 +727,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.pipeline_lookup.data)
 	delete(gpu.model_allocations.data)
 	delete(gpu.model_instance_scales)
+	delete(gpu.model_instance_table_counts)
 	delete(gpu.model_instance_bases)
 	delete(gpu.cpu_mesh_instances)
 	delete(gpu.mesh_allocations.data)
@@ -989,6 +993,9 @@ gpu_scene_update :: proc(
 	if geometry_dirty {
 		gpu_scene_sync_instance_capacity(gpu, scene)
 	}
+	when ODIN_DEBUG {
+		gpu_scene_debug_validate(gpu, scene)
+	}
 	bridge_begin := time.tick_now()
 	gpu_scene_build_cpu_visibility(gpu, scene)
 	gpu.frame_bridge_ns = u64(time.duration_nanoseconds(time.tick_since(bridge_begin)))
@@ -1136,6 +1143,115 @@ gpu_scene_assign_instance_ranges :: proc(
 
 // Loader seeds ASSET_INSTANCE_CAPACITY; if a model outgrows it, ranges are
 // re-assigned (power-of-two) and the instance buffer grows. True if changed.
+// TEMP: validates the culling shaders' table lookups on the host so a bad
+// model id / mesh slice / instance range is reported instead of faulting.
+@(private)
+DBG_VALIDATE_ENABLED: bool
+@(private)
+DBG_VALIDATE_INIT: bool
+@(private)
+DBG_VALIDATE_REPORTS: int
+
+@(private)
+gpu_scene_dbg_report :: proc(format: string, args: ..any) {
+	if DBG_VALIDATE_REPORTS >= 32 do return
+	DBG_VALIDATE_REPORTS += 1
+	log.warnf("[DBG validate] %v", fmt.tprintf(format, ..args))
+}
+
+@(private)
+gpu_scene_debug_validate :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
+	if !DBG_VALIDATE_INIT {
+		DBG_VALIDATE_INIT = true
+		DBG_VALIDATE_ENABLED = os.get_env("BF_GPU_VALIDATE_TABLES", context.temp_allocator) == "1"
+	}
+	if !DBG_VALIDATE_ENABLED do return
+
+	if len(gpu.model_instance_table_counts) != len(gpu.model_allocations.data) {
+		gpu_scene_dbg_report(
+			"table count mismatch: %v vs %v",
+			len(gpu.model_instance_table_counts), len(gpu.model_allocations.data),
+		)
+	}
+	for slot_i in 0 ..< len(scene.chunk_instances) {
+		slot := scene.chunk_instances[slot_i]
+		if int(slot) >= len(gpu.transform_model_links) {
+			gpu_scene_dbg_report("chunk slot %v out of links (%v)", slot, len(gpu.transform_model_links))
+			continue
+		}
+		link := gpu.transform_model_links[slot]
+		if int(link.model_dense_index) >= len(gpu.models.data) {
+			gpu_scene_dbg_report("link.model_dense_index %v out of models", link.model_dense_index)
+			continue
+		}
+		modelComp := gpu.models.data[link.model_dense_index]
+		modelIdx := modelComp.model_index
+		if modelIdx == 0 || modelIdx == INVALID_INDEX do continue
+		allocIdx := int(modelIdx) - 1
+		if allocIdx >= len(gpu.model_allocations.data) || int(modelIdx) >= len(gpu.model_addresses.data) {
+			gpu_scene_dbg_report("modelIdx %v out of tables (alloc=%v addr=%v)",
+				modelIdx, len(gpu.model_allocations.data), len(gpu.model_addresses.data))
+			continue
+		}
+		mAlloc := gpu.model_allocations.data[allocIdx]
+		if mAlloc.max_instances == 0 do continue
+		addrs := gpu.model_addresses.data[modelIdx]
+		if addrs.is_ready == 0 do continue
+		if mAlloc.mesh_alloc_offset + mAlloc.mesh_alloc_count > u32(len(gpu.mesh_allocations.data)) {
+			gpu_scene_dbg_report("model %v mesh alloc range %v+%v > %v",
+				modelIdx, mAlloc.mesh_alloc_offset, mAlloc.mesh_alloc_count, len(gpu.mesh_allocations.data))
+			continue
+		}
+		mesh_count := int(mAlloc.mesh_alloc_count / ASSET_LOD_SLOTS)
+		table_len: u32 = 0
+		if allocIdx < len(gpu.model_instance_table_counts) do table_len = gpu.model_instance_table_counts[allocIdx]
+		for m in 0 ..< mesh_count {
+			mat_index := modelComp.material_offset + u32(m)
+			if int(mat_index) >= len(gpu.material_lookup.data) {
+				gpu_scene_dbg_report("model %v mesh %v mat_index %v >= lookup %v",
+					modelIdx, m, mat_index, len(gpu.material_lookup.data))
+			} else {
+				md := gpu.material_lookup.data[mat_index]
+				if int(md) >= len(gpu.materials.data) {
+					gpu_scene_dbg_report("model %v mesh %v material_dense %v >= materials %v",
+						modelIdx, m, md, len(gpu.materials.data))
+				}
+			}
+			if int(mat_index) >= len(gpu.pipeline_lookup.data) {
+				gpu_scene_dbg_report("model %v mesh %v pipeline_index %v >= lookup %v",
+					modelIdx, m, mat_index, len(gpu.pipeline_lookup.data))
+			}
+			base := int(mAlloc.mesh_alloc_offset) + m * int(ASSET_LOD_SLOTS)
+			for lod in 0 ..< int(ASSET_LOD_SLOTS) {
+				slice := gpu.mesh_allocations.data[base + lod]
+				if slice.active_types[PIPELINE_TRADITIONAL][0] == 0 do continue
+				if slice.instance_count > 0 && slice.instance_start + slice.instance_count > table_len {
+					gpu_scene_dbg_report(
+						"model %v mesh %v lod %v slice %v+%v > instance table %v",
+						modelIdx, m, lod, slice.instance_start, slice.instance_count, table_len,
+					)
+				}
+				if slice.instance_offsets[PIPELINE_TRADITIONAL][0] >= gpu.instance_cursor {
+					gpu_scene_dbg_report("model %v mesh %v lod %v offset %v >= cursor %v",
+						modelIdx, m, lod, slice.instance_offsets[PIPELINE_TRADITIONAL][0], gpu.instance_cursor)
+				}
+			}
+		}
+	}
+	for row, i in gpu.draw_groups.table {
+		if int(row.command_index) >= len(gpu.indirect_commands) {
+			gpu_scene_dbg_report("draw group %v command %v >= %v", i, row.command_index, len(gpu.indirect_commands))
+		}
+		if int(row.descriptor_index) >= len(gpu.draw_descriptors.data) {
+			gpu_scene_dbg_report("draw group %v descriptor %v >= %v", i, row.descriptor_index, len(gpu.draw_descriptors.data))
+		}
+		if row.instance_offset + row.instance_capacity > gpu.instance_cursor {
+			gpu_scene_dbg_report("draw group %v range %v+%v > cursor %v",
+				i, row.instance_offset, row.instance_capacity, gpu.instance_cursor)
+		}
+	}
+}
+
 gpu_scene_sync_instance_capacity :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) -> bool {
 	if !gpu_scene_is_valid(gpu) || !render_scene_is_valid(scene) do return false
 	model_count := len(gpu.model_allocations.data)
@@ -1185,6 +1301,9 @@ gpu_scene_sync_instance_capacity :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) 
 		}
 		required[i] = want
 		if want > gpu.model_allocations.data[i].max_instances do needs_resize = true
+		if counts[i] > 0 && (want > gpu.model_allocations.data[i].max_instances || want >= 1024) {
+			fmt.printfln("[DBG capacity] model_index=%d counts=%d scale=%d needed=%d want=%d have=%d", i, counts[i], scale, needed, want, gpu.model_allocations.data[i].max_instances)
+		}
 	}
 	if !needs_resize do return false
 

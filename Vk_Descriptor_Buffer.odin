@@ -395,14 +395,19 @@ vulkan_descriptor_buffer_write_sampler :: proc(
 	state := &VULKAN_DESCRIPTOR_BUFFER_STATE
 	if !state.initialized || set >= DB_SET_COUNT || frame < 0 do return
 	if sampler == {} do return
+	if VULKAN_DESCRIPTOR_DUMMY_VIEW == {} do return
 
-	s := sampler
+	img := vk.DescriptorImageInfo {
+		sampler     = sampler,
+		imageView   = VULKAN_DESCRIPTOR_DUMMY_VIEW,
+		imageLayout = .SHADER_READ_ONLY_OPTIMAL,
+	}
 	data := vk.DescriptorDataEXT{}
-	data.pSampler = &s
-	size := state.sampler_size
+	data.pCombinedImageSampler = &img
+	size := state.combined_image_size
 	region := vulkan_descriptor_buffer_region(frame, set) + vk.DeviceSize(index) * vk.DeviceSize(size)
 	layouts := descriptor_buffer_canonical_layouts()
-	db_put(&state.canonical, region, layouts[set], binding, .SAMPLER, data, size)
+	db_put(&state.canonical, region, layouts[set], binding, .COMBINED_IMAGE_SAMPLER, data, size)
 }
 
 vulkan_descriptor_buffer_write_combined_image :: proc(
@@ -586,6 +591,22 @@ vulkan_descriptor_buffer_bind_cache_invalidate :: proc(cmd: vk.CommandBuffer) {
 			_DESCRIPTOR_BIND_CACHE[i] = {}
 		}
 	}
+}
+
+// A classic vkCmdBindDescriptorSets puts the command buffer into classic mode
+// and invalidates any descriptor buffers bound with vkCmdBindDescriptorBuffersEXT.
+// Route every classic bind through here so the next descriptor-buffer bind
+// re-binds the backing instead of recording offsets against an unbound buffer.
+vulkan_descriptor_bind_classic_sets :: proc(
+	cmd: vk.CommandBuffer,
+	bind_point: vk.PipelineBindPoint,
+	layout: vk.PipelineLayout,
+	first_set: u32,
+	count: u32,
+	sets: [^]vk.DescriptorSet,
+) {
+	vulkan_descriptor_buffer_bind_cache_invalidate(cmd)
+	vk.CmdBindDescriptorSets(cmd, bind_point, layout, first_set, count, sets, 0, nil)
 }
 
 @(private)

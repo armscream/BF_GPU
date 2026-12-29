@@ -17,7 +17,7 @@
 // Workgroup size is a specialization constant (local_size_x_id = 1) so the
 // host can align the dispatch to the device wavefront (32 on NVIDIA, 64 on
 // AMD) from the GPU profile.
-layout(local_size_x_id = 1, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 1, local_size_y = 1, local_size_z = 1) in;
 
 #include "../../Includes/PushConstants/ChunkBuilderPC.glsl"
 

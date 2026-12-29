@@ -495,7 +495,7 @@ vulkan_smaa_record :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: 
 	edge_pipeline, edge_layout := vulkan_pipeline_vk(edge_pipeline_ptr)
 	if edge_pipeline == {} || edge_layout == {} do return false
 	smaa_begin_pass(cmd, &st.edges, extent)
-	vk.CmdBindPipeline(cmd, .GRAPHICS, edge_pipeline)
+	vulkan_cmd_bind_graphics(cmd, edge_pipeline)
 	post_chain_set_viewport(cmd, extent)
 	post_chain_draw_fullscreen(cmd, edge_layout, st.set, pc)
 	vk.CmdEndRendering(cmd)
@@ -506,7 +506,7 @@ vulkan_smaa_record :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: 
 	weights_pipeline, weights_layout := vulkan_pipeline_vk(st.pipeline_weights)
 	if weights_pipeline == {} || weights_layout == {} do return false
 	smaa_begin_pass(cmd, &st.weights, extent)
-	vk.CmdBindPipeline(cmd, .GRAPHICS, weights_pipeline)
+	vulkan_cmd_bind_graphics(cmd, weights_pipeline)
 	post_chain_set_viewport(cmd, extent)
 	post_chain_draw_fullscreen(cmd, weights_layout, st.set, pc)
 	vk.CmdEndRendering(cmd)
@@ -526,7 +526,7 @@ vulkan_smaa_record :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: 
 		clip,
 		{0, 0, 0, 0},
 	)
-	vk.CmdBindPipeline(cmd, .GRAPHICS, blend_pipeline)
+	vulkan_cmd_bind_graphics(cmd, blend_pipeline)
 	post_chain_set_viewport_rect(cmd, clip)
 	post_chain_draw_fullscreen(cmd, blend_layout, st.set, pc)
 	vk.CmdEndRendering(cmd)

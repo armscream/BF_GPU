@@ -3770,7 +3770,7 @@ terrain_mesh_bind_pipeline :: proc(cmd: vk.CommandBuffer, slot: int, debug_code:
 
 	pipeline, pipeline_layout := vulkan_pipeline_vk(active)
 	if pipeline == {} || pipeline_layout == {} do return {}, false
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 	// Every surface pipeline now carries the shared bindless layout for
 	// textured decals; wireframe and generated share the same layout.
 	vulkan_descriptor_bind_sets(cmd, .GRAPHICS, pipeline_layout, 0, 3, slot)
@@ -3999,7 +3999,7 @@ terrain_mesh_record_gpu_build :: proc(
 
 	count_off := terrain_instance_offset(vk.DeviceSize(size_of(u32)), i)
 	// Reset the leaf count (transfer op, so no thread races the reset).
-	vk.CmdFillBuffer(cmd, count_buf.buffer, count_off, 4, 0)
+	vulkan_cmd_fill_buffer(cmd, count_buf.buffer, count_off, 4, 0)
 	indirect_count_barrier(cmd, {.TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
 
 	height_base := u64(height_buf.device_address) + u64(terrain_instance_offset(TERRAIN_HEIGHT_BYTES, i))
@@ -4262,7 +4262,7 @@ terrain_mesh_compact_against_hzb :: proc(
 	count_offset := terrain_instance_offset(vk.DeviceSize(size_of(u32)), index)
 
 	// Reset the draw count as a transfer op so no thread races the reset.
-	vk.CmdFillBuffer(cmd, dest_count.buffer, count_offset, 4, 0)
+	vulkan_cmd_fill_buffer(cmd, dest_count.buffer, count_offset, 4, 0)
 	indirect_count_barrier(cmd, {.TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
 
 	pc := PC_Terrain_HZB {
@@ -4465,26 +4465,30 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer, pipeline_override: r
 	if pipeline_override != nil {
 		pipeline, override_layout := vulkan_pipeline_vk(pipeline_override)
 		if pipeline == {} || override_layout == {} do return false
-		vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+		vulkan_cmd_bind_graphics(cmd, pipeline)
 		layout = override_layout
 	} else {
 		bound_layout, bound := terrain_mesh_bind_pipeline(cmd, slot, debug_code)
 		if !bound do return false
 		layout = bound_layout
 	}
+	// Some terrain pipelines enable depth bias (thermal, generated surface);
+	// DEPTH_BIAS is dynamic, so set it after the bind.
+	vk.CmdSetDepthBias(cmd, 1.0, 0.0, 1.0)
 
 	mat: Terrain_Material
 	terrain_material_snapshot(&mat)
 	terrain_mesh_update_frame_roots()
-	base := PC_Terrain {
-		eye_xy       = {camera.eye.x, camera.eye.y},
-		view_proj    = camera.view_proj_vulkan,
-		vertex_count = 0,
-		eye_z        = camera.eye.z,
-		debug_view   = u64(debug_code),
-		material0    = {mat.base_color.x, mat.base_color.y, mat.base_color.z, mat.grid_spacing},
-		material1    = {mat.grid_strength, 0.0, 1.0, 0.0},
+	params := Terrain_Draw_Params {
+		eye_xy     = {camera.eye.x, camera.eye.y},
+		eye_z      = camera.eye.z,
+		debug_view = debug_code,
+		view_proj  = camera.view_proj_vulkan,
+		material0  = {mat.base_color.x, mat.base_color.y, mat.base_color.z, mat.grid_spacing},
+		material1  = {mat.grid_strength, 0.0, 1.0, 0.0},
 	}
+	params_addr, params_ok := vulkan_param_scratch_copy(&params, size_of(Terrain_Draw_Params))
+	if !params_ok do return false
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
 
 	root_base := u64(st.terrain_root_buffers[slot].device_address)
@@ -4499,8 +4503,10 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer, pipeline_override: r
 			st.terrain_candidate_count_buffers[slot],
 		)
 		if !ok do continue
-		pc := base
-		pc.terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
+		pc := PC_Terrain {
+			terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i)),
+			params_addr         = params_addr,
+		}
 		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
 		vk.CmdDrawIndexedIndirectCount(
 			cmd,
@@ -4561,15 +4567,18 @@ terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 	pipeline, layout := vulkan_pipeline_vk(active)
 	if pipeline == {} || layout == {} do return false
 
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
+	vk.CmdSetDepthBias(cmd, 1.0, 0.0, 1.0)
 	// The terrain pipeline layouts include the bindless set (set 1) so textured
 	// decals and generated opacity masks can sample textures.
 	vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, slot)
-	base := PC_Terrain {
+	params := Terrain_Draw_Params {
 		eye_xy    = {camera.eye.x, camera.eye.y},
-		view_proj = camera.view_proj_vulkan,
 		eye_z     = camera.eye.z,
+		view_proj = camera.view_proj_vulkan,
 	}
+	params_addr, params_ok := vulkan_param_scratch_copy(&params, size_of(Terrain_Draw_Params))
+	if !params_ok do return false
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
 
 	root_header := st.terrain_root_buffers[slot]
@@ -4584,8 +4593,10 @@ terrain_mesh_record_depth_prepass :: proc(cmd: vk.CommandBuffer) -> bool {
 			use_prepass ? st.terrain_prepass_candidate_count_buffers[slot] : st.terrain_candidate_count_buffers[slot],
 		)
 		if !ok do continue
-		pc := base
-		pc.terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
+		pc := PC_Terrain {
+			terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i)),
+			params_addr         = params_addr,
+		}
 		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
 		vk.CmdDrawIndexedIndirectCount(
 			cmd,
@@ -4644,13 +4655,16 @@ terrain_mesh_record_shadow :: proc(cmd: vk.CommandBuffer, light_view_proj: mth.M
 	if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return false
 	camera := &gpu.cameras.data[camera_index]
 
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
+	vk.CmdSetDepthBias(cmd, 1.0, 0.0, 1.0)
 	vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, slot)
-	base := PC_Terrain {
+	params := Terrain_Draw_Params {
 		eye_xy    = {camera.eye.x, camera.eye.y},
-		view_proj = light_view_proj,
 		eye_z     = camera.eye.z,
+		view_proj = light_view_proj,
 	}
+	params_addr, params_ok := vulkan_param_scratch_copy(&params, size_of(Terrain_Draw_Params))
+	if !params_ok do return false
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
 
 	root_header := st.terrain_root_buffers[slot]
@@ -4665,8 +4679,10 @@ terrain_mesh_record_shadow :: proc(cmd: vk.CommandBuffer, light_view_proj: mth.M
 			use_prepass ? st.terrain_prepass_candidate_count_buffers[slot] : st.terrain_candidate_count_buffers[slot],
 		)
 		if !ok do continue
-		pc := base
-		pc.terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
+		pc := PC_Terrain {
+			terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i)),
+			params_addr         = params_addr,
+		}
 		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
 		vk.CmdDrawIndexedIndirectCount(
 			cmd,
@@ -4707,13 +4723,15 @@ terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 	if camera_index < 0 || camera_index >= len(gpu.cameras.data) do return false
 	camera := &gpu.cameras.data[camera_index]
 
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
-	base := PC_Terrain {
-		eye_xy       = {camera.eye.x, camera.eye.y},
-		view_proj    = camera.view_proj_vulkan,
-		vertex_count = 0,
-		eye_z        = camera.eye.z,
+	vulkan_cmd_bind_graphics(cmd, pipeline)
+	vk.CmdSetDepthBias(cmd, 1.0, 0.0, 1.0)
+	params := Terrain_Draw_Params {
+		eye_xy    = {camera.eye.x, camera.eye.y},
+		eye_z     = camera.eye.z,
+		view_proj = camera.view_proj_vulkan,
 	}
+	params_addr, params_ok := vulkan_param_scratch_copy(&params, size_of(Terrain_Draw_Params))
+	if !params_ok do return false
 	vk.CmdBindIndexBuffer(cmd, st.terrain_index_buffers[slot].buffer, 0, .UINT32)
 
 	root_base := u64(st.terrain_root_buffers[slot].device_address)
@@ -4728,8 +4746,10 @@ terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 			st.terrain_candidate_count_buffers[slot],
 		)
 		if !ok do continue
-		pc := base
-		pc.terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i))
+		pc := PC_Terrain {
+			terrain_buffer_addr = root_base + u64(terrain_instance_offset(TERRAIN_ROOT_BYTES, i)),
+			params_addr         = params_addr,
+		}
 		vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Terrain)), transmute([^]u8)&pc)
 		vk.CmdDrawIndexedIndirectCount(
 			cmd,
@@ -4743,3 +4763,5 @@ terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 	}
 	return true
 }
+
+// terrain_mesh_record_shadow

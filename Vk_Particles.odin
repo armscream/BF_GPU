@@ -206,7 +206,7 @@ vulkan_particles_draw_bucket :: proc(
 	vk_pipeline, layout := vulkan_pipeline_vk(pipeline)
 	if vk_pipeline == {} || layout == {} || indirect == {} do return
 
-	vk.CmdBindPipeline(cmd, .GRAPHICS, vk_pipeline)
+	vulkan_cmd_bind_graphics(cmd, vk_pipeline)
 	vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, fid)
 	pc := PC_Particle_Draw{frame_global_context_buffer_addr = frame_addr, bucket = bucket}
 	vk.CmdPushConstants(cmd, layout, {.VERTEX, .FRAGMENT}, 0, u32(size_of(PC_Particle_Draw)), transmute([^]u8)&pc)

@@ -578,35 +578,32 @@ PC_Debug_Lines :: struct {
 
 #assert(size_of(PC_Debug_Lines) == 96)
 
-// PC_Terrain mirrors Shaders/Passes/Terrain/{Terrain.vert,Terrain.frag}. It is
-// the dedicated surface pipeline's push constant: a root buffer reference (the
-// height field, node constants and mesh transform), the camera, and the
-// material values the terrain bucket shades with.
-PC_Terrain :: struct {
-	// Device address of the Terrain_Root header (see Terrain.odin). The generated
-	// graph fragment declares an 8-byte buffer reference in this slot but never
-	// dereferences it, so its layout stays byte-compatible.
-	terrain_buffer_addr: u64,
-	// The generated surface needs the eye for its specular term. These two
-	// fields reuse the old pad0/pad1 slots, so the block stays 128 bytes and the
-	// static Terrain shaders' layout is unchanged.
-	eye_xy:             [2]f32,
-	view_proj:          mth.Mat4,
-	vertex_count:       u32,
-	eye_z:              f32,
-	// debug_view reuses the old pad2 slot: low 32 bits hold the Core.Debug_View
-	// geometry ordinal the surface shader branches on (0 = lit). The shader side
-	// still calls it pad2 so the 128-byte layout and the generated fragments stay
-	// unchanged.
-	debug_view:         u64,
-	// Packed material to stay within the 128-byte guaranteed push-constant
-	// budget: xyz base colour, w grid spacing (m).
-	material0:          [4]f32,
+// Terrain_Draw_Params mirrors the TerrainParamsBuffer block read by
+// Terrain.vert / Terrain.frag (and the generated terrain fragments). It lives
+// in the per-frame scratch buffer so the push constant only carries addresses.
+Terrain_Draw_Params :: struct {
+	eye_xy:     [2]f32,
+	eye_z:      f32,
+	debug_view: u32,
+	view_proj:  mth.Mat4,
+	// Packed material: xyz base colour, w grid spacing (m).
+	material0:  [4]f32,
 	// x grid strength, yzw sun direction (normalized).
-	material1:          [4]f32,
+	material1:  [4]f32,
 }
 
-#assert(size_of(PC_Terrain) == 128)
+#assert(size_of(Terrain_Draw_Params) == 112)
+
+// PC_Terrain mirrors Shaders/Passes/Terrain/{Terrain.vert,Terrain.frag}: the
+// device address of the Terrain_Root header plus the scratch pointer to the
+// per-draw camera/material block. TerrainDepth/TerrainOverdraw/TerrainThermal
+// only declare the leading root reference.
+PC_Terrain :: struct {
+	terrain_buffer_addr: u64,
+	params_addr:         u64,
+}
+
+#assert(size_of(PC_Terrain) == 16)
 
 // Terrain material values. The level extension sets these from the authored
 // terrain (base colour, prototype grid); the surface pipeline reads them when
@@ -1005,7 +1002,7 @@ terrain_build_generated_from_spirv :: proc(
 		}
 		sdesc := ddesc
 		sdesc.name         = "BF_GPU.Terrain.GeneratedShadow"
-		sdesc.depth_format = .D32_SFLOAT
+		sdesc.depth_format = .D24_UNORM_S8_UINT
 		sdesc.depth_compare = .LESS
 		sdesc.depth_bias_constant = 1.0
 		sdesc.depth_bias_slope = 1.0
@@ -1222,7 +1219,7 @@ Debug_GPU_State :: struct {
 	// the heightfield feeds the current-frame occlusion pyramid.
 	terrain_depth_pipeline: rawptr,
 	terrain_depth_shader:   rawptr,
-	// Depth-only sibling for the shadow cascades (D32_SFLOAT target, dynamic bias).
+	// Depth-only sibling for the shadow cascades (D24S8 target, dynamic bias).
 	terrain_shadow_pipeline: rawptr,
 	// Terrain replay into the additive overdraw target (Terrain.vert + a step
 	// fragment), so the heightfield contributes to the Overdraw view.
@@ -1640,7 +1637,7 @@ vulkan_debug_init :: proc() -> bool {
 			name                   = "BF_GPU.Debug.Lines",
 			vertex_shader          = vert,
 			fragment_shader        = frag,
-			push_constant_size     = u32(size_of(PC_Debug_Lines)),
+			push_constant_size     = u32(size_of(u64)), // scratch param pointer
 			descriptor_set_layouts = nil,
 			color_formats          = formats[:],
 			depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
@@ -1753,13 +1750,13 @@ vulkan_debug_init :: proc() -> bool {
 						vulkan_backend_destroy_shader_impl(depth_frag)
 						log.warn("[BF_GPU/Vulkan] terrain: depth prepass pipeline failed")
 					}
-					// Shadow-cascade sibling: same vertex/depth shaders, D32 target and
+					// Shadow-cascade sibling: same vertex/depth shaders, D24S8 target and
 					// dynamic depth bias for the cascade texel slope scale.
 					sd := tdesc
 					sd.name            = "BF_GPU.Terrain.Shadow"
 					sd.fragment_shader = depth_frag
 					sd.color_formats   = nil
-					sd.depth_format    = .D32_SFLOAT
+					sd.depth_format    = .D24_UNORM_S8_UINT
 					sd.samples         = 1
 					sd.depth_compare   = .LESS
 					sd.depth_bias_constant = 1.0
@@ -2530,20 +2527,15 @@ debug_record_lines :: proc(cmd: vk.CommandBuffer) {
 		scissor_rect := vk.Rect2D{offset = {0, 0}, extent = extent}
 		vk.CmdSetScissor(cmd, 0, 1, &scissor_rect)
 
-		vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+		vulkan_cmd_bind_graphics(cmd, pipeline)
 		pc := PC_Debug_Lines {
 			vertex_buffer_addr = addr,
 			view_proj          = view_proj,
 			vertex_count       = count,
 		}
-		vk.CmdPushConstants(
-			cmd,
-			layout,
-			{.VERTEX, .FRAGMENT},
-			0,
-			u32(size_of(PC_Debug_Lines)),
-			transmute([^]u8)&pc,
-		)
+		if !vulkan_push_scratch_params(cmd, layout, {.VERTEX, .FRAGMENT}, &pc, size_of(PC_Debug_Lines)) {
+			return
+		}
 		vk.CmdDraw(cmd, count, 1, 0, 0)
 
 		vk.CmdSetScissor(cmd, 0, 1, &scissor_rect)
@@ -2608,16 +2600,15 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
 			// overlay vertex mesh can only be drawn through the debug solid.
 			pipeline, layout := vulkan_pipeline_vk(st.mesh_pipeline)
 			if pipeline != {} && layout != {} {
-				vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+				vulkan_cmd_bind_graphics(cmd, pipeline)
 				pc := PC_Debug_Lines {
 					vertex_buffer_addr = u64(st.mesh_buffers[slot].device_address),
 					view_proj          = view_proj,
 					vertex_count       = u32(n),
 				}
-				vk.CmdPushConstants(
-					cmd, layout, {.VERTEX, .FRAGMENT}, 0,
-					u32(size_of(PC_Debug_Lines)), transmute([^]u8)&pc,
-				)
+				if !vulkan_push_scratch_params(cmd, layout, {.VERTEX, .FRAGMENT}, &pc, size_of(PC_Debug_Lines)) {
+					return
+				}
 				vk.CmdDraw(cmd, u32(n), 1, 0, 0)
 			}
 		}
@@ -2648,32 +2639,30 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
 			if pn_other >= 3 {
 				pipeline, layout := vulkan_pipeline_vk(st.mesh_pipeline)
 				if pipeline != {} && layout != {} {
-					vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+					vulkan_cmd_bind_graphics(cmd, pipeline)
 					pc := PC_Debug_Lines {
 						vertex_buffer_addr = u64(st.preview_buffers[slot].device_address),
 						view_proj          = view_proj,
 						vertex_count       = u32(pn_other),
 					}
-					vk.CmdPushConstants(
-						cmd, layout, {.VERTEX, .FRAGMENT}, 0,
-						u32(size_of(PC_Debug_Lines)), transmute([^]u8)&pc,
-					)
+					if !vulkan_push_scratch_params(cmd, layout, {.VERTEX, .FRAGMENT}, &pc, size_of(PC_Debug_Lines)) {
+						return
+					}
 					vk.CmdDraw(cmd, u32(pn_other), 1, 0, 0)
 				}
 			}
 			if pn_overlay >= 3 {
 				pipeline, layout := vulkan_pipeline_vk(st.preview_pipeline)
 				if pipeline != {} && layout != {} {
-					vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+					vulkan_cmd_bind_graphics(cmd, pipeline)
 					pc := PC_Debug_Lines {
 						vertex_buffer_addr = u64(st.preview_buffers[slot].device_address),
 						view_proj          = view_proj,
 						vertex_count       = u32(pn_overlay),
 					}
-					vk.CmdPushConstants(
-						cmd, layout, {.VERTEX, .FRAGMENT}, 0,
-						u32(size_of(PC_Debug_Lines)), transmute([^]u8)&pc,
-					)
+					if !vulkan_push_scratch_params(cmd, layout, {.VERTEX, .FRAGMENT}, &pc, size_of(PC_Debug_Lines)) {
+						return
+					}
 					vk.CmdDraw(cmd, u32(pn_overlay), 1, u32(pn_other), 0)
 				}
 			}

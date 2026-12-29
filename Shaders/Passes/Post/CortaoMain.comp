@@ -14,7 +14,7 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(push_constant) uniform PushConstants {
+layout(buffer_reference, std430) readonly buffer CortaoMainPC {
     FrameContextBuffer frameGlobalContextBufferAddr;
     uint width;
     uint height;
@@ -30,7 +30,11 @@ layout(push_constant) uniform PushConstants {
     float intensity;
     float power;
     uint pad;
-} pc;
+};
+
+layout(push_constant) uniform PushConstants {
+    CortaoMainPC pc;
+};
 
 layout(set = 0, binding = 8) uniform usampler2D packedFull;
 layout(set = 0, binding = 9) uniform sampler2DArray occluderLut;

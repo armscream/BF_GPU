@@ -369,7 +369,7 @@ vulkan_compaction_init :: proc() -> bool {
 	desc := Compute_Pipeline_Description {
 		name                   = COMPACTION_SHADER_PATH,
 		compute_shader         = shader,
-		push_constant_size     = u32(size_of(PC_Draw_Compaction)),
+		push_constant_size     = u32(size_of(u64)), // scratch param pointer
 		descriptor_set_layouts = layouts,
 		specialization_entries = workgroup_entry[:],
 		specialization_data    = rawptr(&workgroup),
@@ -534,7 +534,7 @@ vulkan_record_compaction :: proc(
 	indirect_count_barrier(cmd_buffer, reset_src_stage, reset_src_access, {.CLEAR, .ALL_TRANSFER}, {.TRANSFER_WRITE})
 
 	// Reset per-class dense counts as a transfer op so no thread races the reset.
-	vk.CmdFillBuffer(cmd_buffer, count_entry.buffer, 0, vk.DeviceSize(4 * COMPACT_DRAW_CLASS_COUNT), 0)
+	vulkan_cmd_fill_buffer(cmd_buffer, count_entry.buffer, 0, vk.DeviceSize(4 * COMPACT_DRAW_CLASS_COUNT), 0)
 	indirect_count_barrier(cmd_buffer, {.CLEAR, .ALL_TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
 
 	// Make the culling chain's indirect-command writes visible to this pass.
@@ -556,17 +556,12 @@ vulkan_record_compaction :: proc(
 	// bindless declaration never sees an unbound set.
 	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
-		vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 0, 3, fid)
+		vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 0, 3, fid, true)
 	}
 
-	vk.CmdPushConstants(
-		cmd_buffer,
-		layout,
-		{.COMPUTE},
-		0,
-		u32(size_of(PC_Draw_Compaction)),
-		cast([^]u8)&pc,
-	)
+	if !vulkan_push_scratch_params(cmd_buffer, layout, {.COMPUTE}, &pc, size_of(PC_Draw_Compaction)) {
+		return false
+	}
 
 	workgroup := vulkan_compute_workgroup(COMPACTION_WORKGROUP_SIZE)
 	groups := (group_count + workgroup - 1) / workgroup
@@ -579,7 +574,7 @@ vulkan_record_compaction :: proc(
 		if sort_pipeline != {} && sort_layout != {} {
 			vk.CmdBindPipeline(cmd_buffer, .COMPUTE, sort_pipeline)
 			if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
-				vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, sort_layout, 0, 3, fid)
+				vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, sort_layout, 0, 3, fid, true)
 			}
 			spc := PC_Sort_Compact {
 				frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,

@@ -13,7 +13,8 @@
 // pass produced an adapted value; the composite then reads it instead of the
 // `exposure` fallback. `tonemap` selects the display transform, `flags`
 // carries the SSAO-active and debug-overlay bits, and `debugView` is the
-// Core.Debug_View ordinal the composite branches on (0 = Off).
+// Core.Debug_View ordinal the composite branches on (0 = Off). Colour grading
+// and the shadow cascade address come from FrameGlobalContext.
 
 struct PostPassPC {
     FrameContextBuffer frameGlobalContextBufferAddr;
@@ -26,18 +27,6 @@ struct PostPassPC {
     uint tonemap;
     uint flags;
     uint debugView;
-    float colorSaturation;
-    float colorContrast;
-    float colorBrightness;
-    float colorGamma;
-    float vignetteIntensity;
-    float vignetteRadius;
-    float colorTintR;
-    float colorTintG;
-    float colorTintB;
-    float sharpen;
-    // Directional shadow cascade table for analytic-fog shadowing.
-    ShadowCascadeBuffer shadowCascadeBufferAddr;
 };
 
 #endif

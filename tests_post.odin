@@ -623,7 +623,19 @@ atmosphere_day_seed_weather_is_deterministic_and_bounded :: proc(t: ^testing.T) 
 	wo := Core.atmosphere_day_weather(other)
 	testing.expect(t, w1 != wo, "different seeds produce different days")
 	testing.expect(t, Core.atmosphere_moon_ambient(w1)[0] != 0)
-	testing.expect(t, Core.atmosphere_moon_direction({0, 1, 0})[1] > 0.0)
+	// The moon follows its own arc: full moon is opposite the sun (so it rises
+	// when the sun sets), new moon coincides with it.
+	moon_settings := Core.atmosphere_settings_default()
+	moon_climate := Core.climate_settings_default()
+	full := Core.atmosphere_moon_direction(moon_settings, moon_climate, 0.5)
+	new_moon := Core.atmosphere_moon_direction(moon_settings, moon_climate, 0.0)
+	sun_dir := Core.atmosphere_sun_direction(moon_settings, moon_climate)
+	testing.expect(t, full[1] < 0.0, "full moon is below the horizon at solar noon")
+	testing.expect(t, new_moon[1] > 0.0, "new moon shares the sun's side of the sky")
+	testing.expect(t, math.abs(full[0] + sun_dir[0]) < 1e-4 && math.abs(full[2] + sun_dir[2]) < 1e-4)
+	moon_settings.time_of_day = 0.0
+	midnight_moon := Core.atmosphere_moon_direction(moon_settings, moon_climate, 0.5)
+	testing.expect(t, midnight_moon[1] > 0.0, "full moon is up at midnight")
 }
 
 @(test)

@@ -17,7 +17,7 @@
 // buffers hold one entry per visible leaf across all instances.
 #define TERRAIN_CHUNK_CAP 2048
 
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 // std430 mirror of BF_GPU/Terrain.odin Terrain_Cull_Chunk.
 struct TerrainChunk {
@@ -49,7 +49,7 @@ layout(buffer_reference, std430) readonly  buffer TerrainBuildCountBuffer { uint
 // record at TERRAIN_CHUNK_CAP carries the live candidate count in x.
 layout(buffer_reference, std430) writeonly buffer TerrainDebugBuffer { uvec4 data[]; };
 
-struct TerrainCullPC {
+layout(buffer_reference, std430) readonly buffer TerrainCullPC {
     FrameContextBuffer frameGlobalContextBufferAddr;
     TerrainChunkBuffer chunksAddr;
     VkDrawIndexedIndirectBuffer argsAddr;

@@ -613,7 +613,7 @@ vulkan_traditional_depth_view_for_frame :: proc() -> vk.ImageView {
 }
 
 
-// D32_SFLOAT_S8_UINT depth target sized to the internal render extent.
+// D24_UNORM_S8_UINT depth target sized to the internal render extent.
 vulkan_traditional_create_depth_attachment :: proc() -> bool {
 	extent := vulkan_traditional_render_extent()
 	if extent.width == 0 || extent.height == 0 {
@@ -622,7 +622,7 @@ vulkan_traditional_create_depth_attachment :: proc() -> bool {
 	}
 
 	desc := image_description_default(
-		.D32_Sfloat_S8_Uint,
+		.D24_Unorm_S8_Uint,
 		{width = extent.width, height = extent.height},
 		{.Depth_Stencil_Attachment, .Sampled},
 	)
@@ -643,7 +643,7 @@ vulkan_traditional_create_depth_attachment :: proc() -> bool {
 	view_desc := image_view_description_default(
 		img_handle,
 		.View_2D,
-		.D32_Sfloat_S8_Uint,
+		.D24_Unorm_S8_Uint,
 	)
 	view_desc.base_mip = 0
 	view_desc.mip_count = 1
@@ -691,7 +691,7 @@ vulkan_traditional_create_depth_attachment :: proc() -> bool {
 vulkan_traditional_create_msaa_depth_attachment :: proc(extent: vk.Extent2D) -> bool {
 	samples := VULKAN_TRADITIONAL_STATE.msaa_samples
 	desc := image_description_default(
-		.D32_Sfloat_S8_Uint,
+		.D24_Unorm_S8_Uint,
 		{width = extent.width, height = extent.height},
 		{.Depth_Stencil_Attachment, .Sampled},
 	)
@@ -710,7 +710,7 @@ vulkan_traditional_create_msaa_depth_attachment :: proc(extent: vk.Extent2D) -> 
 		return false
 	}
 
-	view_desc := image_view_description_default(handle, .View_2D, .D32_Sfloat_S8_Uint)
+	view_desc := image_view_description_default(handle, .View_2D, .D24_Unorm_S8_Uint)
 	view_desc.base_mip    = 0
 	view_desc.mip_count   = 1
 	view_desc.base_layer  = 0
@@ -1031,7 +1031,7 @@ vulkan_traditional_record_msaa_resolve :: proc(cmd: vk.CommandBuffer) -> bool {
 		pStencilAttachment   = &stencil_attachment,
 	}
 	vk.CmdBeginRendering(cmd, &rendering_info)
-	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd, pipeline)
 
 	viewport := vk.Viewport {
 		x = 0, y = 0,
@@ -1045,7 +1045,7 @@ vulkan_traditional_record_msaa_resolve :: proc(cmd: vk.CommandBuffer) -> bool {
 
 	if state.msaa_resolve_set != {} {
 		sets := [1]vk.DescriptorSet{state.msaa_resolve_set}
-		vk.CmdBindDescriptorSets(cmd, .GRAPHICS, layout, 0, 1, &sets[0], 0, nil)
+		vulkan_descriptor_bind_classic_sets(cmd, .GRAPHICS, layout, 0, 1, &sets[0])
 	}
 	samples := state.msaa_samples
 	vk.CmdPushConstants(cmd, layout, {.FRAGMENT}, 0, u32(size_of(u32)), transmute([^]u8)&samples)
@@ -1642,13 +1642,9 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	descs[TR_BUILD_DEPTH_PREPASS_STATIC]      = static_depth
 	descs[TR_BUILD_DEPTH_PREPASS_SINGLE_STATIC] = static_depth_single
 
-	cache_data, _ := vulkan_load_pipeline_cache_file()
-	defer if cache_data != nil do delete(cache_data)
-
 	shared := Parallel_Build_Shared {
 		graphics   = descs[:job_count],
 		results    = results[:job_count],
-		cache_data = cache_data,
 	}
 	parallel_build_run(&shared)
 
@@ -1723,24 +1719,16 @@ traditional_shading_flags :: proc() -> u32 {
 // Base push-constant block shared by shading and the Hi-Z depth prepass.
 @(private)
 vulkan_traditional_base_pc :: proc(frame_ctx: ^Frame_Context_State) -> PC_Traditional_Meshlet_Pass {
-	pc := PC_Traditional_Meshlet_Pass {
+	return PC_Traditional_Meshlet_Pass {
 		frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		base_descriptor_offset           = 0,
 		material_render_type             = 0,
 		disable_cone_culling             = 1,
-		shadow_enabled                   = vulkan_shadow_bindless() != INVALID_INDEX ? 1 : 0,
-		shadow_pcf_taps                  = BF_GPU_STATE.module.settings.shadow_pcf_taps,
-		shadow_cascade_buffer_addr       = vulkan_shadow_cascade_buffer_addr(int(BF_GPU_STATE.vulkan.frame_index)),
 		shadow_cascade_index             = 0,
 		override_entity                  = INVALID_INDEX,
 		debug_view                       = debug_view_geometry_code(),
 		shading_flags                    = traditional_shading_flags(),
 	}
-	if indirect_count_compaction_active(frame_ctx) {
-		pc.compact_descriptor_buffer_addr =
-			frame_ctx.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command_Descriptor].device_addr
-	}
-	return pc
 }
 
 @(private)
@@ -2286,7 +2274,7 @@ vulkan_traditional_draw_pass :: proc(
 	pass_id: u32,
 	material_class: u32,
 ) -> bool {
-	vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd_buffer, pipeline)
 
 	pc := base_pc
 	pc.material_render_type = pass_id
@@ -2488,7 +2476,7 @@ vulkan_traditional_draw_transparent :: proc(
 	base_pc: PC_Traditional_Meshlet_Pass,
 ) {
 	if TR_TRANSPARENT_COUNT == 0 do return
-	vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, pipeline)
+	vulkan_cmd_bind_graphics(cmd_buffer, pipeline)
 
 	for draw in TR_TRANSPARENT_DRAWS[:TR_TRANSPARENT_COUNT] {
 		pc := base_pc
@@ -2616,7 +2604,7 @@ vulkan_traditional_record_outline :: proc(
 
 	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, mark_layout, 0, 3, fid)
-	vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, mark)
+	vulkan_cmd_bind_graphics(cmd_buffer, mark)
 
 	// Masks are dynamic; unset is zero, and zero compare mask makes EQUAL match all.
 	vk.CmdSetStencilCompareMask(cmd_buffer, vk.StencilFaceFlags_FRONT_AND_BACK, 0xFF)
@@ -2645,7 +2633,7 @@ vulkan_traditional_record_outline :: proc(
 	}
 
 	// Paint ring (no depth test: ring is visible or wasn't marked).
-	vk.CmdBindPipeline(cmd_buffer, .GRAPHICS, composite)
+	vulkan_cmd_bind_graphics(cmd_buffer, composite)
 	vk.CmdSetStencilReference(cmd_buffer, vk.StencilFaceFlags_FRONT_AND_BACK, 1)
 	vk.CmdDraw(cmd_buffer, 3, 1, 0, 0)
 }

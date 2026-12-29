@@ -224,13 +224,9 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		}
 	}
 
-	cache_data, _ := vulkan_load_pipeline_cache_file()
-	defer if cache_data != nil do delete(cache_data)
-
 	shared := Parallel_Build_Shared {
 		compute    = descs[:],
 		results    = results[:],
-		cache_data = cache_data,
 	}
 	parallel_build_run(&shared)
 
@@ -256,7 +252,7 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 			{
 				name                   = TERRAIN_HZB_SHADER,
 				compute_shader         = shader,
-				push_constant_size     = u32(size_of(PC_Terrain_HZB)),
+				push_constant_size     = u32(size_of(u64)), // scratch param pointer
 				descriptor_set_layouts = set_layouts,
 				specialization_entries = workgroup_entry[:],
 				specialization_data    = rawptr(&workgroup),
@@ -267,7 +263,6 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		terrain_shared := Parallel_Build_Shared {
 			compute    = terrain_desc[:],
 			results    = terrain_results[:],
-			cache_data = cache_data,
 		}
 		parallel_build_run(&terrain_shared)
 		if terrain_results[0] == nil {
@@ -294,7 +289,7 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 			{
 				name                   = TERRAIN_BUILD_SHADER,
 				compute_shader         = shader,
-				push_constant_size     = u32(size_of(PC_Terrain_Build)),
+				push_constant_size     = u32(size_of(u64)), // scratch param pointer
 				descriptor_set_layouts = set_layouts,
 				specialization_entries = workgroup_entry[:],
 				specialization_data    = rawptr(&workgroup),
@@ -305,7 +300,6 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		build_shared := Parallel_Build_Shared {
 			compute    = build_desc[:],
 			results    = build_results[:],
-			cache_data = cache_data,
 		}
 		parallel_build_run(&build_shared)
 		if build_results[0] == nil {
@@ -331,7 +325,7 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 			{
 				name                   = TERRAIN_CULL_SHADER,
 				compute_shader         = shader,
-				push_constant_size     = u32(size_of(PC_Terrain_Cull)),
+				push_constant_size     = u32(size_of(u64)), // scratch param pointer
 				descriptor_set_layouts = set_layouts,
 				specialization_entries = workgroup_entry[:],
 				specialization_data    = rawptr(&workgroup),
@@ -342,7 +336,6 @@ vulkan_culling_build_pipelines :: proc() -> bool {
 		cull_shared := Parallel_Build_Shared {
 			compute    = cull_desc[:],
 			results    = cull_results[:],
-			cache_data = cache_data,
 		}
 		parallel_build_run(&cull_shared)
 		if cull_results[0] == nil {
@@ -690,7 +683,7 @@ vulkan_culling_dispatch :: proc(
 
 	pipeline, layout := vulkan_pipeline_vk(entry.pipeline)
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
-	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index)
+	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index, true)
 	vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, pc_size, pc_bytes)
 	if groups > 0 do vk.CmdDispatch(cmd_buffer, groups, 1, 1)
 	return true
@@ -709,8 +702,10 @@ vulkan_culling_dispatch_terrain_hzb :: proc(
 	pipeline, layout := vulkan_pipeline_vk(pipeline_ptr)
 	if pipeline == {} || layout == {} do return false
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
-	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index)
-	vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, u32(size_of(PC_Terrain_HZB)), transmute([^]u8)pc)
+	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index, true)
+	if !vulkan_push_scratch_params(cmd_buffer, layout, {.COMPUTE}, pc, size_of(PC_Terrain_HZB)) {
+		return false
+	}
 	if groups > 0 do vk.CmdDispatch(cmd_buffer, groups, 1, 1)
 	return true
 }
@@ -728,8 +723,10 @@ vulkan_culling_dispatch_terrain_build :: proc(
 	pipeline, layout := vulkan_pipeline_vk(pipeline_ptr)
 	if pipeline == {} || layout == {} do return false
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
-	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index)
-	vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, u32(size_of(PC_Terrain_Build)), transmute([^]u8)pc)
+	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index, true)
+	if !vulkan_push_scratch_params(cmd_buffer, layout, {.COMPUTE}, pc, size_of(PC_Terrain_Build)) {
+		return false
+	}
 	if groups > 0 do vk.CmdDispatch(cmd_buffer, groups, 1, 1)
 	return true
 }
@@ -745,8 +742,10 @@ vulkan_culling_dispatch_terrain_cull :: proc(
 	pipeline, layout := vulkan_pipeline_vk(pipeline_ptr)
 	if pipeline == {} || layout == {} do return false
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
-	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index)
-	vk.CmdPushConstants(cmd_buffer, layout, {.COMPUTE}, 0, u32(size_of(PC_Terrain_Cull)), transmute([^]u8)pc)
+	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, frame_index, true)
+	if !vulkan_push_scratch_params(cmd_buffer, layout, {.COMPUTE}, pc, size_of(PC_Terrain_Cull)) {
+		return false
+	}
 	if groups > 0 do vk.CmdDispatch(cmd_buffer, groups, 1, 1)
 	return true
 }
@@ -1261,7 +1260,7 @@ vulkan_record_light_culling :: proc(
 	if pipeline == {} || layout == {} do return true
 
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
-	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, int(BF_GPU_STATE.vulkan.frame_index))
+	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, int(BF_GPU_STATE.vulkan.frame_index), true)
 
 	pc := PC_Light_Culling {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,

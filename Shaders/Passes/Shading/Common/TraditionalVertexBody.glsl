@@ -51,11 +51,11 @@ void main() {
     //    the address is 0 and the sparse candidate order is still used.
     uint descriptorIndex = pc.baseDescriptorOffset;
     if (pc.renderMode == 0u || pc.renderMode == 1u) {
-        if (BF_BUFFER_PRESENT(pc.compactDescriptorBufferAddr)) {
+        if (BF_BUFFER_PRESENT(ctxRef.data.compactDescriptorBufferAddr)) {
             // The compact descriptor list is split by material class, the same
             // as the command list, so the class region base is added here.
             descriptorIndex = GET_COMPACT_DESCRIPTOR_INDEX(
-                pc.compactDescriptorBufferAddr,
+                ctxRef.data.compactDescriptorBufferAddr,
                 pc.baseDescriptorOffset + gl_DrawIDARB
             );
         } else {
@@ -338,7 +338,7 @@ void main() {
         // Load only the selected cascade's matrix straight from the buffer
         // reference; GET_SHADOW_CASCADE would copy the whole 368-byte cascade
         // table into registers on every vertex.
-        viewProj = (pc.shadowCascadeBufferAddr).data.viewProj[pc.shadowCascadeIndex];
+        viewProj = (ctxRef.data.shadowCascadeBufferAddr).data.viewProj[pc.shadowCascadeIndex];
     }
     gl_Position = viewProj * worldPos;
     if (skinHidden) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
