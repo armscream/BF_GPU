@@ -123,7 +123,6 @@ Module_State :: struct {
 	weather:             Core.Day_Weather,
 	// Accumulated surface wetness/snow cover driven by the current day weather.
 	weather_surface:       Core.Weather_Surface_State,
-	weather_surface_seen:  Core.Day_Weather,
 	weather_surface_valid: bool,
 	// Ground-hugging drift layer and squall front derived from the day weather
 	// and the live snow cover.
@@ -1696,9 +1695,11 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	)
 	s.resolved_sun_dir = resolved_dir
 	s.resolved_sun_color = resolved_color
-	if !s.weather_surface_valid || s.weather != s.weather_surface_seen {
+	// Accumulate continuously: the day clock changes the weather sample every
+	// frame, so only reset once instead of wiping cover on each tick. Drying and
+	// draining in weather_surface_step handle weather transitions.
+	if !s.weather_surface_valid {
 		s.weather_surface = {}
-		s.weather_surface_seen = weather
 		s.weather_surface_valid = true
 	}
 	sun_factor := clamp(resolved_dir[1], 0.0, 1.0) * (1.0 - 0.75 * weather.overcast)
@@ -1733,7 +1734,8 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 		sky_ambient = {a[0] * light_ambient, a[1] * light_ambient, a[2] * light_ambient}
 		night := Core.atmosphere_night_factor(resolved_dir)
 		if night > 0.0 {
-			moon_amb := Core.atmosphere_moon_ambient(weather)
+			overcast := Core.atmosphere_overcast(atmo, weather.overcast)
+			moon_amb := Core.atmosphere_moon_ambient_with_overcast(weather, overcast)
 			sky_ambient[0] += moon_amb[0] * night * light_ambient
 			sky_ambient[1] += moon_amb[1] * night * light_ambient
 			sky_ambient[2] += moon_amb[2] * night * light_ambient
@@ -1850,8 +1852,9 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// Bit 2: procedural cloud deck active (sky_mode >= 1). HDRI mode draws
 	// none, so cloud shadows and cloud attenuation must stay off there.
 	if sky_mode_u >= 1 do flags |= 4
-	// Bit 3: the day seed is active; moon phase comes from the weather sample.
-	if atmo.day_seed != 0 do flags |= 8
+	// Bit 3: procedural sky uses the weather sample moon phase so the lunar
+	// cycle advances with the day clock even while the authored day seed is 0.
+	if proc_mode do flags |= 8
 	fc.sky_flags = flags
 	frame_slot := int(BF_GPU_STATE.vulkan.frame_index)
 	fc.sky_irradiance_buffer_addr = vulkan_atmosphere_sky_irradiance_addr(frame_slot)

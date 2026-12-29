@@ -405,6 +405,7 @@ void main() {
     vec3 surfaceAlbedo = albedo.rgb;
     bf_weather_surface_response(ctxRef.data, inWorldPos, n, surfaceAlbedo, roughness, metallic);
     albedo.rgb = surfaceAlbedo;
+    NoV = max(dot(n, V), 1e-4);
 
     // Specular anti-aliasing: widen roughness by the screen-space normal
     // variance so high-frequency normal maps cannot produce sub-pixel

@@ -42,7 +42,7 @@ void main() {
     } else {
         float across = 1.0 - abs(inUV.x);
         float along = 1.0 - abs(inUV.y);
-        alpha = smoothstep(0.0, 0.62, across) * smoothstep(0.0, 0.28, along);
+        alpha = smoothstep(0.0, 0.70, across) * smoothstep(0.0, 0.45, along);
     }
     if (alpha <= 0.001) discard;
 

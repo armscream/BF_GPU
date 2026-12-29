@@ -96,53 +96,6 @@ float bf_sky_cloud_gap_gain(
     return mix(0.45, 1.35, clamp(gain, 0.0, 1.0));
 }
 
-float bf_sky_segment_dist(vec2 p, vec2 a, vec2 b) {
-    vec2 ab = b - a;
-    float t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
-    return length(p - (a + ab * t));
-}
-
-// Seeded jagged bolt projected from the cloud base toward the ground. Only
-// sky pixels are shaded here, so geometry occludes it naturally.
-vec3 bf_sky_lightning_bolt(
-    FrameContextBuffer ctx, CameraComponent cam, vec2 uv, vec2 screenSize,
-    Bf_Atmosphere atmo, vec3 eye, float intensity, uint seed
-) {
-    if (intensity <= 0.001) return vec3(0.0);
-    float azimuth, distanceM, lean;
-    bf_weather_lightning_bolt(seed, azimuth, distanceM, lean);
-    float topY = max(atmo.cloudA[0].z, eye.y + 80.0);
-    float bottomY = eye.y - 4.0;
-    vec3 anchor = eye + vec3(cos(azimuth), 0.0, sin(azimuth)) * distanceM;
-    vec2 pixel = uv * screenSize;
-    const int SEGMENTS = 8;
-    float minDist = 1.0e9;
-    bool havePrev = false;
-    vec2 prevP = vec2(0.0);
-    int sx = int(seed & 1023u);
-    for (int i = 0; i <= SEGMENTS; ++i) {
-        float t = float(i) / float(SEGMENTS);
-        float y = mix(topY, bottomY, t);
-        float jitter = 14.0 * (1.0 - 0.55 * t);
-        float jx = (bf_weather_hash2(ivec2(sx, i), 7) - 0.5) * 2.0 * jitter;
-        float jz = (bf_weather_hash2(ivec2(sx, i), 11) - 0.5) * 2.0 * jitter;
-        vec3 world = vec3(anchor.x + jx + lean * 24.0 * t, y, anchor.z + jz);
-        vec4 clip = cam.viewProjVulkan * vec4(world, 1.0);
-        if (clip.w > 1e-4) {
-            vec2 p = (clip.xy / clip.w * 0.5 + 0.5) * screenSize;
-            if (havePrev) minDist = min(minDist, bf_sky_segment_dist(pixel, prevP, p));
-            prevP = p;
-            havePrev = true;
-        } else {
-            havePrev = false;
-        }
-    }
-    if (minDist > 64.0) return vec3(0.0);
-    float core = 1.0 - smoothstep(0.6, 2.0, minDist);
-    float glow = exp(-minDist / 14.0) * 0.35;
-    return bf_weather_lightning_colour(seed) * ((core + glow) * intensity);
-}
-
 void main() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
 
@@ -183,7 +136,6 @@ void main() {
     vec3 sunRadiance = bf_atmo_scaled_sun_radiance(atmo);
     vec3 solarRadiance = bf_atmo_solar_radiance(atmo);
     float overcast = bf_atmo_overcast(atmo);
-    vec3 lightningFlash = bf_weather_lightning_flash(ctx.data.weatherLightning, ctx.data.weatherLightningSeed);
 
     // Transmittance from the camera to the sun, used for the solar disc and to
     // tint the cloud deck.
@@ -200,7 +152,6 @@ void main() {
     // overcast nights stay dark instead of glowing above the ground.
     float cloudNight = bf_atmo_night_factor(atmo);
     cloudSun += bf_atmo_moon_radiance(atmo) * BF_ATMO_MOON_CLOUD_SCALE * cloudNight;
-    cloudSun += lightningFlash * 6.0;
 
     vec3 sky;
     if (mode == 2u) {
@@ -347,13 +298,6 @@ void main() {
 
     // Guard against a stale/foreign environment cube containing non-finite
     // HDR texels: inf/inf in tonemap and bloom otherwise renders black spots.
-    sky += lightningFlash * 2.5;
-    if (has_camera) {
-        vec2 screenSize = vec2(max(ctx.data.screenWidth, 1.0), max(ctx.data.screenHeight, 1.0));
-        sky += bf_sky_lightning_bolt(
-            ctx, cam, outUV, screenSize, atmo, eye,
-            ctx.data.weatherLightning, ctx.data.weatherLightningSeed) * 3.0;
-    }
     sky = clamp(sky, vec3(0.0), vec3(60000.0));
     outColor = vec4(sky * ambient, 1.0);
 }

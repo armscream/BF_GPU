@@ -173,15 +173,28 @@ float bf_weather_puddle_lowspot(FrameGlobalContext w, vec3 worldPos) {
         bf_weather_ground_height(w, worldPos.xz + vec2(0.0, R)) +
         bf_weather_ground_height(w, worldPos.xz + vec2(0.0, -R)));
     float depression = hs - h0;
-    // Depressions collect the strongest pools; level ground keeps a low
-    // baseline so flat maps still show sparse puddles under the patch mask.
-    return mix(0.30, 1.0, smoothstep(0.02, 0.28, depression)) * fit;
+    // Depressions collect the strongest pools; level ground still holds
+    // visible shallow puddles under the patch mask instead of staying dry.
+    return mix(0.65, 1.0, smoothstep(0.02, 0.28, depression)) * fit;
+}
+
+// 0..1 standing-water coverage shared by surface shading and rain splashes.
+float bf_weather_puddle_mask(FrameGlobalContext w, vec3 worldPos, vec3 N, float waterNoise) {
+    float puddles = clamp(w.weatherPuddles, 0.0, 1.0);
+    if (puddles <= 0.0) return 0.0;
+    float mask = bf_weather_patch_from_noise(waterNoise, puddles, 0.58);
+    if (mask <= 0.0) return 0.0;
+    // Puddles only collect on near-horizontal ground; steeper slopes shed
+    // water instead of holding a pool.
+    float flatness = smoothstep(0.975, 0.998, normalize(N).y);
+    if (flatness <= 0.0) return 0.0;
+    return clamp(mask * flatness * bf_weather_puddle_lowspot(w, worldPos), 0.0, 1.0);
 }
 
 void bf_weather_surface_response(
     FrameGlobalContext w,
     vec3 worldPos,
-    vec3 N,
+    inout vec3 N,
     inout vec3 albedo,
     inout float roughness,
     inout float metallic
@@ -204,24 +217,30 @@ void bf_weather_surface_response(
         waterNoise = bf_weather_cover_noise(worldPos, wind, 5.6, 2.9, vec2(9.4, 5.1), 677);
     }
     if (wet > 0.0) {
+        // Rain wets every exposed surface a little, so there is always a base
+        // specular sheen even outside the noisy damp patches.
+        float wetBase = wet * (0.45 + 0.55 * up);
+        albedo *= mix(1.0, 0.78, wetBase);
+        roughness = clamp(mix(roughness, min(roughness * 0.55, 0.24), wetBase), 0.045, 1.0);
         float damp = bf_weather_patch_from_noise(waterNoise, wet, 0.58) * (0.55 + 0.45 * up);
-        albedo *= mix(1.0, 0.66, damp);
+        albedo *= mix(1.0, 0.72, damp);
         roughness = clamp(mix(roughness, min(roughness * 0.45, 0.16), damp), 0.045, 1.0);
     }
     if (puddles > 0.0) {
-        float mask = bf_weather_patch_from_noise(waterNoise, puddles, 0.58);
-        if (mask > 0.0) {
-            // Puddles only collect on near-horizontal ground; steeper slopes shed
-            // water instead of holding a pool.
-            float flatness = smoothstep(0.975, 0.998, n.y);
-            if (flatness > 0.0) {
-                float pool = clamp(mask * flatness * bf_weather_puddle_lowspot(w, worldPos), 0.0, 1.0);
-                if (pool > 0.0) {
-                    albedo = mix(albedo, albedo * 0.48 + vec3(0.012, 0.018, 0.024), pool * 0.90);
-                    roughness = mix(roughness, 0.035, pool);
-                    metallic = mix(metallic, 0.0, pool);
-                }
-            }
+        float pool = bf_weather_puddle_mask(w, worldPos, n, waterNoise);
+        if (pool > 0.0) {
+            albedo = mix(albedo, albedo * 0.48 + vec3(0.012, 0.018, 0.024), pool * 0.90);
+            roughness = mix(roughness, 0.03, pool);
+            metallic = mix(metallic, 0.0, pool);
+            // Standing water gets a faint wind/rain ripple normal so puddles
+            // catch highlights and read as water rather than flat dark paint.
+            vec2 p = worldPos.xz;
+            float t = w.weatherTime;
+            float ph1 = dot(p, vec2(0.82, 0.37)) * 7.0 + t * 4.5 + waterNoise * 4.0;
+            float ph2 = dot(p, vec2(-0.35, 0.93)) * 11.0 - t * 5.3 + waterNoise * 9.0;
+            vec2 rippleGrad = vec2(0.82, 0.37) * cos(ph1) * 7.0 +
+                              vec2(-0.35, 0.93) * cos(ph2) * 11.0;
+            N = normalize(N + vec3(-rippleGrad.x, 0.0, -rippleGrad.y) * (0.008 * pool));
         }
     }
     float upMask = smoothstep(0.15, 0.70, n.y);

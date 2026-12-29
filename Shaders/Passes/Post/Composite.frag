@@ -179,36 +179,6 @@ vec4 bf_froxel_sample(FrameContextBuffer ctx, vec2 uv, float viewDepth, float ne
     return mix(v0, v1, fz);
 }
 
-// Screen precipitation streaks: a few scrolling anisotropic hash layers along
-// the screen-projected fall direction. Display-linear overlay after exposure.
-float bf_precip_streaks(
-    vec2 uv, vec2 dir, float aspect, float time, float density, float cellScale
-) {
-    float d = clamp(density, 0.0, 1.0);
-    if (d <= 0.0) return 0.0;
-    vec2 perp = vec2(-dir.y, dir.x);
-    vec2 p = vec2(dot(uv, perp) * aspect, dot(uv, dir));
-    float acc = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        float fi = float(i);
-        float sc = (20.0 + fi * 9.0) * cellScale;
-        // Narrow lanes keep per-cell variation streak-sized instead of large
-        // screen cells that read as moving rain walls with dry gaps.
-        vec2 q = p * vec2(sc * 2.2, sc * 0.55) + vec2(fi * 17.3, fi * 5.9);
-        q.y -= time * (2.4 + fi * 0.8);
-        vec2 cell = floor(q);
-        vec2 f = fract(q);
-        float h = fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);
-        float h2 = fract(sin(dot(cell, vec2(269.5, 183.3))) * 43758.5453);
-        float gate = smoothstep(1.0 - mix(0.55, 1.0, d), 1.0, h) * (0.35 + 0.65 * d);
-        float x = 1.0 - smoothstep(0.0, 0.16, abs(f.x - 0.5));
-        float y = smoothstep(0.0, 0.15, f.y) * (1.0 - smoothstep(0.78, 1.0, f.y));
-        acc += gate * x * y * (0.55 + 0.45 * h2);
-    }
-    return clamp(acc, 0.0, 1.0);
-}
-
-vec3 bf_light_complexity() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     if (!BF_BUFFER_PRESENT(ctx.data.forwardPlusClusterRangeBufferAddr) || ctx.data.tileSize == 0u ||
         ctx.data.clusterSliceCount == 0u) {
@@ -237,6 +207,66 @@ vec3 bf_light_complexity() {
         GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex);
     float n = float(cluster.pointCount + cluster.spotCount + ctx.data.directionLightCount);
     return n <= 0.0 ? vec3(0.0) : bf_complexity_colour(n / BF_LIGHT_COMPLEXITY_SCALE);
+}
+
+float bf_lightning_segment_distance(vec2 p, vec2 a, vec2 b) {
+    vec2 ab = b - a;
+    float t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+    return length(p - (a + ab * t));
+}
+
+// Screen-space lightning effect: a jagged bolt from the cloud base plus its
+// tight local cloud halo. Applied after tonemapping with a depth gate so nearby
+// geometry hides it; fully occluded bolts add nothing instead of a screen wash.
+vec3 bf_lightning_effect(
+    FrameContextBuffer ctx, CameraComponent cam, vec2 uv, vec2 screenSize,
+    float sceneDepth, Bf_Atmosphere atmo, float intensity, uint seed
+) {
+    if (intensity <= 0.001) return vec3(0.0);
+    float azimuth, distanceM, lean;
+    bf_weather_lightning_bolt(seed, azimuth, distanceM, lean);
+    if (sceneDepth < 1.0) {
+        float linear = ConvertDepthToLinear(sceneDepth, cam.params.x, cam.params.y);
+        if (linear < distanceM * 0.85) return vec3(0.0);
+    }
+    vec3 eye = cam.eye.xyz;
+    float topY = max(atmo.cloudA[0].z, eye.y + 80.0);
+    float bottomY = eye.y - 4.0;
+    vec3 anchor = eye + vec3(cos(azimuth), 0.0, sin(azimuth)) * distanceM;
+    vec2 pixel = uv * screenSize;
+    const int SEGMENTS = 8;
+    float minDist = 1.0e9;
+    bool havePrev = false;
+    vec2 prevP = vec2(0.0);
+    int sx = int(seed & 1023u);
+    for (int i = 0; i <= SEGMENTS; ++i) {
+        float t = float(i) / float(SEGMENTS);
+        float y = mix(topY, bottomY, t);
+        float jitter = 14.0 * (1.0 - 0.55 * t);
+        float jx = (bf_weather_hash2(ivec2(sx, i), 7) - 0.5) * 2.0 * jitter;
+        float jz = (bf_weather_hash2(ivec2(sx, i), 11) - 0.5) * 2.0 * jitter;
+        vec3 world = vec3(anchor.x + jx + lean * 24.0 * t, y, anchor.z + jz);
+        vec4 clip = cam.viewProjVulkan * vec4(world, 1.0);
+        if (clip.w > 1e-4) {
+            vec2 p = (clip.xy / clip.w * 0.5 + 0.5) * screenSize;
+            if (havePrev) minDist = min(minDist, bf_lightning_segment_distance(pixel, prevP, p));
+            prevP = p;
+            havePrev = true;
+        } else {
+            havePrev = false;
+        }
+    }
+    float core = 1.0 - smoothstep(0.6, 2.0, minDist);
+    float glow = exp(-minDist / 12.0) * 0.28;
+    float halo = 0.0;
+    vec4 topClip = cam.viewProjVulkan * vec4(anchor.x, topY, anchor.z, 1.0);
+    if (topClip.w > 1e-4) {
+        vec2 topP = (topClip.xy / topClip.w * 0.5 + 0.5) * screenSize;
+        float d = length(pixel - topP);
+        halo = exp(-d / max(0.12 * min(screenSize.x, screenSize.y), 1.0)) * 0.28;
+    }
+    float strength = core * 1.8 + glow + halo;
+    return bf_weather_lightning_colour(seed) * (intensity * strength);
 }
 
 void main() {
@@ -346,14 +376,16 @@ void main() {
         vec4 overlay = texture(compositePrecip, sampleUV);
         scene = scene * (1.0 - clamp(overlay.a, 0.0, 1.0)) + overlay.rgb;
     }
+    float lightningIntensity = clamp(fogCtx.data.weatherLightning, 0.0, 1.0);
+    bool lightning_active = lightningIntensity > 0.001;
     float sceneDepth = texture(compositeDepth, sampleUV).r;
     // Procedural/hybrid atmosphere aerial perspective on geometry. Sky pixels
     // already evaluated the full atmosphere in the sky pass.
     bool froxel_active = fogCtx.data.froxelWidth > 0u && fogCtx.data.froxelHeight > 0u &&
                          fogCtx.data.froxelSlices > 0u && BF_BUFFER_PRESENT(fogCtx.data.froxelGridBufferAddr);
     bool godrays_active = (pc.flags & BF_POST_FLAG_GODRAYS_ACTIVE) != 0u;
-    bool need_camera = sceneDepth < 1.0 &&
-        (fogCtx.data.skyMode >= 1u || froxel_active || godrays_active);
+    bool need_camera = lightning_active || (sceneDepth < 1.0 &&
+        (fogCtx.data.skyMode >= 1u || froxel_active || godrays_active));
     uint dense = INVALID_INDEX;
     CameraComponent cam;
     vec3 worldPos = vec3(0.0);
@@ -406,7 +438,6 @@ void main() {
             pc.shadowCascadeBufferAddr, compositeShadow, compositeShadowDynamic);
         scene = scene * fog.a + fog.rgb;
     }
-    scene += bf_weather_lightning_flash(fogCtx.data.weatherLightning, fogCtx.data.weatherLightningSeed) * 1.2;
     if (godrays_active) {
         float god = texture(compositeGodrays, outUV).r;
         if (god > 0.0) {
@@ -422,83 +453,6 @@ void main() {
             scene += vec3(1.0, 0.87, 0.68) * (god * depthGate * 0.8);
         }
     }
-    vec3 precipStreaks = vec3(0.0);
-    uint precipType = fogCtx.data.weatherPrecipType;
-    float precipIntensity = fogCtx.data.weatherPrecipIntensity;
-    bool precipVisible = precipType == BF_PRECIP_RAIN ||
-                         precipType == BF_PRECIP_SNOW ||
-                         precipType == BF_PRECIP_SLEET ||
-                         precipType == BF_PRECIP_HAIL;
-    float precipThreshold = precipType == BF_PRECIP_SNOW ? 0.25 :
-                            (precipType == BF_PRECIP_SLEET ? 0.35 : 0.40);
-    if ((fogCtx.data.skyFlags & 1u) == 0u && precipVisible &&
-        precipIntensity > precipThreshold) {
-        float strength = smoothstep(precipThreshold, 0.95, precipIntensity);
-        float storm = clamp(fogCtx.data.weatherStorm, 0.0, 1.0);
-        float fallSpeed = 9.5;
-        float windDrag = 0.65;
-        float densityScale = 0.80 + 0.45 * storm;
-        float amountScale = 0.85 + 0.35 * storm;
-        float amountGain = 0.42;
-        float cellScale = 1.0;
-        vec3 streakColour = vec3(0.48, 0.56, 0.70);
-        if (precipType == BF_PRECIP_SNOW) {
-            fallSpeed = 1.35;
-            windDrag = 0.90;
-            densityScale = 0.60 + 0.35 * storm;
-            amountScale = 0.50 + 0.25 * storm;
-            amountGain = 0.30;
-            cellScale = 1.45;
-            streakColour = vec3(0.74, 0.80, 0.92);
-        } else if (precipType == BF_PRECIP_SLEET) {
-            fallSpeed = 5.8;
-            windDrag = 0.72;
-            densityScale = 0.70 + 0.40 * storm;
-            amountScale = 0.70 + 0.30 * storm;
-            amountGain = 0.36;
-            cellScale = 1.20;
-            streakColour = vec3(0.60, 0.68, 0.82);
-        } else if (precipType == BF_PRECIP_HAIL) {
-            fallSpeed = 12.5;
-            windDrag = 0.35;
-            densityScale = 0.85 + 0.45 * storm;
-            amountScale = 0.85 + 0.35 * storm;
-            amountGain = 0.42;
-            cellScale = 1.25;
-            streakColour = vec3(0.68, 0.76, 0.88);
-        }
-        float streakDensity = clamp(strength * densityScale, 0.0, 1.0);
-        float streakAmount = clamp(strength * amountScale, 0.0, 1.25);
-        float aspect = max(fogCtx.data.screenWidth, 1.0) / max(fogCtx.data.screenHeight, 1.0);
-        vec2 precipDir = vec2(0.0, 1.0);
-        uint precipCamDense = GET_SPARSE_INDEX(fogCtx.data.cameraSparseMapBufferAddr, fogCtx.data.activeCameraEntity);
-        if (precipCamDense != INVALID_INDEX) {
-            CameraComponent precipCam = GET_CAMERA(fogCtx.data.cameraBufferAddr, precipCamDense);
-            float localMod = clamp(
-                bf_weather_precip_modulation(fogCtx.data, precipCam.eye.xz, fogCtx.data.weatherTime),
-                0.0, 1.0);
-            streakDensity *= localMod;
-            streakAmount *= localMod;
-            vec3 worldVel = vec3(
-                fogCtx.data.skyWindX * windDrag, -fallSpeed, fogCtx.data.skyWindZ * windDrag);
-            vec3 viewVel = mat3(precipCam.view) * worldVel;
-            // Project view-space velocity through the Vulkan (y-flipped)
-            // projection: falling -> +UV.y, wind -> full X/Z direction.
-            vec2 screenDir = vec2(
-                precipCam.projVulkan[0][0] * viewVel.x,
-                precipCam.projVulkan[1][1] * viewVel.y);
-            if (dot(screenDir, screenDir) > 1e-8) precipDir = normalize(screenDir);
-        }
-        float streak = bf_precip_streaks(
-            outUV, precipDir, aspect, fogCtx.data.weatherTime, streakDensity, cellScale);
-        // Scene-referred additive streak radiance (before exposure): calibrated
-        // from the previous post-exposure overlay on a dim rainy day so exposure
-        // and night/overcast lighting now scale streaks consistently with the
-        // particle pass and lit geometry.
-        float precipLight = bf_atmo_precip_light_scale(fogCtx);
-        precipStreaks = streakColour * (streak * streakAmount * amountGain * 6.0 * precipLight);
-    }
-    scene += precipStreaks;
     vec3 sceneLinear = (scene + bloom * pc.param) * exposure;
     vec3 color = bf_tonemap(sceneLinear, pc.tonemap);
 
@@ -518,6 +472,15 @@ void main() {
         float vig = smoothstep(clamp(pc.vignetteRadius, 0.0, 0.99), 1.0, d);
         color *= 1.0 - clamp(pc.vignetteIntensity, 0.0, 1.0) * vig;
         color = clamp(color, 0.0, 1.0);
+    }
+    // Lightning is a post-process effect applied after tonemapping, so it reads
+    // as a screen-space flash/bolt rather than adding scene-referred radiance.
+    if (lightning_active && dense != INVALID_INDEX) {
+        vec2 lightningScreen = vec2(max(fogCtx.data.screenWidth, 1.0), max(fogCtx.data.screenHeight, 1.0));
+        Bf_Atmosphere lightningAtmo = bf_atmosphere_from_ctx(fogCtx);
+        color += bf_lightning_effect(
+            fogCtx, cam, outUV, lightningScreen, sceneDepth, lightningAtmo, lightningIntensity,
+            fogCtx.data.weatherLightningSeed);
     }
     outColor = vec4(clamp(color, 0.0, 1.0), 1.0);
 }

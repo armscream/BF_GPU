@@ -587,7 +587,7 @@ POST_FLAG_PRECIP_TARGET_ACTIVE :: u32(1 << 8)
 
 // Precip instanced billboard budgets (rain/sleet/snow share the budget; snow
 // uses fewer, larger flakes). Storm headroom lets heavy storms thicken rain.
-WEATHER_PRECIP_MAX_INSTANCES :: u32(12288)
+WEATHER_PRECIP_MAX_INSTANCES :: u32(16384)
 WEATHER_PRECIP_LOW_TIER_INSTANCES :: u32(3072)
 WEATHER_PRECIP_SPLASH_MAX_INSTANCES :: u32(1536)
 
@@ -627,8 +627,11 @@ weather_precip_instance_count :: proc(
 	cap := low_tier ? WEATHER_PRECIP_LOW_TIER_INSTANCES : WEATHER_PRECIP_MAX_INSTANCES
 	if precip_type == u32(Core.Precip_Type.Snow) do cap = cap * 2 / 3
 	if precip_type == u32(Core.Precip_Type.Hail) do cap = cap * 3 / 4
-	scale := clamp(intensity, 0.0, 1.0) * (0.75 + 0.25 * clamp(storm, 0.0, 1.0))
-	count := u32(math.ceil(f32(cap) * scale))
+	// Sub-linear intensity keeps light rain visible while storm strength claims
+	// the full budget, so worsening weather thickens the sheet noticeably.
+	scale := f32(math.pow(f64(clamp(intensity, 0.0, 1.0)), 0.75)) *
+		(0.55 + 0.45 * clamp(storm, 0.0, 1.0))
+	count := u32(math.ceil(f32(cap) * clamp(scale, 0.0, 1.0)))
 	return max(count, u32(32))
 }
 

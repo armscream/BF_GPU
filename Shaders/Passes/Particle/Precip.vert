@@ -92,6 +92,26 @@ void main() {
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
             return;
         }
+        // Splashes only appear on standing water: mirror the surface puddle mask
+        // (patch noise, flatness and depression) so dry terrain stays dry.
+        vec3 groundN = vec3(0.0, 1.0, 0.0);
+        if (ctx.data.terrainHeightValid != 0u) {
+            const float E = 0.5;
+            float hxp = bf_weather_ground_height(ctx.data, splashXZ + vec2(E, 0.0));
+            float hxm = bf_weather_ground_height(ctx.data, splashXZ - vec2(E, 0.0));
+            float hzp = bf_weather_ground_height(ctx.data, splashXZ + vec2(0.0, E));
+            float hzm = bf_weather_ground_height(ctx.data, splashXZ - vec2(0.0, E));
+            vec2 grad = vec2(hxp - hxm, hzp - hzm) / (2.0 * E);
+            groundN = normalize(vec3(-grad.x, 1.0, -grad.y));
+        }
+        vec2 puddleWind = vec2(ctx.data.skyWindX, ctx.data.skyWindZ);
+        float waterNoise = bf_weather_cover_noise(
+            center, puddleWind, 5.6, 2.9, vec2(9.4, 5.1), 677);
+        float pool = bf_weather_puddle_mask(ctx.data, center, groundN, waterNoise);
+        if (pool <= 0.02) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+        }
         float mod = clamp(
             intensity * bf_weather_precip_modulation(ctx.data, center.xz, time), 0.0, 1.0);
         float size = mix(0.05, 0.26, phase);
@@ -102,7 +122,8 @@ void main() {
         float edge = max(abs(offs.x) / radius, abs(offs.y) / radius);
         float edgeFade = 1.0 - smoothstep(0.70, 1.0, edge);
         float lifeFade = smoothstep(0.0, 0.10, phase) * (1.0 - smoothstep(0.72, 1.0, phase));
-        float fade = nearFade * edgeFade * lifeFade * coverage * clamp(0.35 + 0.65 * mod, 0.0, 1.0);
+        float fade = nearFade * edgeFade * lifeFade * coverage * clamp(pool, 0.0, 1.0) *
+                     clamp(0.35 + 0.65 * mod, 0.0, 1.0);
 
         float daylight = bf_atmo_precip_light_scale(ctx);
         outUV = corner;
@@ -126,32 +147,32 @@ void main() {
     bool isSleet = precipType == BF_PRECIP_SLEET;
     bool isHail = precipType == BF_PRECIP_HAIL;
     vec3 box = vec3(28.0, 20.0, 28.0);
-    float fallSpeed = 9.5;
-    float windDrag = 0.65;
+    	float baseFallSpeed = 9.5;
+    	float windDrag = 0.65;
     float streakShutter = 0.030;
     float baseSize = 0.014;
     vec3 baseColor = vec3(0.56, 0.68, 0.86);
     float baseAlpha = 0.40;
     if (isSnow) {
         box = vec3(36.0, 24.0, 36.0);
-        fallSpeed = 1.35;
-        windDrag = 0.90;
+        		baseFallSpeed = 1.35;
+        		windDrag = 0.90;
         streakShutter = 0.022;
         baseSize = 0.042;
         baseColor = vec3(0.84, 0.90, 1.00);
         baseAlpha = 0.62;
     } else if (isSleet) {
         box = vec3(30.0, 22.0, 30.0);
-        fallSpeed = 5.8;
-        windDrag = 0.72;
+        		baseFallSpeed = 5.8;
+        		windDrag = 0.72;
         streakShutter = 0.020;
         baseSize = 0.024;
         baseColor = vec3(0.72, 0.80, 0.92);
         baseAlpha = 0.46;
     } else if (isHail) {
         box = vec3(24.0, 18.0, 24.0);
-        fallSpeed = 12.5;
-        windDrag = 0.35;
+        		baseFallSpeed = 12.5;
+        		windDrag = 0.35;
         streakShutter = 0.018;
         baseSize = 0.055;
         baseColor = vec3(0.80, 0.88, 0.96);
@@ -161,6 +182,10 @@ void main() {
     uint idx = gl_InstanceIndex;
     uint seed = idx * 3u + precipType * 977u + 17u;
     vec3 rnd = vec3(precip_unit(seed, 0u), precip_unit(seed, 1u), precip_unit(seed, 2u));
+    float rndSpeed = precip_unit(seed, 3u);
+    float rndLength = precip_unit(seed, 4u);
+    float rndAlpha = precip_unit(seed, 5u);
+    float fallSpeedVar = isSnow ? mix(0.85, 1.15, rndSpeed) : mix(0.65, 1.35, rndSpeed);
     vec3 base = vec3(rnd.x * box.x, rnd.y * box.y, rnd.z * box.z);
 
     // Near the ground the spawn volume base is raised to the camera's ground
@@ -168,17 +193,17 @@ void main() {
     float cameraGround = bf_weather_ground_height(ctx.data, eye.xz);
     vec3 center = vec3(eye.x, max(eye.y, cameraGround + box.y * 0.5), eye.z);
 
-    // Shared wind at the stream's approximate world cell. Position advects with
-    // the mean field through the bounded gust-modulated displacement so gusts do
-    // not teleport particles each time they change; the instantaneous gusted wind
-    // still drives the fall streak's speed and angle.
-    vec2 probeXZ = eye.xz + base.xz - box.xz * 0.5;
-    float probeY = center.y + base.y - box.y * 0.5;
+    // Shared wind at the camera cell so every drop falls in one parallel
+    // direction; per-drop speed/size variation stays along that direction.
+    vec2 probeXZ = eye.xz;
+    float probeY = center.y;
     vec3 probePos = vec3(probeXZ.x, probeY, probeXZ.y);
     float fieldGust;
     vec3 field = bf_wind_field_sample(ctx, probeXZ, fieldGust);
     vec2 meanWind = field.xy;
     float meanSpeed = length(meanWind);
+    vec2 flowDir = meanSpeed > 1e-4 ? meanWind / meanSpeed : vec2(1.0, 0.0);
+    	float speedScale = fallSpeedVar;
     float shear = bf_wind_ground_shear(max(probeY - ctx.data.weatherDriftBase, 0.0));
     vec2 gustedHorizontal = vec2(0.0);
     float gustedVertical = 0.0;
@@ -189,13 +214,14 @@ void main() {
         gustedHorizontal = meanWind * bf_wind_gust(fieldGust, probePos, gustTime, 0, coherence) * shear;
         gustedVertical = bf_wind_vertical_at(probePos, time, length(gustedHorizontal));
     }
-    vec2 advected = bf_wind_advect(meanWind, time) * shear;
-    vec3 velocity = vec3(
+    vec3 baseVelocity = vec3(
         gustedHorizontal.x * windDrag,
-        -fallSpeed + gustedVertical * windDrag,
+        -baseFallSpeed + gustedVertical * windDrag,
         gustedHorizontal.y * windDrag);
-    vec3 p = base + vec3(
-        advected.x * windDrag, -fallSpeed * time, advected.y * windDrag);
+    float baseSpeed = max(length(baseVelocity), 0.05);
+    vec3 fallDir = baseVelocity / baseSpeed;
+    vec3 velocity = fallDir * (baseSpeed * speedScale);
+    vec3 p = base + fallDir * (baseSpeed * speedScale * time);
     if (isSnow) {
         float phase = rnd.x * 6.2831853;
         p += vec3(
@@ -230,7 +256,19 @@ void main() {
     vec3 absRel = abs(rel);
     float edge = max(absRel.x / box.x, max(absRel.y / box.y, absRel.z / box.z));
     float wrapFade = 1.0 - smoothstep(0.44, 0.50, edge);
-    float fade = nearFade * wrapFade * groundFade * coverage;
+    	// Small-scale drifting precip shafts: thicker and thinner curtains sampled at
+    	// each drop's world position, drifting along the shared fall flow. Evaluated
+    	// per drop so the volume holds spatial structure while direction stays
+    	// parallel.
+    	vec2 patchPos = world.xz - flowDir * (time * max(meanSpeed * 0.6, 1.2));
+    	float patchA = bf_weather_value_noise(patchPos / 9.0 + vec2(3.1, 7.4), 719);
+    	float patchB = bf_weather_value_noise(patchPos / 4.0 + vec2(11.2, 2.8), 733);
+    	float localDensity = clamp(
+    		0.35 + 1.10 * (0.65 * patchA + 0.35 * patchB) +
+    		0.25 * clamp(ctx.data.weatherStorm, 0.0, 1.0), 0.0, 1.0);
+    	float densityHash = precip_unit(seed, 6u);
+    	float densityGate = smoothstep(densityHash - 0.15, densityHash + 0.25, localDensity);
+    float fade = nearFade * wrapFade * groundFade * coverage * densityGate;
 
     vec2 corner = PRECIP_CORNERS[gl_VertexIndex % 6u];
     float speed = max(length(velocity), 0.05);
@@ -245,8 +283,8 @@ void main() {
     }
     side = normalize(side);
 
-    float width = baseSize * mix(0.75, 1.30, rnd.x);
-    float streakLen = max(width * 1.6, speed * streakShutter);
+    float width = baseSize * mix(0.65, 1.45, rnd.x);
+    float streakLen = max(width * 1.6, speed * streakShutter * mix(0.55, 1.45, rndLength));
     vec3 centre = world - dir * (streakLen * 0.5);
     vec3 pos = centre
         + dir * (corner.y * streakLen * 0.5)
@@ -255,9 +293,13 @@ void main() {
     // Match the shared scene illumination so precipitation dims at night and
     // under overcast instead of staying an emissive overlay.
     float daylight = bf_atmo_precip_light_scale(ctx);
+    float alphaVar = isSnow ? mix(0.70, 1.15, rndAlpha) : mix(0.55, 1.20, rndAlpha);
+    float farFade = 1.0 - (isSnow ? 0.25 : 0.45) * smoothstep(7.0, 17.0, dist);
 
     outUV = corner;
-    outColor = vec4(baseColor * daylight, baseAlpha * fade * clamp(0.55 + 0.45 * intensity, 0.0, 1.0));
+    outColor = vec4(
+        baseColor * daylight,
+        baseAlpha * fade * farFade * alphaVar * clamp(0.30 + 0.70 * intensity, 0.0, 1.0));
     outShape = (isSnow || isHail) ? 1.0 : 0.0;
     outViewDepth = -(cam.view * vec4(pos, 1.0)).z;
     gl_Position = cam.viewProjVulkan * vec4(pos, 1.0);

@@ -255,12 +255,12 @@ void main() {
     // Shared PBR lighting: directional sun + cascade PCSS + Forward+ clusters,
     // then the sky irradiance probe (procedural) or the environment IBL (HDRI).
     vec3 viewDir = normalize(vec3(pc.eye_xy.x, pc.eye_xy.y, pc.eye_z) - v_world);
-    float NoV = max(dot(normal, viewDir), 1e-4);
     float roughness = 0.86;
     float metallic = 0.0;
     vec3 albedo = colour;
     FrameContextBuffer ctxRef = pc.terrain.frame_global_context_buffer_addr;
     bf_weather_surface_response(ctxRef.data, v_world, normal, albedo, roughness, metallic);
+    float NoV = max(dot(normal, viewDir), 1e-4);
     float alphaR = roughness * roughness;
     vec3 F0 = vec3(0.04);
     ShadowCascadeBuffer scb = pc.terrain.shadow_cascade_buffer_addr;

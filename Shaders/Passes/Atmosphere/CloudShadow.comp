@@ -29,8 +29,11 @@ void main() {
         : ctx.data.cloudShadowBufferAddr;
     if (!BF_BUFFER_PRESENT(outBuf)) return;
     Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
+    // The grids bake the active key light: the moon below the horizon, the sun
+    // otherwise, so terrain/fog receivers can cloud-shadow moonlight too.
+    vec3 lightDir = a.sunDir.y <= 0.02 ? bf_atmo_moon_dir(a) : a.sunDir;
     float extent = max(pc.pad2, 1.0);
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.width), float(pc.height));
     vec3 worldPos = vec3(pc.pad0 + uv.x * extent, ctx.data.weatherDriftBase, pc.pad1 + uv.y * extent);
-    outBuf.data[gid.y * pc.width + gid.x] = bf_atmo_cloud_shadow_visibility(worldPos, a.sunDir, a);
+    outBuf.data[gid.y * pc.width + gid.x] = bf_atmo_cloud_shadow_visibility(worldPos, lightDir, a);
 }

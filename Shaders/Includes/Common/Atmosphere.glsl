@@ -74,22 +74,29 @@ const float BF_ATMO_CLOUD_SUN_SCALE = 0.05;
 // Moonlit cloud radiance relative to bf_atmo_moon_radiance. Calibrated so a
 // full moon shows a dim blue-grey deck; denser overcast and weaker moons fall
 // back to a dark slate sky instead of matching daylight cloud brightness.
-const float BF_ATMO_MOON_CLOUD_SCALE = 0.24;
+const float BF_ATMO_MOON_CLOUD_SCALE = 0.03;
 // Midnight fog follows the moonlit night sky instead of staying unlit dark. The
 // moon key/ambient is calibrated so fog, geometry and precipitation expose
-// together; this trims fog slightly so distant mist never outglows the sky.
-const float BF_ATMO_NIGHT_FOG_SCALE = 0.60;
+// together; this trims fog so distant mist stays below the moonlit sky.
+const float BF_ATMO_NIGHT_FOG_SCALE = 0.22;
 // Scene-referred moon key luminance per unit illuminated moon factor. The
 // weather model already scales moonIntensity by phase, clarity, overcast and
 // murk, so this is the full-moon clear-sky key level.
-const float BF_ATMO_MOON_KEY_LUMINANCE = 3.2;
+const float BF_ATMO_MOON_KEY_LUMINANCE = 1.6;
 // Moonlight is compressed so a cloud-veiled or gibbous moon still lights the
 // ground and medium readably under a fixed gameplay exposure, matching the CPU
 // atmosphere_moon_ambient curve instead of collapsing to black.
-const float BF_ATMO_MOON_CURVE = 0.45;
-const float BF_ATMO_MOON_FLOOR = 0.30;
+const float BF_ATMO_MOON_CURVE = 0.65;
+const float BF_ATMO_MOON_FLOOR = 0.17;
+// Dense cloud cover blocks the moon from lighting the ground; mirrors
+// ATMOSPHERE_MOON_OVERCAST_FLOOR in Core.atmosphere.
+const float BF_ATMO_MOON_OVERCAST_FLOOR = 0.30;
 const vec3 BF_ATMO_MOON_COLOUR = vec3(0.50, 0.57, 0.84);
 const vec3 BF_ATMO_NIGHT_SKY_TINT = vec3(0.58, 0.72, 1.00);
+// Moonlit night dome radiance relative to bf_atmo_moon_radiance. Kept low so
+// the clear night sky stays a dark blue below the moon-lit ground and clouds
+// instead of reading as daylight blue.
+const float BF_ATMO_NIGHT_SKY_SCALE = 0.13;
 // Direct-light extinction through a cloud deck, in units of the cloud optical
 // depth. The visual coverage uses 1 - exp(-optical); sources behind the deck
 // (sun disc, stars, moon) use exp(-optical * K) so even a default cumulus deck
@@ -117,11 +124,14 @@ Bf_Atmosphere bf_atmosphere_from_ctx(FrameContextBuffer ctx) {
     vec3 s = vec3(ctx.data.sunDirX, ctx.data.sunDirY, ctx.data.sunDirZ);
     a.sunDir = dot(s, s) > 1e-4 ? normalize(s) : normalize(vec3(0.55, 0.55, -0.45));
     a.sunRadiance = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
-    // The LUT bakes assume unit solar irradiance; substitute it for missing
-    // radiance during daylight and civil twilight. Deep below the horizon the
-    // resolved sun is legitimately zero, and keeping the fallback there lit the
-    // sky-view / aerial LUTs and sky irradiance probe at midnight.
-    if (dot(a.sunRadiance, a.sunRadiance) < 1e-6 && a.sunDir.y > -0.12) a.sunRadiance = vec3(1.0);
+    // Non-procedural skies without a resolved sun radiance still need unit
+    // irradiance for their LUT/cloud scaling. Procedural skies supply their own
+    // smoothly fading twilight radiance from Core.atmosphere_resolve_sun, so
+    // does not replace a below-horizon sun with white light.
+    bool proceduralSky = (ctx.data.skyFlags & 2u) != 0u;
+    if (!proceduralSky && dot(a.sunRadiance, a.sunRadiance) < 1e-6 && a.sunDir.y > -0.12) {
+        a.sunRadiance = vec3(1.0);
+    }
     a.rayleigh = max(ctx.data.skyRayleigh, 0.0);
     a.mie = max(ctx.data.skyMie, 0.0);
     a.ozone = max(ctx.data.skyOzone, 0.0);
@@ -237,7 +247,9 @@ vec3 bf_atmo_overcast_dome_transfer(vec3 dir, Bf_Atmosphere a) {
 
 float bf_atmo_moon_illum(Bf_Atmosphere a) {
     float m = max(a.moonIntensity, 0.0);
-    return max(pow(m, BF_ATMO_MOON_CURVE), BF_ATMO_MOON_FLOOR);
+    float illum = max(pow(m, BF_ATMO_MOON_CURVE), BF_ATMO_MOON_FLOOR);
+    float overcast = bf_atmo_overcast(a);
+    return illum * mix(1.0, BF_ATMO_MOON_OVERCAST_FLOOR, overcast);
 }
 
 vec3 bf_atmo_moon_radiance(Bf_Atmosphere a) {
@@ -264,7 +276,8 @@ vec3 bf_atmo_night_sky(vec3 dir, Bf_Atmosphere a) {
     // Overcast diffuses the moon into a flat grey-blue dome instead of hiding it.
     vec3 tint = mix(BF_ATMO_NIGHT_SKY_TINT, vec3(0.70, 0.74, 0.82), overcast);
     tint /= max(a.aerosolTint, vec3(0.2));
-    float scale = night * clarity * moonGlow * horizon * mix(0.35, 0.18, overcast);
+    float scale = night * clarity * moonGlow * horizon *
+                  mix(BF_ATMO_NIGHT_SKY_SCALE, 0.5 * BF_ATMO_NIGHT_SKY_SCALE, overcast);
     return bf_atmo_moon_radiance(a) * tint * scale;
 }
 

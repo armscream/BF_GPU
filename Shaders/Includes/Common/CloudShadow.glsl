@@ -3,9 +3,9 @@
 
 // Sampled cloud-shadow transmittance. Reads the baked grids from the frame
 // context (bilinear): the near 2 km window first for gap detail, then the far
-// 8 km window. Outside both windows, before the first bake, or for lights that
-// are not the baked sun (the moon), visibility is unshadowed instead of
-// evaluating multi-layer cloud FBM per fragment.
+// 8 km window. The grids bake the active key light (sun by day, moon at night);
+// outside both windows, before the first bake, or for other lights, visibility
+// is unshadowed instead of evaluating multi-layer cloud FBM per fragment.
 
 #include "FrameGlobalContext.glsl"
 #include "Atmosphere.glsl"
@@ -56,10 +56,11 @@ float bf_cloud_shadow_visibility(
     FrameContextBuffer ctx, vec3 worldPos, vec3 lightDir, Bf_Atmosphere a
 ) {
     if ((a.flags & 4u) == 0u) return 1.0;
-    // Only the baked sun direction uses the grids; other lights and points
-    // outside both windows fall back to unshadowed instead of evaluating
+    // Only the active key light direction uses the grids; other lights and
+    // points outside both windows fall back to unshadowed instead of evaluating
     // multi-layer cloud FBM per fragment/cell.
-    if (dot(lightDir, a.sunDir) <= 0.75) return 1.0;
+    vec3 keyDir = a.sunDir.y <= 0.02 ? bf_atmo_moon_dir(a) : a.sunDir;
+    if (dot(lightDir, keyDir) <= 0.75) return 1.0;
     float value = bf_cloud_shadow_grid_value(ctx, worldPos, true);
     if (value >= 0.0) return value;
     value = bf_cloud_shadow_grid_value(ctx, worldPos, false);
