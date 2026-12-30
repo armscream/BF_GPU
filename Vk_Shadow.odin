@@ -66,13 +66,12 @@ Vulkan_Shadow_State :: struct {
 	cascade_fit_valid: [SHADOW_LAYER_COUNT]bool,
 	static_layer_valid: [SHADOW_LAYER_COUNT]bool,
 	dynamic_layer_valid: [SHADOW_LAYER_COUNT]bool,
-	// Far cascade cache: static-only, world-fixed. Refits only when the world
-	// bounds or light direction move beyond tolerance.
+	// Far cascade: the frustum slice just past the last camera cascade. It
+	// follows the camera (texel-snapped like the camera cascades) and only
+	// holds non-animated casters, so canopy shadows persist past the last
+	// camera cascade without re-rendering every frame while the camera is still.
 	far_enabled:    bool,
 	far_fit_valid:  bool,
-	far_center:     mth.Vec3,
-	far_radius:     f32,
-	far_light:      mth.Vec3,
 	have_last_fit:     bool,
 	last_fit_eye:      [3]f32,
 	last_fit_forward:  [3]f32,
@@ -116,7 +115,8 @@ Vulkan_Shadow_State :: struct {
 // camera cascade; a slower far cascade makes its shadow step against the
 // swaying leaves, and skipping the far cascade drops wind foliage shadows
 // entirely so they pop as a tree crosses the cascade 2/3 split. The far layer
-// is static-only (cached world-fixed), so it never refreshes dynamically.
+// holds only non-animated casters (static solids plus wind foliage drawn in the
+// static pass), so it has no dynamic pass to refresh.
 @(private)
 SHADOW_DYNAMIC_PERIOD := [SHADOW_LAYER_COUNT]u64{1, 1, 1, 1, 0}
 
@@ -755,13 +755,6 @@ shadow_fit_scene_bounds :: proc() -> bool {
 	return shadow_fit_sphere_bounds(center, radius, light, 0, 1e6)
 }
 
-// Fits the cached world-fixed far cascade into its dedicated layer. Its fit is
-// independent of the camera, so the matrix and map content stay stable as the
-// camera moves; it only updates when the world bounds or light change.
-@(private)
-shadow_fit_far_cascade :: proc(center: mth.Vec3, radius: f32, light: mth.Vec3) -> bool {
-	return shadow_fit_sphere_bounds(center, radius, light, SHADOW_FAR_LAYER, 1e6)
-}
 
 // Practical split scheme (Blinn-style log/uniform blend, lambda = 0.75).
 @(private)
@@ -1099,30 +1092,23 @@ vulkan_shadow_prepare :: proc(worker_id: int = -1) {
 			for i in int(count) ..< SHADOW_CASCADE_MAX do st.cascade_fit_valid[i] = false
 		}
 
-		// Cached world-fixed far cascade. Static-only and independent of the
-		// camera fit; refits only when the world bounds or light direction
-		// move beyond tolerance so distant shadows do not shimmer.
+		// Far cascade: the frustum slice just past the last camera cascade,
+		// fitted to the camera instead of the world bounds. A large terrain
+		// makes world bounds span kilometres, which at 2048² turns far texels
+		// into 7 m blobs that no canopy or trunk can cast through. The slice
+		// fit snaps centre/extent to whole texels like the camera cascades, so
+		// the far shadow map stays world-anchored as the camera moves.
 		far_camera_changed = camera_changed
-		if !fallback_bounds && st.map_size > SHADOW_MAP_SIZE_LOW &&
-		   BF_GPU_STATE.module.scene_bounds_valid {
-			center, radius := shadow_bounds_sphere(
-				BF_GPU_STATE.module.scene_bounds_min,
-				BF_GPU_STATE.module.scene_bounds_max,
-			)
-			tol := max(f32(1.0), st.far_radius * 0.02)
-			bounds_changed := !st.far_fit_valid ||
-				abs(center[0] - st.far_center[0]) > tol ||
-				abs(center[1] - st.far_center[1]) > tol ||
-				abs(center[2] - st.far_center[2]) > tol ||
-				abs(radius - st.far_radius) > tol
-			far_light_changed := !st.far_fit_valid || vec3_dot(light, st.far_light) < 0.999999
-			if bounds_changed || far_light_changed || !st.cascade_fit_valid[SHADOW_FAR_LAYER] {
-				if shadow_fit_far_cascade(center, radius, light) {
+		if !fallback_bounds && st.map_size > SHADOW_MAP_SIZE_LOW {
+			far_start := splits[count - 1]
+			far_end := max(far_start * 1.5, far_start + 100.0)
+			if camera.params[1] > far_start do far_end = min(far_end, camera.params[1])
+			need_far := reload_all || !st.far_fit_valid ||
+				!st.cascade_fit_valid[SHADOW_FAR_LAYER] || camera_changed
+			if need_far {
+				if shadow_fit_cascade(camera, light, far_start, far_end, far_start, SHADOW_FAR_LAYER) {
 					st.cascade_fit_valid[SHADOW_FAR_LAYER] = true
 					st.far_fit_valid = true
-					st.far_center = center
-					st.far_radius = radius
-					st.far_light = light
 					far_matrix_changed = true
 				} else {
 					st.cascade_fit_valid[SHADOW_FAR_LAYER] = false
@@ -1151,9 +1137,9 @@ vulkan_shadow_prepare :: proc(worker_id: int = -1) {
 		st.diag_total_cascades += 1
 	}
 	if st.far_enabled {
-		// The far map is static-only and cached. Re-render when its world-fixed
-		// fit changes, the static scene changes, or the camera view changes (the
-		// culling set for static casters is camera-frustum based).
+		// The far map holds non-animated casters (static solids and wind foliage).
+		// Re-render when its fit changes, the scene changes, or the camera moves
+		// (the culling set is camera-frustum based); a still camera keeps it cached.
 		far_static := far_matrix_changed || !st.static_layer_valid[SHADOW_FAR_LAYER] ||
 			scene_changed || far_camera_changed
 		static_needs[SHADOW_FAR_LAYER] = far_static
@@ -1296,6 +1282,17 @@ vulkan_shadow_record :: proc(
 				vulkan_cmd_bind_graphics(cmd_buffer, static_pipe)
 				if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_STATIC, layout, &pc) {
 					recorded = true
+				}
+				if layer == SHADOW_FAR_LAYER {
+					// The far layer is cached and static-only, but canopy shadows must
+					// still reach beyond the last camera cascade. Wind foliage and fronds
+					// are unskinned, so they draw with the same static-vertex pipeline.
+					if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FOLIAGE, layout, &pc) {
+						recorded = true
+					}
+					if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FROND, layout, &pc) {
+						recorded = true
+					}
 				}
 			} else if indirect_count_record_traditional(cmd_buffer, frame_ctx, TR_DRAW_CLASS_ALL, layout, &pc) {
 				recorded = true

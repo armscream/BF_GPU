@@ -251,7 +251,12 @@ float bf_sample_directional_shadow(
     float receiver = p.z - bias;
     float sunTan = max(scb.data.params.y, 1e-6);
     float texelUV = scb.data.params2.x;
-    float maxRadiusUV = max(scb.data.params.w, texelUV);
+    // Cap the PCSS visibility radius per kernel: a sparse Vogel disk over the
+    // full 16-texel search radius turns a penumbra into salt-and-pepper noise on
+    // flat receivers. Denser kernels can afford a wider disk.
+    float radiusCapTexels = pcfTaps >= 9 ? 8.0 : (pcfTaps >= 4 ? 6.0 : 3.0);
+    if (scb.data.params2.z > 0.5) radiusCapTexels = 2.0;
+    float maxRadiusUV = clamp(scb.data.params.w, texelUV, radiusCapTexels * texelUV);
     float angle = noise * 6.28318530718;
     float rc = cos(angle);
     float rs = sin(angle);
