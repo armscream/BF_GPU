@@ -32,12 +32,15 @@ bool bf_foliage_fade_discard(float fade, vec3 worldPos) {
 // (spherically biased) shading normal.
 float bf_foliage_grazing_fade(vec3 worldPos, vec3 eyePos) {
     vec3 faceN = cross(dFdx(worldPos), dFdy(worldPos));
-    float nLen = length(faceN);
     vec3 viewDir = eyePos - worldPos;
-    float vLen = length(viewDir);
-    if (nLen < 1e-8 || vLen < 1e-5) return 1.0;
-    float facing = abs(dot(faceN / nLen, viewDir / vLen));
-    return facing < 0.015 ? 0.0 : 1.0;
+    float n2 = dot(faceN, faceN);
+    float v2 = dot(viewDir, viewDir);
+    if (n2 < 1e-16 || v2 < 1e-10) return 1.0;
+    // Compare squared facing against 0.015^2 to avoid two sqrt/normalize
+    // operations per foliage fragment, including every overdrawing prepass
+    // leaf fragment.
+    float d = dot(faceN, viewDir);
+    return d * d < 0.000225 * n2 * v2 ? 0.0 : 1.0;
 }
 
 #endif

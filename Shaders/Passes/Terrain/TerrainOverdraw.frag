@@ -1,12 +1,15 @@
 #version 460
 #extension GL_EXT_buffer_reference2 : require
 
+layout(early_fragment_tests) in;
+
 // Debug terrain overdraw accumulation. The host re-draws the terrain overlay
 // mesh into the additive R16_UNORM target with Terrain.vert; this fragment adds
-// one fixed step per covered fragment, matching Passes/Debug/Overdraw.frag, so
-// the authored terrain contributes to the viewport Overdraw view. It applies the
-// same authored-bounds clip as the surface pass, so clipped terrain does not show
-// up in the overdraw view.
+// one fixed step per shaded fragment, matching Passes/Debug/Overdraw.frag. The
+// depth-aware pipeline tests against the prepared terrain depth and writes no
+// depth, so hidden terrain fragments reject before this shader runs. It applies
+// the same authored-bounds clip as the surface pass, so clipped terrain does
+// not show up in the overdraw view.
 
 layout(buffer_reference, std430) readonly buffer TerrainHeightBuffer {
     float data[];

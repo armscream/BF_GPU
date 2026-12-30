@@ -3773,7 +3773,7 @@ terrain_runtime_config :: proc(settings: ^GPU_Runtime_Settings) -> Terrain_Runti
 // surface pipeline. Returns the runtime layout, or false when no surface
 // pipeline is available.
 @(private)
-terrain_mesh_bind_pipeline :: proc(cmd: vk.CommandBuffer, slot: int, debug_code: u32) -> (layout: vk.PipelineLayout, ok: bool) {
+terrain_mesh_bind_pipeline :: proc(cmd: vk.CommandBuffer, slot: int, debug_code: u32, use_prepared_depth: bool = false) -> (layout: vk.PipelineLayout, ok: bool) {
 	st := &DEBUG_STATE
 	use_wireframe := debug_code == 1 && st.terrain_wireframe_pipeline != nil
 	use_generated := !use_wireframe && st.terrain_generated && st.terrain_generated_pipeline != nil
@@ -3781,7 +3781,13 @@ terrain_mesh_bind_pipeline :: proc(cmd: vk.CommandBuffer, slot: int, debug_code:
 	if use_wireframe {
 		active = st.terrain_wireframe_pipeline
 	} else if use_generated {
-		active = st.terrain_generated_pipeline
+		if use_prepared_depth && st.terrain_generated_early_pipeline != nil {
+			active = st.terrain_generated_early_pipeline
+		} else {
+			active = st.terrain_generated_pipeline
+		}
+	} else if use_prepared_depth && st.terrain_early_pipeline != nil {
+		active = st.terrain_early_pipeline
 	}
 	if active == nil do return {}, false
 
@@ -4460,7 +4466,7 @@ terrain_draw_source :: proc(
 // that instance's root header. The cull built each instance's args earlier this
 // frame.
 @(private)
-terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer, pipeline_override: rawptr = nil) -> bool {
+terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer, pipeline_override: rawptr = nil, use_prepared_depth: bool = false) -> bool {
 	st := &DEBUG_STATE
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
@@ -4487,7 +4493,7 @@ terrain_mesh_record_indirect :: proc(cmd: vk.CommandBuffer, pipeline_override: r
 		vulkan_cmd_bind_graphics(cmd, pipeline)
 		layout = override_layout
 	} else {
-		bound_layout, bound := terrain_mesh_bind_pipeline(cmd, slot, debug_code)
+		bound_layout, bound := terrain_mesh_bind_pipeline(cmd, slot, debug_code, use_prepared_depth)
 		if !bound do return false
 		layout = bound_layout
 	}
@@ -4719,11 +4725,13 @@ terrain_mesh_record_shadow :: proc(cmd: vk.CommandBuffer, light_view_proj: mth.M
 // terrain_mesh_record_overdraw replays every active instance's indirect commands
 // into the additive overdraw target. The args were built earlier in the frame.
 @(private)
-terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
+terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer, depth_test: bool = false) -> bool {
 	st := &DEBUG_STATE
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
-	if st.terrain_overdraw_pipeline == nil do return false
+	active := st.terrain_overdraw_pipeline
+	if depth_test do active = st.terrain_overdraw_depth_pipeline
+	if active == nil do return false
 	if st.terrain_index_buffers[slot].buffer == {} || st.terrain_args_buffers[slot].buffer == {} do return false
 
 	any_ready := false
@@ -4734,7 +4742,7 @@ terrain_mesh_record_overdraw :: proc(cmd: vk.CommandBuffer) -> bool {
 	}
 	if !any_ready do return false
 
-	pipeline, layout := vulkan_pipeline_vk(st.terrain_overdraw_pipeline)
+	pipeline, layout := vulkan_pipeline_vk(active)
 	if pipeline == {} || layout == {} do return false
 
 	gpu := &BF_GPU_STATE.module.gpu

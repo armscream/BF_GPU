@@ -682,6 +682,9 @@ Terrain_Generated :: struct {
 	result_depth_spirv: []u32,
 	result_depth_path:  string,
 	result_depth_ok:    bool,
+	result_early_spirv: []u32,
+	result_early_path:  string,
+	result_early_ok:    bool,
 }
 
 @(private)
@@ -729,15 +732,20 @@ terrain_use_prototype :: proc() {
 terrain_generated_result_free_locked :: proc(g: ^Terrain_Generated) {
 	if g.result_frag_spirv != nil do delete(g.result_frag_spirv, runtime.heap_allocator())
 	if g.result_depth_spirv != nil do delete(g.result_depth_spirv, runtime.heap_allocator())
+	if g.result_early_spirv != nil do delete(g.result_early_spirv, runtime.heap_allocator())
 	if g.result_frag_path != "" do delete(g.result_frag_path, runtime.heap_allocator())
 	if g.result_depth_path != "" do delete(g.result_depth_path, runtime.heap_allocator())
+	if g.result_early_path != "" do delete(g.result_early_path, runtime.heap_allocator())
 	g.result_frag_spirv = nil
 	g.result_depth_spirv = nil
+	g.result_early_spirv = nil
 	g.result_frag_path = ""
 	g.result_depth_path = ""
+	g.result_early_path = ""
 	g.result_ready = false
 	g.result_frag_ok = false
 	g.result_depth_ok = false
+	g.result_early_ok = false
 	g.result_generation = 0
 }
 
@@ -797,6 +805,31 @@ terrain_compile_generated_spirv :: proc(
 	return words, path, true
 }
 
+// terrain_early_fragment_source injects early_fragment_tests into an already
+// emitted graph surface shader. It goes after the prologue's #extension and
+// #include directives so those stay ahead of the layout qualifier.
+@(private)
+terrain_early_fragment_source :: proc(source: string) -> string {
+	if strings.index(source, "early_fragment_tests") >= 0 {
+		return strings.clone(source, runtime.heap_allocator())
+	}
+	marker := "#include \"Includes/Common/TerrainLighting.glsl\""
+	idx := strings.index(source, marker)
+	if idx < 0 {
+		marker = "#version 460"
+		idx = strings.index(source, marker)
+	}
+	insert_at := 0
+	if idx >= 0 {
+		nl := strings.index(source[idx:], "\n")
+		insert_at = nl >= 0 ? idx + nl + 1 : len(source)
+	}
+	return strings.concatenate(
+		{source[:insert_at], "layout(early_fragment_tests) in;\n", source[insert_at:]},
+		runtime.heap_allocator(),
+	)
+}
+
 @(private)
 terrain_generated_worker :: proc(g: ^Terrain_Generated) {
 	context = runtime.default_context()
@@ -819,6 +852,16 @@ terrain_generated_worker :: proc(g: ^Terrain_Generated) {
 		sync.mutex_unlock(&g.lock)
 
 		frag_spirv, frag_path, frag_ok := terrain_compile_generated_spirv(source, .Fragment, "terrain")
+		early_spirv: []u32
+		early_path := ""
+		early_ok := false
+		if frag_ok && !sync.atomic_load(&g.stop) {
+			early_source := terrain_early_fragment_source(source)
+			early_spirv, early_path, early_ok = terrain_compile_generated_spirv(
+				early_source, .Fragment, "terrain_early",
+			)
+			delete(early_source, runtime.heap_allocator())
+		}
 		depth_spirv: []u32
 		depth_path := ""
 		depth_ok := false
@@ -834,6 +877,9 @@ terrain_generated_worker :: proc(g: ^Terrain_Generated) {
 			g.result_frag_spirv = frag_spirv
 			g.result_frag_path = frag_path
 			g.result_frag_ok = frag_ok
+			g.result_early_spirv = early_spirv
+			g.result_early_path = early_path
+			g.result_early_ok = early_ok
 			g.result_depth_spirv = depth_spirv
 			g.result_depth_path = depth_path
 			g.result_depth_ok = depth_ok
@@ -841,8 +887,10 @@ terrain_generated_worker :: proc(g: ^Terrain_Generated) {
 			g.result_ready = true
 		} else {
 			if frag_spirv != nil do delete(frag_spirv, runtime.heap_allocator())
+			if early_spirv != nil do delete(early_spirv, runtime.heap_allocator())
 			if depth_spirv != nil do delete(depth_spirv, runtime.heap_allocator())
 			if frag_path != "" do delete(frag_path, runtime.heap_allocator())
+			if early_path != "" do delete(early_path, runtime.heap_allocator())
 			if depth_path != "" do delete(depth_path, runtime.heap_allocator())
 		}
 		sync.mutex_unlock(&g.lock)
@@ -932,6 +980,7 @@ terrain_destroy_retired_pipelines_now :: proc() {
 @(private)
 terrain_build_generated_from_spirv :: proc(
 	frag_spirv: []u32, frag_path: string,
+	early_spirv: []u32, early_path: string,
 	depth_spirv: []u32, depth_path: string,
 ) -> bool {
 	st := &DEBUG_STATE
@@ -941,6 +990,13 @@ terrain_build_generated_from_spirv :: proc(
 	if !frag_path_ok do return false
 	frag := vulkan_register_spirv_shader(frag_canonical, .Fragment, frag_spirv)
 	if frag == nil do return false
+
+	early_frag: rawptr
+	if len(early_path) > 0 && len(early_spirv) > 0 {
+		if early_canonical, early_path_ok := vulkan_resolve_shader_path(early_path); early_path_ok {
+			early_frag = vulkan_register_spirv_shader(early_canonical, .Fragment, early_spirv)
+		}
+	}
 
 	depth_frag: rawptr
 	if len(depth_path) > 0 && len(depth_spirv) > 0 {
@@ -977,9 +1033,25 @@ terrain_build_generated_from_spirv :: proc(
 	pipeline := vulkan_create_graphics_pipeline(&desc)
 	if pipeline == nil {
 		vulkan_backend_destroy_shader_impl(frag)
+		if early_frag != nil do vulkan_backend_destroy_shader_impl(early_frag)
 		if depth_frag != nil do vulkan_backend_destroy_shader_impl(depth_frag)
 		log.warn("[BF_GPU/Vulkan] terrain: generated pipeline build failed; keeping the current surface")
 		return false
+	}
+
+	// No-depth early-fragment-test sibling for the Hi-Z prepass reuse path.
+	early_pipeline: rawptr
+	if early_frag != nil {
+		edesc := desc
+		edesc.name            = "BF_GPU.Terrain.Generated.NoDepth"
+		edesc.fragment_shader = early_frag
+		edesc.depth_write     = false
+		early_pipeline = vulkan_create_graphics_pipeline(&edesc)
+		if early_pipeline == nil {
+			vulkan_backend_destroy_shader_impl(early_frag)
+			early_frag = nil
+			log.warn("[BF_GPU/Vulkan] terrain: generated no-depth pipeline build failed; keeping the writing surface")
+		}
 	}
 
 	// Depth-only sibling for the Hi-Z prepass. It matches the generated surface
@@ -1022,6 +1094,9 @@ terrain_build_generated_from_spirv :: proc(
 	if st.terrain_generated_pipeline != nil && st.terrain_generated_pipeline != pipeline {
 		terrain_retire_pipeline(st.terrain_generated_pipeline)
 	}
+	if st.terrain_generated_early_pipeline != nil && st.terrain_generated_early_pipeline != early_pipeline {
+		terrain_retire_pipeline(st.terrain_generated_early_pipeline)
+	}
 	if st.terrain_generated_depth_pipeline != nil && st.terrain_generated_depth_pipeline != depth_pipeline {
 		terrain_retire_pipeline(st.terrain_generated_depth_pipeline)
 	}
@@ -1030,9 +1105,12 @@ terrain_build_generated_from_spirv :: proc(
 	}
 	// Shader modules are not referenced by the created pipelines; safe to drop now.
 	if st.terrain_generated_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
+	if st.terrain_generated_early_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_early_fragment)
 	if st.terrain_generated_depth_fragment != nil do vulkan_backend_destroy_shader_impl(st.terrain_generated_depth_fragment)
 	st.terrain_generated_pipeline = pipeline
 	st.terrain_generated_fragment = frag
+	st.terrain_generated_early_pipeline = early_pipeline
+	st.terrain_generated_early_fragment = early_frag
 	st.terrain_generated_depth_pipeline = depth_pipeline
 	st.terrain_generated_depth_fragment = depth_frag
 	st.terrain_generated_shadow_pipeline = shadow_pipeline
@@ -1061,6 +1139,14 @@ terrain_consume_generated :: proc() {
 				vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
 				st.terrain_generated_fragment = nil
 			}
+			if st.terrain_generated_early_pipeline != nil {
+				terrain_retire_pipeline(st.terrain_generated_early_pipeline)
+				st.terrain_generated_early_pipeline = nil
+			}
+			if st.terrain_generated_early_fragment != nil {
+				vulkan_backend_destroy_shader_impl(st.terrain_generated_early_fragment)
+				st.terrain_generated_early_fragment = nil
+			}
 			if st.terrain_generated_depth_pipeline != nil {
 				terrain_retire_pipeline(st.terrain_generated_depth_pipeline)
 				st.terrain_generated_depth_pipeline = nil
@@ -1088,29 +1174,38 @@ terrain_consume_generated :: proc() {
 	frag_spirv := TERRAIN_GENERATED.result_frag_spirv
 	frag_path := TERRAIN_GENERATED.result_frag_path
 	frag_ok := TERRAIN_GENERATED.result_frag_ok
+	early_spirv := TERRAIN_GENERATED.result_early_spirv
+	early_path := TERRAIN_GENERATED.result_early_path
+	early_ok := TERRAIN_GENERATED.result_early_ok
 	depth_spirv := TERRAIN_GENERATED.result_depth_spirv
 	depth_path := TERRAIN_GENERATED.result_depth_path
 	depth_ok := TERRAIN_GENERATED.result_depth_ok
 	TERRAIN_GENERATED.result_frag_spirv = nil
+	TERRAIN_GENERATED.result_early_spirv = nil
 	TERRAIN_GENERATED.result_depth_spirv = nil
 	TERRAIN_GENERATED.result_frag_path = ""
+	TERRAIN_GENERATED.result_early_path = ""
 	TERRAIN_GENERATED.result_depth_path = ""
 	TERRAIN_GENERATED.result_ready = false
 	TERRAIN_GENERATED.result_frag_ok = false
+	TERRAIN_GENERATED.result_early_ok = false
 	TERRAIN_GENERATED.result_depth_ok = false
 	TERRAIN_GENERATED.pending = false
 
 	if frag_ok {
 		_ = terrain_build_generated_from_spirv(
 			frag_spirv, frag_path,
+			early_ok ? early_spirv : nil, early_ok ? early_path : "",
 			depth_ok ? depth_spirv : nil, depth_ok ? depth_path : "",
 		)
 	} else {
 		log.warn("[BF_GPU/Vulkan] terrain: generated material compile failed; keeping the current surface")
 	}
 	if frag_spirv != nil do delete(frag_spirv, runtime.heap_allocator())
+	if early_spirv != nil do delete(early_spirv, runtime.heap_allocator())
 	if depth_spirv != nil do delete(depth_spirv, runtime.heap_allocator())
 	if frag_path != "" do delete(frag_path, runtime.heap_allocator())
+	if early_path != "" do delete(early_path, runtime.heap_allocator())
 	if depth_path != "" do delete(depth_path, runtime.heap_allocator())
 }
 
@@ -1214,6 +1309,10 @@ Debug_GPU_State :: struct {
 	preview_buffers:         [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	preview_mapped:          [MAX_FRAMES_IN_FLIGHT]rawptr,
 	terrain_pipeline:        rawptr,
+	// Depth-write-off early-fragment-test sibling used when the Hi-Z prepass
+	// already wrote this frame's terrain depth.
+	terrain_early_pipeline:        rawptr,
+	terrain_early_fragment_shader: rawptr,
 	terrain_wireframe_pipeline: rawptr,
 	// Depth-only sibling of terrain_pipeline, used by the Hi-Z depth prepass so
 	// the heightfield feeds the current-frame occlusion pyramid.
@@ -1224,12 +1323,15 @@ Debug_GPU_State :: struct {
 	// Terrain replay into the additive overdraw target (Terrain.vert + a step
 	// fragment), so the heightfield contributes to the Overdraw view.
 	terrain_overdraw_pipeline: rawptr,
+	terrain_overdraw_depth_pipeline: rawptr,
 	terrain_overdraw_shader:   rawptr,
 	terrain_vertex_shader:   rawptr,
 	terrain_fragment_shader: rawptr,
 	// Generated graph material, kept apart from the prototype so clearing the
 	// material can switch back without recompiling the prototype shader.
 	terrain_generated_pipeline: rawptr,
+	terrain_generated_early_pipeline: rawptr,
+	terrain_generated_early_fragment: rawptr,
 	terrain_generated_fragment: rawptr,
 	terrain_generated_depth_pipeline: rawptr,
 	terrain_generated_depth_fragment: rawptr,
@@ -1727,6 +1829,28 @@ vulkan_debug_init :: proc() -> bool {
 				st.terrain_vertex_shader = tvert
 				st.terrain_fragment_shader = tfrag
 
+				// No-depth sibling for the path that reuses Hi-Z prepass depth:
+				// early fragment tests reject covered terrain before lighting, and
+				// the shader's bounds/opacity discard cannot leave depth behind.
+				if early_frag := vulkan_backend_compile_shader_impl(
+					strings.clone_to_cstring("Passes/Terrain/TerrainEarly.frag", context.temp_allocator),
+					strings.clone_to_cstring("fragment", context.temp_allocator),
+				); early_frag != nil {
+					ed := tdesc
+					ed.name            = "BF_GPU.Terrain.NoDepth"
+					ed.fragment_shader = early_frag
+					ed.depth_write     = false
+					if ep := vulkan_create_graphics_pipeline(&ed); ep != nil {
+						st.terrain_early_pipeline = ep
+						st.terrain_early_fragment_shader = early_frag
+					} else {
+						vulkan_backend_destroy_shader_impl(early_frag)
+						log.warn("[BF_GPU/Vulkan] terrain: no-depth surface pipeline failed")
+					}
+				} else {
+					log.warn("[BF_GPU/Vulkan] terrain: no-depth surface shader failed")
+				}
+
 				// Depth-only sibling for the Hi-Z prepass. Terrain.vert only needs
 				// the vertex stream and viewProj, so an empty fragment suffices. It
 				// always targets a single-sample depth attachment (the prepass is
@@ -1813,6 +1937,22 @@ vulkan_debug_init :: proc() -> bool {
 						if op := vulkan_create_graphics_pipeline(&odesc); op != nil {
 							st.terrain_overdraw_pipeline = op
 							st.terrain_overdraw_shader = tofrag
+							// Depth-aware sibling for the Overdraw view when prepass depth is
+							// available; matches the terrain surface test so hidden terrain
+							// does not count as a shaded layer.
+							ddesc := odesc
+							ddesc.name = "BF_GPU.Terrain.OverdrawDepth"
+							ddesc.depth_format = VULKAN_TRADITIONAL_STATE.depth_format
+							ddesc.depth_test = true
+							ddesc.depth_write = false
+							ddesc.depth_compare = .LESS_OR_EQUAL
+							ddesc.depth_bias_constant = 1.0
+							ddesc.depth_bias_slope = 1.0
+							if dp := vulkan_create_graphics_pipeline(&ddesc); dp != nil {
+								st.terrain_overdraw_depth_pipeline = dp
+							} else {
+								log.warn("[BF_GPU/Vulkan] terrain: depth-aware overdraw pipeline failed")
+							}
 						} else {
 							vulkan_backend_destroy_shader_impl(tofrag)
 							log.warn("[BF_GPU/Vulkan] terrain: overdraw pipeline failed")
@@ -2262,6 +2402,12 @@ vulkan_debug_shutdown :: proc() {
 	if st.terrain_pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.terrain_pipeline)
 	}
+	if st.terrain_early_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_early_pipeline)
+	}
+	if st.terrain_early_fragment_shader != nil {
+		vulkan_backend_destroy_shader_impl(st.terrain_early_fragment_shader)
+	}
 	if st.terrain_wireframe_pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.terrain_wireframe_pipeline)
 	}
@@ -2277,6 +2423,9 @@ vulkan_debug_shutdown :: proc() {
 	if st.terrain_overdraw_pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.terrain_overdraw_pipeline)
 	}
+	if st.terrain_overdraw_depth_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_overdraw_depth_pipeline)
+	}
 	if st.terrain_overdraw_shader != nil {
 		vulkan_backend_destroy_shader_impl(st.terrain_overdraw_shader)
 	}
@@ -2285,6 +2434,12 @@ vulkan_debug_shutdown :: proc() {
 	}
 	if st.terrain_generated_fragment != nil {
 		vulkan_backend_destroy_shader_impl(st.terrain_generated_fragment)
+	}
+	if st.terrain_generated_early_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_early_pipeline)
+	}
+	if st.terrain_generated_early_fragment != nil {
+		vulkan_backend_destroy_shader_impl(st.terrain_generated_early_fragment)
 	}
 	if st.terrain_generated_depth_pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_depth_pipeline)
@@ -2557,7 +2712,7 @@ overlay_mesh_copy_terrain :: proc(mapped: rawptr) -> int {
 // pipeline, then every preview layer with the generic vertex-colour solid
 // pipeline. Both are depth-tested inside the HDR scope. It runs before the line
 // pass so the grid drawn by those lines sits on top of the surfaces.
-terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
+terrain_mesh_record :: proc(cmd: vk.CommandBuffer, use_prepared_depth: bool = false) {
 	if cmd == {} do return
 	st := &DEBUG_STATE
 	if !st.initialized do return
@@ -2585,7 +2740,7 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
 	// still publish through overlay_mesh_set.
 	indexed_drawn := false
 	if terrain_mesh_active() {
-		indexed_drawn = terrain_mesh_record_indirect(cmd)
+		indexed_drawn = terrain_mesh_record_indirect(cmd, nil, use_prepared_depth)
 	}
 	if !indexed_drawn && st.mesh_mapped[slot] != nil && st.mesh_pipeline != nil {
 		n := overlay_mesh_copy_terrain(st.mesh_mapped[slot])
@@ -2676,10 +2831,10 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer) {
 // so the heightfield contributes to the Overdraw view. The indirect args were
 // built by terrain_mesh_prepare_frame earlier in the same frame.
 @(private)
-terrain_overdraw_record :: proc(cmd: vk.CommandBuffer) {
+terrain_overdraw_record :: proc(cmd: vk.CommandBuffer, depth_test: bool = false) {
 	st := &DEBUG_STATE
 	if cmd == {} || st.terrain_overdraw_pipeline == nil do return
 	if !terrain_mesh_active() do return
-	_ = terrain_mesh_record_overdraw(cmd)
+	_ = terrain_mesh_record_overdraw(cmd, depth_test)
 }
 

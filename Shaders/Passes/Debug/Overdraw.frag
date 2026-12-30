@@ -3,8 +3,9 @@
 
 // Debug overdraw accumulation. The host re-records the traditional geometry
 // draws into an additive R16_UNORM target with this minimal fragment shader;
-// each covered fragment adds one fixed step, and the composite maps the
-// accumulated value through a heat ramp.
+// each shaded fragment adds one fixed step, and the composite maps the
+// accumulated value through a heat ramp. Depth-aware replays bind the scene
+// depth so occluded fragments rejected before shading do not contribute.
 //
 // The vertex stage is the regular Traditional.vert, so the push-constant
 // block is the shared TraditionalMeshletPassPC even though only the vertex
@@ -17,6 +18,7 @@ layout(push_constant) uniform PushConstants {
    TraditionalMeshletPassPC pc;
 };
 
+layout(early_fragment_tests) in;
 layout(location = 0) out vec4 outColor;
 
 // 1/32: the R16_UNORM target saturates after 32 overlapping fragments.

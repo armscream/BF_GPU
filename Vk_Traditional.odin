@@ -62,6 +62,10 @@ Vulkan_Traditional_State :: struct {
 	pipeline_wireframe_transparent: rawptr,
 	wireframe_fragment_shader:      rawptr,
 	pipeline_overdraw:              rawptr,
+	// Depth-aware overdraw siblings (prepass-equal opaque, blended transparent).
+	pipeline_overdraw_opaque_cull:    rawptr,
+	pipeline_overdraw_opaque_nocull:  rawptr,
+	pipeline_overdraw_transparent:    rawptr,
 	overdraw_shader:                rawptr,
 	// Lazy-variant build outcomes; a failure latches until teardown so a missing
 	// capability does not warn every frame.
@@ -450,6 +454,9 @@ vulkan_traditional_destroy_pipelines :: proc() {
 		state.pipeline_wireframe_opaque,
 		state.pipeline_wireframe_transparent,
 		state.pipeline_overdraw,
+		state.pipeline_overdraw_opaque_cull,
+		state.pipeline_overdraw_opaque_nocull,
+		state.pipeline_overdraw_transparent,
 		state.pipeline_outline_mark,
 		state.pipeline_outline_composite,
 	}) {
@@ -489,6 +496,9 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	state.pipeline_wireframe_transparent = nil
 	state.wireframe_fragment_shader      = nil
 	state.pipeline_overdraw              = nil
+	state.pipeline_overdraw_opaque_cull   = nil
+	state.pipeline_overdraw_opaque_nocull = nil
+	state.pipeline_overdraw_transparent   = nil
 	state.pipeline_outline_mark          = nil
 	state.pipeline_outline_composite     = nil
 	state.vertex_shader                  = nil
@@ -1553,7 +1563,44 @@ vulkan_traditional_build_overdraw_pipeline :: proc() -> bool {
 			return false
 		}
 
+		// Depth-aware replay siblings. Opaque matches the prepass-equal shading
+		// pipeline and its single-sided culling; transparent keeps the scene depth
+		// test so hidden fragments are not counted. Null results fall back to the
+		// raw overdraw replay above.
+		depth_aware := overdraw_desc
+		depth_aware.depth_format = state.depth_format
+		depth_aware.depth_test = true
+		depth_aware.depth_write = false
+		depth_aware.depth_compare = .EQUAL
+
+		opaque_nocull_desc := depth_aware
+		opaque_nocull_desc.name = "BF_GPU.Traditional.Overdraw.OpaqueDepth"
+		opaque_nocull := vulkan_create_graphics_pipeline(&opaque_nocull_desc)
+
+		opaque_cull_desc := depth_aware
+		opaque_cull_desc.name = "BF_GPU.Traditional.Overdraw.OpaqueDepth.CullBack"
+		opaque_cull_desc.cull_mode = {.FRONT}
+		opaque_cull := vulkan_create_graphics_pipeline(&opaque_cull_desc)
+
+		transparent_desc := depth_aware
+		transparent_desc.name = "BF_GPU.Traditional.Overdraw.TransparentDepth"
+		transparent_desc.depth_compare = .LESS_OR_EQUAL
+		transparent := vulkan_create_graphics_pipeline(&transparent_desc)
+
+		if opaque_nocull == nil || opaque_cull == nil || transparent == nil {
+			if opaque_nocull != nil do vulkan_backend_destroy_pipeline_impl(opaque_nocull)
+			if opaque_cull != nil do vulkan_backend_destroy_pipeline_impl(opaque_cull)
+			if transparent != nil do vulkan_backend_destroy_pipeline_impl(transparent)
+			opaque_nocull = nil
+			opaque_cull = nil
+			transparent = nil
+			log.warn("[BF_GPU/Vulkan] traditional: depth-aware overdraw pipelines failed; using raw overdraw")
+		}
+
 		state.pipeline_overdraw = overdraw_pipeline
+		state.pipeline_overdraw_opaque_cull = opaque_cull
+		state.pipeline_overdraw_opaque_nocull = opaque_nocull
+		state.pipeline_overdraw_transparent = transparent
 		state.overdraw_shader  = overdraw_frag
 		return true
 	}
@@ -1891,6 +1938,20 @@ HZB_PREPASS_OVERRIDE_READ: bool
 	// -1 = unset (auto), 0 = forced off, 1 = forced on.
 @(private)
 HZB_PREPASS_OVERRIDE: i8 = -1
+
+// Terrain shading can consume the Hi-Z prepass depth (no depth write, early
+// fragment tests); BF_GPU_TERRAIN_PREPASS_EARLY=0 keeps the writing pipeline.
+@(private)
+TERRAIN_PREPASS_EARLY_OVERRIDE: i8 = -1
+@(private)
+terrain_prepass_early_enabled :: proc() -> bool {
+	if TERRAIN_PREPASS_EARLY_OVERRIDE < 0 {
+		TERRAIN_PREPASS_EARLY_OVERRIDE = 1
+		env := os.get_env_alloc("BF_GPU_TERRAIN_PREPASS_EARLY", context.temp_allocator)
+		if env == "0" || env == "off" || env == "false" do TERRAIN_PREPASS_EARLY_OVERRIDE = 0
+	}
+	return TERRAIN_PREPASS_EARLY_OVERRIDE != 0
+}
 // Frame id whose depth image was filled by the Hi-Z depth prepass this frame.
 // The main Traditional pass reuses that depth instead of running a second
 // identical opaque depth prepass; ~= no frame.
@@ -2369,8 +2430,9 @@ vulkan_record_traditional_passes :: proc(
 	}
 
 	// Solid editor overlay mesh (terrain surface) depth-tests first so grid
-	// lines draw on top.
-	terrain_mesh_record(cmd_buffer)
+	// lines draw on top. When the Hi-Z prepass loaded its depth, shade it with
+	// the no-depth early-test pipeline so occluded terrain skips lighting.
+	terrain_mesh_record(cmd_buffer, reuse_hzb_depth && terrain_prepass_early_enabled())
 
 	// Chunk-bounds lines draw inside HDR scope; depth test disabled so bounds
 	// stay visible through geometry.
@@ -2410,7 +2472,16 @@ vulkan_record_traditional_passes :: proc(
 	// Runs after HDR scope so scene and accumulation target never share a render pass.
 	when ODIN_DEBUG {
 		if debug_overdraw_active() {
-			vulkan_traditional_record_overdraw(cmd_buffer, frame_ctx, base_pc)
+			depth_aware := prepass_equal &&
+				VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth != nil &&
+				VULKAN_TRADITIONAL_STATE.pipeline_overdraw_opaque_nocull != nil &&
+				VULKAN_TRADITIONAL_STATE.pipeline_overdraw_opaque_cull != nil &&
+				VULKAN_TRADITIONAL_STATE.pipeline_overdraw_transparent != nil &&
+				VULKAN_TRADITIONAL_STATE.depth_image_view != {}
+			terrain_prepared_depth := reuse_hzb_depth && terrain_prepass_early_enabled()
+			vulkan_traditional_record_overdraw(
+				cmd_buffer, frame_ctx, base_pc, depth_aware, terrain_prepared_depth,
+			)
 		}
 	}
 
@@ -2469,21 +2540,33 @@ vulkan_traditional_draw_pass :: proc(
 	return indirect_count_record_traditional(cmd_buffer, frame_ctx, material_class, layout, &pc)
 }
 
-// Re-records geometry into the additive debug target; no depth needed
-// (fragment-counting overdraw ignores visibility).
+// Re-records geometry into the additive debug target. With the Hi-Z prepass
+// depth available, the replay matches the real shading passes: opaque uses the
+// prepass EQUAL test and its cull mode, transparent tests against opaque depth,
+// and terrain tests against the prepared heightfield depth. Without that depth
+// the raw fragment-count replay remains as a fallback.
 @(private)
 vulkan_traditional_record_overdraw :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	frame_ctx: ^Frame_Context_State,
 	base_pc: PC_Traditional_Meshlet_Pass,
+	depth_aware: bool,
+	terrain_prepared_depth: bool,
 ) {
 	when ODIN_DEBUG {
 		st := &VULKAN_TRADITIONAL_STATE
 		target := BF_GPU_STATE.vulkan.post_chain.overdraw
 		if st.pipeline_overdraw == nil || target.image == {} do return
 
-		pipeline, layout := vulkan_pipeline_vk(st.pipeline_overdraw)
-		if pipeline == {} || layout == {} do return
+		raw_pipeline, raw_layout := vulkan_pipeline_vk(st.pipeline_overdraw)
+		if raw_pipeline == {} || raw_layout == {} do return
+
+		use_depth := depth_aware &&
+			indirect_count_compaction_active(frame_ctx) &&
+			st.pipeline_overdraw_opaque_nocull != nil &&
+			st.pipeline_overdraw_opaque_cull != nil &&
+			st.pipeline_overdraw_transparent != nil &&
+			st.depth_image_view != {}
 
 		post_chain_transition_color(cmd_buffer, target.image, target.layout, .COLOR_ATTACHMENT_OPTIMAL)
 		target.layout = .COLOR_ATTACHMENT_OPTIMAL
@@ -2496,12 +2579,23 @@ vulkan_traditional_record_overdraw :: proc(
 			storeOp     = .STORE,
 			clearValue  = vk.ClearValue{color = vk.ClearColorValue{float32 = [4]f32{0, 0, 0, 1}}},
 		}
+		depth_attachment := vk.RenderingAttachmentInfo {
+			sType       = .RENDERING_ATTACHMENT_INFO,
+			imageView   = st.depth_image_view,
+			imageLayout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+			loadOp      = .LOAD,
+			storeOp     = .NONE,
+		}
 		rendering_info := vk.RenderingInfo {
 			sType                = .RENDERING_INFO,
 			renderArea           = vk.Rect2D{offset = {0, 0}, extent = target.extent},
 			layerCount           = 1,
 			colorAttachmentCount = 1,
 			pColorAttachments    = &attachment,
+		}
+		if use_depth {
+			rendering_info.pDepthAttachment   = &depth_attachment
+			rendering_info.pStencilAttachment = &depth_attachment
 		}
 		vk.CmdBeginRendering(cmd_buffer, &rendering_info)
 
@@ -2522,18 +2616,84 @@ vulkan_traditional_record_overdraw :: proc(
 		}
 
 		fid := int(BF_GPU_STATE.vulkan.frame_index)
-		if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
-			vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
-		}
-
 		pc := base_pc
 		pc.debug_view = 0
-		_ = vulkan_traditional_draw_pass(cmd_buffer, frame_ctx, pipeline, layout, pc, 0, TR_DRAW_CLASS_ALL)
-
-		// Terrain is not in map draw pass; replay to include heightfield.
-		terrain_overdraw_record(cmd_buffer)
+		if use_depth {
+			entries := [?]struct {
+				class: u32,
+				back:  bool,
+			}{
+				{COMPACT_CLASS_OPAQUE_BACK, true},
+				{COMPACT_CLASS_OPAQUE_NONE, false},
+				{COMPACT_CLASS_OPAQUE_BACK_SKINNED, true},
+				{COMPACT_CLASS_OPAQUE_NONE_SKINNED, false},
+			}
+			cull_back := traditional_backface_cull_enabled() &&
+				st.pipeline_opaque_no_depth_cull_back != nil
+			for e in entries {
+				if !traditional_compact_class_has_rows(e.class) do continue
+				raw := st.pipeline_overdraw_opaque_nocull
+				if e.back && cull_back do raw = st.pipeline_overdraw_opaque_cull
+				pipeline, layout := vulkan_pipeline_vk(raw)
+				if pipeline == {} || layout == {} do continue
+				if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
+					vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
+				}
+				_ = vulkan_traditional_draw_pass(
+					cmd_buffer, frame_ctx, pipeline, layout, pc, TR_PASS_OPAQUE, e.class,
+				)
+			}
+			tp, tl := vulkan_pipeline_vk(st.pipeline_overdraw_transparent)
+			if tp != {} && tl != {} {
+				if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
+					vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, tl, 0, 3, fid)
+				}
+				if TR_TRANSPARENT_VALID {
+					vulkan_traditional_draw_transparent(cmd_buffer, tp, tl, pc)
+				} else {
+					_ = vulkan_traditional_draw_pass(
+						cmd_buffer, frame_ctx, tp, tl, pc,
+						TR_PASS_TRANSPARENT, COMPACT_CLASS_TRANSPARENT,
+					)
+				}
+			}
+			if terrain_prepared_depth {
+				terrain_overdraw_record(cmd_buffer, true)
+			}
+		} else {
+			if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
+				vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, raw_layout, 0, 3, fid)
+			}
+			_ = vulkan_traditional_draw_pass(
+				cmd_buffer, frame_ctx, raw_pipeline, raw_layout, pc, 0, TR_DRAW_CLASS_ALL,
+			)
+			// Terrain is not in map draw pass; replay to include heightfield.
+			terrain_overdraw_record(cmd_buffer, false)
+		}
 
 		vk.CmdEndRendering(cmd_buffer)
+
+		// Terrain without prepared depth shades through its writing pipeline, so
+		// replay it raw in a second color-only scope after the depth-tested passes.
+		if use_depth && !terrain_prepared_depth {
+			load_attachment := attachment
+			load_attachment.loadOp = .LOAD
+			load_info := vk.RenderingInfo {
+				sType                = .RENDERING_INFO,
+				renderArea           = vk.Rect2D{offset = {0, 0}, extent = target.extent},
+				layerCount           = 1,
+				colorAttachmentCount = 1,
+				pColorAttachments    = &load_attachment,
+			}
+			vk.CmdBeginRendering(cmd_buffer, &load_info)
+			vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
+			vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
+			if ib := traditional_index_buffer(); ib != {} {
+				vk.CmdBindIndexBuffer(cmd_buffer, ib, 0, .UINT32)
+			}
+			terrain_overdraw_record(cmd_buffer, false)
+			vk.CmdEndRendering(cmd_buffer)
+		}
 
 		post_chain_transition_color(cmd_buffer, target.image, target.layout, .SHADER_READ_ONLY_OPTIMAL)
 		target.layout = .SHADER_READ_ONLY_OPTIMAL
