@@ -65,6 +65,9 @@ Cooked_Material_Asset :: struct {
 	base_colour_texture: Asset_Ref,
 	normal_texture:      Asset_Ref,
 	orm_texture:         Asset_Ref,
+	metallic_texture:    Asset_Ref,
+	roughness_texture:   Asset_Ref,
+	occlusion_texture:   Asset_Ref,
 	emissive_texture:    Asset_Ref,
 	custom_texture_0: Asset_Ref,
 	async_load:          bool,
@@ -471,12 +474,17 @@ gpu_asset_sync_material_slot :: proc(
 	base := resolve_texture_ref(store, cooked.base_colour_texture)
 	normal := resolve_texture_ref(store, cooked.normal_texture)
 	orm := resolve_texture_ref(store, cooked.orm_texture)
+	metallic := resolve_texture_ref(store, cooked.metallic_texture)
+	roughness := resolve_texture_ref(store, cooked.roughness_texture)
+	occlusion := resolve_texture_ref(store, cooked.occlusion_texture)
 	emissive := resolve_texture_ref(store, cooked.emissive_texture)
 	tthermal := resolve_texture_ref(store, cooked.custom_texture_0)
 	// A material is a VT candidate when any of its textures was cooked as one.
 	virtual_texture :=
 		gpu_texture_is_virtual(store, base) || gpu_texture_is_virtual(store, normal) ||
-		gpu_texture_is_virtual(store, orm) || gpu_texture_is_virtual(store, emissive)
+		gpu_texture_is_virtual(store, orm) || gpu_texture_is_virtual(store, metallic) ||
+		gpu_texture_is_virtual(store, roughness) || gpu_texture_is_virtual(store, occlusion) ||
+		gpu_texture_is_virtual(store, emissive)
 
 	gpu_mat := GPU_Material {
 		// Standard shader variant id: 1 = foliage standard (subsurface active),
@@ -493,11 +501,17 @@ gpu_asset_sync_material_slot :: proc(
 		texture_base_colour = base,
 		texture_normal      = normal,
 		texture_orm         = orm,
+		texture_metallic    = metallic,
+		texture_roughness   = roughness,
+		texture_occlusion   = occlusion,
 		texture_emissive    = emissive,
 		texture_custom_0 = tthermal,
 		source_base_colour  = cooked.base_colour_texture,
 		source_normal       = cooked.normal_texture,
 		source_orm          = cooked.orm_texture,
+		source_metallic     = cooked.metallic_texture,
+		source_roughness    = cooked.roughness_texture,
+		source_occlusion    = cooked.occlusion_texture,
 		source_emissive     = cooked.emissive_texture,
 		source_custom_0 = cooked.custom_texture_0,
 		flags = material_pack_flags(

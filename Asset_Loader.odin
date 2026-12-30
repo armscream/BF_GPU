@@ -756,6 +756,9 @@ asset_residency_evict_materials_and_textures :: proc(
 		if mat.texture_base_colour != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_base_colour] = frame
 		if mat.texture_normal      != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_normal] = frame
 		if mat.texture_orm         != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_orm] = frame
+		if mat.texture_metallic    != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_metallic] = frame
+		if mat.texture_roughness   != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_roughness] = frame
+		if mat.texture_occlusion   != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_occlusion] = frame
 		if mat.texture_emissive    != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_emissive] = frame
 		if mat.texture_custom_0 != GPU_TEXTURE_INVALID do loader.texture_last_used[mat.texture_custom_0] = frame
 	}
@@ -1694,10 +1697,13 @@ loader_request_material_textures :: proc(
 	if material_id == GPU_MATERIAL_INVALID do return
 	mat := gpu_material_get(store, material_id)
 	if mat == nil do return
-	refs := [5]Core.Asset_Ref {
+	refs := [8]Core.Asset_Ref {
 		mat.source_base_colour,
 		mat.source_normal,
 		mat.source_orm,
+		mat.source_metallic,
+		mat.source_roughness,
+		mat.source_occlusion,
 		mat.source_emissive,
 		mat.source_custom_0,
 	}
@@ -1783,6 +1789,9 @@ loader_apply_material_container :: proc(
 			base_colour_texture = texture_refs[material_index][formats.BMAT_SLOT_BASE_COLOR],
 			normal_texture      = texture_refs[material_index][formats.BMAT_SLOT_NORMAL],
 			orm_texture         = texture_refs[material_index][formats.BMAT_SLOT_METALLIC_ROUGHNESS],
+			metallic_texture    = texture_refs[material_index][formats.BMAT_SLOT_METALLIC],
+			roughness_texture   = texture_refs[material_index][formats.BMAT_SLOT_ROUGHNESS],
+			occlusion_texture   = texture_refs[material_index][formats.BMAT_SLOT_OCCLUSION],
 			emissive_texture    = texture_refs[material_index][formats.BMAT_SLOT_EMISSIVE],
 			custom_texture_0    = texture_refs[material_index][formats.BMAT_SLOT_CUSTOM_0],
 			async_load          = material.async_load != 0,

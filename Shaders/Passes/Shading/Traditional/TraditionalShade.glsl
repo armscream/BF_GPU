@@ -232,7 +232,8 @@ void main() {
     }
 
     // ORM: R = occlusion, G = roughness, B = metallic (glTF metallic-roughness
-    // packs G/B; R is the packed occlusion channel).
+    // packs G/B; R is the packed occlusion channel). Separate roughness and
+    // metallic maps follow the same G/B channel convention.
     float metallic  = mat.metalness;
     float roughness = mat.roughness;
     float ao        = 1.0;
@@ -242,7 +243,17 @@ void main() {
         ao        = mix(1.0, orm.r, mat.aoStrength);
         roughness *= orm.g;
         metallic  *= orm.b;
-    } else if (HAS_AO_TEX(mat)) {
+    } else {
+        if (HAS_ROUGHNESS_TEX(mat)) {
+            roughness *= sample_material_texture_ab(
+                mat.roughnessTexture, uv, vec4(1.0)).g;
+        }
+        if (HAS_METALNESS_TEX(mat)) {
+            metallic *= sample_material_texture_ab(
+                mat.metalnessTexture, uv, vec4(1.0)).b;
+        }
+    }
+    if (HAS_AO_TEX(mat)) {
         ao = mix(1.0, sample_material_texture_ab(
             mat.ambientOcclusionTexture, uv, vec4(1.0)).r, mat.aoStrength);
     }

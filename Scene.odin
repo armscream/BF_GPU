@@ -2542,12 +2542,12 @@ gpu_material_pool_entry :: proc(store: ^GPU_Resource_Store, material: ^GPU_Mater
 		albedo_texture        = gpu_texture_bindless_index(store, material.texture_base_colour),
 		normal_texture        = gpu_texture_bindless_index(store, material.texture_normal),
 		metallic_roughness_texture = gpu_texture_bindless_index(store, material.texture_orm),
+		metalness_texture     = gpu_texture_bindless_index(store, material.texture_metallic),
+		roughness_texture     = gpu_texture_bindless_index(store, material.texture_roughness),
+		ambient_occlusion_texture = gpu_texture_bindless_index(store, material.texture_occlusion),
 		emissive_texture      = gpu_texture_bindless_index(store, material.texture_emissive),
 		// Unset slots use the shader's no-texture sentinel; zero would pass
 		// HAS_*_TEX and sample bindless texture 0.
-		metalness_texture         = INVALID_INDEX,
-		roughness_texture         = INVALID_INDEX,
-		ambient_occlusion_texture = INVALID_INDEX,
 		opacity_texture           = INVALID_INDEX,
 		clearcoat_texture         = INVALID_INDEX,
 		clearcoat_roughness_texture = INVALID_INDEX,
@@ -2612,6 +2612,15 @@ gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resourc
 		if mat.texture_orm == GPU_TEXTURE_INVALID && mat.source_orm.id != 0 {
 			mat.texture_orm = resolve_texture_ref(store, mat.source_orm)
 		}
+		if mat.texture_metallic == GPU_TEXTURE_INVALID && mat.source_metallic.id != 0 {
+			mat.texture_metallic = resolve_texture_ref(store, mat.source_metallic)
+		}
+		if mat.texture_roughness == GPU_TEXTURE_INVALID && mat.source_roughness.id != 0 {
+			mat.texture_roughness = resolve_texture_ref(store, mat.source_roughness)
+		}
+		if mat.texture_occlusion == GPU_TEXTURE_INVALID && mat.source_occlusion.id != 0 {
+			mat.texture_occlusion = resolve_texture_ref(store, mat.source_occlusion)
+		}
 		if mat.texture_emissive == GPU_TEXTURE_INVALID && mat.source_emissive.id != 0 {
 			mat.texture_emissive = resolve_texture_ref(store, mat.source_emissive)
 		}
@@ -2624,6 +2633,9 @@ gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resourc
 			gpu_texture_is_virtual(store, mat.texture_base_colour) ||
 			gpu_texture_is_virtual(store, mat.texture_normal) ||
 			gpu_texture_is_virtual(store, mat.texture_orm) ||
+			gpu_texture_is_virtual(store, mat.texture_metallic) ||
+			gpu_texture_is_virtual(store, mat.texture_roughness) ||
+			gpu_texture_is_virtual(store, mat.texture_occlusion) ||
 			gpu_texture_is_virtual(store, mat.texture_emissive)
 		if is_virtual {
 			mat.flags |= u32(MATERIAL_FLAG_VIRTUAL_TEXTURE)
@@ -2638,12 +2650,20 @@ gpu_scene_refresh_material_textures :: proc(gpu: ^GPU_Scene, store: ^GPU_Resourc
 		a := gpu_texture_bindless_index(store, mat.texture_base_colour)
 		n := gpu_texture_bindless_index(store, mat.texture_normal)
 		o := gpu_texture_bindless_index(store, mat.texture_orm)
+		mt := gpu_texture_bindless_index(store, mat.texture_metallic)
+		r := gpu_texture_bindless_index(store, mat.texture_roughness)
+		ao := gpu_texture_bindless_index(store, mat.texture_occlusion)
 		e := gpu_texture_bindless_index(store, mat.texture_emissive)
 		tm := gpu_texture_bindless_index(store, mat.texture_custom_0)
-		if m.albedo_texture != a || m.normal_texture != n || m.metallic_roughness_texture != o || m.emissive_texture != e || m.custom_texture_0 != tm || flags_changed {
+		if m.albedo_texture != a || m.normal_texture != n || m.metallic_roughness_texture != o ||
+		   m.metalness_texture != mt || m.roughness_texture != r || m.ambient_occlusion_texture != ao ||
+		   m.emissive_texture != e || m.custom_texture_0 != tm || flags_changed {
 			m.albedo_texture = a
 			m.normal_texture = n
 			m.metallic_roughness_texture = o
+			m.metalness_texture = mt
+			m.roughness_texture = r
+			m.ambient_occlusion_texture = ao
 			m.emissive_texture = e
 			m.custom_texture_0 = tm
 			changed = true
