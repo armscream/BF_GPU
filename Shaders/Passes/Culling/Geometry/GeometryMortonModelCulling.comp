@@ -68,7 +68,7 @@ void bf_cull_body(FrameContextBuffer ctx) {
 
     // 2. Resolve Main Camera data
     uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
-    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
+    CullCamera camera = LoadCullCamera(ctx.data.cameraBufferAddr, cameraIdx);
 
     float screenSizePixels = 0.0;
     vec2 screenRes = vec2(ctx.data.screenWidth, ctx.data.screenHeight);

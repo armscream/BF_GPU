@@ -70,7 +70,7 @@ void bf_cull_body(FrameContextBuffer ctx) {
     // Cull against the cull camera: the active camera normally, or the frozen
     // synthetic camera while the CullingBounds snapshot is pinned.
     uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
-    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
+    CullCamera camera = LoadCullCamera(ctx.data.cameraBufferAddr, cameraIdx);
 
     // 4. Resolve Model allocation and addresses
     ModelAllocationInfo mAlloc = GET_MODEL_ALLOC_BY_ID(ctx.data.globalModelAllocationBufferAddr, modelIndex);

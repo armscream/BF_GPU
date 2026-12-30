@@ -247,17 +247,24 @@ bool BfEmitMeshDraw(
     uint materialOffset,
     uint lodFade
 ) {
-    MeshAllocationInfo meshAlloc = GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, meshAllocBase + lod);
-    if (meshAlloc.activeTypes[pipeIdx][matType] != 1u) return false;
+    // Read only the fields this slice needs; copying the whole 212-byte
+    // MeshAllocationInfo per mesh/LOD was the culling pass's top stall.
+    MeshAllocBuffer meshAllocs = ctx.data.globalMeshAllocationBufferAddr;
+    uint sliceIndex = meshAllocBase + lod;
+    if (meshAllocs.data[sliceIndex].activeTypes[pipeIdx][matType] != 1u) return false;
+
+    uint meshInstanceCount = meshAllocs.data[sliceIndex].instanceCount;
+    uint meshInstanceStart = meshAllocs.data[sliceIndex].instanceStart;
+    uint indirectIdx = meshAllocs.data[sliceIndex].indirectIndices[pipeIdx][matType];
+    uint instanceBase = meshAllocs.data[sliceIndex].instanceOffsets[pipeIdx][matType];
 
     // One model entity expands to instanceCount GPU instances (one per modular
     // socket placement); legacy models carry 1. The meshlet path is disabled
     // for instanced models, so it stays single-instance.
-    uint instCount = max(meshAlloc.instanceCount, 1u);
+    uint instCount = max(meshInstanceCount, 1u);
     if (pipeIdx == PIPELINE_MESHLET) instCount = 1u;
 
     uint slotIndex = 0u;
-    uint indirectIdx = meshAlloc.indirectIndices[pipeIdx][matType];
     if (pipeIdx == PIPELINE_MESHLET) {
         slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
             ctx.data.globalMeshletCommandBufferAddr, indirectIdx), instCount);
@@ -274,11 +281,11 @@ bool BfEmitMeshDraw(
         atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.data.globalDrawCountBufferAddr), 1u);
     }
 
-    uint baseOffset = meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex;
+    uint baseOffset = instanceBase + slotIndex;
     for (uint k = 0u; k < instCount; ++k) {
         uint fade = lodFade;
-        if (meshAlloc.instanceCount > 0u) {
-            fade |= ((meshAlloc.instanceStart + k) & BF_LOD_FADE_MESH_MASK) << BF_LOD_FADE_MESH_SHIFT;
+        if (meshInstanceCount > 0u) {
+            fade |= ((meshInstanceStart + k) & BF_LOD_FADE_MESH_MASK) << BF_LOD_FADE_MESH_SHIFT;
         }
         GET_INSTANCE(ctx.data.globalInstanceIndexBufferAddr, baseOffset + k) = payload;
         GET_INSTANCE_META(ctx.data.globalInstanceMetaBufferAddr, baseOffset + k) =
@@ -309,9 +316,8 @@ bool BfEmitLodDraws(
     // stay undithered or the band would punch holes in the surface.
     bool crossfade = sel.fade > 0u && matType < 4u && pipeIdx != PIPELINE_MESHLET;
     if (crossfade) {
-        MeshAllocationInfo coarse = GET_MESH_ALLOC(
-            ctx.data.globalMeshAllocationBufferAddr, meshAllocBase + sel.coarseLod);
-        crossfade = coarse.activeTypes[pipeIdx][matType] == 1u;
+        MeshAllocBuffer meshAllocs = ctx.data.globalMeshAllocationBufferAddr;
+        crossfade = meshAllocs.data[meshAllocBase + sel.coarseLod].activeTypes[pipeIdx][matType] == 1u;
     }
 
     bool emitted = BfEmitMeshDraw(
@@ -338,9 +344,10 @@ bool BfMeshSliceHasDraw(
     uint matType
 ) {
     if (lod >= LOD_ASSET_SLOTS) return false;
-    MeshAllocationInfo slice = GET_MESH_ALLOC(
-        ctx.data.globalMeshAllocationBufferAddr, meshAllocBase + lod);
-    return slice.activeTypes[pipeIdx][matType] == 1u && slice.instanceCount > 0u;
+    MeshAllocBuffer meshAllocs = ctx.data.globalMeshAllocationBufferAddr;
+    uint sliceIndex = meshAllocBase + lod;
+    return meshAllocs.data[sliceIndex].activeTypes[pipeIdx][matType] == 1u &&
+           meshAllocs.data[sliceIndex].instanceCount > 0u;
 }
 
 // BfResolveMaskedLod picks the nearest LOD present in `mask` to `desired`,
@@ -364,9 +371,9 @@ uint BfResolveMaskedLod(uint mask, uint desired, uint lodCount) {
 // because per-instance culling admits a variable subset of the slice.
 bool BfEmitInstanceDraw(
     FrameContextBuffer ctx,
-    MeshAllocationInfo meshAlloc,
+    uint indirectIdx,
+    uint instanceBase,
     uint pipeIdx,
-    uint matType,
     uint payload,
     uint modelDense,
     uint transformDense,
@@ -374,10 +381,7 @@ bool BfEmitInstanceDraw(
     uint instanceIndex,
     uint lodFade
 ) {
-    if (meshAlloc.activeTypes[pipeIdx][matType] != 1u) return false;
-
     uint slotIndex = 0u;
-    uint indirectIdx = meshAlloc.indirectIndices[pipeIdx][matType];
     if (pipeIdx == PIPELINE_MESHLET) {
         slotIndex = atomicAdd(GET_GLOBAL_MESHLET_GROUP_COUNT_X(
             ctx.data.globalMeshletCommandBufferAddr, indirectIdx), 1u);
@@ -390,7 +394,7 @@ bool BfEmitInstanceDraw(
         atomicAdd(GET_DISPATCH_DRAW_COUNT(ctx.data.globalDrawCountBufferAddr), 1u);
     }
 
-    uint writeIndex = meshAlloc.instanceOffsets[pipeIdx][matType] + slotIndex;
+    uint writeIndex = instanceBase + slotIndex;
     uint fade = lodFade | ((instanceIndex & BF_LOD_FADE_MESH_MASK) << BF_LOD_FADE_MESH_SHIFT);
     GET_INSTANCE(ctx.data.globalInstanceIndexBufferAddr, writeIndex) = payload;
     GET_INSTANCE_META(ctx.data.globalInstanceMetaBufferAddr, writeIndex) =
@@ -418,7 +422,7 @@ bool BfEmitInstancedLodDraws(
     LodSelection meshSel,
     mat4 entityTransform,
     bool parentFullyInside,
-    CameraComponent camera,
+    CullCamera camera,
     sampler2D depthPyramid,
     uint occlusionMode,
     float globalBias,
@@ -440,11 +444,15 @@ bool BfEmitInstancedLodDraws(
     bool crossfadeMaterial = matType < 4u && pipeIdx != PIPELINE_MESHLET;
 
     bool emitted = false;
+    MeshAllocBuffer meshAllocs = ctx.data.globalMeshAllocationBufferAddr;
     for (uint lod = 0u; lod < lodCount; ++lod) {
-        MeshAllocationInfo slice = GET_MESH_ALLOC(
-            ctx.data.globalMeshAllocationBufferAddr, meshAllocBase + lod);
-        if (slice.activeTypes[pipeIdx][matType] != 1u) continue;
-        if (slice.instanceCount == 0u) continue;
+        uint sliceIndex = meshAllocBase + lod;
+        if (meshAllocs.data[sliceIndex].activeTypes[pipeIdx][matType] != 1u) continue;
+        uint sliceInstanceCount = meshAllocs.data[sliceIndex].instanceCount;
+        if (sliceInstanceCount == 0u) continue;
+        uint sliceInstanceStart = meshAllocs.data[sliceIndex].instanceStart;
+        uint sliceIndirectIdx = meshAllocs.data[sliceIndex].indirectIndices[pipeIdx][matType];
+        uint sliceInstanceBase = meshAllocs.data[sliceIndex].instanceOffsets[pipeIdx][matType];
 
         // Mesh-level crossfade for single-LOD placements.
         bool meshFade = crossfadeMaterial && meshSel.fade > 0u &&
@@ -460,8 +468,8 @@ bool BfEmitInstancedLodDraws(
             meshFadeValue = meshSel.fade | (1u << BF_LOD_FADE_COARSE_BIT);
         }
 
-        for (uint k = 0u; k < slice.instanceCount; ++k) {
-            uint instanceIndex = slice.instanceStart + k;
+        for (uint k = 0u; k < sliceInstanceCount; ++k) {
+            uint instanceIndex = sliceInstanceStart + k;
             GpuMeshInstance inst = addrs.meshInstances.data[instanceIndex];
             uint mask = inst.lodMask;
             if ((mask & (1u << lod)) == 0u) continue;
@@ -516,7 +524,7 @@ bool BfEmitInstancedLodDraws(
             }
 
             if (BfEmitInstanceDraw(
-                ctx, slice, pipeIdx, matType, payload,
+                ctx, sliceIndirectIdx, sliceInstanceBase, pipeIdx, payload,
                 modelDense, transformDense, materialOffset, instanceIndex, fade)) {
                 emitted = true;
             }
@@ -538,7 +546,7 @@ bool BfEmitMeshDraws(
     LodSelection sel,
     mat4 entityTransform,
     bool parentFullyInside,
-    CameraComponent camera,
+    CullCamera camera,
     sampler2D depthPyramid,
     uint occlusionMode,
     float globalBias,

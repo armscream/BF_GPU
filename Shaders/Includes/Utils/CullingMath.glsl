@@ -273,6 +273,33 @@ uint TestFrustum(GpuMeshCollider collider, CameraComponent camera) {
     return TestAABBFrustum(collider.aabbMin, collider.aabbMax, camera.frustum);
 }
 
+// CullCamera (half-size view) wrappers for the geometry culling passes.
+uint TestSphereFrustum(vec3 center, float radius, CullCamera camera) {
+    return TestSphereFrustum(center, radius, camera.frustum);
+}
+
+uint TestAABBFrustum(vec3 aabbMin, vec3 aabbMax, CullCamera camera) {
+    return TestAABBFrustum(aabbMin, aabbMax, camera.frustum);
+}
+
+uint TestFrustum(vec3 center, float radius, vec3 aabbMin, vec3 aabbMax, CullCamera camera) {
+    return TestFrustum(center, radius, aabbMin, aabbMax, camera.frustum);
+}
+
+uint TestSphereFrustum(GpuMeshCollider collider, CullCamera camera) {
+    return TestSphereFrustum(collider.center, collider.radius, camera.frustum);
+}
+
+uint TestAABBFrustum(GpuMeshCollider collider, CullCamera camera) {
+    return TestAABBFrustum(collider.aabbMin, collider.aabbMax, camera.frustum);
+}
+
+uint TestFrustum(GpuMeshCollider collider, CullCamera camera) {
+    uint sphereResult = TestSphereFrustum(collider.center, collider.radius, camera.frustum);
+    if (sphereResult != INTERSECTION_INTERSECT) return sphereResult;
+    return TestAABBFrustum(collider.aabbMin, collider.aabbMax, camera.frustum);
+}
+
 // Dirlight Wrapper Overloads 
 
 uint TestSphereFrustum(vec3 center, float radius, CascadeCollider cascade) {

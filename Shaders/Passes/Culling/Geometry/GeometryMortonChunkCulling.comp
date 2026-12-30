@@ -52,7 +52,7 @@ void bf_cull_body(FrameContextBuffer ctx) {
 
     // 2. Resolve Main Camera data
     uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
-    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
+    CullCamera camera = LoadCullCamera(ctx.data.cameraBufferAddr, cameraIdx);
 
     // 3. Frustum Culling Test
     uint visibility = INTERSECTION_INTERSECT;
