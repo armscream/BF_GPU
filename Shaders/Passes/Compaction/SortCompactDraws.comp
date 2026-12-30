@@ -21,9 +21,18 @@
 // One workgroup sorts one class region in shared memory; regions above SORT_CAP
 // keep the compaction order (still correct, just unsorted).
 
-#define COMPACT_DRAW_CLASS_COUNT 3u
+#define COMPACT_DRAW_CLASS_COUNT 9u
 #define SORT_CAP 512u
 #define SORT_WG 256u
+// Opaque classes: back/none, static then skinned (see Gpu_Types.odin).
+#define SORTED_CLASS_COUNT 4u
+
+uint sorted_class(uint wg) {
+    if (wg == 0u) return 0u;
+    if (wg == 1u) return 1u;
+    if (wg == 2u) return 3u;
+    return 4u;
+}
 
 layout(local_size_x = SORT_WG, local_size_y = 1, local_size_z = 1) in;
 
@@ -61,10 +70,11 @@ void swap_entries(uint a, uint b) {
 void main() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
 
-    uint cls = gl_WorkGroupID.x;
-    // Only the two opaque classes; per-class transparent ordering is owned by
+    uint sortIndex = gl_WorkGroupID.x;
+    // Only the opaque classes; per-class transparent ordering is owned by
     // the sorted blended pass.
-    if (cls >= 2u) return;
+    if (sortIndex >= SORTED_CLASS_COUNT) return;
+    uint cls = sorted_class(sortIndex);
 
     uint count = GET_DISPATCH_DRAW_COUNT_AT(pc.compactCountBufferAddr, cls);
     // 0/1 entries are already ordered; above the shared-memory cap the sort is

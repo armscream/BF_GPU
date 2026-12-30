@@ -19,10 +19,13 @@ import vk "vendor:vulkan"
 TR_TRADITIONAL_BUCKET_COUNT :: u32(4)
 ML_MESHLET_BUCKET_COUNT      :: u32(4)
 
-// Sentinel for "draw every material class" (shadow / overdraw). Opaque and
-// transparent use 0..2; compact regions 3..6 hold shadow caster classes.
-TR_DRAW_CLASS_ALL :: u32(3)
-MATERIAL_COMPACT_CLASS_COUNT :: u32(3)
+// Sentinel for "draw every material class" (shadow / overdraw). Material
+// classes are 0..4 (opaque static/skinned + transparent); shadow caster
+// classes start at COMPACT_CLASS_SHADOW_STATIC.
+TR_DRAW_CLASS_ALL :: u32(0xFFFFFFFF)
+MATERIAL_COMPACT_CLASS_COUNT :: u32(5)
+// Opaque classes sorted front-to-back (back/none, static then skinned).
+SORTED_COMPACT_CLASS_COUNT :: u32(4)
 
 // Commands each material-class region can hold. Must match the shader's
 // push-constant compactClassCapacity.
@@ -602,7 +605,7 @@ vulkan_record_compaction :: proc(
 			vk.CmdPushConstants(
 				cmd_buffer, sort_layout, {.COMPUTE}, 0, u32(size_of(PC_Sort_Compact)), cast([^]u8)&spc,
 			)
-			vk.CmdDispatch(cmd_buffer, 2, 1, 1)
+			vk.CmdDispatch(cmd_buffer, SORTED_COMPACT_CLASS_COUNT, 1, 1)
 			vulkan_culling_barrier_compute_to_compute(cmd_buffer)
 		}
 	}

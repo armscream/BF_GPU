@@ -137,6 +137,75 @@ traditional_pick :: proc(full, static: rawptr) -> rawptr {
 	return full
 }
 
+// Opaque compact classes 0/1 hold only non-skinned draws, so their pipelines can
+// take the static-vertex variant even when a frame also contains skinned actors.
+@(private)
+traditional_static_compact_class :: proc(material_class: u32) -> bool {
+	return material_class == COMPACT_CLASS_OPAQUE_BACK ||
+	       material_class == COMPACT_CLASS_OPAQUE_NONE
+}
+
+@(private)
+traditional_pick_class :: proc(full, static: rawptr, material_class: u32) -> rawptr {
+	if static != nil && traditional_static_compact_class(material_class) do return static
+	return full
+}
+
+// True when any host draw-group row targets this compact class. Empty classes
+// can skip their indirect draw entirely, keeping the split from adding calls.
+@(private)
+traditional_compact_class_has_rows :: proc(material_class: u32) -> bool {
+	gpu := &BF_GPU_STATE.module.gpu
+	for &row in gpu.draw_groups.table {
+		if row.pipeline == u32(PIPELINE_TRADITIONAL) && row.material_class == material_class {
+			return true
+		}
+	}
+	return false
+}
+
+// Draws the four opaque compact classes (back/none, static then skinned) with
+// the matching vertex pipeline, skipping classes that own no draw groups.
+@(private)
+traditional_draw_split_opaque :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+	base_pc: PC_Traditional_Meshlet_Pass,
+	pass_id: u32,
+	full_no_cull: rawptr,
+	static_no_cull: rawptr,
+	full_back: rawptr,
+	static_back: rawptr,
+) -> bool {
+	ok := true
+	entries := [?]struct {
+		class: u32,
+		back:  bool,
+	}{
+		{COMPACT_CLASS_OPAQUE_BACK, true},
+		{COMPACT_CLASS_OPAQUE_NONE, false},
+		{COMPACT_CLASS_OPAQUE_BACK_SKINNED, true},
+		{COMPACT_CLASS_OPAQUE_NONE_SKINNED, false},
+	}
+	for e in entries {
+		if !traditional_compact_class_has_rows(e.class) do continue
+		raw_full := e.back ? full_back : full_no_cull
+		raw_static := e.back ? static_back : static_no_cull
+		if e.back {
+			if raw_full == nil do raw_full = full_no_cull
+			if raw_static == nil do raw_static = static_no_cull
+		}
+		raw := traditional_pick_class(raw_full, raw_static, e.class)
+		if raw == nil do raw = full_no_cull
+		pipeline, layout := vulkan_pipeline_vk(raw)
+		if pipeline == {} || layout == {} do continue
+		ok = vulkan_traditional_draw_pass(
+			cmd_buffer, frame_ctx, pipeline, layout, base_pc, pass_id, e.class,
+		) && ok
+	}
+	return ok
+}
+
 // Inclusive range of traditional bucket indices (PIPELINE_TRADITIONAL == 0).
 TR_BUCKET_TRADITIONAL_FIRST :: 0
 TR_BUCKET_TRADITIONAL_LAST  :: 3
@@ -1887,10 +1956,9 @@ vulkan_traditional_record_hzb_prepass :: proc(
 	depth_view := VULKAN_TRADITIONAL_STATE.depth_image_view
 	if depth_image == {} || depth_view == {} do return true
 
-	pipeline, layout := vulkan_pipeline_vk(traditional_pick(
-		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass,
-		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_static,
-	))
+	full_depth := VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass
+	static_depth := VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_static
+	pipeline, layout := vulkan_pipeline_vk(traditional_pick(full_depth, static_depth))
 	if pipeline == {} || layout == {} do return true
 
 	fid := int(BF_GPU_STATE.vulkan.frame_index)
@@ -1948,14 +2016,16 @@ vulkan_traditional_record_hzb_prepass :: proc(
 
 	base_pc := vulkan_traditional_base_pc(frame_ctx)
 	split_opaque := !BF_GPU_STATE.module.gpu.cpu_visibility && indirect_count_compaction_active(frame_ctx)
-	ok := vulkan_traditional_draw_pass(
-		cmd_buffer, frame_ctx, pipeline, layout, base_pc,
-		TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
-	)
-	if ok && split_opaque {
+	ok := true
+	if split_opaque {
+		ok = traditional_draw_split_opaque(
+			cmd_buffer, frame_ctx, base_pc, TR_PASS_OPAQUE,
+			full_depth, static_depth, full_depth, static_depth,
+		)
+	} else {
 		ok = vulkan_traditional_draw_pass(
 			cmd_buffer, frame_ctx, pipeline, layout, base_pc,
-			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE,
+			TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
 		)
 	}
 	// Terrain is not in the compact map list; replay depth-only for the pyramid.
@@ -2026,24 +2096,25 @@ vulkan_record_traditional_passes :: proc(
 		use_wireframe = BF_GPU_STATE.module.debug.view == .Wireframe &&
 			debug_wireframe_pipeline_available()
 	}
-	opaque_raw := traditional_pick(
-		VULKAN_TRADITIONAL_STATE.pipeline_opaque,
-		VULKAN_TRADITIONAL_STATE.pipeline_opaque_static,
-	)
+	opaque_full_raw := VULKAN_TRADITIONAL_STATE.pipeline_opaque
+	opaque_static_raw := VULKAN_TRADITIONAL_STATE.pipeline_opaque_static
 	transparent_raw := traditional_pick(
 		VULKAN_TRADITIONAL_STATE.pipeline_transparent,
 		VULKAN_TRADITIONAL_STATE.pipeline_transparent_static,
 	)
 	if use_wireframe {
-		opaque_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_opaque
+		opaque_full_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_opaque
+		opaque_static_raw = nil
 		transparent_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_transparent
 	}
 
 	// Depth prepass fills depth so shading tests LESS_OR_EQUAL and rejects hidden
 	// fragments. Under MSAA it also discards opted-in A2C materials.
+	full_depth := VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass
+	static_depth := VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_static
 	prepass_pipeline, prepass_layout := vulkan_pipeline_vk(traditional_pick(
-		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass,
-		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_static,
+		full_depth,
+		static_depth,
 	))
 	// The Hi-Z prepass already filled this frame's depth with the frustum-visible
 	// opaque superset + terrain, so the main pass can load it instead of
@@ -2065,12 +2136,11 @@ vulkan_record_traditional_passes :: proc(
 	// lets the early-fragment-test shader reject covered pixels before shading.
 	prepass_equal := prepass_active && !msaa
 	if prepass_equal && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth != nil {
-		opaque_raw = traditional_pick(
-			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth,
-			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_static,
-		)
+		opaque_full_raw = VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth
+		opaque_static_raw = VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_static
 	}
 
+	opaque_raw := traditional_pick(opaque_full_raw, opaque_static_raw)
 	opaque_pipeline, layout := vulkan_pipeline_vk(opaque_raw)
 	transparent_pipeline, _ := vulkan_pipeline_vk(transparent_raw)
 	if opaque_pipeline == {} || transparent_pipeline == {} || layout == {} {
@@ -2080,22 +2150,18 @@ vulkan_record_traditional_passes :: proc(
 
 	// Single-sided opaque pipeline: hardware backface culling; missing falls back
 	// to no-cull (wireframe keeps no-cull).
-	opaque_back_raw := traditional_pick(
-		VULKAN_TRADITIONAL_STATE.pipeline_opaque_cull_back,
-		VULKAN_TRADITIONAL_STATE.pipeline_opaque_cull_back_static,
-	)
+	back_full_raw := VULKAN_TRADITIONAL_STATE.pipeline_opaque_cull_back
+	back_static_raw := VULKAN_TRADITIONAL_STATE.pipeline_opaque_cull_back_static
 	if !traditional_backface_cull_enabled() {
-		opaque_back_raw = nil
+		back_full_raw = nil
+		back_static_raw = nil
 	} else if use_wireframe {
-		opaque_back_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_opaque
+		back_full_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_opaque
+		back_static_raw = nil
 	} else if prepass_equal && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back != nil {
-		opaque_back_raw = traditional_pick(
-			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back,
-			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back_static,
-		)
+		back_full_raw = VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back
+		back_static_raw = VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back_static
 	}
-	opaque_back_pipeline, _ := vulkan_pipeline_vk(opaque_back_raw)
-	if opaque_back_pipeline == {} do opaque_back_pipeline = opaque_pipeline
 
 	// Two opaque class draws are only valid with compaction class regions; sparse
 	// fallback draws the whole array per call, so run once with no-cull.
@@ -2162,12 +2228,9 @@ vulkan_record_traditional_passes :: proc(
 				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
 			)
 		} else {
-			prepass_ok = vulkan_traditional_draw_pass(
-				cmd_buffer, frame_ctx, prepass_pipeline, prepass_layout, base_pc,
-				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
-			) && vulkan_traditional_draw_pass(
-				cmd_buffer, frame_ctx, prepass_pipeline, prepass_layout, base_pc,
-				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE,
+			prepass_ok = traditional_draw_split_opaque(
+				cmd_buffer, frame_ctx, base_pc, TR_PASS_OPAQUE,
+				full_depth, static_depth, full_depth, static_depth,
 			)
 		}
 		if !prepass_ok {
@@ -2236,12 +2299,9 @@ vulkan_record_traditional_passes :: proc(
 				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
 			)
 		} else {
-			opaque_ok = vulkan_traditional_draw_pass(
-				cmd_buffer, frame_ctx, opaque_back_pipeline, layout, base_pc,
-				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK,
-			) && vulkan_traditional_draw_pass(
-				cmd_buffer, frame_ctx, opaque_pipeline, layout, base_pc,
-				TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE,
+			opaque_ok = traditional_draw_split_opaque(
+				cmd_buffer, frame_ctx, base_pc, TR_PASS_OPAQUE,
+				opaque_full_raw, opaque_static_raw, back_full_raw, back_static_raw,
 			)
 		}
 		if !opaque_ok {

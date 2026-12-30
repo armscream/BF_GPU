@@ -23,12 +23,13 @@
 layout(local_size_x = 64, local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 // Shadow caster regions appended after the material regions (see
-// Gpu_Types.odin COMPACT_CLASS_SHADOW_*).
-#define COMPACT_DRAW_CLASS_COUNT 7u
-#define COMPACT_CLASS_SHADOW_STATIC   3u
-#define COMPACT_CLASS_SHADOW_FOLIAGE  4u
-#define COMPACT_CLASS_SHADOW_FROND    5u
-#define COMPACT_CLASS_SHADOW_ANIMATED 6u
+// Gpu_Types.odin COMPACT_CLASS_SHADOW_*). Material classes 0..2 are static
+// opaque/transparent; 3..4 are the skinned opaque siblings.
+#define COMPACT_DRAW_CLASS_COUNT 9u
+#define COMPACT_CLASS_SHADOW_STATIC   5u
+#define COMPACT_CLASS_SHADOW_FOLIAGE  6u
+#define COMPACT_CLASS_SHADOW_FROND    7u
+#define COMPACT_CLASS_SHADOW_ANIMATED 8u
 
 #define SHADOW_CASTER_SOLID    (1u << 0)
 #define SHADOW_CASTER_BRANCH   (1u << 1)

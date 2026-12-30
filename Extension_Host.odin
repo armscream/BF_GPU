@@ -1387,16 +1387,16 @@ extension_host_scene_pass :: proc(desc: ^Extension_Scene_Pass_Desc) -> bool {
 
 	// Optional depth prepass for material G-buffer passes (thermal).
 	if desc.depth_prepass {
+		prepass_full := st.pipeline_depth_prepass_single
+		prepass_static := st.pipeline_depth_prepass_single_static
+		if prepass_full == nil {
+			prepass_full = st.pipeline_depth_prepass
+			prepass_static = st.pipeline_depth_prepass_static
+		}
 		prepass_raw := desc.depth_pipeline
 		if prepass_raw == nil {
 			// Extension targets are single-sample; use the matching prepass variant.
-			prepass_raw = traditional_pick(
-				st.pipeline_depth_prepass_single,
-				st.pipeline_depth_prepass_single_static,
-			)
-			if prepass_raw == nil {
-				prepass_raw = traditional_pick(st.pipeline_depth_prepass, st.pipeline_depth_prepass_static)
-			}
+			prepass_raw = traditional_pick(prepass_full, prepass_static)
 		}
 		prepass_pipeline, prepass_layout := vulkan_pipeline_vk(prepass_raw)
 		if prepass_pipeline != {} && prepass_layout != {} {
@@ -1425,8 +1425,11 @@ extension_host_scene_pass :: proc(desc: ^Extension_Scene_Pass_Desc) -> bool {
 			vulkan_descriptor_bind_sets(cmd, .GRAPHICS, prepass_layout, 0, 3, fid)
 			ok := true
 			if split_opaque {
-				ok = vulkan_traditional_draw_pass(cmd, fc, prepass_pipeline, prepass_layout, base_pc, TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK) &&
-					vulkan_traditional_draw_pass(cmd, fc, prepass_pipeline, prepass_layout, base_pc, TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE)
+				full := desc.depth_pipeline != nil ? desc.depth_pipeline : prepass_full
+				stat := desc.depth_pipeline != nil ? desc.depth_pipeline : prepass_static
+				ok = traditional_draw_split_opaque(
+					cmd, fc, base_pc, TR_PASS_OPAQUE, full, stat, full, stat,
+				)
 			} else {
 				ok = vulkan_traditional_draw_pass(cmd, fc, prepass_pipeline, prepass_layout, base_pc, TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK)
 			}
@@ -1481,8 +1484,11 @@ extension_host_scene_pass :: proc(desc: ^Extension_Scene_Pass_Desc) -> bool {
 			vulkan_descriptor_bind_sets(cmd, .GRAPHICS, layout, 0, 3, fid)
 			ok := true
 			if split_opaque {
-				ok = vulkan_traditional_draw_pass(cmd, fc, pipeline, layout, base_pc, TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK) &&
-					vulkan_traditional_draw_pass(cmd, fc, pipeline, layout, base_pc, TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE)
+				ok = traditional_draw_split_opaque(
+					cmd, fc, base_pc, TR_PASS_OPAQUE,
+					desc.color_pipeline, desc.color_pipeline,
+					desc.color_pipeline, desc.color_pipeline,
+				)
 			} else {
 				ok = vulkan_traditional_draw_pass(cmd, fc, pipeline, layout, base_pc, TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK)
 			}
@@ -1492,11 +1498,13 @@ extension_host_scene_pass :: proc(desc: ^Extension_Scene_Pass_Desc) -> bool {
 			}
 		} else {
 			opaque_raw := traditional_pick(st.pipeline_opaque, st.pipeline_opaque_static)
-			back_raw := traditional_pick(st.pipeline_opaque_cull_back, st.pipeline_opaque_cull_back_static)
-			if !traditional_backface_cull_enabled() do back_raw = nil
+			full_back := st.pipeline_opaque_cull_back
+			static_back := st.pipeline_opaque_cull_back_static
+			if !traditional_backface_cull_enabled() {
+				full_back = nil
+				static_back = nil
+			}
 			opaque_pipeline, opaque_layout := vulkan_pipeline_vk(opaque_raw)
-			back_pipeline, _ := vulkan_pipeline_vk(back_raw)
-			if back_pipeline == {} do back_pipeline = opaque_pipeline
 			if opaque_pipeline == {} || opaque_layout == {} {
 				vk.CmdEndRendering(cmd)
 				return false
@@ -1506,8 +1514,11 @@ extension_host_scene_pass :: proc(desc: ^Extension_Scene_Pass_Desc) -> bool {
 			if !split_opaque {
 				ok = vulkan_traditional_draw_pass(cmd, fc, opaque_pipeline, opaque_layout, base_pc, TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK)
 			} else {
-				ok = vulkan_traditional_draw_pass(cmd, fc, back_pipeline, opaque_layout, base_pc, TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_BACK) &&
-					vulkan_traditional_draw_pass(cmd, fc, opaque_pipeline, opaque_layout, base_pc, TR_PASS_OPAQUE, COMPACT_CLASS_OPAQUE_NONE)
+				ok = traditional_draw_split_opaque(
+					cmd, fc, base_pc, TR_PASS_OPAQUE,
+					st.pipeline_opaque, st.pipeline_opaque_static,
+					full_back, static_back,
+				)
 			}
 			if !ok {
 				vk.CmdEndRendering(cmd)

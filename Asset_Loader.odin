@@ -1804,11 +1804,14 @@ loader_apply_material_container :: proc(
 
 // material_compact_class mirrors the compact draw class computed when a model's
 // mesh allocations are built, so a material flag change can update in place.
+// Opaque classes split static and skinned so per-class pipelines can skip the
+// skinning path for static geometry; transparent keeps one blended region.
 @(private)
-material_compact_class :: proc(flags: u32) -> u32 {
+material_compact_class :: proc(flags: u32, skinned: bool) -> u32 {
 	if flags & MATERIAL_FLAG_TRANSPARENT != 0 do return COMPACT_CLASS_TRANSPARENT
-	if flags & MATERIAL_FLAG_DOUBLE_SIDED != 0 do return COMPACT_CLASS_OPAQUE_NONE
-	return COMPACT_CLASS_OPAQUE_BACK
+	base := COMPACT_CLASS_OPAQUE_BACK
+	if flags & MATERIAL_FLAG_DOUBLE_SIDED != 0 do base = COMPACT_CLASS_OPAQUE_NONE
+	return skinned ? base + COMPACT_CLASS_SKINNED_OFFSET : base
 }
 
 // loader_refresh_material_allocations updates the compact material class of
@@ -1822,7 +1825,6 @@ loader_refresh_material_allocations :: proc(
 ) {
 	material := gpu_material_get(store, material_id)
 	if material == nil do return
-	new_class := material_compact_class(material.flags)
 	changed := false
 	for &model_alloc, alloc_index in gpu.model_allocations.data {
 		model := gpu_model_get(store, GPU_Model_ID(alloc_index + 1))
@@ -1837,6 +1839,8 @@ loader_refresh_material_allocations :: proc(
 				index := base + lod
 				if index >= len(gpu.mesh_allocations.data) do break
 				alloc := &gpu.mesh_allocations.data[index]
+				skinned := (alloc.shadow_class & SHADOW_CASTER_CLASS_ANIMATED) != 0
+				new_class := material_compact_class(material.flags, skinned)
 				if alloc.material_class != new_class {
 					alloc.material_class = new_class
 					changed = true
@@ -3549,7 +3553,7 @@ loader_commit_model :: proc(
 			d.model_wind.rolling,
 			d.model_wind.amplitude,
 		},
-		wind_params1 = mth.Vec4{d.model_wind.droop, d.model_wind.phase, 0, 0},
+		wind_params1 = mth.Vec4{d.model_wind.droop, d.model_wind.phase, d.model_wind.stiffness, 0},
 		is_ready               = queued == 0 ? 1 : 0,
 		vertex_count           = total_vertices,
 		index_count            = total_indices,
@@ -3853,17 +3857,14 @@ loader_build_allocations :: proc(
 		material_dense := gpu_material_dense_index(gpu, material_id)
 		register_material_lookup(gpu, global_mesh_id, material_dense)
 
-		// Compact class the GPU draw-group table forwards to DrawCompaction: 0 =
-		// opaque single-sided (cull back), 1 = opaque double-sided (no cull),
-		// 2 = transparent (no cull). The whole allocation shares one command, so
-		// cull mode is carried here rather than per matType.
-		material_class: u32 = COMPACT_CLASS_OPAQUE_BACK
+		// Compact class the GPU draw-group table forwards to DrawCompaction:
+		// static/skinned opaque single-sided (cull back) and double-sided (no
+		// cull), plus one transparent region. The whole allocation shares one
+		// command, so cull mode is carried here rather than per matType.
+		skinned := (slot.shadow_class & SHADOW_CASTER_CLASS_ANIMATED) != 0
+		material_class: u32 = skinned ? COMPACT_CLASS_OPAQUE_BACK + COMPACT_CLASS_SKINNED_OFFSET : COMPACT_CLASS_OPAQUE_BACK
 		if material := gpu_material_get(store, material_id); material != nil {
-			if material.flags & MATERIAL_FLAG_TRANSPARENT != 0 {
-				material_class = COMPACT_CLASS_TRANSPARENT
-			} else if material.flags & MATERIAL_FLAG_DOUBLE_SIDED != 0 {
-				material_class = COMPACT_CLASS_OPAQUE_NONE
-			}
+			material_class = material_compact_class(material.flags, skinned)
 		}
 
 		// Host-only mirror of the cook data the CPU bridge needs to repeat the GPU

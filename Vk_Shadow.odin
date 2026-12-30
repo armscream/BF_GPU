@@ -48,6 +48,8 @@ Vulkan_Shadow_State :: struct {
 	// per-frame output so skipped cascades keep sampling their cached layers.
 	valid_this_frame: bool,
 	pipeline:        rawptr,
+	// Static-vertex sibling for non-skinned caster classes.
+	pipeline_static: rawptr,
 
 	// Fitted cascade state for cascade_buffers. Camera cascades occupy
 	// 0..cascade_count-1; SHADOW_FAR_LAYER holds the cached world-fixed far
@@ -393,6 +395,23 @@ vulkan_shadow_build_pipeline :: proc() -> bool {
 	}
 
 	VULKAN_SHADOW_STATE.pipeline = pipeline
+
+	if static_vert := vulkan_backend_compile_shader_impl(
+		strings.clone_to_cstring("Passes/Shading/Common/TraditionalDepthStatic.vert", context.temp_allocator),
+		"vertex",
+	); static_vert != nil {
+		static_desc := desc
+		static_desc.name = "BF_GPU.Traditional.Shadow.Static"
+		static_desc.vertex_shader = static_vert
+		if sp := vulkan_create_graphics_pipeline(&static_desc); sp != nil {
+			VULKAN_SHADOW_STATE.pipeline_static = sp
+		} else {
+			log.warn("[BF_GPU/Vulkan] shadow: static pipeline build failed; static casters keep full vertex shader")
+			vulkan_backend_destroy_shader_impl(static_vert)
+		}
+	} else {
+		log.warn("[BF_GPU/Vulkan] shadow: TraditionalDepthStatic.vert unavailable; static casters keep full vertex shader")
+	}
 	return true
 }
 
@@ -407,6 +426,9 @@ vulkan_shadow_shutdown :: proc() {
 			}
 			vulkan_destroy_buffer_now(&st.cascade_buffers[slot])
 		}
+	}
+	if st.pipeline_static != nil {
+		vulkan_backend_destroy_pipeline_impl(st.pipeline_static)
 	}
 	if st.pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.pipeline)
@@ -1187,6 +1209,11 @@ vulkan_shadow_record :: proc(
 
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline)
 	if pipeline == {} || layout == {} do return false
+	static_pipe: vk.Pipeline = {}
+	if st.pipeline_static != nil {
+		static_pipe, _ = vulkan_pipeline_vk(st.pipeline_static)
+	}
+	if static_pipe == {} do static_pipe = pipeline
 	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT do return false
 	if !shadow_write_cascade_data(fid) do return false
@@ -1215,7 +1242,11 @@ vulkan_shadow_record :: proc(
 		shadow_transition_map(cmd_buffer, st.dynamic_image, &st.dynamic_layout, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
 	}
 	if any_static || any_dynamic {
-		vulkan_cmd_bind_graphics(cmd_buffer, pipeline)
+		if !compaction_active {
+			fallback_pipe, _ := vulkan_pipeline_vk(traditional_pick(st.pipeline, st.pipeline_static))
+			if fallback_pipe == {} do fallback_pipe = pipeline
+			vulkan_cmd_bind_graphics(cmd_buffer, fallback_pipe)
+		}
 		vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
 		vk.CmdSetViewport(cmd_buffer, 0, 1, &viewport)
 		vk.CmdSetScissor(cmd_buffer, 0, 1, &scissor)
@@ -1262,6 +1293,7 @@ vulkan_shadow_record :: proc(
 				override_entity                  = INVALID_INDEX,
 			}
 			if compaction_active {
+				vulkan_cmd_bind_graphics(cmd_buffer, static_pipe)
 				if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_STATIC, layout, &pc) {
 					recorded = true
 				}
@@ -1310,15 +1342,20 @@ vulkan_shadow_record :: proc(
 			if compaction_active {
 				// Cascade 0 refreshes every frame with every dynamic class; cascade 1
 				// skips fronds (every 2 frames); cascade 2 draws only foliage (every 4
-				// frames). Farther cascades have no dynamic layer.
+				// frames). Farther cascades have no dynamic layer. Wind foliage is
+				// unskinned, so its classes use the static-vertex pipeline.
+				vulkan_cmd_bind_graphics(cmd_buffer, static_pipe)
 				if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FOLIAGE, layout, &pc) {
 					recorded = true
 				}
 				if i == 0 && indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FROND, layout, &pc) {
 					recorded = true
 				}
-				if i < 2 && indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_ANIMATED, layout, &pc) {
-					recorded = true
+				if i < 2 {
+					vulkan_cmd_bind_graphics(cmd_buffer, pipeline)
+					if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_ANIMATED, layout, &pc) {
+						recorded = true
+					}
 				}
 			} else if indirect_count_record_traditional(cmd_buffer, frame_ctx, TR_DRAW_CLASS_ALL, layout, &pc) {
 				// No compaction: draw the whole resident list so foliage still casts

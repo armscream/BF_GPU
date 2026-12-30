@@ -369,7 +369,7 @@ Gpu_Model_Addresses :: struct {
 	mesh_dequant_count:   u32,
 
 	// Model-level wind parameters: 0 = strength, speed, rolling, amplitude;
-	// 1 = droop, phase, reserved, reserved.
+	// 1 = droop, phase, stiffness, reserved.
 	wind_params0:    mth.Vec4,
 	wind_params1:    mth.Vec4,
 
@@ -813,19 +813,25 @@ forward_plus_cluster_light_budget :: #force_inline proc(
 // The compact draw list is split into one region per compact class so the
 // opaque and transparent passes stop rasterizing each other's geometry, and
 // the opaque pass can bind a backface-culling pipeline for single-sided
-// materials while double-sided ones keep the no-cull pipeline. The class is
-// encoded per mesh in Gpu_Mesh_Allocation.material_class. Regions 3..6 mirror
-// the shadow caster classes so the shadow pass can draw static and dynamic
-// casters into separate maps without re-filtering. Mirrors
-// COMPACT_DRAW_CLASS_COUNT in DrawCompaction.comp.
-COMPACT_DRAW_CLASS_COUNT :: u32(7)
-COMPACT_CLASS_OPAQUE_BACK      :: u32(0) // opaque, single-sided (hardware cull back)
-COMPACT_CLASS_OPAQUE_NONE      :: u32(1) // opaque, double-sided (no cull)
-COMPACT_CLASS_TRANSPARENT      :: u32(2) // transparent (no cull)
-COMPACT_CLASS_SHADOW_STATIC    :: u32(3) // static casters (SOLID)
-COMPACT_CLASS_SHADOW_FOLIAGE   :: u32(4) // wind branches + leaves (LEAF/BRANCH)
-COMPACT_CLASS_SHADOW_FROND     :: u32(5) // wind fronds (FROND, skipped in cascade 1)
-COMPACT_CLASS_SHADOW_ANIMATED  :: u32(6) // skinned/animated actors (ANIMATED)
+// materials while double-sided ones keep the no-cull pipeline. The opaque
+// classes are also split into static and skinned regions so static geometry
+// keeps the cheaper static-vertex pipeline even when a frame contains skinned
+// actors. The class is encoded per mesh in Gpu_Mesh_Allocation.material_class.
+// Shadow caster regions let the shadow pass draw static and dynamic casters
+// into separate maps without re-filtering. Mirrors COMPACT_DRAW_CLASS_COUNT in
+// DrawCompaction.comp.
+COMPACT_DRAW_CLASS_COUNT :: u32(9)
+COMPACT_CLASS_OPAQUE_BACK          :: u32(0) // opaque, single-sided (hardware cull back)
+COMPACT_CLASS_OPAQUE_NONE          :: u32(1) // opaque, double-sided (no cull)
+COMPACT_CLASS_TRANSPARENT          :: u32(2) // transparent (no cull)
+COMPACT_CLASS_OPAQUE_BACK_SKINNED  :: u32(3) // opaque single-sided, skinned
+COMPACT_CLASS_OPAQUE_NONE_SKINNED  :: u32(4) // opaque double-sided, skinned
+COMPACT_CLASS_SHADOW_STATIC        :: u32(5) // static casters (SOLID)
+COMPACT_CLASS_SHADOW_FOLIAGE       :: u32(6) // wind branches + leaves (LEAF/BRANCH)
+COMPACT_CLASS_SHADOW_FROND         :: u32(7) // wind fronds (FROND, skipped in cascade 1)
+COMPACT_CLASS_SHADOW_ANIMATED      :: u32(8) // skinned/animated actors (ANIMATED)
+// Offset from the static opaque class (back/none) to its skinned sibling.
+COMPACT_CLASS_SKINNED_OFFSET       :: u32(3)
 
 // Mirrors Light.glsl::ForwardPlusClusterRange; offsets index the global
 // point / spot light lists.
