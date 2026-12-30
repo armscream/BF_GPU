@@ -31,22 +31,31 @@ DIAG_FRAME_HISTORY :: 64
 Timer_Slot :: enum u32 {
 	Begin              = 0,
 	Upload_End         = 1,
-	Culling_End        = 2,
-	Traditional_End    = 3,
-	Meshlet_End        = 4,
-	Submit_End         = 5,
-	Present_End        = 6,
-	COUNT              = 7,
+	Prepass_End        = 2,
+	HiZ_End            = 3,
+	Culling_End        = 4,
+	Shadow_End         = 5,
+	Traditional_End    = 6,
+	Meshlet_End        = 7,
+	Submit_End         = 8,
+	Present_End        = 9,
+	COUNT              = 10,
 }
 
 // Stable u32 indices for each pass boundary, for Vulkan-only call sites.
 @(private)
 DIAG_TIMER_BEGIN_IDX          :: u32(Timer_Slot.Begin)
+@(private)
 DIAG_TIMER_UPLOAD_END_IDX     :: u32(Timer_Slot.Upload_End)
+@(private)
 DIAG_TIMER_CULLING_END_IDX    :: u32(Timer_Slot.Culling_End)
+@(private)
 DIAG_TIMER_TRADITIONAL_END_IDX:: u32(Timer_Slot.Traditional_End)
+@(private)
 DIAG_TIMER_MESHLET_END_IDX    :: u32(Timer_Slot.Meshlet_End)
+@(private)
 DIAG_TIMER_SUBMIT_END_IDX     :: u32(Timer_Slot.Submit_End)
+@(private)
 DIAG_TIMER_PRESENT_END_IDX    :: u32(Timer_Slot.Present_End)
 
 // Human-readable names displayed alongside each timestamp query.
@@ -54,7 +63,10 @@ DIAG_TIMER_PRESENT_END_IDX    :: u32(Timer_Slot.Present_End)
 DIAG_TIMER_LABELS := [int(Timer_Slot.COUNT)]string {
 	"diag.frame.begin",
 	"diag.upload.end",
+	"diag.prepass.end",
+	"diag.hiz.end",
 	"diag.culling.end",
+	"diag.shadow.end",
 	"diag.traditional.end",
 	"diag.meshlet.end",
 	"diag.submit.end",
@@ -194,6 +206,9 @@ Renderer_Diagnostics :: struct {
 	},
 	gpu: struct {
 		culling_ns:       Stage_Timing,
+		prepass_ns:       Stage_Timing,
+		hiz_ns:           Stage_Timing,
+		shadow_ns:        Stage_Timing,
 		traditional_ns:   Stage_Timing,
 		meshlet_ns:       Stage_Timing,
 		upload_ns:        Stage_Timing,
@@ -1354,8 +1369,9 @@ renderer_diagnostics_json_string :: proc(allocator := context.allocator) -> stri
 		val_at(sc.slot_update_ns), val_at(sc.counts_ns), val_at(sc.culling_ns),
 		val_at(sc.bridge_ns))
 	strings.write_string(&sb, "\"gpu\":")
-	wf(&sb, "{\"culling_ns\":%d,\"upload_ns\":%d,\"traditional_ns\":%d,\"meshlet_ns\":%d,\"submit_ns\":%d,\"render_ns\":%d,\"present_ns\":%d,\"total_ns\":%d},",
-		val_at(d.gpu.culling_ns), val_at(d.gpu.upload_ns), val_at(d.gpu.traditional_ns),
+	wf(&sb, "{\"culling_ns\":%d,\"upload_ns\":%d,\"prepass_ns\":%d,\"hiz_ns\":%d,\"shadow_ns\":%d,\"traditional_ns\":%d,\"meshlet_ns\":%d,\"submit_ns\":%d,\"render_ns\":%d,\"present_ns\":%d,\"total_ns\":%d},",
+		val_at(d.gpu.culling_ns), val_at(d.gpu.upload_ns), val_at(d.gpu.prepass_ns),
+		val_at(d.gpu.hiz_ns), val_at(d.gpu.shadow_ns), val_at(d.gpu.traditional_ns),
 		val_at(d.gpu.meshlet_ns), val_at(d.gpu.submit_ns), val_at(d.gpu.render_ns),
 		val_at(d.gpu.present_ns), val_at(d.gpu.total_ns))
 	strings.write_string(&sb, "\"visible\":")
@@ -1879,6 +1895,9 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 	strings.write_string(&sb, "GPU timings (ms) [latest, then rolling min/avg/p50/p95/max]\n")
 	gpu_stages := []struct{ name: string, t: Stage_Timing }{
 		{"culling",     d.gpu.culling_ns},
+		{"prepass",     d.gpu.prepass_ns},
+		{"hiz",         d.gpu.hiz_ns},
+		{"shadow",      d.gpu.shadow_ns},
 		{"upload",      d.gpu.upload_ns},
 		{"traditional", d.gpu.traditional_ns},
 		{"meshlet",     d.gpu.meshlet_ns},
@@ -3141,10 +3160,41 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 	}
 
 	upload_ns  := delta(&values, &has, int(DIAG_TIMER_UPLOAD_END_IDX),      period)
-	culling_ns := delta(&values, &has, int(DIAG_TIMER_CULLING_END_IDX),     period)
-	trad_ns    := delta(&values, &has, int(DIAG_TIMER_TRADITIONAL_END_IDX), period)
 	mesh_ns    := delta(&values, &has, int(DIAG_TIMER_MESHLET_END_IDX),     period)
 	submit_ns  := delta(&values, &has, int(DIAG_TIMER_SUBMIT_END_IDX),      period)
+
+	// Culling and traditional keep their cumulative definitions (Begin -> end of
+	// shade culling, and shade culling -> end of traditional) so added phase
+	// timers never shift the headline numbers.
+	culling_ns: u64
+	trad_ns: u64
+	if has[int(DIAG_TIMER_BEGIN_IDX)] && has[int(DIAG_TIMER_CULLING_END_IDX)] {
+		culling_ns = tick_ns(values[int(DIAG_TIMER_BEGIN_IDX)], values[int(DIAG_TIMER_CULLING_END_IDX)], period)
+	}
+	if has[int(DIAG_TIMER_TRADITIONAL_END_IDX)] {
+		if has[int(DIAG_TIMER_CULLING_END_IDX)] {
+			trad_ns = tick_ns(values[int(DIAG_TIMER_CULLING_END_IDX)], values[int(DIAG_TIMER_TRADITIONAL_END_IDX)], period)
+		} else if has[int(DIAG_TIMER_BEGIN_IDX)] {
+			trad_ns = tick_ns(values[int(DIAG_TIMER_BEGIN_IDX)], values[int(DIAG_TIMER_TRADITIONAL_END_IDX)], period)
+		}
+	}
+
+	// Phase timers inside the culling and traditional intervals. These read
+	// absolute ticks from the frame anchors so adding phases never changes the
+	// cumulative culling/traditional numbers. In the no-prepass fallback the
+	// prepass/HiZ timestamps reset, so their phases report 0.
+	prepass_ns: u64
+	hiz_ns: u64
+	shadow_ns: u64
+	if has[int(DIAG_TIMER_BEGIN_IDX)] && has[int(Timer_Slot.Prepass_End)] {
+		prepass_ns = tick_ns(values[int(DIAG_TIMER_BEGIN_IDX)], values[int(Timer_Slot.Prepass_End)], period)
+	}
+	if has[int(Timer_Slot.Prepass_End)] && has[int(Timer_Slot.HiZ_End)] {
+		hiz_ns = tick_ns(values[int(Timer_Slot.Prepass_End)], values[int(Timer_Slot.HiZ_End)], period)
+	}
+	if has[int(DIAG_TIMER_CULLING_END_IDX)] && has[int(Timer_Slot.Shadow_End)] {
+		shadow_ns = tick_ns(values[int(DIAG_TIMER_CULLING_END_IDX)], values[int(Timer_Slot.Shadow_End)], period)
+	}
 
 	// This slot's previous submission is MAX_FRAMES_IN_FLIGHT frames old; pair
 	// the culling time with the Morton decision that produced it.
@@ -3162,6 +3212,9 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
 
 	d.gpu.culling_ns.ns[ring_index]     = culling_ns
+	d.gpu.prepass_ns.ns[ring_index]     = prepass_ns
+	d.gpu.hiz_ns.ns[ring_index]         = hiz_ns
+	d.gpu.shadow_ns.ns[ring_index]      = shadow_ns
 	d.gpu.upload_ns.ns[ring_index]      = upload_ns
 	d.gpu.traditional_ns.ns[ring_index] = trad_ns
 	d.gpu.meshlet_ns.ns[ring_index]     = mesh_ns
@@ -3177,6 +3230,9 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 		}
 	}
 	set_index(&d.gpu.culling_ns,     ring_index, frame_index)
+	set_index(&d.gpu.prepass_ns,     ring_index, frame_index)
+	set_index(&d.gpu.hiz_ns,         ring_index, frame_index)
+	set_index(&d.gpu.shadow_ns,      ring_index, frame_index)
 	set_index(&d.gpu.upload_ns,      ring_index, frame_index)
 	set_index(&d.gpu.traditional_ns, ring_index, frame_index)
 	set_index(&d.gpu.meshlet_ns,     ring_index, frame_index)

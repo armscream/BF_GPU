@@ -373,6 +373,8 @@ render_pass_depth_prepass :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc 
 		// Depth writes must be visible to the Hi-Z compute linearize pass.
 		sync_after = .Graphics_To_Compute,
 		record     = render_record_depth_prepass,
+		timer      = .Prepass_End,
+		timer_valid = true,
 	}
 
 	stage: vk.PipelineStageFlags2 = {.DRAW_INDIRECT, .VERTEX_SHADER}
@@ -537,9 +539,11 @@ render_pass_particles :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 
 render_pass_shadow :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
-		name   = "BF_GPU.Shadow",
-		phase  = .Frame,
-		record = render_record_shadow,
+		name        = "BF_GPU.Shadow",
+		phase       = .Frame,
+		record      = render_record_shadow,
+		timer       = .Shadow_End,
+		timer_valid = true,
 	}
 
 	stage: vk.PipelineStageFlags2 = {.EARLY_FRAGMENT_TESTS, .LATE_FRAGMENT_TESTS}
@@ -706,9 +710,11 @@ render_pass_traditional :: proc(ctx: ^Frame_Context_State, image_index: u32) -> 
 
 render_pass_hiz :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	pass := Frame_Pass_Desc {
-		name   = "BF_GPU.HiZ",
-		phase  = .Frame,
-		record = render_record_hiz,
+		name        = "BF_GPU.HiZ",
+		phase       = .Frame,
+		record      = render_record_hiz,
+		timer       = .HiZ_End,
+		timer_valid = true,
 	}
 
 	render_declare_image(
