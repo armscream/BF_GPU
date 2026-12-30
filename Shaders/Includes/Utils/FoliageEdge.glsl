@@ -24,11 +24,12 @@ bool bf_foliage_fade_discard(float fade, vec3 worldPos) {
     return bf_foliage_world_dither(worldPos) >= fade;
 }
 
-// bf_foliage_grazing_fade returns 1 unless the surface is viewed almost
-// edge-on, where a leaf card collapses to a hard pixel line. The geometric
+// bf_foliage_grazing_fade returns 0 only for a card viewed almost exactly
+// edge-on, where it collapses to a degenerate pixel line. It is a hard cut,
+// not a dithered partial dissolve: a broad stipple band around grazing cards
+// is visible as partially dotted-out leaves across every clump. The geometric
 // plane normal comes from position derivatives so it is independent of the
-// (spherically biased) shading normal; the fade band is narrow so only the
-// near-perpendicular cards dissolve.
+// (spherically biased) shading normal.
 float bf_foliage_grazing_fade(vec3 worldPos, vec3 eyePos) {
     vec3 faceN = cross(dFdx(worldPos), dFdy(worldPos));
     float nLen = length(faceN);
@@ -36,7 +37,7 @@ float bf_foliage_grazing_fade(vec3 worldPos, vec3 eyePos) {
     float vLen = length(viewDir);
     if (nLen < 1e-8 || vLen < 1e-5) return 1.0;
     float facing = abs(dot(faceN / nLen, viewDir / vLen));
-    return smoothstep(0.015, 0.10, facing);
+    return facing < 0.015 ? 0.0 : 1.0;
 }
 
 #endif

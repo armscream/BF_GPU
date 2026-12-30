@@ -1577,14 +1577,19 @@ PC_Traditional_Meshlet_Pass :: struct {
 	shading_flags:                    u32,
 }
 
-// SHADOW_CASCADE_MAX is the array-layer count of the directional shadow map and
-// the fixed size of the shader-side cascade table.
+// SHADOW_CASCADE_MAX is the maximum number of camera-fitted cascades and the
+// size of the per-cascade vec4 tables in the shader-side shadow table.
 SHADOW_CASCADE_MAX :: 4
+// The far cascade is one extra static-only layer appended after the camera
+// cascades. Its projection is world-fixed and cached, so it is not fitted to
+// the camera every frame.
+SHADOW_FAR_LAYER :: SHADOW_CASCADE_MAX
+SHADOW_LAYER_COUNT :: SHADOW_CASCADE_MAX + 1
 
 // Per-frame storage buffer shared by the shadow and shading passes; uploaded
 // once per frame after the cascades are fitted.
 Gpu_Shadow_Cascade_Data :: struct {
-	view_proj:      [SHADOW_CASCADE_MAX]mth.Mat4,
+	view_proj:      [SHADOW_LAYER_COUNT]mth.Mat4,
 	// Far view-depth of each cascade (positive view-space units).
 	split_distance: mth.Vec4,
 	// World units per shadow-map texel, per cascade.
@@ -1594,12 +1599,16 @@ Gpu_Shadow_Cascade_Data :: struct {
 	// Orthographic light-view near/far distances, per cascade.
 	depth_near:     mth.Vec4,
 	depth_far:      mth.Vec4,
-	// x = active cascade count, y = tan(angular_radius) * softness,
+	// x = active camera cascade count, y = tan(angular_radius) * softness,
 	// z = cascade blend band (fraction), w = maximum PCSS radius in UV.
 	params:         mth.Vec4,
 	    // x = 1 / shadow map size (texels in UV), y = shadow map size,
-	    // z = 1 when the low-tier PCSS kernel is active.
+	    // z = 1 when the low-tier PCSS kernel is active, w = 1 when the far
+	    // layer is enabled.
 	    params2:        mth.Vec4,
+	// Far cascade values: x = texel world, y = extent, z = depth near,
+	// w = depth far.
+	far_params:     mth.Vec4,
 }
 
 // Traditional shading flag bits (must match Traditional.frag).
@@ -1813,8 +1822,8 @@ shadow_pcss_taps_for_quality :: proc(taps: u32, low_tier := false) -> u32 {
 	switch taps {
 	case 0: return 0
 	case 1: return low_tier ? LOW_TIER_PCSS_TAPS : 8
-	case 4: return 12
-	case:  return 16
+	case 4: return 24
+	case:  return 32
 	}
 }
 

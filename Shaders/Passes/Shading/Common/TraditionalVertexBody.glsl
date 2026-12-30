@@ -233,7 +233,10 @@ void main() {
     // entity -> skin-slot sparse map. The palette pass has already blended and
     // composed the pose, so the vertex only blends the four joint matrices.
     bool skinReady = false;
-    if (BF_BUFFER_PRESENT(ctxRef.data.skinInstanceSparseMapBufferAddr) &&
+    // Static models carry no skin table and are the vast majority of vertices;
+    // skip the entity -> sparse-map lookup entirely for them.
+    if (addrs.skinModelIndex != 0xFFFFFFFFu &&
+        BF_BUFFER_PRESENT(ctxRef.data.skinInstanceSparseMapBufferAddr) &&
         BF_BUFFER_PRESENT(ctxRef.data.skinInstanceBufferAddr) &&
         BF_BUFFER_PRESENT(ctxRef.data.skinPaletteBufferAddr) &&
         BF_BUFFER_PRESENT(ctxRef.data.skinModelBufferAddr)) {
@@ -363,7 +366,9 @@ void main() {
         windDetail = 1.0 - smoothstep(35.0, 90.0, windDist);
         // Near-camera dither fade dissolves a leaf card before it clips the
         // near plane instead of filling the screen with a hard-edged slice.
-        foliageFade = smoothstep(0.35, 1.6, windDist);
+        // Keep the band tight around the near plane: a wide band turns every
+        // close-up plant into partially dotted-out leaves.
+        foliageFade = smoothstep(0.12, 0.40, windDist);
     }
     outFoliageFade = foliageFade;
     bf_apply_foliage_wind(

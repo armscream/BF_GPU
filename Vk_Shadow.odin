@@ -15,8 +15,8 @@ import mth "../../Core/BF_Math"
 import vma "../../dependencies/odin-vma"
 import vk "vendor:vulkan"
 
-// Low-tier devices use 1/16 of the high-tier map memory (8 vs 128 MiB for
-// both maps across all cascade layers).
+// Low-tier devices use 1/16 of the high-tier map memory (10 vs 160 MiB for
+// both maps across all cascade layers, including the far layer).
 SHADOW_MAP_SIZE_HIGH :: 2048
 SHADOW_MAP_SIZE_LOW  :: 512
 
@@ -33,13 +33,13 @@ Vulkan_Shadow_State :: struct {
 	image:          vk.Image,
 	// Array view for forward/debug samplers.
 	array_view:      vk.ImageView,
-	// One 2D view per cascade for dynamic rendering targets.
-	render_views:   [SHADOW_CASCADE_MAX]vk.ImageView,
+	// One 2D view per cascade (plus the far layer) for dynamic rendering targets.
+	render_views:   [SHADOW_LAYER_COUNT]vk.ImageView,
 	image_handle:   Gpu_Image_Handle,
 	// Dynamic caster map (wind foliage + skinned actors), separate from static.
 	dynamic_image:         vk.Image,
 	dynamic_array_view:    vk.ImageView,
-	dynamic_render_views:  [SHADOW_CASCADE_MAX]vk.ImageView,
+	dynamic_render_views:  [SHADOW_LAYER_COUNT]vk.ImageView,
 	dynamic_image_handle:  Gpu_Image_Handle,
 	sampler_handle: Gpu_Sampler_Handle,
 	// Packed (sampler << 24 | texture) bindless handle; INVALID_INDEX if unregistered.
@@ -49,19 +49,28 @@ Vulkan_Shadow_State :: struct {
 	valid_this_frame: bool,
 	pipeline:        rawptr,
 
-	// Fitted cascade state for cascade_buffers.
+	// Fitted cascade state for cascade_buffers. Camera cascades occupy
+	// 0..cascade_count-1; SHADOW_FAR_LAYER holds the cached world-fixed far
+	// cascade.
 	cascade_count:   u32,
-	light_view_projs: [SHADOW_CASCADE_MAX]mth.Mat4,
-	texel_worlds:    [SHADOW_CASCADE_MAX]f32,
-	extents:         [SHADOW_CASCADE_MAX]f32,
-	splits:          [SHADOW_CASCADE_MAX]f32,
-	depth_near:      [SHADOW_CASCADE_MAX]f32,
-	depth_far:       [SHADOW_CASCADE_MAX]f32,
+	light_view_projs: [SHADOW_LAYER_COUNT]mth.Mat4,
+	texel_worlds:    [SHADOW_LAYER_COUNT]f32,
+	extents:         [SHADOW_LAYER_COUNT]f32,
+	splits:          [SHADOW_LAYER_COUNT]f32,
+	depth_near:      [SHADOW_LAYER_COUNT]f32,
+	depth_far:       [SHADOW_LAYER_COUNT]f32,
 
 	// Per-cascade staggering and cache bookkeeping.
-	cascade_fit_valid: [SHADOW_CASCADE_MAX]bool,
-	static_layer_valid: [SHADOW_CASCADE_MAX]bool,
-	dynamic_layer_valid: [SHADOW_CASCADE_MAX]bool,
+	cascade_fit_valid: [SHADOW_LAYER_COUNT]bool,
+	static_layer_valid: [SHADOW_LAYER_COUNT]bool,
+	dynamic_layer_valid: [SHADOW_LAYER_COUNT]bool,
+	// Far cascade cache: static-only, world-fixed. Refits only when the world
+	// bounds or light direction move beyond tolerance.
+	far_enabled:    bool,
+	far_fit_valid:  bool,
+	far_center:     mth.Vec3,
+	far_radius:     f32,
+	far_light:      mth.Vec3,
 	have_last_fit:     bool,
 	last_fit_eye:      [3]f32,
 	last_fit_forward:  [3]f32,
@@ -86,8 +95,8 @@ Vulkan_Shadow_State :: struct {
 	prepared_count:         u32,
 	prepared_any_static:    bool,
 	prepared_any_dynamic:   bool,
-	prepared_static_needs:  [SHADOW_CASCADE_MAX]bool,
-	prepared_dynamic_needs: [SHADOW_CASCADE_MAX]bool,
+	prepared_static_needs:  [SHADOW_LAYER_COUNT]bool,
+	prepared_dynamic_needs: [SHADOW_LAYER_COUNT]bool,
 	clear_pending:          bool,
 	// Last-frame work counters surfaced through Diagnostics.
 	diag_static_updates:   u32,
@@ -102,11 +111,12 @@ Vulkan_Shadow_State :: struct {
 }
 
 // Dynamic-caster refresh cadence. Wind foliage moves every frame in every
-// cascade; a slower far cascade makes its shadow step against the swaying
-// leaves, and skipping the far cascade drops wind foliage shadows entirely so
-// they pop as a tree crosses the cascade 2/3 split.
+// camera cascade; a slower far cascade makes its shadow step against the
+// swaying leaves, and skipping the far cascade drops wind foliage shadows
+// entirely so they pop as a tree crosses the cascade 2/3 split. The far layer
+// is static-only (cached world-fixed), so it never refreshes dynamically.
 @(private)
-SHADOW_DYNAMIC_PERIOD := [SHADOW_CASCADE_MAX]u64{1, 1, 1, 1}
+SHADOW_DYNAMIC_PERIOD := [SHADOW_LAYER_COUNT]u64{1, 1, 1, 1, 0}
 
 @(private)
 VULKAN_SHADOW_STATE: Vulkan_Shadow_State
@@ -115,7 +125,7 @@ VULKAN_SHADOW_STATE: Vulkan_Shadow_State
 shadow_destroy_map :: proc(
 	handle: Gpu_Image_Handle,
 	array_view: vk.ImageView,
-	render_views: [SHADOW_CASCADE_MAX]vk.ImageView,
+	render_views: [SHADOW_LAYER_COUNT]vk.ImageView,
 ) {
 	if BF_GPU_STATE.vulkan.device == nil do return
 	for view in render_views {
@@ -131,7 +141,7 @@ shadow_create_map :: proc(
 ) -> (
 	image: vk.Image,
 	array_view: vk.ImageView,
-	render_views: [SHADOW_CASCADE_MAX]vk.ImageView,
+	render_views: [SHADOW_LAYER_COUNT]vk.ImageView,
 	handle: Gpu_Image_Handle,
 	ok: bool,
 ) {
@@ -140,7 +150,7 @@ shadow_create_map :: proc(
 		{width = size, height = size},
 		{.Depth_Stencil_Attachment, .Sampled, .Transfer_Src},
 	)
-	desc.array_layers = SHADOW_CASCADE_MAX
+	desc.array_layers = SHADOW_LAYER_COUNT
 	desc.name = "Shadow.Map"
 	handle = vulkan_backend_create_image(desc)
 	if handle == GPU_IMAGE_INVALID {
@@ -160,7 +170,7 @@ shadow_create_map :: proc(
 	array_desc.base_mip = 0
 	array_desc.mip_count = 1
 	array_desc.base_layer = 0
-	array_desc.layer_count = SHADOW_CASCADE_MAX
+	array_desc.layer_count = SHADOW_LAYER_COUNT
 	av, array_ok := vulkan_create_image_view_for_image(img_entry, array_desc, {.DEPTH})
 	if !array_ok || av == {} {
 		log.error("[BF_GPU/Vulkan] shadow: array view creation failed")
@@ -170,7 +180,7 @@ shadow_create_map :: proc(
 	}
 	array_view = av
 
-	for i in 0 ..< SHADOW_CASCADE_MAX {
+	for i in 0 ..< SHADOW_LAYER_COUNT {
 		view_desc := image_view_description_default(handle, .View_2D, .D24_Unorm_S8_Uint)
 		view_desc.base_mip = 0
 		view_desc.mip_count = 1
@@ -310,14 +320,14 @@ vulkan_shadow_init :: proc() -> bool {
 						{.TOP_OF_PIPE}, {},
 						{.FRAGMENT_SHADER, .COMPUTE_SHADER}, {},
 						.UNDEFINED, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL, {.DEPTH, .STENCIL},
-						layer_count = SHADOW_CASCADE_MAX,
+						layer_count = SHADOW_LAYER_COUNT,
 					)
 					vulkan_image_barrier(
 						cmd, image,
 						{.FRAGMENT_SHADER, .COMPUTE_SHADER}, {},
 						{.FRAGMENT_SHADER, .COMPUTE_SHADER}, {.SHADER_READ},
 						.DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL, {.DEPTH, .STENCIL},
-						layer_count = SHADOW_CASCADE_MAX,
+						layer_count = SHADOW_LAYER_COUNT,
 					)
 				}
 				if vulkan_end_command_buffer(cmd) && vulkan_submit_graphics_and_wait(cmd) {
@@ -330,8 +340,8 @@ vulkan_shadow_init :: proc() -> bool {
 
 	st.initialized    = true
 	log.infof(
-		"[BF_GPU/Vulkan] shadow maps ready (%d² x %d cascades, static+dynamic, bindless=0x%08X)",
-		map_size, SHADOW_CASCADE_MAX, st.bindless,
+		"[BF_GPU/Vulkan] shadow maps ready (%d² x %d layers, static+dynamic, bindless=0x%08X)",
+		map_size, SHADOW_LAYER_COUNT, st.bindless,
 	)
 	return true
 }
@@ -664,23 +674,26 @@ shadow_fit_cascade :: proc(
 	return true
 }
 
-// No-camera fallback: one cascade fitted to renderer world bounds.
 @(private)
-shadow_fit_scene_bounds :: proc() -> bool {
-	if !BF_GPU_STATE.module.scene_bounds_valid do return false
-
-	lo := BF_GPU_STATE.module.scene_bounds_min
-	hi := BF_GPU_STATE.module.scene_bounds_max
-	center := mth.Vec3{(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5}
+shadow_bounds_sphere :: proc(lo, hi: mth.Vec3) -> (center: mth.Vec3, radius: f32) {
+	center = mth.Vec3{(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5}
 	ex := (hi[0] - lo[0]) * 0.5
 	ey := (hi[1] - lo[1]) * 0.5
 	ez := (hi[2] - lo[2]) * 0.5
-	radius := math.sqrt(ex * ex + ey * ey + ez * ez)
+	return center, math.sqrt(ex * ex + ey * ey + ez * ez)
+}
+
+// Fits one light-space ortho shadow map to a world-space bounding sphere. Used
+// by the no-camera fallback and by the cached world-fixed far cascade.
+@(private)
+shadow_fit_sphere_bounds :: proc(
+	center: mth.Vec3,
+	radius: f32,
+	light: mth.Vec3,
+	index: int,
+	split: f32,
+) -> bool {
 	if radius <= 1e-4 do return false
-
-	light, ok := shadow_light_direction()
-	if !ok do return false
-
 	dist := radius * 2.0
 	eye := center + light * dist
 	view := shadow_make_light_view(light, eye)
@@ -688,20 +701,44 @@ shadow_fit_scene_bounds :: proc() -> bool {
 	proj := mat4_orthographic(extent * 2.0, 1.0, dist - extent, dist + extent)
 
 	st := &VULKAN_SHADOW_STATE
+	st.light_view_projs[index] = mat4_mul(proj, view)
+	st.texel_worlds[index] = (extent * 2.0) / f32(st.map_size)
+	st.extents[index] = extent * 2.0
+	st.splits[index] = split
+	st.depth_near[index] = dist - extent
+	st.depth_far[index] = dist + extent
+	return true
+}
+
+// No-camera fallback: one cascade fitted to renderer world bounds.
+@(private)
+shadow_fit_scene_bounds :: proc() -> bool {
+	if !BF_GPU_STATE.module.scene_bounds_valid do return false
+	center, radius := shadow_bounds_sphere(
+		BF_GPU_STATE.module.scene_bounds_min,
+		BF_GPU_STATE.module.scene_bounds_max,
+	)
+	if radius <= 1e-4 do return false
+	light, ok := shadow_light_direction()
+	if !ok do return false
+
+	st := &VULKAN_SHADOW_STATE
 	st.cascade_count = 1
 	st.light_view_projs = {}
-	st.light_view_projs[0] = mat4_mul(proj, view)
 	st.texel_worlds = {}
-	st.texel_worlds[0] = (extent * 2.0) / f32(st.map_size)
 	st.extents = {}
-	st.extents[0] = extent * 2.0
 	st.splits = {}
-	st.splits[0] = 1e6
 	st.depth_near = {}
-	st.depth_near[0] = dist - extent
 	st.depth_far = {}
-	st.depth_far[0] = dist + extent
-	return true
+	return shadow_fit_sphere_bounds(center, radius, light, 0, 1e6)
+}
+
+// Fits the cached world-fixed far cascade into its dedicated layer. Its fit is
+// independent of the camera, so the matrix and map content stay stable as the
+// camera moves; it only updates when the world bounds or light change.
+@(private)
+shadow_fit_far_cascade :: proc(center: mth.Vec3, radius: f32, light: mth.Vec3) -> bool {
+	return shadow_fit_sphere_bounds(center, radius, light, SHADOW_FAR_LAYER, 1e6)
 }
 
 // Practical split scheme (Blinn-style log/uniform blend, lambda = 0.75).
@@ -731,7 +768,7 @@ shadow_write_cascade_data :: proc(slot: int) -> bool {
 
 	data := cast(^Gpu_Shadow_Cascade_Data)mapped
 	data^ = {}
-	for i in 0 ..< SHADOW_CASCADE_MAX {
+	for i in 0 ..< SHADOW_LAYER_COUNT {
 		data.view_proj[i] = st.light_view_projs[i]
 	}
 	data.split_distance = mth.Vec4{st.splits[0], st.splits[1], st.splits[2], st.splits[3]}
@@ -750,7 +787,13 @@ shadow_write_cascade_data :: proc(slot: int) -> bool {
 		16.0 * inv_map_size,
 	}
 	low_tier: f32 = gpu_low_tier() ? 1.0 : 0.0
-	data.params2 = mth.Vec4{inv_map_size, f32(st.map_size), low_tier, 0}
+	data.params2 = mth.Vec4{inv_map_size, f32(st.map_size), low_tier, st.far_enabled ? 1.0 : 0.0}
+	data.far_params = mth.Vec4{
+		st.texel_worlds[SHADOW_FAR_LAYER],
+		st.extents[SHADOW_FAR_LAYER],
+		st.depth_near[SHADOW_FAR_LAYER],
+		st.depth_far[SHADOW_FAR_LAYER],
+	}
 	_ = vma.FlushAllocation(
 		BF_GPU_STATE.vulkan.allocator,
 		st.cascade_buffers[slot].allocation,
@@ -777,7 +820,7 @@ shadow_transition_map :: proc(
 			{.EARLY_FRAGMENT_TESTS, .LATE_FRAGMENT_TESTS},
 			{.DEPTH_STENCIL_ATTACHMENT_WRITE, .DEPTH_STENCIL_ATTACHMENT_READ},
 			.UNDEFINED, target, {.DEPTH, .STENCIL},
-			layer_count = SHADOW_CASCADE_MAX,
+			layer_count = SHADOW_LAYER_COUNT,
 		)
 	} else {
 		src_stage: vk.PipelineStageFlags2 = {.FRAGMENT_SHADER, .COMPUTE_SHADER}
@@ -792,7 +835,7 @@ shadow_transition_map :: proc(
 		}
 		vulkan_image_barrier(
 			cmd, image, src_stage, src_access, dst_stage, dst_access,
-			from, target, {.DEPTH, .STENCIL}, layer_count = SHADOW_CASCADE_MAX,
+			from, target, {.DEPTH, .STENCIL}, layer_count = SHADOW_LAYER_COUNT,
 		)
 	}
 	layout^ = target
@@ -803,11 +846,11 @@ shadow_clear_map_layers :: proc(
 	cmd: vk.CommandBuffer,
 	image: vk.Image,
 	layout: ^vk.ImageLayout,
-	render_views: [SHADOW_CASCADE_MAX]vk.ImageView,
+	render_views: [SHADOW_LAYER_COUNT]vk.ImageView,
 ) {
 	shadow_transition_map(cmd, image, layout, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
 	map_size := VULKAN_SHADOW_STATE.map_size
-	for cascade in 0 ..< SHADOW_CASCADE_MAX {
+	for cascade in 0 ..< SHADOW_LAYER_COUNT {
 		depth_attachment := vk.RenderingAttachmentInfo {
 			sType       = .RENDERING_ATTACHMENT_INFO,
 			imageView   = render_views[cascade],
@@ -926,11 +969,12 @@ vulkan_shadow_prepare :: proc(worker_id: int = -1) {
 
 	if !st.maps_cleared {
 		st.clear_pending = true
-		for i in 0 ..< SHADOW_CASCADE_MAX {
+		for i in 0 ..< SHADOW_LAYER_COUNT {
 			st.cascade_fit_valid[i] = false
 			st.static_layer_valid[i] = false
 			st.dynamic_layer_valid[i] = false
 		}
+		st.far_fit_valid = false
 		st.have_last_fit = false
 		st.have_scene_rev = false
 	}
@@ -939,13 +983,16 @@ vulkan_shadow_prepare :: proc(worker_id: int = -1) {
 	st.prepared_frame = frame_idx
 	st.prepared_valid = true
 	st.prepared_skip = true
+	st.far_enabled = false
 	st.diag_total_cascades = 0
 	st.diag_skipped_cascades = 0
 
-	matrix_changed: [SHADOW_CASCADE_MAX]bool
-	static_needs: [SHADOW_CASCADE_MAX]bool
-	dynamic_needs: [SHADOW_CASCADE_MAX]bool
+	matrix_changed: [SHADOW_LAYER_COUNT]bool
+	static_needs: [SHADOW_LAYER_COUNT]bool
+	dynamic_needs: [SHADOW_LAYER_COUNT]bool
 	fallback_bounds := false
+	far_matrix_changed := false
+	far_camera_changed := false
 
 	gpu := &BF_GPU_STATE.module.gpu
 	camera_index := int(gpu.frame_active_camera)
@@ -1029,6 +1076,39 @@ vulkan_shadow_prepare :: proc(worker_id: int = -1) {
 		} else {
 			for i in int(count) ..< SHADOW_CASCADE_MAX do st.cascade_fit_valid[i] = false
 		}
+
+		// Cached world-fixed far cascade. Static-only and independent of the
+		// camera fit; refits only when the world bounds or light direction
+		// move beyond tolerance so distant shadows do not shimmer.
+		far_camera_changed = camera_changed
+		if !fallback_bounds && st.map_size > SHADOW_MAP_SIZE_LOW &&
+		   BF_GPU_STATE.module.scene_bounds_valid {
+			center, radius := shadow_bounds_sphere(
+				BF_GPU_STATE.module.scene_bounds_min,
+				BF_GPU_STATE.module.scene_bounds_max,
+			)
+			tol := max(f32(1.0), st.far_radius * 0.02)
+			bounds_changed := !st.far_fit_valid ||
+				abs(center[0] - st.far_center[0]) > tol ||
+				abs(center[1] - st.far_center[1]) > tol ||
+				abs(center[2] - st.far_center[2]) > tol ||
+				abs(radius - st.far_radius) > tol
+			far_light_changed := !st.far_fit_valid || vec3_dot(light, st.far_light) < 0.999999
+			if bounds_changed || far_light_changed || !st.cascade_fit_valid[SHADOW_FAR_LAYER] {
+				if shadow_fit_far_cascade(center, radius, light) {
+					st.cascade_fit_valid[SHADOW_FAR_LAYER] = true
+					st.far_fit_valid = true
+					st.far_center = center
+					st.far_radius = radius
+					st.far_light = light
+					far_matrix_changed = true
+				} else {
+					st.cascade_fit_valid[SHADOW_FAR_LAYER] = false
+					st.far_fit_valid = false
+				}
+			}
+			st.far_enabled = st.far_fit_valid && st.cascade_fit_valid[SHADOW_FAR_LAYER]
+		}
 	} else {
 		st.cascade_count = 1
 		if !shadow_fit_scene_bounds() do return
@@ -1046,6 +1126,18 @@ vulkan_shadow_prepare :: proc(worker_id: int = -1) {
 		if static_needs[i] do any_static = true
 		if dynamic_needs[i] do any_dynamic = true
 		if !static_needs[i] && !dynamic_needs[i] do st.diag_skipped_cascades += 1
+		st.diag_total_cascades += 1
+	}
+	if st.far_enabled {
+		// The far map is static-only and cached. Re-render when its world-fixed
+		// fit changes, the static scene changes, or the camera view changes (the
+		// culling set for static casters is camera-frustum based).
+		far_static := far_matrix_changed || !st.static_layer_valid[SHADOW_FAR_LAYER] ||
+			scene_changed || far_camera_changed
+		static_needs[SHADOW_FAR_LAYER] = far_static
+		dynamic_needs[SHADOW_FAR_LAYER] = false
+		if far_static do any_static = true
+		if !far_static do st.diag_skipped_cascades += 1
 		st.diag_total_cascades += 1
 	}
 
@@ -1133,11 +1225,15 @@ vulkan_shadow_record :: proc(
 	}
 
 	if any_static {
-		for i in 0 ..< int(count) {
-			if !static_needs[i] do continue
+		for layer in 0 ..< SHADOW_LAYER_COUNT {
+			if layer == SHADOW_FAR_LAYER {
+				if !static_needs[layer] do continue
+			} else {
+				if layer >= int(count) || !static_needs[layer] do continue
+			}
 			depth_attachment := vk.RenderingAttachmentInfo {
 				sType       = .RENDERING_ATTACHMENT_INFO,
-				imageView   = st.render_views[i],
+				imageView   = st.render_views[layer],
 				imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
 				loadOp      = .CLEAR,
 				storeOp     = .STORE,
@@ -1156,13 +1252,13 @@ vulkan_shadow_record :: proc(
 				pStencilAttachment   = &depth_attachment,
 			}
 			vk.CmdBeginRendering(cmd_buffer, &rendering_info)
-			texel := st.texel_worlds[i]
-			depth_range := max(st.depth_far[i] - st.depth_near[i], 1e-4)
+			texel := st.texel_worlds[layer]
+			depth_range := max(st.depth_far[layer] - st.depth_near[layer], 1e-4)
 			vk.CmdSetDepthBias(cmd_buffer, 2.0 * texel / depth_range, 0.0, 1.0)
 			pc := PC_Traditional_Meshlet_Pass {
 				frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 				render_mode                      = TR_MODE_SHADOW,
-				shadow_cascade_index             = u32(i),
+				shadow_cascade_index             = u32(layer),
 				override_entity                  = INVALID_INDEX,
 			}
 			if compaction_active {
@@ -1173,7 +1269,7 @@ vulkan_shadow_record :: proc(
 				recorded = true
 			}
 			vk.CmdEndRendering(cmd_buffer)
-			st.static_layer_valid[i] = true
+			st.static_layer_valid[layer] = true
 			st.diag_static_updates += 1
 		}
 	}
@@ -1238,13 +1334,17 @@ vulkan_shadow_record :: proc(
 	}
 
 	// Terrain casters use a separate shadow pipeline. Reopen each updated static
-	// cascade with LOAD so the terrain pipeline is bound once for all cascades.
+	// layer with LOAD so the terrain pipeline is bound once for all cascades.
 	if any_static {
-		for i in 0 ..< int(count) {
-			if !static_needs[i] do continue
+		for layer in 0 ..< SHADOW_LAYER_COUNT {
+			if layer == SHADOW_FAR_LAYER {
+				if !static_needs[layer] do continue
+			} else {
+				if layer >= int(count) || !static_needs[layer] do continue
+			}
 			depth_attachment := vk.RenderingAttachmentInfo {
 				sType       = .RENDERING_ATTACHMENT_INFO,
-				imageView   = st.render_views[i],
+				imageView   = st.render_views[layer],
 				imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
 				loadOp      = .LOAD,
 				storeOp     = .STORE,
@@ -1262,7 +1362,7 @@ vulkan_shadow_record :: proc(
 				pStencilAttachment   = &depth_attachment,
 			}
 			vk.CmdBeginRendering(cmd_buffer, &rendering_info)
-			if terrain_mesh_record_shadow(cmd_buffer, st.light_view_projs[i]) {
+			if terrain_mesh_record_shadow(cmd_buffer, st.light_view_projs[layer]) {
 				recorded = true
 			}
 			vk.CmdEndRendering(cmd_buffer)
