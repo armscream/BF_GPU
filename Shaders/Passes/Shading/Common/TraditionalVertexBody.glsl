@@ -186,9 +186,14 @@ void main() {
     }
 
     vec3 localPosition = decodeGpuPosition(v, dequant);
-    vec3 localNormal = decodeGpuNormal(attr);
-    vec3 localTangent = decodeGpuTangent(attr);
-    float tangentHandedness = decodeGpuHandedness(attr);
+    vec3 localNormal = vec3(0.0, 1.0, 0.0);
+    vec3 localTangent = vec3(1.0, 0.0, 0.0);
+    float tangentHandedness = 1.0;
+#ifndef BF_DEPTH_VERTEX
+    localNormal = decodeGpuNormal(attr);
+    localTangent = decodeGpuTangent(attr);
+    tangentHandedness = decodeGpuHandedness(attr);
+#endif
     vec2 localUV = decodeGpuUV(attr, dequant);
 
     // Shared modular base meshes are placed by a per-mesh-instance transform.
@@ -202,8 +207,10 @@ void main() {
         meshInstanceMat = meshInstance.transform;
         mat4 meshInstanceMatIT = meshInstance.transformIT;
         localPosition = (meshInstanceMat * vec4(localPosition, 1.0)).xyz;
+#ifndef BF_DEPTH_VERTEX
         localNormal = normalize((meshInstanceMatIT * vec4(localNormal, 0.0)).xyz);
         localTangent = normalize((meshInstanceMatIT * vec4(localTangent, 0.0)).xyz);
+#endif
         instanceWindPivot = meshInstance.windPivot;
         instanceWindPacked = meshInstance.windPacked;
         hasMeshInstance = true;
@@ -278,10 +285,12 @@ void main() {
                         // The palette stores the affine rows as columns, so the row
                         // vector is on the left of the multiply and the 3x3 is
                         // extracted the same way for normals / tangents.
-                        mat3 skinMat3 = mat3(skinMat);
                         localPosition = vec4(localPosition, 1.0) * skinMat;
+#ifndef BF_DEPTH_VERTEX
+                        mat3 skinMat3 = mat3(skinMat);
                         localNormal = normalize(localNormal * skinMat3);
                         localTangent = normalize(localTangent * skinMat3);
+#endif
                         skinReady = true;
                     }
                 }
@@ -338,7 +347,11 @@ void main() {
 
     // 9. Calculate Final World Position and Outputs
     vec4 worldPos = transform.transform * finalModelMat * vec4(localPosition, 1.0);
+#ifndef BF_DEPTH_VERTEX
     vec3 windNormal = normalize((transform.transformIT * finalModelMatIT * vec4(localNormal, 0.0)).xyz);
+#else
+    vec3 windNormal = vec3(0.0, 1.0, 0.0);
+#endif
     // Shadow and main passes share this displacement so casters match receivers.
     vec3 windWorldPos = worldPos.xyz;
     // Distance-driven wind detail: near foliage gets full per-branch motion and
@@ -390,12 +403,15 @@ void main() {
     outHidden = skinHidden ? 1.0 : 0.0;
 
     outWorldPos = worldPos.xyz;
+#ifndef BF_DEPTH_VERTEX
     outNormal = windNormal;
     outTangent = vec4((transform.transform * finalModelMat * vec4(localTangent, 0.0)).xyz, tangentHandedness);
+#endif
     outUV = localUV;
 
     // Selection-outline mark pass: grow the silhouette a few screen pixels along
     // the projected normal so the stencil ring shows around the object.
+#ifndef BF_DEPTH_VERTEX
     if (pc.renderMode == 3u && ctxRef.data.screenWidth > 0.0 && ctxRef.data.screenHeight > 0.0) {
         vec4 clipNormal = viewProj * vec4(normalize(outNormal), 0.0);
         float len = length(clipNormal.xy);
@@ -405,6 +421,7 @@ void main() {
             			gl_Position.xy += dir * ndcPerPixel * 4.0 * gl_Position.w;
         }
     }
+#endif
 
     uint packedEntity = PACK_VISIBILITY_ENTITY(entityId, VIS_PIPELINE_TRADITIONAL);
     uint partialPayload = PACK_PARTIAL_TRADITIONAL(desc.lodIndex, meshIndex);

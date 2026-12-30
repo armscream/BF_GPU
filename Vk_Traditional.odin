@@ -17,6 +17,9 @@ import vk "vendor:vulkan"
 Vulkan_Traditional_State :: struct {
 
 	vertex_shader:         rawptr,
+	// Depth-only caster variants (Hi-Z prepass): skip normal/tangent work.
+	vertex_depth_shader:        rawptr,
+	vertex_depth_static_shader: rawptr,
 	fragment_shader:       rawptr,
 	// Early-fragment-test variant for depth-write-off pipelines (depth-prepass
 	// EQUAL test, blended transparent), so rejected fragments skip the shader.
@@ -385,6 +388,8 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	for s in ([]rawptr{
 		state.vertex_shader,
 		state.vertex_shader_static,
+		state.vertex_depth_shader,
+		state.vertex_depth_static_shader,
 		state.fragment_shader,
 		state.fragment_early_shader,
 		state.depth_prepass_shader,
@@ -416,6 +421,8 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	state.pipeline_outline_composite     = nil
 	state.vertex_shader                  = nil
 	state.vertex_shader_static           = nil
+	state.vertex_depth_shader            = nil
+	state.vertex_depth_static_shader     = nil
 	state.fragment_shader                = nil
 	state.fragment_early_shader          = nil
 	state.depth_prepass_shader           = nil
@@ -1542,6 +1549,33 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		depth_fresh = true
 	}
 
+	// Depth prepass only needs position + UV/material for alpha test; the
+	// depth-only vertex body skips normal/tangent decode and transforms.
+	depth_vert := vert
+	depth_vert_static := vert_static
+	depth_vert_owned: rawptr = nil
+	depth_vert_static_owned: rawptr = nil
+	if depth_fresh {
+		if v := vulkan_backend_compile_shader_impl(
+			strings.clone_to_cstring("Passes/Shading/Common/TraditionalDepth.vert", context.temp_allocator),
+			"vertex",
+		); v != nil {
+			depth_vert = v
+			depth_vert_owned = v
+		} else {
+			log.warn("[BF_GPU/Vulkan] traditional: TraditionalDepth.vert unavailable; depth prepass keeps full vertex shader")
+		}
+		if vert_static != nil {
+			if v := vulkan_backend_compile_shader_impl(
+				strings.clone_to_cstring("Passes/Shading/Common/TraditionalDepthStatic.vert", context.temp_allocator),
+				"vertex",
+			); v != nil {
+				depth_vert_static = v
+				depth_vert_static_owned = v
+			}
+		}
+	}
+
 	layouts := vulkan_descriptor_pipeline_layouts()
 	set_layouts := layouts
 	push_constant_size := TR_PC_BYTE_SIZE
@@ -1613,7 +1647,7 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	if depth_fresh {
 		depth_desc = Graphics_Pipeline_Description {
 			name                   = "BF_GPU.Traditional.DepthPrepass",
-			vertex_shader          = vert,
+			vertex_shader          = depth_vert,
 			fragment_shader        = depth_frag,
 			push_constant_size     = push_constant_size,
 			descriptor_set_layouts = set_layouts,
@@ -1651,8 +1685,8 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		static_transparent.vertex_shader = vert_static
 		static_no_depth.vertex_shader = vert_static
 		static_no_depth_back.vertex_shader = vert_static
-		static_depth.vertex_shader = vert_static
-		static_depth_single.vertex_shader = vert_static
+		static_depth.vertex_shader = depth_vert_static if depth_vert_static != nil else vert_static
+		static_depth_single.vertex_shader = static_depth.vertex_shader
 		static_opaque.name = "BF_GPU.Traditional.Opaque.Static"
 		static_cull_back.name = "BF_GPU.Traditional.Opaque.CullBack.Static"
 		static_transparent.name = "BF_GPU.Traditional.Transparent.Static"
@@ -1680,6 +1714,8 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	if vert_static != nil && results[TR_BUILD_OPAQUE_STATIC] != nil {
 		state.vertex_shader_static = vert_static
 	}
+	state.vertex_depth_shader                  = depth_vert_owned
+	state.vertex_depth_static_shader           = depth_vert_static_owned
 	state.fragment_shader                      = frag
 	state.fragment_early_shader                = frag_early
 	state.pipeline_opaque                      = results[TR_BUILD_OPAQUE]

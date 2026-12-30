@@ -349,11 +349,11 @@ vulkan_shadow_init :: proc() -> bool {
 // Shares descriptor set layouts and push-constant block with the traditional pass.
 @(private)
 vulkan_shadow_build_pipeline :: proc() -> bool {
-	vert_path := strings.clone_to_cstring("Passes/Shading/Common/Traditional.vert")
+	vert_path := strings.clone_to_cstring("Passes/Shading/Common/TraditionalDepth.vert")
 	frag_path := strings.clone_to_cstring("Passes/Shading/Shadow/Shadow.frag")
 	vert := vulkan_backend_compile_shader_impl(vert_path, "vertex")
 	if vert == nil {
-		log.error("[BF_GPU/Vulkan] shadow: failed to compile Traditional.vert")
+		log.error("[BF_GPU/Vulkan] shadow: failed to compile TraditionalDepth.vert")
 		return false
 	}
 	frag := vulkan_backend_compile_shader_impl(frag_path, "fragment")
