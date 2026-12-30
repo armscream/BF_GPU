@@ -279,6 +279,25 @@ unregister_gpu_backend :: proc() {
 	BF_GPU_STATE.module.backend = nil
 }
 
+// post_settings_apply_a_b_overrides applies the explicit BF_GPU_BLOOM /
+// BF_GPU_AO_MODE A/B hooks. Shared by the initial settings path and the map
+// post overlay so a map document cannot mask a probe override.
+post_settings_apply_a_b_overrides :: proc(post: Post_Settings) -> Post_Settings {
+	out := post
+	if env := os.get_env_alloc("BF_GPU_BLOOM", context.temp_allocator); len(env) > 0 {
+		out.bloom = !(env == "0" || env == "off" || env == "false")
+	}
+	if env := os.get_env_alloc("BF_GPU_AO_MODE", context.temp_allocator); len(env) > 0 {
+		switch {
+		case env == "0" || env == "off" || env == "false": out.ao_mode = .Off
+		case env == "ssao" || env == "SSAO":            out.ao_mode = .SSAO
+		case env == "gtao" || env == "GTAO":            out.ao_mode = .GTAO
+		case env == "cortao" || env == "CORTAO":        out.ao_mode = .Cortao
+		}
+	}
+	return out
+}
+
 // Applies BF_GPU_* raster env overrides on top of the sanitized settings.
 @(private)
 renderer_a_b_overrides :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Settings {
@@ -296,21 +315,11 @@ renderer_a_b_overrides :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Se
 			out.render_scale = render_scale_sanitize(v)
 		}
 	}
-	if env := os.get_env_alloc("BF_GPU_BLOOM", context.temp_allocator); len(env) > 0 {
-		out.post.bloom = !(env == "0" || env == "off" || env == "false")
-	}
 	if env := os.get_env_alloc("BF_GPU_AA", context.temp_allocator); len(env) > 0 {
 		off := env == "0" || env == "off" || env == "false"
 		out.post.aa = off ? .Off : .Fxaa
 	}
-	if env := os.get_env_alloc("BF_GPU_AO_MODE", context.temp_allocator); len(env) > 0 {
-		switch {
-		case env == "0" || env == "off" || env == "false": out.post.ao_mode = .Off
-		case env == "ssao" || env == "SSAO":            out.post.ao_mode = .SSAO
-		case env == "gtao" || env == "GTAO":            out.post.ao_mode = .GTAO
-		case env == "cortao" || env == "CORTAO":        out.post.ao_mode = .Cortao
-		}
-	}
+	out.post = post_settings_apply_a_b_overrides(out.post)
 	return out
 }
 

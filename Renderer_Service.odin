@@ -552,6 +552,7 @@ renderer_service_set_post_settings :: proc(settings: ^Core.Renderer_Post_Setting
 	if settings == nil do return
 	prev := BF_GPU_STATE.module.settings.post
 	next := post_settings_for_profile(post_settings_sanitize(post_settings_from_core(settings^)))
+	next = post_settings_apply_a_b_overrides(next)
 	BF_GPU_STATE.module.settings.post = next
 
 	// A sample-count change cannot be applied mid-recording: targets and geometry
