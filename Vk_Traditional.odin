@@ -2002,8 +2002,12 @@ vulkan_record_traditional_passes :: proc(
 		prepass_pipeline != {} &&
 		prepass_layout != {}
 	// Under MSAA shading keeps writing depth (A2C relies on it); single-sample
-	// can skip since prepass filled it.
-	if prepass_active && !msaa && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth != nil {
+	// can skip since prepass filled it. The EQUAL no-depth pipeline is only valid
+	// when the prepass is a frustum superset of the shade list; with temporal
+	// prepass culling the shade list may hold objects absent from prepass depth,
+	// so keep the LEQUAL + depth-write pipeline to draw them without holes.
+	prepass_equal := prepass_active && !msaa && !renderer_temporal_cull_valid()
+	if prepass_equal && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth != nil {
 		opaque_raw = traditional_pick(
 			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth,
 			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_static,
@@ -2027,7 +2031,7 @@ vulkan_record_traditional_passes :: proc(
 		opaque_back_raw = nil
 	} else if use_wireframe {
 		opaque_back_raw = VULKAN_TRADITIONAL_STATE.pipeline_wireframe_opaque
-	} else if prepass_active && !msaa && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back != nil {
+	} else if prepass_equal && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back != nil {
 		opaque_back_raw = traditional_pick(
 			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back,
 			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth_cull_back_static,

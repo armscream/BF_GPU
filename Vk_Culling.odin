@@ -582,12 +582,12 @@ vulkan_record_culling_passes :: proc(
 	// the pinned pyramid came from the same camera, so the tight test still applies.
 	frozen := renderer_get_culling_debug_frozen()
 	fresh_pyramid := vulkan_traditional_hzb_prepass_available()
-	// The prepass depth is loaded by the traditional pass, which tests opaque
-	// fragments EQUAL against it. A temporal/stale occlusion test can reject a
-	// visible model under camera motion; without that model in the prepass depth
-	// its shade draw fails the EQUAL test and leaves a hole. Keep the prepass a
-	// frustum-only superset of the shade list.
-	temporal := false
+	// The prepass depth is loaded by the traditional pass. When the prepass cull
+	// samples the matched previous-frame pyramid it can omit a visible caster
+	// from the prepass depth; the traditional pass switches to a LEQUAL + depth
+	// write pipeline in that case so the omitted caster still shades correctly
+	// instead of failing an EQUAL test and leaving a hole.
+	temporal := renderer_temporal_cull_valid()
 	occlusion_mode := culling_occlusion_mode(disable_occlusion, temporal, fresh_pyramid)
 
 	static_model_workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
