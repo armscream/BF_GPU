@@ -36,6 +36,7 @@ GPU_File_Dialog_Slot :: struct {
 	filter_patterns: [FILE_DIALOG_MAX_FILTERS][FILE_DIALOG_PATTERN_CAP]u8,
 	sdl_filters:     [FILE_DIALOG_MAX_FILTERS]sdl.DialogFileFilter,
 	default_location: [FILE_DIALOG_LOCATION_CAP]u8,
+	allow_multiple:   bool,
 }
 
 // File_Dialog_State is owned by Window_State. The lock covers the queue and
@@ -114,6 +115,7 @@ file_dialog_request :: proc(instance: rawptr, req: ^CoreEditor.File_Dialog_Reque
 	slot.in_use     = true
 	slot.kind       = req.kind
 	slot.completion = req.completion
+	slot.allow_multiple = req.allow_multiple
 	slot.filter_count = int(req.filter_count)
 	for i in 0 ..< slot.filter_count {
 		file_dialog_copy(slot.filter_names[i][:], req.filters[i].name)
@@ -158,6 +160,7 @@ file_dialog_sync_pending :: proc() {
 	default_location: cstring
 	if slot.default_location[0] != 0 do default_location = cstring(&slot.default_location[0])
 	kind := slot.kind
+	allow_multiple := slot.allow_multiple
 	sync.mutex_unlock(&st.lock)
 
 	switch kind {
@@ -169,7 +172,7 @@ file_dialog_sync_pending :: proc() {
 			filters,
 			nfilters,
 			default_location,
-			false,
+			allow_multiple,
 		)
 	case .Save:
 		sdl.ShowSaveFileDialog(
@@ -187,7 +190,7 @@ file_dialog_sync_pending :: proc() {
 file_dialog_post_result :: proc(
 	st: ^File_Dialog_State,
 	completion: u64,
-	path: cstring,
+	filelist: [^]cstring,
 ) {
 	if st.result_count == FILE_DIALOG_RESULT_CAP {
 		st.result_read = (st.result_read + 1) % FILE_DIALOG_RESULT_CAP
@@ -197,14 +200,19 @@ file_dialog_post_result :: proc(
 	res := &st.results[st.result_write]
 	res^ = {}
 	res.completion = completion
-	if path != nil {
-		s := string(path)
-		if len(s) > 0 {
-			n := min(len(s), len(res.path) - 1)
-			copy(res.path[:n], s)
-			res.path_length = u32(n)
-			res.has_path    = true
+	if filelist != nil {
+		count := 0
+		for count < CoreEditor.FILE_DIALOG_MAX_PATHS && filelist[count] != nil {
+			s := string(filelist[count])
+			if len(s) == 0 {
+				break
+			}
+			n := min(len(s), CoreEditor.FILE_DIALOG_PATH_CAP - 1)
+			copy(res.paths[count][:n], s)
+			res.path_lengths[count] = u32(n)
+			count += 1
 		}
+		res.path_count = u32(count)
 	}
 	st.result_write = (st.result_write + 1) % FILE_DIALOG_RESULT_CAP
 	st.result_count += 1
@@ -224,9 +232,7 @@ file_dialog_callback :: proc "c" (userdata: rawptr, filelist: [^]cstring, filter
 	sync.mutex_lock(&st.lock)
 	defer sync.mutex_unlock(&st.lock)
 
-	path: cstring
-	if filelist != nil do path = filelist[0]
-	file_dialog_post_result(st, slot.completion, path)
+	file_dialog_post_result(st, slot.completion, filelist)
 
 	slot.in_use  = false
 	slot.started = false

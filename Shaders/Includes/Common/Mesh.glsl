@@ -110,10 +110,13 @@ layout(buffer_reference, std430) readonly restrict buffer AttributeBuffer       
 
 // Optional per-vertex foliage wind payload (formats.Gpu_Vertex_Wind).
 // pivot is the model-space branch attachment point; packed holds unorm8
-// branch, trunk, droop weights and phase.
+// branch, trunk, droop weights and phase; extra holds unorm8 interior clump
+// shadow (255 = lit) in bits 0..7 and the leaf-card flag in bit 8. The struct
+// pads to a 32-byte std430 stride (see Gpu_Vertex_Wind in bmesh.odin).
 struct GpuVertexWind {
     vec3 pivot;
     uint packed;
+    uint extra;
 };
 layout(buffer_reference, std430) readonly restrict buffer VertexWindBuffer     { GpuVertexWind data[]; };
 

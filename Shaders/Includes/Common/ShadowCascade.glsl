@@ -60,6 +60,16 @@ float bf_pcss_noise(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
+// World-anchored hash for cascade-blend selection and the PCSS disk rotation.
+// A screen-fixed pattern re-randomises both on every camera move, so the
+// penumbra and the cascade boundary shimmer; anchoring to the shaded world
+// position keeps each surface point's pattern fixed while the camera moves.
+float bf_pcss_world_noise(vec3 worldPos) {
+    vec3 p = fract(worldPos * 17.8363);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
 int bf_pcss_select_cascade(ShadowCascadeBuffer scb, float viewDepth, float noise) {
     int count = int(scb.data.params.x + 0.5);
     for (int i = 0; i < 4; ++i) {
@@ -134,13 +144,13 @@ BF_PCSS_KERNEL(bf_pcss_kernel_16_8, 16, 8)
 
 float bf_sample_directional_shadow(
     sampler2DArray shadowMap, sampler2DArray shadowMapDynamic, ShadowCascadeBuffer scb,
-    vec3 worldPos, vec3 n, float NoL, float viewDepth, vec2 pixelCoord,
+    vec3 worldPos, vec3 n, float NoL, float viewDepth,
     int pcfTaps, bool enabled
 ) {
     if (pcfTaps == 0 || !enabled) return 1.0;
     if (NoL <= 0.0) return 1.0;
 
-    float noise = bf_pcss_noise(pixelCoord);
+    float noise = bf_pcss_world_noise(worldPos);
     int cascade = bf_pcss_select_cascade(scb, viewDepth, noise);
     if (cascade < 0) return 1.0;
 
@@ -206,6 +216,56 @@ float bf_sample_directional_shadow(
     return bf_pcss_kernel_8_4(
         shadowMap, shadowMapDynamic, uv, cascade, receiver,
         depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize);
+}
+
+// Cheap single-tap shadow used by thin-surface transmission (subsurface):
+// evaluate the cascade like the PCSS path but fetch one static and one
+// dynamic texel instead of a blocker/visibility kernel. Unlike the PCSS
+// wrapper it still returns occlusion for a back-facing light (NoL <= 0), so
+// a leaf's back side is darkened by whatever shadows the front.
+float bf_sample_directional_shadow_simple(
+    sampler2DArray shadowMap, sampler2DArray shadowMapDynamic, ShadowCascadeBuffer scb,
+    vec3 worldPos, vec3 n, float NoL, float viewDepth,
+    bool enabled
+) {
+    if (!enabled) return 1.0;
+
+    float noise = bf_pcss_world_noise(worldPos);
+    int cascade = bf_pcss_select_cascade(scb, viewDepth, noise);
+    if (cascade < 0) return 1.0;
+
+    float texelWorld = 0.0;
+    float depthScale = 1.0;
+    vec3 p = vec3(0.0);
+    vec2 uv = vec2(0.0);
+    bool in_bounds = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        texelWorld = scb.data.texelWorld[cascade];
+        float depthNear = scb.data.depthNear[cascade];
+        float depthFar = scb.data.depthFar[cascade];
+        depthScale = max(depthFar - depthNear, 1e-4);
+        vec4 lp = scb.data.viewProj[cascade] * vec4(worldPos + n * texelWorld, 1.0);
+        if (abs(lp.w) >= 1e-6) {
+            p = lp.xyz / lp.w;
+            uv = p.xy * 0.5 + 0.5;
+            if (p.z >= 0.0 && p.z <= 1.0 &&
+                uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+                in_bounds = true;
+                break;
+            }
+        }
+        if (cascade <= 0) return 1.0;
+        cascade -= 1;
+    }
+    if (!in_bounds) return 1.0;
+
+    float bias = texelWorld * (1.0 + 2.0 * (1.0 - clamp(NoL, 0.0, 1.0))) / depthScale;
+    float receiver = p.z - bias;
+    ivec2 mapSize = ivec2(int(scb.data.params2.y + 0.5));
+    ivec3 tc = ivec3(clamp(ivec2(uv * vec2(mapSize)), ivec2(0), mapSize - 1), cascade);
+    float sDepth = texelFetch(shadowMap, tc, 0).r;
+    float dDepth = texelFetch(shadowMapDynamic, tc, 0).r;
+    return (receiver <= sDepth && receiver <= dDepth) ? 1.0 : 0.0;
 }
 
 #define GET_SHADOW_CASCADE(addr) (addr).data

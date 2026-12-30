@@ -1,9 +1,11 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// Edge-aware denoise for the half-res GTAO result. A 3x3 weighted kernel keeps
-// creases and silhouettes sharp while removing the slice rotation noise. No
-// history is read; the pass runs every frame.
+// Edge-aware denoise for the half-res GTAO result. A 5x5 weighted kernel keeps
+// creases and silhouettes sharp while removing the slice rotation noise; the
+// wider support matters now that the slice rotation is world-anchored and a
+// single pixel's noise no longer averages out over camera motion. No history
+// is read; the pass runs every frame.
 //
 // The raw AO target stores the view-space normal in .gba (see GTAO.frag), so the
 // normal weight costs no extra depth fetches: one depth sample per neighbour for
@@ -64,37 +66,36 @@ void main() {
 
     // One AO texel is two depth texels at the half-res target.
     vec2 step = 2.0 * depthTexel;
-    vec2 offsets[8] = vec2[8](
-        vec2(step.x, 0.0), vec2(-step.x, 0.0),
-        vec2(0.0, step.y), vec2(0.0, -step.y),
-        vec2(step.x, step.y), vec2(-step.x, step.y),
-        vec2(step.x, -step.y), vec2(-step.x, -step.y)
-    );
 
     float centerAO = centerRaw.r;
     float sum = centerAO;
     float weightSum = 1.0;
     float depthScale = 1.0 / max(pc.radius * 0.05, 1e-4);
 
-    for (int i = 0; i < 8; ++i) {
-        vec2 uv = outUV + offsets[i];
-        vec2 duv = gtao_depth_uv(uv, depthSize);
-        float depth = textureLod(sceneDepth, duv, 0.0).r;
-        if (depth >= 1.0) continue;
-        vec4 raw = textureLod(rawAO, uv, 0.0);
-        vec3 p = ReconstructViewPosition(duv, depth, cam.projVulkanInv);
-        vec3 n = gtao_decode_normal(raw.gba);
-        // Weight by the distance out of the centre tangent plane, not the raw
-        // view-space z delta: on a sloped or distant surface neighbouring pixels
-        // have a large z delta even though they lie on the same plane. The raw
-        // delta made the weight zero at distance, which skipped the denoise and
-        // left the half-res slice-rotation noise as a lattice over the terrain.
-        float planeOffset = dot(centerN, centerP - p);
-        float depthWeight = exp(-abs(planeOffset) * depthScale);
-        float normalWeight = pow(max(dot(centerN, n), 0.0), 8.0);
-        float weight = depthWeight * normalWeight;
-        sum += raw.r * weight;
-        weightSum += weight;
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            if (x == 0 && y == 0) continue;
+            float r2 = float(x * x + y * y);
+            vec2 uv = outUV + vec2(float(x), float(y)) * step;
+            vec2 duv = gtao_depth_uv(uv, depthSize);
+            float depth = textureLod(sceneDepth, duv, 0.0).r;
+            if (depth >= 1.0) continue;
+            vec4 raw = textureLod(rawAO, clamp(uv, vec2(0.0), vec2(1.0)), 0.0);
+            vec3 p = ReconstructViewPosition(duv, depth, cam.projVulkanInv);
+            vec3 n = gtao_decode_normal(raw.gba);
+            // Weight by the distance out of the centre tangent plane, not the raw
+            // view-space z delta: on a sloped or distant surface neighbouring pixels
+            // have a large z delta even though they lie on the same plane. The raw
+            // delta made the weight zero at distance, which skipped the denoise and
+            // left the half-res slice-rotation noise as a lattice over the terrain.
+            float planeOffset = dot(centerN, centerP - p);
+            float depthWeight = exp(-abs(planeOffset) * depthScale);
+            float normalWeight = pow(max(dot(centerN, n), 0.0), 8.0);
+            float spatialWeight = exp(-r2 * 0.22);
+            float weight = depthWeight * normalWeight * spatialWeight;
+            sum += raw.r * weight;
+            weightSum += weight;
+        }
     }
 
     outColor = vec4(sum / max(weightSum, 1e-4), 0.0, 0.0, 1.0);

@@ -1484,6 +1484,43 @@ terrain_coarse_base_source_blocks_stay_bounded :: proc(t: ^testing.T) {
 	testing.expectf(t, bad_index < 0, "block sample %d = %v is not a field value", bad_index, bad_value)
 }
 
+// A tiled source whose finest mip step is coarser than the block step still
+// feeds the near LOD: it must interpolate between the mip's lattice samples
+// rather than repeat the lower neighbour.
+@(test)
+terrain_tiled_source_interpolates_coarser_mip_for_finer_block :: proc(t: ^testing.T) {
+	cells := 32
+	width := cells + 1
+	field := make([]f32, width * width)
+	defer delete(field)
+	for z in 0 ..< width {
+		for x in 0 ..< width do field[z * width + x] = testpaged_quad(width, x, z)
+	}
+
+	src_state := Test_Tiled_Source{field = field, cells = cells}
+	desc := test_tiled_desc(&src_state, []u32{2, 4, 8}, 8)
+	pool: Terrain_Source_Pool
+	testing.expect(t, terrain_source_pool_init(&pool, &desc, context.allocator), "pool init")
+	defer terrain_source_pool_destroy(&pool)
+
+	// Step-1 block, step-2 finest mip: (5,3) is the centre of the cell whose
+	// corners are authored (4,2), (6,2), (4,4), (6,4).
+	got := terrain_source_pool_sample(&pool, 1, 5, 3)
+	h00 := field[2 * width + 4]
+	h10 := field[2 * width + 6]
+	h01 := field[4 * width + 4]
+	h11 := field[4 * width + 6]
+	top := h00 + (h10 - h00) * 0.5
+	bottom := h01 + (h11 - h01) * 0.5
+	expect := top + (bottom - top) * 0.5
+	testing.expectf(t, abs(got - expect) < 1e-4, "bilinear sample = %v want %v", got, expect)
+
+	// Step-2 block: world cell (4,2) lands on the lattice and reads it exactly.
+	got_lattice := terrain_source_pool_sample(&pool, 2, 4, 2)
+	lattice := field[2 * width + 4]
+	testing.expectf(t, got_lattice == lattice, "lattice sample = %v want %v", got_lattice, lattice)
+}
+
 // Terrain-as-occludee runs against either the fresh prepass pyramid (tight test)
 // or the end-of-frame pyramid from a matched viewpoint (conservative test). It must
 // still be off for a camera cut, the CPU-visibility bridge, an uninitialized Hi-Z

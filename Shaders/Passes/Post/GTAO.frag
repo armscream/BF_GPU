@@ -28,10 +28,12 @@ layout(set = 0, binding = 3) uniform sampler2D sceneDepth;
 layout(location = 0) in vec2 outUV;
 layout(location = 0) out vec4 outColor;
 
-// Hash without sine: a decorrelated per-pixel rotation, so neighbouring half-res
-// samples carry independent slice noise that the denoise can average away.
-float gtao_hash(vec2 p) {
-    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+// Hash without sine, evaluated on the reconstructed world position. A
+// screen-fixed hash re-rolls the slice rotation of every surface point as the
+// camera moves, so the denoised AO swims even when the scene is static.
+// Anchoring to the world position keeps each point's slice pattern fixed.
+float gtao_world_hash(vec3 p) {
+    vec3 p3 = fract(p * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
 }
@@ -121,7 +123,7 @@ void main() {
     // the per-pixel slice noise dominates, so fade the term out with distance.
     float projScale = abs(cam.projVulkan[1][1]) * depthSize.y * 0.5;
     float radiusPixels = pc.radius * projScale / max(abs(p.z), 1e-4);
-    float aoFade = smoothstep(4.0, 12.0, radiusPixels);
+    float aoFade = smoothstep(1.5, 5.0, radiusPixels);
     if (aoFade <= 0.0) {
         // Subpixel radius: skip the march and publish the normal so the denoise
         // pass still has valid gba weights.
@@ -137,7 +139,8 @@ void main() {
 
     uint slices = max(pc.slices, 1u);
     uint steps = max(pc.steps, 1u);
-    float noise = gtao_hash(gl_FragCoord.xy) * 6.2831853;
+    vec3 worldP = (cam.viewInv * vec4(p, 1.0)).xyz;
+    float noise = gtao_world_hash(worldP * 17.8363) * 6.2831853;
     float visibility = 0.0;
     for (uint s = 0u; s < slices; ++s) {
         float phi = noise + (float(s) + 0.5) * 6.2831853 / float(slices);

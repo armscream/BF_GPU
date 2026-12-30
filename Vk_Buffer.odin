@@ -182,6 +182,7 @@ vulkan_buffer_layout_init :: proc() {
 		.Skin_Clip                              = {capacity = 256,  stride = size_of(Gpu_Skin_Clip)},
 		.Skin_Instance                          = {capacity = 4096, stride = size_of(Gpu_Skin_Instance)},
 		.Skin_Instance_Sparse_Map               = {capacity = 4096, stride = 4},
+		.Skin_Slot_List                         = {capacity = 4096, stride = 4},
 		.Anim_Params                            = {capacity = 4096, stride = size_of(Gpu_Anim_Params)},
 		.Anim_Graph                             = {capacity = 64,   stride = size_of(Gpu_Anim_Graph)},
 		.Anim_State_Input                       = {capacity = 4096, stride = size_of(Gpu_Anim_State_Input)},
@@ -1066,6 +1067,7 @@ vulkan_upload_scene :: proc(
 		upload_pool_entry(.Skin_Clip, gpu.skin_clip_table[:]),
 		upload_pool_entry(.Skin_Model, gpu.skin_models[:]),
 		upload_pool_entry(.Skin_Instance_Sparse_Map, gpu.skin_instance_sparse[:]),
+		upload_pool_entry(.Skin_Slot_List, gpu.skin_slot_list[:]),
 		upload_pool_entry(.Anim_Params, gpu.anim_params[:]),
 		upload_pool_entry(.Anim_Graph, gpu.anim_graphs[:]),
 		upload_pool_entry(.Anim_State_Input, gpu.anim_state_inputs[:]),
@@ -1175,6 +1177,15 @@ vulkan_upload_scene :: proc(
 			raw_data(gpu.skin_instances),
 			gpu.skin_instance_count,
 			size_of(Gpu_Skin_Instance),
+		)
+	}
+	if len(gpu.skin_slot_list) > 0 {
+		ok &= vulkan_record_pool_upload(
+			cmd_buffer, frame, gpu,
+			.Skin_Slot_List,
+			raw_data(gpu.skin_slot_list),
+			u32(len(gpu.skin_slot_list)),
+			4,
 		)
 	}
 	if gpu.skin_instance_count > 0 {

@@ -16,8 +16,11 @@ import vk "vendor:vulkan"
 
 Vulkan_Traditional_State :: struct {
 
-	vertex_shader:   rawptr,
-	fragment_shader: rawptr,
+	vertex_shader:         rawptr,
+	fragment_shader:       rawptr,
+	// Early-fragment-test variant for depth-write-off pipelines (depth-prepass
+	// EQUAL test, blended transparent), so rejected fragments skip the shader.
+	fragment_early_shader: rawptr,
 	// Static-geometry vertex stage (no skinning / animation); used when the frame
 	// contains no skinned or animated instances, keeping register footprint small.
 	vertex_shader_static: rawptr,
@@ -383,6 +386,7 @@ vulkan_traditional_destroy_pipelines :: proc() {
 		state.vertex_shader,
 		state.vertex_shader_static,
 		state.fragment_shader,
+		state.fragment_early_shader,
 		state.depth_prepass_shader,
 		state.overdraw_shader,
 		state.outline_mark_shader,
@@ -413,6 +417,7 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	state.vertex_shader                  = nil
 	state.vertex_shader_static           = nil
 	state.fragment_shader                = nil
+	state.fragment_early_shader          = nil
 	state.depth_prepass_shader           = nil
 	state.overdraw_shader                = nil
 	state.outline_mark_shader            = nil
@@ -1503,6 +1508,19 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		return false
 	}
 
+	frag_early := vulkan_backend_compile_shader_impl_defines(
+		strings.clone_to_cstring(
+			"Passes/Shading/Traditional/TraditionalEarly.frag",
+			context.temp_allocator,
+		),
+		"fragment",
+		frag_defines,
+	)
+	if frag_early == nil {
+		log.warn("[BF_GPU/Vulkan] traditional: TraditionalEarly.frag unavailable; depth-write-off pipelines keep the normal fragment shader")
+	}
+	early_frag := frag if frag_early == nil else frag_early
+
 	vert_static := vulkan_backend_compile_shader_impl(
 		strings.clone_to_cstring("Passes/Shading/Common/TraditionalStatic.vert"),
 		"vertex",
@@ -1567,6 +1585,7 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 
 	transparent_desc := base
 	transparent_desc.name              = "BF_GPU.Traditional.Transparent"
+	transparent_desc.fragment_shader   = early_frag
 	transparent_desc.depth_write       = false
 	transparent_desc.blend_enable      = true
 	// Blended transparency must not be coverage-masked.
@@ -1575,8 +1594,9 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 
 	// Depth prepass. Non-fatal: without it the shading pass keeps writing depth.
 	no_depth_desc := base
-	no_depth_desc.name        = "BF_GPU.Traditional.Opaque.NoDepth"
-	no_depth_desc.depth_write = false
+	no_depth_desc.name            = "BF_GPU.Traditional.Opaque.NoDepth"
+	no_depth_desc.fragment_shader = early_frag
+	no_depth_desc.depth_write     = false
 	// Prepass wrote these fragments' depth, so shading tests EQUAL and rejects
 	// everything the prepass culled (including alpha-test holes) at early-Z
 	// before the heavy PCSS/IBL shader.
@@ -1661,6 +1681,7 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		state.vertex_shader_static = vert_static
 	}
 	state.fragment_shader                      = frag
+	state.fragment_early_shader                = frag_early
 	state.pipeline_opaque                      = results[TR_BUILD_OPAQUE]
 	state.pipeline_opaque_cull_back            = results[TR_BUILD_CULL_BACK]
 	state.pipeline_transparent                 = results[TR_BUILD_TRANSPARENT]
@@ -2002,11 +2023,11 @@ vulkan_record_traditional_passes :: proc(
 		prepass_pipeline != {} &&
 		prepass_layout != {}
 	// Under MSAA shading keeps writing depth (A2C relies on it); single-sample
-	// can skip since prepass filled it. The EQUAL no-depth pipeline is only valid
-	// when the prepass is a frustum superset of the shade list; with temporal
-	// prepass culling the shade list may hold objects absent from prepass depth,
-	// so keep the LEQUAL + depth-write pipeline to draw them without holes.
-	prepass_equal := prepass_active && !msaa && !renderer_temporal_cull_valid()
+	// can skip since prepass filled it. The prepass list is kept a frustum-only
+	// superset of the shade list (temporal overlap culling is disabled whenever
+	// a fresh prepass runs), so EQUAL + no depth write is always safe here and
+	// lets the early-fragment-test shader reject covered pixels before shading.
+	prepass_equal := prepass_active && !msaa
 	if prepass_equal && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth != nil {
 		opaque_raw = traditional_pick(
 			VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth,

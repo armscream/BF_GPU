@@ -218,6 +218,8 @@ Gpu_Buffer_Kind :: enum {
 	Skin_Clip,
 	Skin_Instance,
 	Skin_Instance_Sparse_Map,
+	// Dense list of render-slot indices that actually resolve a skinned model.
+	Skin_Slot_List,
 	Anim_Params,
 	Anim_Graph,
 	Anim_State_Input,

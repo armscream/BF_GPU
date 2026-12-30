@@ -25,6 +25,7 @@ PC_Skin_Palette :: struct {
 	rig_instances:   u64,
 	rig_bone_poses:  u64,
 	rig_cpu_poses:   u64,
+	slot_list:       u64,
 	time:            f32,
 	rig_valid:       u32,
 	rig_gpu_enabled: u32,
@@ -94,15 +95,16 @@ vulkan_skin_record :: proc(
 	if cmd_buffer == {} || frame == nil || gpu == nil do return true
 	if !VULKAN_SKIN_STATE.initialized do return true
 
-	instance_count := gpu.skin_instance_count
-	if instance_count == 0 || gpu.skin_max_joints == 0 do return true
+	dispatch_count := u32(len(gpu.skin_slot_list))
+	if dispatch_count == 0 || gpu.skin_max_joints == 0 do return true
 
 	model_entry, model_ok := VULKAN_BUFFER_MAP[frame.buffers[Gpu_Buffer_Kind.Skin_Model].handle]
 	clip_entry, clip_ok := VULKAN_BUFFER_MAP[frame.buffers[Gpu_Buffer_Kind.Skin_Clip].handle]
 	instance_entry, instance_ok := VULKAN_BUFFER_MAP[frame.buffers[Gpu_Buffer_Kind.Skin_Instance].handle]
+	slot_entry, slot_ok := VULKAN_BUFFER_MAP[frame.buffers[Gpu_Buffer_Kind.Skin_Slot_List].handle]
 	palette_entry, palette_ok := VULKAN_BUFFER_MAP[frame.buffers[Gpu_Buffer_Kind.Skin_Palette].handle]
-	if !model_ok || !clip_ok || !instance_ok || !palette_ok do return true
-	if model_entry == nil || clip_entry == nil || instance_entry == nil || palette_entry == nil {
+	if !model_ok || !clip_ok || !instance_ok || !slot_ok || !palette_ok do return true
+	if model_entry == nil || clip_entry == nil || instance_entry == nil || slot_entry == nil || palette_entry == nil {
 		return true
 	}
 
@@ -121,6 +123,7 @@ vulkan_skin_record :: proc(
 		clips     = u64(clip_entry.device_address),
 		instances = u64(instance_entry.device_address),
 		palette   = u64(palette_entry.device_address),
+		slot_list = u64(slot_entry.device_address),
 		time      = gpu_skin_now(gpu),
 	}
 	// Rig pose bridge addresses. rig_valid gates the shader's rig branch so a
@@ -150,6 +153,6 @@ vulkan_skin_record :: proc(
 
 	groups_x := (gpu.skin_max_joints + SKIN_PALETTE_LOCAL_SIZE - 1) / SKIN_PALETTE_LOCAL_SIZE
 	if groups_x == 0 do groups_x = 1
-	vk.CmdDispatch(cmd_buffer, groups_x, instance_count, 1)
+	vk.CmdDispatch(cmd_buffer, groups_x, dispatch_count, 1)
 	return true
 }

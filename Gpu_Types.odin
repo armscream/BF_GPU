@@ -625,11 +625,14 @@ Gpu_Material :: struct {
 	// Generic extension material texture slot. The core shading path ignores it;
 	// extensions define its meaning and sample it through their own shaders.
 	custom_texture_0:      u32,
+	// Linear thin-surface transmission tint; zero disables subsurface scattering.
+	subsurface_color:      mth.Vec3,
+	subsurface_pad:        f32,
 }
 
 // Compile-time parity with Material.glsl::Material (std430 offsets; the struct
 // rounds up to the 16-byte vec4 alignment).
-#assert(size_of(Gpu_Material) == 144)
+#assert(size_of(Gpu_Material) == 160)
 #assert(offset_of(Gpu_Material, emissive_color) == 16)
 #assert(offset_of(Gpu_Material, uv_scale) == 32)
 #assert(offset_of(Gpu_Material, packed_flags) == 52)
@@ -638,6 +641,7 @@ Gpu_Material :: struct {
 #assert(offset_of(Gpu_Material, albedo_texture) == 84)
 #assert(offset_of(Gpu_Material, video_texture) == 136)
 #assert(offset_of(Gpu_Material, custom_texture_0) == 140)
+#assert(offset_of(Gpu_Material, subsurface_color) == 144)
 
 // Material flag bits (packed_flags).
 MATERIAL_FLAG_DOUBLE_SIDED :: 1 << 0

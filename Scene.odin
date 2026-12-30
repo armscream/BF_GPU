@@ -150,7 +150,7 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 		return .Streaming
 	case .Skin_Clip:
 		return .Streaming
-	case .Skin_Instance, .Skin_Instance_Sparse_Map, .Anim_Params, .Anim_State_Input:
+	case .Skin_Instance, .Skin_Instance_Sparse_Map, .Skin_Slot_List, .Anim_Params, .Anim_State_Input:
 		return .Dynamic
 	case .Anim_Graph:
 		return .Static
@@ -188,7 +188,7 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	case .Skin_Clip:
 		// `frames` moves as clips enter / leave residency.
 		return .Per_Frame
-	case .Skin_Instance, .Skin_Instance_Sparse_Map, .Anim_Params, .Anim_Graph, .Anim_State_Input:
+	case .Skin_Instance, .Skin_Instance_Sparse_Map, .Skin_Slot_List, .Anim_Params, .Anim_Graph, .Anim_State_Input:
 		return .Per_Frame
 	case .Anim_Runtime_State:
 		// Written by the state pass; host only sizes and seeds it.
@@ -440,6 +440,9 @@ GPU_Scene :: struct {
 	skin_clip_table:             [dynamic]Gpu_Skin_Clip,
 
 	skin_instances:              [dynamic]Gpu_Skin_Instance,
+	// Dense render-slot indices whose skin_model_index resolves a skinned model;
+	// the palette pass dispatches over this list instead of every render slot.
+	skin_slot_list:              [dynamic]u32,
 	// Per-render-slot blend programs resolved into the packed clip slots above.
 	anim_params:                 [dynamic]Gpu_Anim_Params,
 	// Per-entity state graphs and per-frame slot selection. Runtime state lives
@@ -661,6 +664,7 @@ gpu_scene_init :: proc(
 	gpu.skin_sources = make([dynamic]Skin_Model_Source, 0, 16, allocator)
 	gpu.skin_clip_table = make([dynamic]Gpu_Skin_Clip, 0, 32, allocator)
 	gpu.skin_instances = make([dynamic]Gpu_Skin_Instance, 0, DEFAULT_POOL_CAPACITY, allocator)
+	gpu.skin_slot_list = make([dynamic]u32, 0, 64, allocator)
 	gpu.anim_params = make([dynamic]Gpu_Anim_Params, 0, DEFAULT_POOL_CAPACITY, allocator)
 	gpu.anim_graphs = make([dynamic]Gpu_Anim_Graph, 0, 16, allocator)
 	gpu.anim_state_inputs = make([dynamic]Gpu_Anim_State_Input, 0, DEFAULT_POOL_CAPACITY, allocator)
@@ -761,6 +765,7 @@ gpu_scene_destroy :: proc(gpu: ^GPU_Scene) {
 	delete(gpu.skin_models)
 	delete(gpu.skin_clip_table)
 	delete(gpu.skin_instances)
+	delete(gpu.skin_slot_list)
 	delete(gpu.anim_params)
 	delete(gpu.anim_graphs)
 	delete(gpu.anim_state_inputs)
@@ -2532,6 +2537,7 @@ gpu_material_pool_entry :: proc(store: ^GPU_Resource_Store, material: ^GPU_Mater
 		metalness             = material.metalness,
 		roughness             = material.roughness,
 		ao_strength           = material.ao_strength,
+		subsurface_color      = material.subsurface_colour,
 		packed_flags          = material.flags,
 		albedo_texture        = gpu_texture_bindless_index(store, material.texture_base_colour),
 		normal_texture        = gpu_texture_bindless_index(store, material.texture_normal),

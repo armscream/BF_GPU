@@ -6,6 +6,7 @@
 #include "../../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../../Includes/Common/Material.glsl"
 #include "../../../Includes/Utils/LodFade.glsl"
+#include "../../../Includes/Utils/FoliageEdge.glsl"
 #include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
 
 // Depth-only prepass for the opaque traditional bucket. It writes the depth
@@ -23,20 +24,33 @@ layout(push_constant) uniform PushConstants {
 
 layout(location = 2) in vec2 inUV;
 layout(location = 3) in flat uvec3 inId;
+layout(location = 4) in vec3 inWorldPos;
 layout(location = 5) in flat uint inLodFade;
 layout(location = 6) in float inHidden;
+layout(location = 7) in float inFoliageFade;
+layout(location = 9) flat in uint inFoliageCard;
 
 void main() {
     if (inHidden > 0.0) discard;
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     // Must match Traditional.frag's LOD transition discard exactly: a pixel this
     // pass keeps but the shading pass drops would leave orphan depth.
     if (bf_lod_fade_discard(inLodFade, gl_FragCoord.xy)) discard;
+    // Match the shading pass's foliage near-camera + grazing-angle dissolve.
+    float foliageFade = inFoliageFade;
+    if (inFoliageCard != 0u) {
+        uint fadeCam = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+        if (fadeCam != INVALID_INDEX) {
+            vec3 fadeEye = (ctx.data.cameraBufferAddr).data[fadeCam].eye.xyz;
+            foliageFade *= bf_foliage_grazing_fade(inWorldPos, fadeEye);
+        }
+    }
+    if (bf_foliage_fade_discard(foliageFade, inWorldPos)) discard;
 
     uint material_id = inId.y;
     // Missing material: Traditional.frag draws it opaque, so keep the depth.
     if (material_id == INVALID_INDEX) return;
 
-    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     Material mat = GET_MATERIAL(ctx.data.materialBufferAddr, material_id);
 
     // Transparent geometry is drawn by the sorted blended pass after this one.

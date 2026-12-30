@@ -31,11 +31,14 @@ struct Material {
     uint specularTexture;
     uint specularColorTexture;
     uint videoTexture;
-    // Authored greyscale thermal mask, sampled only by the thermal overlay pass.
-    // Keeps the pre-thermal 144-byte Material layout (this slot replaces the old
-    // trailing padding word), so cached shaders stay binary compatible.
-    uint customTexture0;
-};
+    	// Authored greyscale thermal mask, sampled only by the thermal overlay pass.
+    	// Keeps the pre-thermal 144-byte Material layout (this slot replaces the old
+    	// trailing padding word), so cached shaders stay binary compatible.
+    	uint customTexture0;
+    	// Linear thin-surface transmission tint; zero disables subsurface scattering.
+    	vec3 subsurfaceColor;
+    	float subsurfacePad;
+    };
 
 layout(buffer_reference, std430) readonly restrict buffer MaterialBuffer { Material data[]; };
 layout(buffer_reference, std430) readonly restrict buffer MaterialLookupBuffer { uint data[]; };

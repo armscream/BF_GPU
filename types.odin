@@ -61,6 +61,7 @@ GPU_Material :: struct {
 	metalness:           f32,
 	roughness:           f32,
 	ao_strength:         f32,
+	subsurface_colour:   mth.Vec3,
 	texture_base_colour: GPU_Texture_ID,
 	texture_normal:      GPU_Texture_ID,
 	texture_orm:         GPU_Texture_ID,

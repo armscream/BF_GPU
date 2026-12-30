@@ -101,10 +101,12 @@ Vulkan_Shadow_State :: struct {
 	cascade_mapped:  [MAX_FRAMES_IN_FLIGHT]rawptr,
 }
 
-// Dynamic-caster refresh cadence: nearest cascades every frame, far foliage
-// every few frames, and the far cascade has no dynamic layer.
+// Dynamic-caster refresh cadence. Wind foliage moves every frame in every
+// cascade; a slower far cascade makes its shadow step against the swaying
+// leaves, and skipping the far cascade drops wind foliage shadows entirely so
+// they pop as a tree crosses the cascade 2/3 split.
 @(private)
-SHADOW_DYNAMIC_PERIOD := [SHADOW_CASCADE_MAX]u64{1, 2, 4, 0}
+SHADOW_DYNAMIC_PERIOD := [SHADOW_CASCADE_MAX]u64{1, 1, 1, 1}
 
 @(private)
 VULKAN_SHADOW_STATE: Vulkan_Shadow_State

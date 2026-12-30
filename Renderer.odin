@@ -1548,9 +1548,10 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 			camera = &s.gpu.cameras.data[cam_index]
 		}
 		if vulkan_traditional_hzb_prepass_available() {
-			// Compare against the viewpoint stored the last time this slot was used;
-			// the shade pass rebuilds from this frame's depth regardless of match.
-			temporal_cull_valid = camera != nil && vulkan_hiz_camera_matches_temporal(camera)
+			// The fresh prepass is kept a frustum-only superset so the shade pass
+			// can use the EQUAL no-depth early-Z pipeline; temporal prepass culling
+			// would omit visible casters from prepass depth. Still snapshot the
+			// camera so the non-prepass fallback can compare against it later.
 			if camera != nil do vulkan_hiz_snapshot_camera(camera)
 		} else if camera != nil {
 			// The pyramid is built from the active camera's render, so match it.

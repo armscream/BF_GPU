@@ -27,6 +27,15 @@ layout(location = 5) out flat uint outLodFade;
 // discards any pixel with a non-zero value, which removes mixed triangles
 // instead of stretching them from culled/offscreen hidden vertices.
 layout(location = 6) out float outHidden;
+// Foliage near-camera dither fade weight in [0, 1]; 1 keeps the card, lower
+// values dissolve it through the ordered dither pattern. Non-foliage is 1.
+layout(location = 7) out float outFoliageFade;
+// Per-vertex clump interior shadow (1 = fully lit), from the foliage wind
+// payload; non-foliage is 1.
+layout(location = 8) out float outFoliageInterior;
+// 1 when the vertex belongs to a foliage leaf-card submesh (grazing-angle
+// dissolve), 0 for everything else.
+layout(location = 9) flat out uint outFoliageCard;
 
 #include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
 
@@ -43,6 +52,9 @@ void main() {
     FrameContextBuffer ctxRef = pc.frameGlobalContextBufferAddr;
     outLodFade = 0u;
     outHidden = 0.0;
+    outFoliageFade = 1.0;
+    outFoliageInterior = 1.0;
+    outFoliageCard = 0u;
 
     // 1. Fetch Draw Descriptor
     //    Direct draws (sorted transparent) name the descriptor explicitly.
@@ -326,11 +338,39 @@ void main() {
     vec3 windNormal = normalize((transform.transformIT * finalModelMatIT * vec4(localNormal, 0.0)).xyz);
     // Shadow and main passes share this displacement so casters match receivers.
     vec3 windWorldPos = worldPos.xyz;
-	    bf_apply_foliage_wind(
-	        ctxRef, addrs, transform.transform, finalModelMat, realVertexIndex,
-	        hasMeshInstance, meshInstanceMat, instanceWindPivot, instanceWindPacked,
-	        windWorldPos, windNormal
-	    );
+    // Distance-driven wind detail: near foliage gets full per-branch motion and
+    // distant foliage only sways as a whole tree. The shadow pass applies the
+    // same camera-distance rule as the main pass; any per-cascade reduction
+    // makes a caster's displacement disagree with the receiver's at the same
+    // world position, so the shadow edge detaches and wobbles.
+    float windDetail = 1.0;
+    float foliageFade = 1.0;
+    bool foliageModel = (addrs.windFlags & 2u) != 0u;
+    if (foliageModel) {
+        // Clump interior shadow + leaf-card flag ride the per-vertex wind
+        // payload's extra word. Read it even when a modular instance supplies
+        // the wind weights, so shared leaf-cluster modules keep their card
+        // flag for the grazing fade.
+        if (BF_BUFFER_PRESENT(addrs.vertexWind)) {
+            GpuVertexWind vw = addrs.vertexWind.data[realVertexIndex];
+            outFoliageInterior = clamp(float(vw.extra & 0xFFu) / 255.0, 0.0, 1.0);
+            outFoliageCard = (vw.extra >> 8u) & 1u;
+        }
+    }
+    if (foliageModel && cameraDenseIndex != INVALID_INDEX) {
+        vec4 windEye = (ctxRef.data.cameraBufferAddr).data[cameraDenseIndex].eye;
+        float windDist = length(windWorldPos - windEye.xyz);
+        windDetail = 1.0 - smoothstep(35.0, 90.0, windDist);
+        // Near-camera dither fade dissolves a leaf card before it clips the
+        // near plane instead of filling the screen with a hard-edged slice.
+        foliageFade = smoothstep(0.35, 1.6, windDist);
+    }
+    outFoliageFade = foliageFade;
+    bf_apply_foliage_wind(
+        ctxRef, addrs, transform.transform, finalModelMat, realVertexIndex,
+        hasMeshInstance, meshInstanceMat, instanceWindPivot, instanceWindPacked,
+        windDetail, windWorldPos, windNormal
+    );
     worldPos = vec4(windWorldPos, 1.0);
     // The shadow pass reuses this shader with the cascade's light view-projection.
     mat4 viewProj = (ctxRef.data.cameraBufferAddr).data[cameraDenseIndex].viewProjVulkan;

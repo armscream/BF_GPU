@@ -85,7 +85,7 @@ float bf_fog_shadow_tap(
     ShadowCascadeBuffer scb, sampler2DArray shadowMap, sampler2DArray shadowDynamic
 ) {
     if (lightDir.y <= 0.01 || !BF_BUFFER_PRESENT(scb)) return 1.0;
-    float noise = bf_pcss_noise(gl_FragCoord.xy);
+    float noise = bf_pcss_world_noise(worldPos);
     int cascade = bf_pcss_select_cascade(scb, viewDepth, noise);
     if (cascade < 0) return 1.0;
     vec4 lp = scb.data.viewProj[cascade] * vec4(worldPos, 1.0);

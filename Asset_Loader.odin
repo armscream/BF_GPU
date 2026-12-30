@@ -1771,6 +1771,11 @@ loader_apply_material_container :: proc(
 			// glTF's metallic-roughness R is otherwise unused (often 0), and
 			// treating it as AO zeroed all HDR/skylight ambient for Sponza.
 			ao_strength         = texture_refs[material_index][formats.BMAT_SLOT_OCCLUSION].id != 0 ? material.occlusion_strength : 0,
+			subsurface_colour   = mth.Vec3 {
+				material.subsurface_colour[0],
+				material.subsurface_colour[1],
+				material.subsurface_colour[2],
+			},
 			double_sided        = material.double_sided != 0,
 			transparent         = material.transparent != 0,
 			alpha_tested        = material.alpha_tested != 0,
@@ -1939,6 +1944,9 @@ Model_Slot :: struct {
 	use_meshlets: bool,
 	// has_vertex_wind marks a .bmesh carrying a per-vertex wind payload.
 	has_vertex_wind: bool,
+	// wind_legacy marks a pre-clump-shading 16-byte wind payload that must be
+	// expanded to the current 32-byte record during upload.
+	wind_legacy: bool,
 	// Explicit mesh instances: per-LOD ranges into Decoded_Model.mesh_instances.
 	// A base mesh can participate in different LODs with different socket sets,
 	// so each baked LOD gets its own contiguous instance slice. Legacy models
@@ -1961,6 +1969,28 @@ Model_Slot :: struct {
 	index_base:     u32, // in u32 index units
 	bounds_min:     mth.Vec3,
 	bounds_max:     mth.Vec3,
+}
+
+// loader_slot_vertex_wind_layout detects whether a submesh has a per-vertex
+// wind payload and whether it uses the legacy 16-byte record. The section
+// always covers the full model vertex array, so the layout is chosen from the
+// section length vs the total vertex count rather than a submesh range.
+@(private)
+loader_slot_vertex_wind_layout :: proc(
+	view: ^formats.Bmesh_View,
+	sub_vertex_offset, sub_vertex_count: u32,
+) -> (present: bool, legacy: bool) {
+	count := int(sub_vertex_count)
+	if count <= 0 do return false, false
+	total := len(view.gpu_positions) / size_of(formats.Gpu_Vertex_Position)
+	if total <= 0 || int(sub_vertex_offset) + count > total do return false, false
+	if len(view.vertex_wind) == total * size_of(formats.Gpu_Vertex_Wind) {
+		return true, false
+	}
+	if len(view.vertex_wind) == total * size_of(formats.Gpu_Vertex_Wind_V1) {
+		return true, true
+	}
+	return false, false
 }
 
 // model_slot_bind_submesh resolves the entry's submesh index against the
@@ -2623,10 +2653,9 @@ loader_decode_model :: proc(
 				view           = mesh_view,
 			}
 			model_slot_bind_submesh(&slot)
-			wind_start := int(slot.submesh.vertex_offset)
-			wind_count := int(slot.submesh.vertex_count)
-			slot.has_vertex_wind = wind_count > 0 &&
-				len(mesh_view.vertex_wind) >= (wind_start + wind_count) * size_of(formats.Gpu_Vertex_Wind)
+			slot.has_vertex_wind, slot.wind_legacy = loader_slot_vertex_wind_layout(
+				&mesh_view, slot.submesh.vertex_offset, slot.submesh.vertex_count,
+			)
 			// An explicit per-mesh material name override lets shared modular
 			// meshes bind a species material slot without recooking the source.
 			global_mesh_index := int(model.mesh_offset) + entry_index
@@ -2708,10 +2737,9 @@ loader_decode_model :: proc(
 			lod_count  = u32(max(len(mesh_view.lods), 1)),
 		}
 		model_slot_bind_submesh(&slot)
-		wind_start := int(slot.submesh.vertex_offset)
-		wind_count := int(slot.submesh.vertex_count)
-		slot.has_vertex_wind = wind_count > 0 &&
-			len(mesh_view.vertex_wind) >= (wind_start + wind_count) * size_of(formats.Gpu_Vertex_Wind)
+		slot.has_vertex_wind, slot.wind_legacy = loader_slot_vertex_wind_layout(
+			&mesh_view, slot.submesh.vertex_offset, slot.submesh.vertex_count,
+		)
 		slot.material_name = strings.clone(slot.material_name, loader.allocator)
 		if material_source := formats.bmesh_material_source(&mesh_view);
 		   len(material_source) > 0 {
@@ -2927,13 +2955,23 @@ loader_decode_model :: proc(
 			)
 			if slot.has_vertex_wind && len(decoded.wind_blob) > 0 {
 				wind_stride := size_of(formats.Gpu_Vertex_Wind)
-				src_wind_off := int(sub.vertex_offset) * wind_stride
 				dst_wind_off := dst_vertex * wind_stride
-				runtime.mem_copy(
-					raw_data(decoded.wind_blob[dst_wind_off:]),
-					raw_data(view.vertex_wind[src_wind_off:]),
-					src_count * wind_stride,
-				)
+				if slot.wind_legacy {
+					legacy_stride := size_of(formats.Gpu_Vertex_Wind_V1)
+					src_wind_off := int(sub.vertex_offset) * legacy_stride
+					src_wind := cast([^]formats.Gpu_Vertex_Wind_V1)raw_data(view.vertex_wind[src_wind_off:])
+					dst_wind := cast([^]formats.Gpu_Vertex_Wind)raw_data(decoded.wind_blob[dst_wind_off:])
+					for i in 0 ..< src_count {
+						dst_wind[i] = formats.gpu_vertex_wind_expand_v1(src_wind[i])
+					}
+				} else {
+					src_wind_off := int(sub.vertex_offset) * wind_stride
+					runtime.mem_copy(
+						raw_data(decoded.wind_blob[dst_wind_off:]),
+						raw_data(view.vertex_wind[src_wind_off:]),
+						src_count * wind_stride,
+					)
+				}
 			}
 		}
 

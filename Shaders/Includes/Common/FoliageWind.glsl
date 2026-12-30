@@ -19,6 +19,10 @@ void bf_apply_foliage_wind(
     mat4 meshInstanceMat,
     vec3 instanceWindPivot,
     uint instanceWindPacked,
+    // 0..1 wind-detail weight: 1 near the camera, 0 for distant/detail-free
+    // shadow LODs. Fades flutter, droop and per-branch variation while keeping
+    // the coherent trunk/branch sway.
+    float windDetail,
     inout vec3 worldPos,
     inout vec3 worldNormal
 ) {
@@ -44,6 +48,7 @@ void bf_apply_foliage_wind(
     float droopWeight = float((packed >> 16) & 0xFFu) / 255.0;
     float phase = float((packed >> 24) & 0xFFu) / 255.0;
     if (branch + trunk + droopWeight <= 0.0005) return;
+    float detail = clamp(windDetail, 0.0, 1.0);
 
     vec3 pivotWorld = (transform * modelMat * vec4(pivotModel, 1.0)).xyz;
     float gust;
@@ -98,9 +103,11 @@ void bf_apply_foliage_wind(
     float leverOuter = smoothstep(0.15, 0.9, leverLen);
     float rootDist = length(worldPos - originWorld);
     float distantOuter = smoothstep(1.0, 3.5, rootDist);
-    float variation = max(leverOuter, distantOuter) * branch;
-    float trunkCoherence = coherence * 0.92;
-    float branchCoherence = coherence * (0.88 - 0.72 * variation);
+    float variation = max(leverOuter, distantOuter) * branch * detail;
+    // Far from the camera every branch collapses onto the shared model phase:
+    // the whole tree sways as one instead of each limb running its own wave.
+    float trunkCoherence = max(coherence * 0.92, 1.0 - detail);
+    float branchCoherence = mix(1.0, coherence * (0.88 - 0.72 * variation), detail);
 
     float trunkPhase = mix(localPhase, modelPhase, trunkCoherence);
     float trunkWave = sin(t * speed * 1.7 + trunkPhase +
@@ -139,7 +146,7 @@ void bf_apply_foliage_wind(
     float flutterFreq = 1.0 + 0.35 * variation;
     float flutterWave = sin(t * speed * 6.3 * flutterFreq + flutterPhase) +
         0.5 * variation * sin(t * speed * 9.7 * flutterFreq + phase * 61.0 + modelPhase * 1.3);
-    float flutter = flutterWave * amplitude * strength * flow * 0.12 * (1.0 + 1.6 * variation);
+    float flutter = flutterWave * amplitude * strength * flow * 0.12 * (1.0 + 1.6 * variation) * detail;
     vec3 side = vec3(-windDir.y, 0.0, windDir.x);
     worldPos += side * (flutter * (branch + droopWeight * 0.5));
     worldPos.y += sin(t * speed * 4.7 + mix(localPhase * 2.3, modelPhase * 2.3, branchCoherence)) *
@@ -148,7 +155,7 @@ void bf_apply_foliage_wind(
     // Gravity sag: willow and heavy canopies bend their tips below the branch
     // line (the same droop weight the leaf cards and branches carry).
     float droopAmount = droopWeight * droopParam * amplitude * (0.8 + 0.6 * strength) *
-        min(leverLen, 4.0) * 0.45 * (0.75 + 0.25 * sin(t * speed * 0.9 + branchPhase));
+        min(leverLen, 4.0) * 0.45 * (0.75 + 0.25 * sin(t * speed * 0.9 + branchPhase)) * detail;
     worldPos.y -= droopAmount;
 
     // Small normal tilt approximates the branch rotation for shading.

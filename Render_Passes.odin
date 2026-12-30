@@ -270,6 +270,7 @@ render_pass_upload :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		.Skin_Model,
 		.Skin_Instance,
 		.Skin_Instance_Sparse_Map,
+		.Skin_Slot_List,
 		.Anim_Params,
 		.Anim_Graph,
 		.Anim_State_Input,
@@ -512,6 +513,7 @@ render_pass_skin :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	render_declare_buffer(&pass, ctx, .Skin_Model, false, stage, {.SHADER_READ})
 	render_declare_buffer(&pass, ctx, .Skin_Clip, false, stage, {.SHADER_READ})
 	render_declare_buffer(&pass, ctx, .Skin_Instance, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Skin_Slot_List, false, stage, {.SHADER_READ})
 	render_declare_buffer(&pass, ctx, .Skin_Palette, true, stage, {.SHADER_WRITE})
 	render_declare_buffer(&pass, ctx, .Rig_Instance, false, stage, {.SHADER_READ})
 	render_declare_buffer(&pass, ctx, .Rig_Bone_Pose, false, stage, {.SHADER_READ})

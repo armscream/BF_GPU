@@ -441,6 +441,7 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 
 	slot_count := len(scene.instances)
 	gpu.skin_instance_count = u32(slot_count)
+	clear(&gpu.skin_slot_list)
 	if len(gpu.skin_instances) < slot_count {
 		grow := slot_count - len(gpu.skin_instances)
 		for _ in 0 ..< grow {
@@ -496,6 +497,7 @@ gpu_skin_update :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		gpu.skin_instance_sparse[entity_index] = u32(slot)
 		gpu.entity_skin_model[entity_index] = skin_index
 		gpu.frame_has_skinned = true
+		append(&gpu.skin_slot_list, u32(slot))
 
 		inst := &gpu.skin_instances[slot]
 		inst.skin_model_index = skin_index

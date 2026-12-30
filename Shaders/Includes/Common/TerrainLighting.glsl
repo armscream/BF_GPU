@@ -175,7 +175,7 @@ vec3 bf_terrain_direct(
             vec3 L = normalize(light.directionIntensity.xyz);
             float NoL = max(dot(N, L), 0.0);
             float shadow = (light.flags.y != 0u)
-                ? bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, scb, worldPos, N, NoL, viewDepth, gl_FragCoord.xy, shadowTaps, shadowEnabled)
+                ? bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, scb, worldPos, N, NoL, viewDepth, shadowTaps, shadowEnabled)
                 : 1.0;
             if ((ctx.data.skyFlags & 4u) != 0u) {
                 shadow *= bf_cloud_shadow_visibility(
@@ -209,14 +209,14 @@ vec3 bf_terrain_direct(
             float shadowNoL = shadowMoon ? moonNoL : keyNoL;
             keyShadow = bf_sample_directional_shadow(
                 bfShadowMap, bfShadowMapDynamic, scb, worldPos, N, shadowNoL, viewDepth,
-                gl_FragCoord.xy, shadowTaps, shadowEnabled);
+                shadowTaps, shadowEnabled);
             if (shadowSun && (ctx.data.skyFlags & 4u) != 0u) {
                 keyShadow *= bf_cloud_shadow_visibility(ctx, worldPos, keyL, atmo);
             }
         }
         if (shadowSun) {
             direct += bf_tl_eval_direct(
-                N, V, noV, keyL, keyRadiance, diffuse_color, F0, metallic, alphaR, keyShadow,
+                N, V, noV, keyL, keyRadiance * (proceduralSky ? BF_ATMO_SUN_SCALE : 1.0), diffuse_color, F0, metallic, alphaR, keyShadow,
                 anisotropy, tangent, bitangent);
         }
         // Procedural night key: moonlit terrain matches the moon-lit clouds. The

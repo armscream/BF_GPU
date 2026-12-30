@@ -106,6 +106,10 @@ struct GpuRigInstance {
 layout(buffer_reference, std430) readonly restrict buffer RigInstanceBuffer { GpuRigInstance data[]; };
 layout(buffer_reference, std430) readonly restrict buffer RigBonePoseBuffer { mat4 data[]; };
 
+// Dense list of render-slot indices that resolve a skinned model. The host
+// dispatches one workgroup Y per entry instead of every render slot.
+layout(buffer_reference, std430) readonly restrict buffer SkinSlotListBuffer { uint data[]; };
+
 layout(buffer_reference, std430) readonly restrict buffer SkinPalettePC {
     SkinModelBuffer models;
     SkinClipBuffer clips;
@@ -114,6 +118,7 @@ layout(buffer_reference, std430) readonly restrict buffer SkinPalettePC {
     RigInstanceBuffer rig_instances;
     RigBonePoseBuffer rig_bone_poses;
     RigBonePoseBuffer rig_cpu_poses;
+    SkinSlotListBuffer slot_list;
     float time;
     uint rig_valid;
     uint rig_gpu_enabled;
@@ -260,7 +265,7 @@ mat4 blended_local(GpuSkinModel m, GpuSkinInstance inst, uint joint) {
 }
 
 void main() {
-    uint instance_index = gl_WorkGroupID.y;
+    uint instance_index = pc.slot_list.data[gl_WorkGroupID.y];
     GpuSkinInstance inst = pc.instances.data[instance_index];
     	if (inst.skin_model_index == 0xFFFFFFFFu) return;
 

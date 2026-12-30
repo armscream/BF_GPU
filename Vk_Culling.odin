@@ -584,10 +584,11 @@ vulkan_record_culling_passes :: proc(
 	fresh_pyramid := vulkan_traditional_hzb_prepass_available()
 	// The prepass depth is loaded by the traditional pass. When the prepass cull
 	// samples the matched previous-frame pyramid it can omit a visible caster
-	// from the prepass depth; the traditional pass switches to a LEQUAL + depth
-	// write pipeline in that case so the omitted caster still shades correctly
-	// instead of failing an EQUAL test and leaving a hole.
-	temporal := renderer_temporal_cull_valid()
+	// from the prepass depth; the traditional pass then has to fall back to the
+	// LEQUAL + depth-write pipeline, which disables early-Z for the heavy opaque
+	// shader. A fresh prepass is cheap, so keep it frustum-only (a superset of
+	// the shade list) and let shading use the EQUAL no-depth early-Z path.
+	temporal := renderer_temporal_cull_valid() && !fresh_pyramid
 	occlusion_mode := culling_occlusion_mode(disable_occlusion, temporal, fresh_pyramid)
 
 	static_model_workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)

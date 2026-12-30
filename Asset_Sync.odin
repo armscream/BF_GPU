@@ -56,6 +56,8 @@ Cooked_Material_Asset :: struct {
 	metalness:          f32,
 	roughness:          f32,
 	ao_strength:        f32,
+	// Linear thin-surface transmission tint; zero disables subsurface scattering.
+	subsurface_colour:  mth.Vec3,
 	double_sided:       bool,
 	transparent:        bool,
 	alpha_tested:       bool,
@@ -477,13 +479,17 @@ gpu_asset_sync_material_slot :: proc(
 		gpu_texture_is_virtual(store, orm) || gpu_texture_is_virtual(store, emissive)
 
 	gpu_mat := GPU_Material {
-		shader_id           = 0,
+		// Standard shader variant id: 1 = foliage standard (subsurface active),
+		// 0 = plain standard. Graphs that cannot flatten to the standard surface
+		// are resolved to generated variants by the editor/cook.
+		shader_id           = abs(cooked.subsurface_colour.x) + abs(cooked.subsurface_colour.y) + abs(cooked.subsurface_colour.z) > 1e-4 ? 1 : 0,
 		base_colour         = cooked.base_colour,
 		emissive_colour     = cooked.emissive_colour,
 		emissive_intensity  = cooked.emissive_intensity,
 		metalness           = cooked.metalness,
 		roughness           = cooked.roughness,
 		ao_strength         = cooked.ao_strength,
+		subsurface_colour   = cooked.subsurface_colour,
 		texture_base_colour = base,
 		texture_normal      = normal,
 		texture_orm         = orm,
