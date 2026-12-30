@@ -818,7 +818,8 @@ vulkan_culling_dispatch_static_model :: proc(
 	return vulkan_culling_dispatch(cmd_buffer, .StaticModel, pc_bytes, pc_size, frame_index, count * max(splits, 1))
 }
 
-// Runs one workgroup per deferred model; frame_model_count upper-bounds the visible list.
+// Runs one half-wavefront per deferred model (two models per workgroup);
+// frame_model_count upper-bounds the visible list.
 @(private)
 vulkan_culling_dispatch_mesh :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -827,7 +828,10 @@ vulkan_culling_dispatch_mesh :: proc(
 	frame_index: int,
 ) -> bool {
 	count := u32(BF_GPU_STATE.module.gpu.frame_model_count)
-	return vulkan_culling_dispatch(cmd_buffer, .Mesh, pc_bytes, pc_size, frame_index, count)
+	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
+	models_per_group := max(workgroup / max(workgroup / 2, 1), 1)
+	groups := (count + models_per_group - 1) / models_per_group
+	return vulkan_culling_dispatch(cmd_buffer, .Mesh, pc_bytes, pc_size, frame_index, groups)
 }
 
 // Direct (chunkless) model pass, walking the transform->model link table.

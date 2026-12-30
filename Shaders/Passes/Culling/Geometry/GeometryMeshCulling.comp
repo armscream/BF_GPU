@@ -41,14 +41,26 @@ layout(set = 2, binding = 0) uniform sampler2D depthPyramid;
 #endif
 
 void bf_cull_body(FrameContextBuffer ctx) {
-    // Thread mapping: 1 WorkGroup = 1 Deferred Model, Local Threads = Meshes
-    uint localThreadId = gl_LocalInvocationID.x;
-
+    // Thread mapping: two Deferred Models share one wavefront workgroup; each
+    // model gets half the lanes for its meshes. Model-level loads are issued
+    // once per instruction for both models, halving the per-model instruction
+    // and scoreboard overhead while keeping enough warps in flight.
+    uint localThreadId;
+    uint meshStride;
     #ifdef ENABLE_WORK_GRAPH
+        localThreadId = gl_LocalInvocationID.x;
+        meshStride = gl_WorkGroupSize.x;
         uint rawEntityId = payloadIn.entityId;
         uint modelIndex = payloadIn.modelIndex;
     #else
-        uint jobIndex = gl_WorkGroupID.x;
+        uint wgSize = gl_WorkGroupSize.x;
+        uint lanesPerModel = max(wgSize / 2u, 1u);
+        uint localIndex = gl_LocalInvocationIndex;
+        uint modelSlot = localIndex / lanesPerModel;
+        uint modelsPerGroup = max(wgSize / lanesPerModel, 1u);
+        localThreadId = localIndex - modelSlot * lanesPerModel;
+        meshStride = lanesPerModel;
+        uint jobIndex = gl_WorkGroupID.x * modelsPerGroup + modelSlot;
         if (jobIndex >= GET_DISPATCH_CMD(ctx.data.modelCountBufferAddr).groupCountX) return;
         VisibleModelData modelData = GET_VISIBLE_MODEL(ctx.data.modelVisibleIndexBufferAddr, jobIndex);
         uint rawEntityId = modelData.entityId;
@@ -106,7 +118,7 @@ void bf_cull_body(FrameContextBuffer ctx) {
     vec2 screenRes = vec2(ctx.data.screenWidth, ctx.data.screenHeight);
 
     // 6. Collaborative Loop: Process all meshes of the current model
-    for (uint m = localThreadId; m < addrs.meshCount; m += gl_WorkGroupSize.x) {
+    for (uint m = localThreadId; m < addrs.meshCount; m += meshStride) {
     
         // Resolve local mesh collider (Handle animation frame data if skinned)
         GpuMeshCollider localMeshCollider = GET_MESH_COLLIDER(addrs.meshColliders, m);
