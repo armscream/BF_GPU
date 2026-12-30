@@ -192,27 +192,37 @@ vec3 bf_terrain_direct(
         // Swap the key to the moon once the sun is at/below the horizon, matching
         // Composite.frag; the resolved sun radiance is zero there.
         bool moonKey = proceduralSky && atmo.sunDir.y <= 0.02;
-        if (!moonKey) {
-            float shadow_sun = bf_sample_directional_shadow(
-                bfShadowMap, bfShadowMapDynamic, scb, worldPos, N, keyNoL, viewDepth, gl_FragCoord.xy, shadowTaps, shadowEnabled);
-            if ((ctx.data.skyFlags & 4u) != 0u) {
-                shadow_sun *= bf_cloud_shadow_visibility(ctx, worldPos, keyL, atmo);
+        bool doMoon = proceduralSky && moonNight > 0.001;
+        vec3 moonL = vec3(0.0, 1.0, 0.0);
+        vec3 moonRad = vec3(0.0);
+        float moonNoL = 0.0;
+        if (doMoon) {
+            moonL = bf_atmo_moon_dir(atmo);
+            moonRad = bf_atmo_moon_radiance(atmo) * moonNight * bf_atmo_moon_up(atmo);
+            moonNoL = max(dot(N, moonL), 0.0);
+        }
+        bool shadowSun = !moonKey;
+        bool shadowMoon = doMoon && moonKey;
+        float keyShadow = 1.0;
+        if (shadowSun || shadowMoon) {
+            vec3 shadowL = shadowMoon ? moonL : keyL;
+            float shadowNoL = shadowMoon ? moonNoL : keyNoL;
+            keyShadow = bf_sample_directional_shadow(
+                bfShadowMap, bfShadowMapDynamic, scb, worldPos, N, shadowNoL, viewDepth,
+                gl_FragCoord.xy, shadowTaps, shadowEnabled);
+            if (shadowSun && (ctx.data.skyFlags & 4u) != 0u) {
+                keyShadow *= bf_cloud_shadow_visibility(ctx, worldPos, keyL, atmo);
             }
+        }
+        if (shadowSun) {
             direct += bf_tl_eval_direct(
-                N, V, noV, keyL, keyRadiance, diffuse_color, F0, metallic, alphaR, shadow_sun,
+                N, V, noV, keyL, keyRadiance, diffuse_color, F0, metallic, alphaR, keyShadow,
                 anisotropy, tangent, bitangent);
         }
         // Procedural night key: moonlit terrain matches the moon-lit clouds. The
         // shadow map is fitted to the moon once moonKey is set.
-        if (proceduralSky && moonNight > 0.001) {
-            vec3 moonL = bf_atmo_moon_dir(atmo);
-            vec3 moonRad = bf_atmo_moon_radiance(atmo) * moonNight * bf_atmo_moon_up(atmo);
-            float moonShadow = 1.0;
-            if (moonKey) {
-                float moonNoL = max(dot(N, moonL), 0.0);
-                moonShadow = bf_sample_directional_shadow(
-                    bfShadowMap, bfShadowMapDynamic, scb, worldPos, N, moonNoL, viewDepth, gl_FragCoord.xy, shadowTaps, shadowEnabled);
-            }
+        if (doMoon) {
+            float moonShadow = shadowMoon ? keyShadow : 1.0;
             if ((ctx.data.skyFlags & 4u) != 0u) {
                 moonRad *= bf_cloud_shadow_visibility(ctx, worldPos, moonL, atmo);
             }
@@ -291,30 +301,13 @@ vec3 bf_terrain_direct(
     return direct;
 }
 
-// Diffuse ambient: the baked sky irradiance SH in procedural mode (falling back
-// to the analytic ambient before the probe exists), or the environment's
-// cosine-convolved irradiance cube in HDRI/Hybrid mode.
-vec3 bf_terrain_ambient_diffuse(FrameContextBuffer ctx, vec3 N, vec3 diffuse_color, float ao) {
-    bool proceduralSky = (ctx.data.skyFlags & 2u) != 0u;
-    if (proceduralSky) {
-        if (BF_BUFFER_PRESENT(ctx.data.skyIrradianceBufferAddr)) {
-            vec3 irr = bf_sky_irradiance(ctx, N);
-            if (dot(irr, irr) > 1e-8) return diffuse_color * irr * ao;
-        }
-        vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
-        return diffuse_color * skyAmbient * ao;
-    }
-    uint envIdx = ctx.data.activeEnvironmentIndex;
-    float ambient_scale = max(ctx.data.ambientStrength, 0.0);
-    vec3 irradiance = (envIdx == INVALID_INDEX)
-        ? bf_env_cube(bfEnvironment, envIdx, N, 8.0)
-        : texture(bfIrradiance, N).rgb;
-    return diffuse_color * irradiance * ao * ambient_scale;
-}
-
-vec3 bf_terrain_ambient_specular(
+// Ambient diffuse + specular in one pass: procedural mode evaluates the baked
+// sky irradiance SH for N and R together (one coefficient load, one atmosphere
+// resolve), or HDRI/Hybrid mode samples the environment cubes.
+void bf_terrain_ambient(
     FrameContextBuffer ctx, vec3 N, vec3 V, float NoV,
-    vec3 F0, float roughness, float ao, float water
+    vec3 diffuse_color, vec3 F0, float roughness, float ao, float water,
+    out vec3 out_diffuse, out vec3 out_specular
 ) {
     bool proceduralSky = (ctx.data.skyFlags & 2u) != 0u;
     uint envIdx = ctx.data.activeEnvironmentIndex;
@@ -322,15 +315,23 @@ vec3 bf_terrain_ambient_specular(
     vec3 R = reflect(-V, N);
     vec3 prefiltered;
     if (proceduralSky) {
+        vec3 skyAmbient = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
+        vec3 irr = skyAmbient;
+        prefiltered = skyAmbient;
         if (BF_BUFFER_PRESENT(ctx.data.skyIrradianceBufferAddr)) {
-            vec3 probe = bf_sky_irradiance(ctx, R);
-            if (dot(probe, probe) > 1e-8) prefiltered = probe;
-            else prefiltered = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
-        } else {
-            prefiltered = vec3(ctx.data.skyAmbientR, ctx.data.skyAmbientG, ctx.data.skyAmbientB);
+            Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctx);
+            vec3 skyIrr, skyProbe;
+            bf_sky_irradiance_pair_atmo(ctx, atmo, N, R, skyIrr, skyProbe);
+            if (dot(skyIrr, skyIrr) > 1e-8) irr = skyIrr;
+            if (dot(skyProbe, skyProbe) > 1e-8) prefiltered = skyProbe;
         }
+        out_diffuse = diffuse_color * irr * ao;
         ambient_scale = 1.0;
     } else {
+        vec3 irradiance = (envIdx == INVALID_INDEX)
+            ? bf_env_cube(bfEnvironment, envIdx, N, 8.0)
+            : texture(bfIrradiance, N).rgb;
+        out_diffuse = diffuse_color * irradiance * ao * ambient_scale;
         prefiltered = bf_env_cube(bfEnvironment, envIdx, R, roughness * 8.0);
     }
     vec2 ab = texture(bfBrdfLut, vec2(clamp(NoV, 0.001, 1.0), clamp(roughness, 0.0, 1.0))).rg;
@@ -345,7 +346,7 @@ vec3 bf_terrain_ambient_specular(
         float fresnel = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
         spec = mix(spec, waterSky * fresnel, clamp(water, 0.0, 1.0));
     }
-    return spec;
+    out_specular = spec;
 }
 
 #endif

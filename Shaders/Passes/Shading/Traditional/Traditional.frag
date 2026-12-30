@@ -513,26 +513,41 @@ void main() {
         // Swap the key to the moon once the sun is at/below the horizon, matching
         // Composite.frag; the resolved sun radiance is zero there.
         bool moonKey = proceduralSky && atmo.sunDir.y <= 0.02;
-        if (!moonKey) {
-            float shadow_sun = bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr, inWorldPos, n, keyNoL, viewDepth, gl_FragCoord.xy, int(ctxRef.data.shadowPcfTaps), ctxRef.data.shadowEnabled != 0u);
-            if ((ctxRef.data.skyFlags & 4u) != 0u) {
-                shadow_sun *= bf_cloud_shadow_visibility(ctxRef, inWorldPos, keyL, atmo);
+        bool doMoon = proceduralSky && moonNight > 0.001;
+        vec3 moonL = vec3(0.0, 1.0, 0.0);
+        vec3 moonRad = vec3(0.0);
+        float moonNoL = 0.0;
+        if (doMoon) {
+            moonL = bf_atmo_moon_dir(atmo);
+            moonRad = bf_atmo_moon_radiance(atmo) * moonNight * bf_atmo_moon_up(atmo);
+            moonNoL = max(dot(n, moonL), 0.0);
+        }
+        // The sun and moon shadow paths are mutually exclusive: sample the
+        // fitted key light once so the shader carries one PCSS call site here.
+        bool shadowSun = !moonKey;
+        bool shadowMoon = doMoon && moonKey;
+        float keyShadow = 1.0;
+        if (shadowSun || shadowMoon) {
+            vec3 shadowL = shadowMoon ? moonL : keyL;
+            float shadowNoL = shadowMoon ? moonNoL : keyNoL;
+            keyShadow = bf_sample_directional_shadow(
+                bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr,
+                inWorldPos, n, shadowNoL, viewDepth, gl_FragCoord.xy,
+                int(ctxRef.data.shadowPcfTaps), ctxRef.data.shadowEnabled != 0u);
+            if (shadowSun && (ctxRef.data.skyFlags & 4u) != 0u) {
+                keyShadow *= bf_cloud_shadow_visibility(ctxRef, inWorldPos, keyL, atmo);
             }
+        }
+        if (shadowSun) {
             direct += eval_direct_light(
                 n, V, NoV, keyL, keyRadiance,
-                diffuse_color, F0, metallic, alphaR, shadow_sun);
+                diffuse_color, F0, metallic, alphaR, keyShadow);
         }
         // Procedural night key: the moon lights the ground and props like a
         // cool directional sun, attenuated by the cloud deck. The shadow map is
         // fitted to the moon once moonKey is set, so it can shadow this term too.
-        if (proceduralSky && moonNight > 0.001) {
-            vec3 moonL = bf_atmo_moon_dir(atmo);
-            vec3 moonRad = bf_atmo_moon_radiance(atmo) * moonNight * bf_atmo_moon_up(atmo);
-            float moonShadow = 1.0;
-            if (moonKey) {
-                float moonNoL = max(dot(n, moonL), 0.0);
-                moonShadow = bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr, inWorldPos, n, moonNoL, viewDepth, gl_FragCoord.xy, int(ctxRef.data.shadowPcfTaps), ctxRef.data.shadowEnabled != 0u);
-            }
+        if (doMoon) {
+            float moonShadow = shadowMoon ? keyShadow : 1.0;
             if ((ctxRef.data.skyFlags & 4u) != 0u) {
                 moonRad *= bf_cloud_shadow_visibility(ctxRef, inWorldPos, moonL, atmo);
             }
@@ -610,12 +625,14 @@ void main() {
 	    // cube does not leave daytime geometry black.
 	    vec3 skyAmbient = vec3(ctxRef.data.skyAmbientR, ctxRef.data.skyAmbientG, ctxRef.data.skyAmbientB);
 	    vec3 skyIrr = vec3(0.0);
+	    vec3 skyProbe = vec3(0.0);
+	    vec3 R = reflect(-V, n);
 	    if (proceduralSky) {
 	        if (!haveAtmo) {
 	            atmo = bf_atmosphere_from_ctx(ctxRef);
 	            haveAtmo = true;
 	        }
-	        skyIrr = bf_sky_irradiance_atmo(ctxRef, n, atmo);
+	        bf_sky_irradiance_pair_atmo(ctxRef, atmo, n, R, skyIrr, skyProbe);
 	    }
 	    // A pure metal has no diffuse lobe, so skip the irradiance cube sample
 	    // entirely. `diffuse_color` is albedo * (1 - metallic).
@@ -633,21 +650,19 @@ void main() {
 
 	    // Specular IBL: prefiltered environment along the reflection vector,
 	    // scaled by the split-sum BRDF. Roughness picks the mip level, so a
-	    // rough metal blurs toward the average while a smooth one mirrors
-	    // the sky.
-	    vec3 R = reflect(-V, n);
+	    // rough metal blurs toward the average while a smooth one mirrors the
+	    // sky.
 	    vec3 prefiltered;
 	    vec2 ab = env_brdf_lut(NoV, roughness);
 	    // Horizon-aware specular occlusion: a high-roughness reflection is covered
 	    // by the same surface occlusion that attenuates diffuse IBL.
 	    float spec_ao = clamp(pow(NoV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
-		if (proceduralSky) {
-			vec3 probe = bf_sky_irradiance_atmo(ctxRef, R, atmo);
-			prefiltered = dot(probe, probe) > 1e-8 ? probe : skyAmbient;
-			ambient_scale = 1.0;
-		} else {
-			prefiltered = bf_env_cube(bfEnvironment, envIdx, R, roughness * envMaxLod);
-		}
+    if (proceduralSky) {
+        prefiltered = dot(skyProbe, skyProbe) > 1e-8 ? skyProbe : skyAmbient;
+        ambient_scale = 1.0;
+    } else {
+        prefiltered = bf_env_cube(bfEnvironment, envIdx, R, roughness * envMaxLod);
+    }
     vec3 specular_env = prefiltered * (F0 * ab.x + ab.y) * spec_ao * ambient_scale;
     if (water > 0.0) {
         // Standing water mirrors the sky with Fresnel instead of reading as

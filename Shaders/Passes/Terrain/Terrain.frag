@@ -272,8 +272,8 @@ void main() {
         		albedo, F0, metallic, roughness, alphaR,
         		0.0, vec3(0.0), vec3(0.0),
         		int(pc.terrain.shadow_pcf_taps), pc.terrain.shadow_enabled != 0u);
-    vec3 ambient = bf_terrain_ambient_diffuse(ctxRef, normal, albedo, 1.0);
-    vec3 specAmbient = bf_terrain_ambient_specular(ctxRef, normal, viewDir, NoV, F0, roughness, 1.0, water);
+    vec3 ambient, specAmbient;
+    bf_terrain_ambient(ctxRef, normal, viewDir, NoV, albedo, F0, roughness, 1.0, water, ambient, specAmbient);
     colour = direct + ambient + specAmbient;
 
     // Splatmap view: keep the normal lit surface and add the layer overlay. Base

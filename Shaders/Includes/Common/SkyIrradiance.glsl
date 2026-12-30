@@ -36,6 +36,30 @@ vec3 bf_sky_irradiance_atmo(FrameContextBuffer ctx, vec3 n, Bf_Atmosphere a) {
     return max(e, vec3(0.0)) * rawSun * bf_atmo_sky_sun_scale(a);
 }
 
+// Evaluates the irradiance probe for two directions in one pass, sharing the
+// SH coefficient loads and the sun scale between diffuse and specular.
+void bf_sky_irradiance_pair_atmo(
+    FrameContextBuffer ctx, Bf_Atmosphere a, vec3 d0, vec3 d1,
+    out vec3 e0, out vec3 e1
+) {
+    e0 = vec3(0.0);
+    e1 = vec3(0.0);
+    if (!BF_BUFFER_PRESENT(ctx.data.skyIrradianceBufferAddr)) return;
+    vec3 rawSun = vec3(ctx.data.sunRadianceX, ctx.data.sunRadianceY, ctx.data.sunRadianceZ);
+    if (dot(rawSun, rawSun) < 1e-8) return;
+    SkyIrradianceBuffer buf = ctx.data.skyIrradianceBufferAddr;
+    vec3 s0 = vec3(0.0);
+    vec3 s1 = vec3(0.0);
+    for (int k = 0; k < 9; ++k) {
+        vec4 c = buf.data[k];
+        s0 += c.rgb * bf_sh_basis(k, d0);
+        s1 += c.rgb * bf_sh_basis(k, d1);
+    }
+    float sunScale = bf_atmo_sky_sun_scale(a);
+    e0 = max(s0, vec3(0.0)) * rawSun * sunScale;
+    e1 = max(s1, vec3(0.0)) * rawSun * sunScale;
+}
+
 vec3 bf_sky_irradiance(FrameContextBuffer ctx, vec3 n) {
     return bf_sky_irradiance_atmo(ctx, n, bf_atmosphere_from_ctx(ctx));
 }
