@@ -60,6 +60,7 @@ Vulkan_Traditional_State :: struct {
 	// Debug pipelines (DEBUG only): wireframe (fillModeNonSolid) and overdraw.
 	pipeline_wireframe_opaque:      rawptr,
 	pipeline_wireframe_transparent: rawptr,
+	wireframe_fragment_shader:      rawptr,
 	pipeline_overdraw:              rawptr,
 	overdraw_shader:                rawptr,
 	// Lazy-variant build outcomes; a failure latches until teardown so a missing
@@ -463,6 +464,7 @@ vulkan_traditional_destroy_pipelines :: proc() {
 		state.fragment_early_shader,
 		state.depth_prepass_shader,
 		state.overdraw_shader,
+		state.wireframe_fragment_shader,
 		state.outline_mark_shader,
 		state.outline_composite_vertex,
 		state.outline_composite_fragment,
@@ -485,6 +487,7 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	state.pipeline_depth_prepass_single_static = nil
 	state.pipeline_wireframe_opaque      = nil
 	state.pipeline_wireframe_transparent = nil
+	state.wireframe_fragment_shader      = nil
 	state.pipeline_overdraw              = nil
 	state.pipeline_outline_mark          = nil
 	state.pipeline_outline_composite     = nil
@@ -1438,12 +1441,31 @@ vulkan_traditional_build_wireframe_pipelines :: proc() -> bool {
 			return false
 		}
 
+		// The view only draws flat white edges; the dedicated fragment stage avoids
+		// running the full shading program in a no-cull LINE pipeline, which
+		// crashes the NVIDIA driver's background thread on dense foliage scenes.
+		// It also keeps material sampling and virtual-texture requests out of the
+		// debug view.
+		wire_frag := state.wireframe_fragment_shader
+		if wire_frag == nil {
+			wire_frag = vulkan_backend_compile_shader_impl(
+				strings.clone_to_cstring("Passes/Debug/Wireframe.frag", context.temp_allocator),
+				"fragment",
+			)
+			if wire_frag == nil {
+				log.warn("[BF_GPU/Vulkan] traditional: wireframe fragment shader unavailable; wireframe disabled")
+				state.wireframe_failed = true
+				return false
+			}
+			state.wireframe_fragment_shader = wire_frag
+		}
+
 		color_formats := [1]vk.Format{BF_GPU_STATE.vulkan.post_chain.hdr.format}
 		set_layouts := vulkan_descriptor_pipeline_layouts()
 		samples := vulkan_traditional_msaa_samples()
 		base := Graphics_Pipeline_Description {
 			vertex_shader          = state.vertex_shader,
-			fragment_shader        = state.fragment_shader,
+			fragment_shader        = wire_frag,
 			push_constant_size     = TR_PC_BYTE_SIZE,
 			descriptor_set_layouts = set_layouts,
 			color_formats          = color_formats[:],
