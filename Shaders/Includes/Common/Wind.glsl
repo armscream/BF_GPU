@@ -64,23 +64,54 @@ vec3 bf_wind_field_sample(FrameContextBuffer ctx, vec2 worldXZ, out float gust) 
     return vec3(c.x, c.y, gust);
 }
 
+// Macro wind of the single 128 m cell containing worldXZ: one storage read
+// with no bilinear fetch. Foliage samples this once per plant and derives
+// per-plant/per-limb motion variation from stateless spatial hashes, so the
+// whole plant shares one cheap macro wind lookup.
+vec3 bf_wind_field_cell_sample(FrameContextBuffer ctx, vec2 worldXZ, out float gust) {
+    gust = 1.0;
+    vec2 fallback = vec2(ctx.data.skyWindX, ctx.data.skyWindZ);
+    if (ctx.data.windFieldValid == 0u || !BF_BUFFER_PRESENT(ctx.data.windFieldBufferAddr)) {
+        return vec3(fallback, 1.0);
+    }
+    uint size = ctx.data.windFieldSize;
+    if (size == 0u) return vec3(fallback, 1.0);
+    vec2 cell = (worldXZ - vec2(ctx.data.windFieldOriginX, ctx.data.windFieldOriginZ)) /
+        max(ctx.data.windFieldCellSize, 0.001);
+    int n = int(size);
+    if (cell.x < 0.0 || cell.y < 0.0 || cell.x >= float(n) || cell.y >= float(n)) {
+        return vec3(fallback, 1.0);
+    }
+    int x = clamp(int(floor(cell.x)), 0, n - 1);
+    int y = clamp(int(floor(cell.y)), 0, n - 1);
+    WindFieldBuffer field = ctx.data.windFieldBufferAddr;
+    vec4 c = field.data[y * n + x];
+    gust = max(c.z, 0.05);
+    return vec3(c.x, c.y, gust);
+}
+
 // Stateless gust pulses seeded per coarse world cell: a slow breath, fast
-// variation and a random train of gust fronts. Each front attacks quickly and
-// relaxes quicker; the floor stops very strong wind from relaxing.
+// variation and a random train of gust fronts. Gust fronts scale with wind
+// energy so calm air keeps a nearly steady breeze while strong wind gets wide,
+// slow swells instead of sudden jolts.
 float bf_wind_gust(float field_gust, vec3 worldPos, float gustTime, int seedExtra, float coherence) {
     int gustSeed = floatBitsToInt(worldPos.x) ^ floatBitsToInt(worldPos.z) ^ seedExtra;
-    float slowGust = bf_wind_noise1(gustTime * 0.35, gustSeed);
-    float fastGust = bf_wind_noise1(gustTime * 1.9, gustSeed + 1009);
-    float slotCoord = gustTime * 0.6 + slowGust * 0.5;
+    float slowGust = bf_wind_noise1(gustTime * 0.30, gustSeed);
+    float fastGust = bf_wind_noise1(gustTime * 1.40, gustSeed + 1009);
+    float slotCoord = gustTime * 0.40 + slowGust * 0.35;
     float slotIndex = floor(slotCoord);
     float slotPhase = slotCoord - slotIndex;
     float slotRand = bf_wind_hash1(int(slotIndex) + gustSeed + 211);
-    float slotAmp = 0.2 + 0.8 * slotRand;
-    float attackT = bf_wind_smoother01(slotPhase / 0.10);
-    float releaseT = 1.0 - bf_wind_smoother01((slotPhase - 0.10) / 0.08);
+    float slotAmp = 0.35 + 0.65 * slotRand;
+    // Wide attack/release: a full swell takes about a second, not a flicker.
+    float attackT = bf_wind_smoother01(slotPhase / 0.34);
+    float releaseT = 1.0 - bf_wind_smoother01((slotPhase - 0.34) / 0.46);
     float gustPulse = attackT * releaseT * slotAmp;
-    float temporalGust = 0.75 + 0.30 * slowGust +
-        0.95 * gustPulse * (0.6 + 0.4 * fastGust) + 0.12 * (fastGust - 0.5);
+    // Near-calm air drops the pulse train almost entirely.
+    float gustScale = smoothstep(0.15, 0.85, coherence);
+    float temporalGust = 0.94 + 0.16 * (slowGust - 0.5) * (0.4 + 0.6 * gustScale) +
+        0.34 * gustPulse * (0.7 + 0.3 * fastGust) * gustScale +
+        0.05 * (fastGust - 0.5) * gustScale;
     float gustFloor = mix(0.25, 0.75, coherence);
     return max(field_gust * temporalGust, gustFloor);
 }
@@ -129,8 +160,8 @@ vec3 bf_wind_sample_at(FrameContextBuffer ctx, vec3 worldPos, float time) {
 vec2 bf_wind_advect(vec2 wind, float time) {
     // Same slow/fast gust tempo as bf_wind_gust so cloud drift and precipitation
     // speed up and slow down together instead of oscillating out of phase.
-    float slow = bf_wind_noise1(time * 0.35, 401) - 0.5;
-    float fast = bf_wind_noise1(time * 1.9, 977) - 0.5;
+    float slow = bf_wind_noise1(time * 0.30, 401) - 0.5;
+    float fast = bf_wind_noise1(time * 1.40, 977) - 0.5;
     return wind * (time + slow * 1.2 + fast * 0.35);
 }
 
