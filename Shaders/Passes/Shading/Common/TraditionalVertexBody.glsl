@@ -202,6 +202,7 @@ void main() {
     mat4 meshInstanceMat = mat4(1.0);
     vec3 instanceWindPivot = vec3(0.0);
     uint instanceWindPacked = 0u;
+    uint instanceWindExtra = 0u;
     if (BF_BUFFER_PRESENT(addrs.meshInstances)) {
         GpuMeshInstance meshInstance = addrs.meshInstances.data[meshInstanceIndex];
         meshInstanceMat = meshInstance.transform;
@@ -213,6 +214,7 @@ void main() {
 #endif
         instanceWindPivot = meshInstance.windPivot;
         instanceWindPacked = meshInstance.windPacked;
+        instanceWindExtra = meshInstance.windExtra;
         hasMeshInstance = true;
     }
 
@@ -223,7 +225,7 @@ void main() {
     // 432-byte CameraComponent (six matrices + frustum planes) per vertex; here
     // the draw only needs one matrix, so read that field of the buffer reference
     // directly.
-    uint cameraDenseIndex = GET_SPARSE_INDEX(ctxRef.data.cameraSparseMapBufferAddr, ctxRef.data.activeCameraEntity);
+    uint cameraDenseIndex = ctxRef.data.activeCameraDense;
 
     // 6. Evaluate Static Hierarchy (Default pose)
     //
@@ -387,7 +389,7 @@ void main() {
     bf_apply_foliage_wind(
         ctxRef, addrs, transform.transform, finalModelMat, realVertexIndex,
         hasMeshInstance, meshInstanceMat, instanceWindPivot, instanceWindPacked,
-        windDetail, windWorldPos, windNormal
+        instanceWindExtra, windDetail, windWorldPos, windNormal
     );
     worldPos = vec4(windWorldPos, 1.0);
     // The shadow pass reuses this shader with the cascade's light view-projection.

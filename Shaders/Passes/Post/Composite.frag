@@ -188,7 +188,7 @@ vec3 bf_light_complexity() {
 
     // Resolve the cluster the pixel would shade from: same tile divide as the
     // shading pass, plus the exponential slice reconstructed from scene depth.
-    uint camDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint camDense = ctx.data.activeCameraDense;
     if (camDense == INVALID_INDEX) return vec3(0.0);
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, camDense);
 
@@ -386,7 +386,7 @@ void main() {
     CameraComponent cam;
     vec3 worldPos = vec3(0.0);
     if (need_camera) {
-        dense = GET_SPARSE_INDEX(fogCtx.data.cameraSparseMapBufferAddr, fogCtx.data.activeCameraEntity);
+        dense = fogCtx.data.activeCameraDense;
         if (dense != INVALID_INDEX) {
             cam = GET_CAMERA(fogCtx.data.cameraBufferAddr, dense);
             worldPos = ReconstructWorldPosition(sampleUV, sceneDepth, cam.viewProjVulkanInv);

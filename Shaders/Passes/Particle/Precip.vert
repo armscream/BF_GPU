@@ -54,7 +54,7 @@ void main() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint precipType = ctx.data.weatherPrecipType;
     float intensity = clamp(ctx.data.weatherPrecipIntensity, 0.0, 1.0);
-    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint dense = ctx.data.activeCameraDense;
     if (dense == INVALID_INDEX) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;

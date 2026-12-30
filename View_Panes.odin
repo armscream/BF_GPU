@@ -285,6 +285,8 @@ render_record_view_begin :: proc(rec: ^Frame_Recorder) -> bool {
 	ctx.active_camera_entity = pane.entity
 	ctx.cull_camera_entity = pane.entity
 	ctx.main_camera_entity = pane.entity
+	ctx.active_camera_dense = pane.dense
+	ctx.cull_camera_dense = pane.dense
 	if ctx.cluster_near > 0 || ctx.cluster_far > 0 {
 		near_z, far_z := forward_plus_cluster_range(&s.gpu)
 		ctx.cluster_near = near_z

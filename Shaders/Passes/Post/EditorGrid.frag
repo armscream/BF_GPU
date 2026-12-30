@@ -35,7 +35,7 @@ float axis_line(float distance, float px_per_unit) {
 void main() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     if (ctx.data.activeCameraEntity == INVALID_INDEX) discard;
-    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint dense = ctx.data.activeCameraDense;
     if (dense == INVALID_INDEX) discard;
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 

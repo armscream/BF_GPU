@@ -31,7 +31,7 @@ void main() {
     vec3 rgb = vec3(0.0);
     float transmittance = 1.0;
 
-    uint camDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint camDense = ctx.data.activeCameraDense;
     if (camDense != INVALID_INDEX) {
         CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, camDense);
         Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);

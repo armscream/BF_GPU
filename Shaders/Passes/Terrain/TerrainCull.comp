@@ -105,7 +105,7 @@ void main() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint cameraIdx = INVALID_INDEX;
     if (ctx.data.cullCameraEntity != INVALID_INDEX) {
-        cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
+        cameraIdx = ctx.data.cullCameraDense;
     }
     if (cameraIdx == INVALID_INDEX) {
         if (tid == 0u) {

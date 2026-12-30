@@ -49,7 +49,7 @@ void main() {
     if (gl_InstanceIndex >= pc.count) return;
 
     FrameContextBuffer ctx = pc.frameCtx;
-    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint dense = ctx.data.activeCameraDense;
     if (dense == INVALID_INDEX) return;
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 

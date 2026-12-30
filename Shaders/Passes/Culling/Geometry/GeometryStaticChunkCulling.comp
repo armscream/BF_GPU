@@ -57,7 +57,7 @@ void bf_cull_body(FrameContextBuffer ctx) {
     StaticChunk chunk = GET_STATIC_CHUNK(ctx.data.staticChunkDataBufferAddr, chunkId);
 
     // 2. Resolve Main Camera data
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
+    uint cameraIdx = ctx.data.cullCameraDense;
     CullCamera camera = LoadCullCamera(ctx.data.cameraBufferAddr, cameraIdx);
 
     // 3. Frustum Culling Test

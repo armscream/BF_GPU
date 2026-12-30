@@ -187,7 +187,7 @@ vec4 bf_height_fog_term(
     float squallIntensity = clamp(ctx.data.weatherSquall, 0.0, 1.0) * weatherBlend;
     if (density <= 0.0 && aerosolDensity <= 0.0 && !localFallback &&
         driftIntensity <= 0.001 && squallIntensity <= 0.001) return vec4(0.0, 0.0, 0.0, 1.0);
-    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint dense = ctx.data.activeCameraDense;
     if (dense == INVALID_INDEX) return vec4(0.0, 0.0, 0.0, 1.0);
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 

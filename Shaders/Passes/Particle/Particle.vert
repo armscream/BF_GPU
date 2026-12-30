@@ -28,7 +28,7 @@ void main() {
     outColour = vec4(0.0);
 
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
-    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint dense = ctx.data.activeCameraDense;
     if (dense == INVALID_INDEX) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;

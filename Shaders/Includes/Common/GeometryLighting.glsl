@@ -216,7 +216,7 @@ vec4 bf_shade_geometry(vec3 worldPos, Geometry_Surface s) {
     // cluster lookup needs. Fetched once so the light loop and the cluster
     // resolve share the same camera.
     vec3 V = vec3(0.0, 0.0, 1.0);
-    uint camDense = GET_SPARSE_INDEX(ctxRef.data.cameraSparseMapBufferAddr, ctxRef.data.activeCameraEntity);
+    uint camDense = ctxRef.data.activeCameraDense;
     bool hasCamera = camDense != INVALID_INDEX;
     float viewDepth = 0.0;
     // Cluster depth bounds are decoupled from the camera planes; the host caps

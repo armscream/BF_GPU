@@ -1610,6 +1610,14 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	// mirror that uploads with the instance list.
 	s.frame_ctx.frame_ctx.instance_meta_valid = 1
 
+	// Resolve camera sparse-map indices once per frame so vertex, fragment,
+	// culling and post shaders can read the dense index directly.
+	{{
+		fc := &s.frame_ctx.frame_ctx
+		fc.active_camera_dense = sparse_map_dense(&s.gpu.sparse.cameras, s.gpu.frame_active_camera_entity)
+		fc.cull_camera_dense = sparse_map_dense(&s.gpu.sparse.cameras, s.gpu.frame_cull_camera_entity)
+	}}
+
 	// Time is frame-indexed at 60 Hz so captures are deterministic.
 	{
 		fc := &s.frame_ctx.frame_ctx

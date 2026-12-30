@@ -1397,9 +1397,18 @@ Gpu_Frame_Global_Context :: struct {
 	sky_moon_dir_y:                 f32,
 	sky_moon_dir_z:                 f32,
 	_sky_moon_dir_pad:              f32,
+
+	// Resolved camera dense indices cached on the host so shaders skip the
+	// entity -> sparse-map lookup. INVALID_INDEX when the camera is unavailable.
+	active_camera_dense:            u32,
+	cull_camera_dense:              u32,
+	camera_dense_pad0:              u32,
+	camera_dense_pad1:              u32,
 }
 
-#assert(size_of(Gpu_Frame_Global_Context) == 2176)
+#assert(size_of(Gpu_Frame_Global_Context) == 2192)
+#assert(offset_of(Gpu_Frame_Global_Context, active_camera_dense) == 2172)
+#assert(offset_of(Gpu_Frame_Global_Context, cull_camera_dense) == 2176)
 #assert(offset_of(Gpu_Frame_Global_Context, forward_plus_full_pool) == 1872)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_time) == 1880)
 #assert(offset_of(Gpu_Frame_Global_Context, weather_ambient_temp_c) == 1884)

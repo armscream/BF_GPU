@@ -83,7 +83,7 @@ void main() {
     if (alpha <= 0.001) discard;
 
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
-    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint dense = ctx.data.activeCameraDense;
     float soft = 1.0;
     if (dense != INVALID_INDEX) {
         CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);

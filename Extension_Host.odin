@@ -1298,6 +1298,7 @@ extension_scene_patch_context :: proc(
 			if d := sparse_map_dense(&BF_GPU_STATE.module.gpu.sparse.cameras, desc.camera_entity); d != INVALID_INDEX {
 				camera_dense = d
 				patched.active_camera_entity = desc.camera_entity
+				patched.active_camera_dense = d
 			}
 		}
 	}
@@ -1587,8 +1588,9 @@ extension_host_composite_view :: proc(desc: ^Extension_Composite_Desc) -> bool {
 			patched.tile_count_x = (max(w, 1) + FORWARD_PLUS_TILE_SIZE - 1) / FORWARD_PLUS_TILE_SIZE
 			patched.tile_count_y = (max(h, 1) + FORWARD_PLUS_TILE_SIZE - 1) / FORWARD_PLUS_TILE_SIZE
 			if desc.camera_entity != 0 && desc.camera_entity != INVALID_INDEX {
-				if sparse_map_dense(&BF_GPU_STATE.module.gpu.sparse.cameras, desc.camera_entity) != INVALID_INDEX {
+				if d := sparse_map_dense(&BF_GPU_STATE.module.gpu.sparse.cameras, desc.camera_entity); d != INVALID_INDEX {
 					patched.active_camera_entity = desc.camera_entity
+					patched.active_camera_dense = d
 				}
 			}
 			if desc.disable_forward_plus {

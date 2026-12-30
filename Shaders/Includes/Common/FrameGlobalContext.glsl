@@ -564,6 +564,12 @@ struct FrameGlobalContext {
 	    float skyMoonDirY;
 	    float skyMoonDirZ;
 	    float skyMoonDirPad;
+
+	    // Host-resolved active/cull camera dense indices (INVALID_INDEX if absent).
+	    uint activeCameraDense;
+	    uint cullCameraDense;
+	    uint cameraDensePad0;
+	    uint cameraDensePad1;
 	};
 
 #ifndef __cplusplus

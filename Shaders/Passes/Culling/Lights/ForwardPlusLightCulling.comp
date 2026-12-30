@@ -410,7 +410,7 @@ void main() {
 
     // Resolve the camera the traditional pass shades from. Falling back to the
     // main camera keeps the grid valid while the active camera is re-authored.
-    uint cameraDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint cameraDense = ctx.data.activeCameraDense;
     if (cameraDense == INVALID_INDEX) {
         cameraDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.mainCameraEntity);
     }

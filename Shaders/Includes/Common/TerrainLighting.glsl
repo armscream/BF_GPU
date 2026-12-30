@@ -130,7 +130,7 @@ vec3 bf_terrain_direct(
     float anisotropy, vec3 tangent, vec3 bitangent,
     int shadowTaps, bool shadowEnabled
 ) {
-    uint camDense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint camDense = ctx.data.activeCameraDense;
     bool hasCamera = camDense != INVALID_INDEX;
     float viewDepth = 0.0;
     float clusterNear = ctx.data.clusterNear;

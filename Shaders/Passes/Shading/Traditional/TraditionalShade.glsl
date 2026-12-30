@@ -146,7 +146,7 @@ void main() {
     // Near-camera leaf-card dissolve plus the grazing-angle edge dissolve.
     float foliageFade = inFoliageFade;
     if (inFoliageCard != 0u) {
-        uint fadeCam = GET_SPARSE_INDEX(ctxRef.data.cameraSparseMapBufferAddr, ctxRef.data.activeCameraEntity);
+        uint fadeCam = ctxRef.data.activeCameraDense;
         if (fadeCam != INVALID_INDEX) {
             vec3 fadeEye = (ctxRef.data.cameraBufferAddr).data[fadeCam].eye.xyz;
             foliageFade *= bf_foliage_grazing_fade(inWorldPos, fadeEye);

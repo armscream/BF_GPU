@@ -39,7 +39,7 @@ void main() {
     // Match the shading pass's foliage near-camera + grazing-angle dissolve.
     float foliageFade = inFoliageFade;
     if (inFoliageCard != 0u) {
-        uint fadeCam = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+        uint fadeCam = ctx.data.activeCameraDense;
         if (fadeCam != INVALID_INDEX) {
             vec3 fadeEye = (ctx.data.cameraBufferAddr).data[fadeCam].eye.xyz;
             foliageFade *= bf_foliage_grazing_fade(inWorldPos, fadeEye);
@@ -51,24 +51,28 @@ void main() {
     // Missing material: Traditional.frag draws it opaque, so keep the depth.
     if (material_id == INVALID_INDEX) return;
 
-    Material mat = GET_MATERIAL(ctx.data.materialBufferAddr, material_id);
+    // Read only the fields this pass tests; opaque non-alpha materials no
+    // longer pull the whole 144-byte Material record per fragment.
+    MaterialBuffer materials = ctx.data.materialBufferAddr;
+    uint materialFlags = materials.data[material_id].packedFlags;
 
     // Transparent geometry is drawn by the sorted blended pass after this one.
-    if (IS_TRANSPARENT(mat)) return;
+    if (HAS_FLAG(materialFlags, 1)) return;
 
     // Under MSAA, opted-in A2C materials get per-sample depth from the shading
     // pass; a depth-only prepass cannot express coverage, so leave their depth
     // unwritten there. Outside MSAA they are an ordinary hard-discarded opaque.
     const uint BF_SHADING_ALPHA_TO_COVERAGE = 4u;
-    if ((pc.shadingFlags & BF_SHADING_ALPHA_TO_COVERAGE) != 0u && IS_ALPHA_TO_COVERAGE(mat)) discard;
+    if ((pc.shadingFlags & BF_SHADING_ALPHA_TO_COVERAGE) != 0u && HAS_FLAG(materialFlags, 3)) discard;
 
     // Only alpha-tested materials can discard. Sampling the albedo for an
     // opaque material would be a needless bindless fetch across the whole
     // prepass, which is measurable on integrated GPUs.
-    if (IS_ALPHA_TESTED(mat)) {
-        float alpha = mat.color.a;
-        if (HAS_ALBEDO_TEX(mat)) {
-            alpha *= SAMPLE_MATERIAL_TEXTURE(mat.albedoTexture, inUV * mat.uvScale).a;
+    if (HAS_FLAG(materialFlags, 2)) {
+        float alpha = materials.data[material_id].color.a;
+        uint albedoTexture = materials.data[material_id].albedoTexture;
+        if (HAS_VALID_TEXTURE(albedoTexture)) {
+            alpha *= SAMPLE_MATERIAL_TEXTURE(albedoTexture, inUV * materials.data[material_id].uvScale).a;
         }
         if (alpha < 0.5) discard;
     }

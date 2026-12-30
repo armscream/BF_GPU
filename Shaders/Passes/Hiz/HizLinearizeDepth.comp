@@ -29,7 +29,7 @@ void main() {
 
     // Linearize with the camera that rendered the depth (active), matching the
     // camera the culling passes project with.
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint cameraIdx = ctx.data.activeCameraDense;
     if (cameraIdx == INVALID_INDEX) {
         // No resolvable active camera (early / invalid frame). Store far depth so
         // the occlusion test below stays conservative instead of reading a

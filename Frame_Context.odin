@@ -480,6 +480,9 @@ update_frame_scalar_state :: proc(
 	fc.main_camera_entity   = main_camera
 	fc.active_camera_entity = active_camera
 	fc.cull_camera_entity   = cull_camera
+	// Renderer resolves the dense indices after this scalar pass.
+	fc.active_camera_dense  = INVALID_INDEX
+	fc.cull_camera_dense    = INVALID_INDEX
 
 	fc.global_indirect_command_count     = indirect_cmd_count
 	fc.global_traditional_commands_count = traditional_cmd_count

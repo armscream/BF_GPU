@@ -46,7 +46,7 @@ void main() {
     if (ctx.data.activeCameraEntity == INVALID_INDEX) {
         return;
     }
-    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint dense = ctx.data.activeCameraDense;
     if (dense == INVALID_INDEX) {
         return;
     }

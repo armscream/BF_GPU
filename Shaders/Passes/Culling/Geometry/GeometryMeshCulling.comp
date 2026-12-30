@@ -41,10 +41,10 @@ layout(set = 2, binding = 0) uniform sampler2D depthPyramid;
 #endif
 
 void bf_cull_body(FrameContextBuffer ctx) {
-    // Thread mapping: two Deferred Models share one wavefront workgroup; each
-    // model gets half the lanes for its meshes. Model-level loads are issued
-    // once per instruction for both models, halving the per-model instruction
-    // and scoreboard overhead while keeping enough warps in flight.
+    // Thread mapping: four Deferred Models share one wavefront workgroup; each
+    // model gets a quarter of the lanes for its meshes. Model-level loads are
+    // issued once per instruction for all four models, cutting the per-model
+    // instruction and scoreboard overhead while keeping enough warps in flight.
     uint localThreadId;
     uint meshStride;
     #ifdef ENABLE_WORK_GRAPH
@@ -54,7 +54,7 @@ void bf_cull_body(FrameContextBuffer ctx) {
         uint modelIndex = payloadIn.modelIndex;
     #else
         uint wgSize = gl_WorkGroupSize.x;
-        uint lanesPerModel = max(wgSize / 2u, 1u);
+        uint lanesPerModel = max(wgSize / 4u, 1u);
         uint localIndex = gl_LocalInvocationIndex;
         uint modelSlot = localIndex / lanesPerModel;
         uint modelsPerGroup = max(wgSize / lanesPerModel, 1u);
@@ -81,7 +81,7 @@ void bf_cull_body(FrameContextBuffer ctx) {
 
     // Cull against the cull camera: the active camera normally, or the frozen
     // synthetic camera while the CullingBounds snapshot is pinned.
-    uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
+    uint cameraIdx = ctx.data.cullCameraDense;
     CullCamera camera = LoadCullCamera(ctx.data.cameraBufferAddr, cameraIdx);
 
     // 4. Resolve Model allocation and addresses

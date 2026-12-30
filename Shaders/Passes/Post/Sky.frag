@@ -107,7 +107,7 @@ void main() {
     CameraComponent cam;
     bool has_camera = false;
     if (ctx.data.activeCameraEntity != INVALID_INDEX) {
-        uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+        uint dense = ctx.data.activeCameraDense;
         if (dense != INVALID_INDEX) {
             cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
             has_camera = true;

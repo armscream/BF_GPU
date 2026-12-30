@@ -44,7 +44,7 @@ void main() {
         outColor = vec4(0.0);
         return;
     }
-    uint dense = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.activeCameraEntity);
+    uint dense = ctx.data.activeCameraDense;
     if (dense == INVALID_INDEX) {
         outColor = vec4(0.0);
         return;
