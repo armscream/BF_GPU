@@ -182,6 +182,7 @@ gpu_skin_now :: proc(gpu: ^GPU_Scene) -> f32 {
 
 gpu_model_skin_index :: proc(gpu: ^GPU_Scene, model: GPU_Model_ID) -> u32 {
 	if gpu == nil do return Gpu_SKIN_MODEL_ROOT
+	if model == GPU_MODEL_INVALID do return Gpu_SKIN_MODEL_ROOT
 	if u32(model) >= u32(len(gpu.model_addresses.data)) do return Gpu_SKIN_MODEL_ROOT
 	return gpu.model_addresses.data[u32(model)].skin_model_index
 }

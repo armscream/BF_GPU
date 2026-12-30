@@ -936,7 +936,7 @@ sparse_map_release :: proc(m: ^Sparse_Map, entity, dense: u32) {
 		if m.dense_to_entity[dense] != entity do return
 		m.dense_to_entity[dense] = INVALID_INDEX
 	}
-	if int(entity) < len(m.entity_to_dense) && m.entity_to_dense[entity] != INVALID_INDEX {
+	if int(entity) < len(m.entity_to_dense) && m.entity_to_dense[entity] == dense {
 		m.entity_to_dense[entity] = INVALID_INDEX
 		if m.live_entity_count > 0 do m.live_entity_count -= 1
 	}
@@ -960,17 +960,17 @@ gpu_scene_update :: proc(
 
 	gpu_scene_reserve(gpu, len(scene.instances))
 
-	// Removals first: retired slots cannot be reused before next extraction, so
-	// clearing before writing keeps stale entities out of sparse maps.
+	// Removals run after writes so a stale slot swept for a reused entity index
+	// cannot clear the new generation's per-entity state or sparse mapping.
 	slot_begin := time.tick_now()
-	for removal in scene.removed {
-		gpu_scene_clear_slot(gpu, removal)
-	}
 	for id in scene.added {
 		gpu_scene_write_slot(gpu, scene, store, id)
 	}
 	for id in scene.updated {
 		gpu_scene_write_slot(gpu, scene, store, id)
+	}
+	for removal in scene.removed {
+		gpu_scene_clear_slot(gpu, removal)
 	}
 
 	gpu_scene_mark_dirty(gpu, scene)
@@ -2027,6 +2027,15 @@ gpu_scene_clear_slot :: proc(gpu: ^GPU_Scene, removal: Render_Removal) {
 	sparse_map_release(&gpu.sparse.transforms, entity_index, slot)
 	sparse_map_release(&gpu.sparse.models, entity_index, slot)
 
+	// A newer generation may already own this entity index; keep its skin /
+	// look-at / rig state instead of clearing it with the stale slot.
+	owns_entity := true
+	if int(entity_index) < len(gpu.sparse.transforms.entity_to_dense) {
+		owner := gpu.sparse.transforms.entity_to_dense[entity_index]
+		if owner != INVALID_INDEX && owner != slot do owns_entity = false
+	}
+	if !owns_entity do return
+
 	if int(entity_index) < len(gpu.skin_instance_sparse) {
 		gpu.skin_instance_sparse[entity_index] = INVALID_INDEX
 	}
@@ -2432,7 +2441,10 @@ gpu_scene_update_counts :: proc(
 		gpu.bucket_counts[:],
 	)
 	gpu.frame_model_count = scene.live_count
-	gpu.frame_all_transforms = scene.live_count
+	// Render slots are persistent and sparse (a scene that streamed in a whole
+	// map keeps high slot indices after most of it unloads), so the GPU culling
+	// passes must walk the whole slot span, not just live_count entries.
+	gpu.frame_all_transforms = u32(len(scene.instances))
 	gpu.frame_static_transforms = scene.static_count
 	gpu.frame_instance_slots = u32(len(scene.instances))
 	gpu.frame_pending_assets = scene.pending_asset_count

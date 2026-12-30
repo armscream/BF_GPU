@@ -834,7 +834,8 @@ vulkan_culling_dispatch_mesh :: proc(
 	return vulkan_culling_dispatch(cmd_buffer, .Mesh, pc_bytes, pc_size, frame_index, groups)
 }
 
-// Direct (chunkless) model pass, walking the transform->model link table.
+// Direct model pass, walking the transform->model link table across every
+// render slot (slots are sparse, so the live count is not the slot span).
 @(private)
 vulkan_culling_dispatch_model :: proc(
 	cmd_buffer: vk.CommandBuffer,
@@ -842,7 +843,7 @@ vulkan_culling_dispatch_model :: proc(
 	pc_size: u32,
 	frame_index: int,
 ) -> bool {
-	count := u32(BF_GPU_STATE.module.gpu.frame_model_count)
+	count := max(u32(BF_GPU_STATE.module.gpu.frame_all_transforms), u32(BF_GPU_STATE.module.gpu.frame_model_count))
 	workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
 	groups := (count + workgroup - 1) / workgroup
 	return vulkan_culling_dispatch(cmd_buffer, .Model, pc_bytes, pc_size, frame_index, groups)

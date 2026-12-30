@@ -1626,7 +1626,11 @@ render_scene_sweep :: proc(scene: ^Render_Scene) -> u32 {
 			scene.static_count -= 1
 		}
 		if instance.entity.ix >= 0 && instance.entity.ix < len(scene.entity_to_instance) {
-			scene.entity_to_instance[instance.entity.ix] = RENDER_INSTANCE_INVALID
+			// A new generation can reuse the index while this stale slot is still
+			// live; only retire the mapping when it still points at this slot.
+			if scene.entity_to_instance[instance.entity.ix] == id {
+				scene.entity_to_instance[instance.entity.ix] = RENDER_INSTANCE_INVALID
+			}
 		}
 		append(&scene.free_slots, u32(index))
 

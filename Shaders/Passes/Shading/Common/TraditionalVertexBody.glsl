@@ -261,6 +261,11 @@ void main() {
                     skin_decode_indices(skin, skinIdx);
                     skin_decode_weights(skin, skinW);
                     {
+                        // Any influence from a hidden bone removes the vertex: in
+                        // first person the neck/head boundary blends into Spine2 /
+                        // shoulder weights, and those partially-weighted rings sit
+                        // closest to the camera where near-plane clipping flickers.
+                        // Weights are unorm8, so 1/255 is the smallest real weight.
                         float hiddenWeight = 0.0;
                         for (int h = 0; h < int(SKIN_MAX_HIDDEN_BONES); ++h) {
                             uint hiddenJoint = skinInstance.hiddenJoints[h];
@@ -269,7 +274,7 @@ void main() {
                                 if (skinIdx[i] == hiddenJoint) hiddenWeight += skinW[i];
                             }
                         }
-                        skinHidden = hiddenWeight > 0.5;
+                        skinHidden = hiddenWeight > 0.001;
                     }
 
                     mat3x4 skinMat = mat3x4(0.0);
