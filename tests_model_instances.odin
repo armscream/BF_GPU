@@ -23,6 +23,7 @@ gpu_model_instance_layout_matches_shader :: proc(t: ^testing.T) {
 	testing.expect_value(t, offset_of(Gpu_Mesh_Instance, bounds_min), 144)
 	testing.expect_value(t, offset_of(Gpu_Mesh_Instance, lod_mask), 156)
 	testing.expect_value(t, offset_of(Gpu_Mesh_Instance, bounds_max), 160)
+	testing.expect_value(t, offset_of(Gpu_Mesh_Instance, wind_extra), 172)
 	// GpuModelAddresses.meshInstances sits where Culling.glsl reads it.
 	testing.expect_value(t, offset_of(Gpu_Model_Addresses, mesh_instances), 184)
 	testing.expect_value(t, size_of(Gpu_Model_Addresses), 240)

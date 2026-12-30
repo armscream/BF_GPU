@@ -109,20 +109,27 @@ layout(buffer_reference, std430) readonly restrict buffer PositionBuffer        
 layout(buffer_reference, std430) readonly restrict buffer AttributeBuffer        { GpuVertexAttributes data[]; };
 
 // Optional per-vertex foliage wind payload (formats.Gpu_Vertex_Wind).
-// pivot is the model-space branch attachment point; packed holds unorm8
-// branch, trunk, droop weights and phase; extra holds unorm8 interior clump
-// shadow (255 = lit) in bits 0..7 and the leaf-card flag in bit 8. The struct
-// pads to a 32-byte std430 stride (see Gpu_Vertex_Wind in bmesh.odin).
+// pivot is the model-space limb base; packed holds unorm8 branch, trunk, droop
+// weights and phase; extra holds unorm8 interior clump shadow (255 = lit) in
+// bits 0..7, the leaf-card flag in bit 8, the per-anchor flutter phase in bits
+// 9..16 and limb geodesic distance in millimetres in bits 17..31. pad0 packs
+// the per-branch local sway coefficients as two int16 (/4096), pad1 holds the
+// leaf distal reach in metres and pad2 = 1 marks payloads with local data. The
+// struct pads to a 32-byte std430 stride (see Gpu_Vertex_Wind in bmesh.odin).
 struct GpuVertexWind {
     vec3 pivot;
     uint packed;
     uint extra;
+    uint pad0;
+    uint pad1;
+    uint pad2;
 };
 layout(buffer_reference, std430) readonly restrict buffer VertexWindBuffer     { GpuVertexWind data[]; };
 
 // One placement of a model base mesh (BMODEL_Mesh_Instance). transform maps
 // the shared base mesh into model space; transformIT is the normal matrix.
-// windPivot is model-space and windPacked uses the GpuVertexWind packing.
+// windPivot is model-space, windPacked uses the GpuVertexWind packing and
+// windExtra carries the GpuVertexWind.extra geodesic distance bits.
 // boundsMin/boundsMax are the placement's model-space AABB and lodMask is the
 // set of LODs that carry this placement; culling uses both per placement.
 struct GpuMeshInstance {
@@ -133,7 +140,7 @@ struct GpuMeshInstance {
     vec3 boundsMin;
     uint lodMask;
     vec3 boundsMax;
-    uint padding;
+    uint windExtra;
 };
 layout(buffer_reference, std430) readonly restrict buffer MeshInstanceBuffer   { GpuMeshInstance data[]; };
 
@@ -185,7 +192,7 @@ struct GpuModelAddresses {
     uint meshDequantCount;
     // x = strength, y = speed, z = rolling, w = amplitude.
     vec4 windParams0;
-    // x = droop, y = phase, z.w reserved.
+    // x = droop, y = phase, z = base stiffness, w reserved.
     vec4 windParams1;
     // Selects this model's GpuSkinModel entry (0xFFFFFFFF for a static mesh).
     uint skinModelIndex;

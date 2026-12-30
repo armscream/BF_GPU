@@ -2490,6 +2490,7 @@ loader_expand_mesh_instances :: proc(
 		dst.transform_it = instance_it
 		dst.wind_pivot = raw.wind_pivot
 		dst.wind_packed = wind ? raw.wind_packed : 0
+		dst.wind_extra = wind ? raw.wind_extra : 0
 		dst.bounds_min = trans_min
 		dst.bounds_max = trans_max
 		dst.lod_mask = mask

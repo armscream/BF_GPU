@@ -328,10 +328,13 @@ Gpu_Mesh_Instance :: struct {
 	bounds_min:   [3]f32,
 	lod_mask:     u32,
 	bounds_max:   [3]f32,
-	_pad:         u32,
+	// GpuVertexWind.extra layout: geodesic distance bits 17..31 (+ flutter
+	// bits for future instance payloads); zero falls back to Euclidean lever.
+	wind_extra:   u32,
 }
 #assert(size_of(Gpu_Mesh_Instance) == 176)
 #assert(offset_of(Gpu_Mesh_Instance, wind_packed) == 140)
+#assert(offset_of(Gpu_Mesh_Instance, wind_extra) == 172)
 #assert(offset_of(Gpu_Mesh_Instance, bounds_min) == 144)
 #assert(offset_of(Gpu_Mesh_Instance, lod_mask) == 156)
 #assert(offset_of(Gpu_Mesh_Instance, bounds_max) == 160)
