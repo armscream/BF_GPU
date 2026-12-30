@@ -60,12 +60,6 @@ float bf_pcss_noise(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
-int bf_pcss_taps(uint quality) {
-    if (quality >= 9u) return 16;
-    if (quality >= 4u) return 12;
-    return 8;
-}
-
 int bf_pcss_select_cascade(ShadowCascadeBuffer scb, float viewDepth, float noise) {
     int count = int(scb.data.params.x + 0.5);
     for (int i = 0; i < 4; ++i) {
@@ -86,6 +80,57 @@ int bf_pcss_select_cascade(ShadowCascadeBuffer scb, float viewDepth, float noise
     }
     return -1;
 }
+
+// Each quality tier gets compile-time tap counts so the driver can unroll the
+// blocker and visibility loops and overlap their texture fetches. The math and
+// accumulation order are identical to the runtime-bound loop version.
+#define BF_PCSS_KERNEL(NAME, TAPS, BLOCKERS) \
+float NAME( \
+    sampler2DArray shadowMap, sampler2DArray shadowMapDynamic, \
+    vec2 uv, int cascade, float receiver, \
+    float depthScale, float sunTan, float extent, \
+    float texelUV, float maxRadiusUV, float rc, float rs, ivec2 mapSize \
+) { \
+    float searchUV = maxRadiusUV; \
+    float blockerSum = 0.0; \
+    float blockerCount = 0.0; \
+    for (int i = 0; i < BLOCKERS; ++i) { \
+        vec2 offset = bf_pcss_disk(i, BLOCKERS, rc, rs) * searchUV; \
+        vec2 suv = clamp(uv + offset, 0.0, 1.0); \
+        ivec3 tc = ivec3(clamp(ivec2(suv * vec2(mapSize)), ivec2(0), mapSize - 1), cascade); \
+        float sDepth = texelFetch(shadowMap, tc, 0).r; \
+        float dDepth = texelFetch(shadowMapDynamic, tc, 0).r; \
+        if (sDepth < receiver) { \
+            blockerSum += sDepth; \
+            blockerCount += 1.0; \
+        } \
+        if (dDepth < receiver) { \
+            blockerSum += dDepth; \
+            blockerCount += 1.0; \
+        } \
+    } \
+    if (blockerCount < 1.0) return 1.0; \
+    float avgBlocker = blockerSum / blockerCount; \
+    float penumbraWorld = max(receiver - avgBlocker, 0.0) * depthScale * sunTan; \
+    float radiusUV = clamp(penumbraWorld / extent, texelUV, maxRadiusUV); \
+    float visible = 0.0; \
+    for (int i = 0; i < TAPS; ++i) { \
+        vec2 offset = bf_pcss_disk(i, TAPS, rc, rs) * radiusUV; \
+        vec2 suv = clamp(uv + offset, 0.0, 1.0); \
+        ivec3 tc = ivec3(clamp(ivec2(suv * vec2(mapSize)), ivec2(0), mapSize - 1), cascade); \
+        float sDepth = texelFetch(shadowMap, tc, 0).r; \
+        float dDepth = texelFetch(shadowMapDynamic, tc, 0).r; \
+        visible += (receiver <= sDepth && receiver <= dDepth) ? 1.0 : 0.0; \
+    } \
+    return visible / float(TAPS); \
+}
+
+BF_PCSS_KERNEL(bf_pcss_kernel_4_2, 4, 2)
+BF_PCSS_KERNEL(bf_pcss_kernel_8_4, 8, 4)
+BF_PCSS_KERNEL(bf_pcss_kernel_12_6, 12, 6)
+BF_PCSS_KERNEL(bf_pcss_kernel_16_8, 16, 8)
+
+#undef BF_PCSS_KERNEL
 
 float bf_sample_directional_shadow(
     sampler2DArray shadowMap, sampler2DArray shadowMapDynamic, ShadowCascadeBuffer scb,
@@ -136,50 +181,31 @@ float bf_sample_directional_shadow(
     float sunTan = max(scb.data.params.y, 1e-6);
     float texelUV = scb.data.params2.x;
     float maxRadiusUV = max(scb.data.params.w, texelUV);
-    float searchUV = maxRadiusUV;
     float angle = noise * 6.28318530718;
     float rc = cos(angle);
     float rs = sin(angle);
-    int taps = bf_pcss_taps(uint(pcfTaps));
-    int blockerTaps = max(taps / 2, 4);
+    // Nearest + clamp samplers: texelFetch selects the exact same texels as
+    // textureLod at lod 0 without per-sample sampler state.
+    ivec2 mapSize = ivec2(int(scb.data.params2.y + 0.5));
+
     if (scb.data.params2.z > 0.5) {
-        taps = 4;
-        blockerTaps = 2;
+        return bf_pcss_kernel_4_2(
+            shadowMap, shadowMapDynamic, uv, cascade, receiver,
+            depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize);
     }
-
-    float blockerSum = 0.0;
-    float blockerCount = 0.0;
-    for (int i = 0; i < 32; ++i) {
-        if (i >= blockerTaps) break;
-        vec2 offset = bf_pcss_disk(i, blockerTaps, rc, rs) * searchUV;
-        vec2 suv = clamp(uv + offset, 0.0, 1.0);
-        float sDepth = textureLod(shadowMap, vec3(suv, float(cascade)), 0.0).r;
-        float dDepth = textureLod(shadowMapDynamic, vec3(suv, float(cascade)), 0.0).r;
-        if (sDepth < receiver) {
-            blockerSum += sDepth;
-            blockerCount += 1.0;
-        }
-        if (dDepth < receiver) {
-            blockerSum += dDepth;
-            blockerCount += 1.0;
-        }
+    if (pcfTaps >= 9) {
+        return bf_pcss_kernel_16_8(
+            shadowMap, shadowMapDynamic, uv, cascade, receiver,
+            depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize);
     }
-    if (blockerCount < 1.0) return 1.0;
-
-    float avgBlocker = blockerSum / blockerCount;
-    float penumbraWorld = max(receiver - avgBlocker, 0.0) * depthScale * sunTan;
-    float radiusUV = clamp(penumbraWorld / extent, texelUV, maxRadiusUV);
-
-    float visible = 0.0;
-    for (int i = 0; i < 32; ++i) {
-        if (i >= taps) break;
-        vec2 offset = bf_pcss_disk(i, taps, rc, rs) * radiusUV;
-        vec2 suv = clamp(uv + offset, 0.0, 1.0);
-        float sDepth = textureLod(shadowMap, vec3(suv, float(cascade)), 0.0).r;
-        float dDepth = textureLod(shadowMapDynamic, vec3(suv, float(cascade)), 0.0).r;
-        visible += (receiver <= sDepth && receiver <= dDepth) ? 1.0 : 0.0;
+    if (pcfTaps >= 4) {
+        return bf_pcss_kernel_12_6(
+            shadowMap, shadowMapDynamic, uv, cascade, receiver,
+            depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize);
     }
-    return visible / float(taps);
+    return bf_pcss_kernel_8_4(
+        shadowMap, shadowMapDynamic, uv, cascade, receiver,
+        depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize);
 }
 
 #define GET_SHADOW_CASCADE(addr) (addr).data

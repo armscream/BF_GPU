@@ -22,6 +22,8 @@ struct ModelMeshCullingPC {
     // depth prepass) -> tight AABB test; 1 = disabled (the prepass cull builds
     // the full frustum-visible list); 2 = stale pyramid -> conservative AABB.
     uint occlusionMode;
+    // Workgroups per static chunk; the host sizes the dispatch to the widest chunk.
+    uint staticModelSplits;
 };
 
 #endif

@@ -1673,9 +1673,26 @@ terrain_source_pool_sample :: proc(
 
 	// Floor-divide then clamp to the mip's sampled lattice. Cells outside the
 	// world map to the edge samples the builder stored (heights[0] / heights[cells]).
-	ix := wx >= 0 ? wx / step : -((-wx + step - 1) / step)
-	iz := wz >= 0 ? wz / step : -((-wz + step - 1) / step)
-	return terrain_source_pool_sample_level(pool, u32(mi), ix, iz)
+	if level_step >= step {
+		ix := terrain_floor_div(wx, step)
+		iz := terrain_floor_div(wz, step)
+		return terrain_source_pool_sample_level(pool, u32(mi), ix, iz)
+	}
+
+	// The block is finer than the finest available mip (e.g. a step-2 base step
+	// sampled by the step-1 near block): interpolate between its lattice samples
+	// so the surface stays smooth and agrees with the materialized physics field.
+	gx := f32(wx) / f32(step)
+	gz := f32(wz) / f32(step)
+	x0 := int(math.floor_f32(gx))
+	z0 := int(math.floor_f32(gz))
+	tx := gx - f32(x0)
+	tz := gz - f32(z0)
+	h00 := terrain_source_pool_sample_level(pool, u32(mi), x0, z0)
+	h10 := terrain_source_pool_sample_level(pool, u32(mi), x0 + 1, z0)
+	h01 := terrain_source_pool_sample_level(pool, u32(mi), x0, z0 + 1)
+	h11 := terrain_source_pool_sample_level(pool, u32(mi), x0 + 1, z0 + 1)
+	return (h00 + (h10 - h00) * tx) * (1.0 - tz) + (h01 + (h11 - h01) * tx) * tz
 }
 
 // terrain_source_pool_sample_bilinear_mip samples an already-selected source mip
@@ -4049,7 +4066,9 @@ terrain_mesh_record_gpu_build :: proc(
 			dither           = TERRAIN_LOD_DITHER,
 			aabb_dense       = windowed ? 0 : 1,
 		}
-		if !vulkan_culling_dispatch_terrain_build(cmd, &pc, slot, 1) do return false
+		// One workgroup per node; each workgroup parallelizes that node's sub-chunk scans.
+		build_groups := u32(max(sub * sub, 1))
+		if !vulkan_culling_dispatch_terrain_build(cmd, &pc, slot, build_groups) do return false
 	}
 	vulkan_culling_barrier_compute_to_compute(cmd)
 	return true

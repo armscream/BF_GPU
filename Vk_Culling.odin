@@ -582,9 +582,19 @@ vulkan_record_culling_passes :: proc(
 	// the pinned pyramid came from the same camera, so the tight test still applies.
 	frozen := renderer_get_culling_debug_frozen()
 	fresh_pyramid := vulkan_traditional_hzb_prepass_available()
-	temporal := disable_occlusion && !frozen && renderer_temporal_cull_valid()
+	// The prepass depth is loaded by the traditional pass, which tests opaque
+	// fragments EQUAL against it. A temporal/stale occlusion test can reject a
+	// visible model under camera motion; without that model in the prepass depth
+	// its shade draw fails the EQUAL test and leaves a hole. Keep the prepass a
+	// frustum-only superset of the shade list.
+	temporal := false
 	occlusion_mode := culling_occlusion_mode(disable_occlusion, temporal, fresh_pyramid)
 
+	static_model_workgroup := vulkan_compute_workgroup(CULLING_WORKGROUP_SIZE)
+	static_model_splits := max(
+		(gpu.frame_static_chunk_max_entities + static_model_workgroup - 1) / static_model_workgroup,
+		1,
+	)
 	pc := PC_ModelMeshCulling {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		lod_count                        = lod_count,
@@ -593,6 +603,7 @@ vulkan_record_culling_passes :: proc(
 		active_command_buffer_addr       = frame.buffers[Gpu_Buffer_Kind.Global_Draw_Group].device_addr,
 		active_command_count             = u32(len(gpu.draw_groups.table)),
 		occlusion_mode                   = occlusion_mode,
+		static_model_splits              = static_model_splits,
 	}
 	pc_bytes := transmute([^]u8)&pc
 	pc_size := u32(size_of(PC_ModelMeshCulling))
@@ -614,7 +625,7 @@ vulkan_record_culling_passes :: proc(
 		culling_stage_barrier(cmd_buffer, frame)
 
 		if model_count > 0 {
-			if !vulkan_culling_dispatch_static_model(cmd_buffer, pc_bytes, pc_size, fid) {
+			if !vulkan_culling_dispatch_static_model(cmd_buffer, pc_bytes, pc_size, fid, static_model_splits) {
 				return false
 			}
 			culling_stage_barrier(cmd_buffer, frame)
@@ -792,17 +803,18 @@ vulkan_culling_dispatch_static_chunk :: proc(
 	return vulkan_culling_dispatch(cmd_buffer, .StaticChunk, pc_bytes, pc_size, frame_index, groups)
 }
 
-// Runs one workgroup per chunk. frame_static_chunk_count is a conservative upper
-// bound; the shader returns for workgroups past the published visible count.
+// Runs `splits` workgroups per chunk. frame_static_chunk_count is a conservative
+// upper bound; the shader returns for workgroups past the published visible count.
 @(private)
 vulkan_culling_dispatch_static_model :: proc(
 	cmd_buffer: vk.CommandBuffer,
 	pc_bytes: [^]u8,
 	pc_size: u32,
 	frame_index: int,
+	splits: u32,
 ) -> bool {
 	count := u32(BF_GPU_STATE.module.gpu.frame_static_chunk_count)
-	return vulkan_culling_dispatch(cmd_buffer, .StaticModel, pc_bytes, pc_size, frame_index, count)
+	return vulkan_culling_dispatch(cmd_buffer, .StaticModel, pc_bytes, pc_size, frame_index, count * max(splits, 1))
 }
 
 // Runs one workgroup per deferred model; frame_model_count upper-bounds the visible list.

@@ -39,6 +39,13 @@ layout(push_constant) uniform PushConstants {
 shared float sDepth[SORT_CAP];
 shared uint  sCmd[SORT_CAP * 5u];
 shared uint  sDesc[SORT_CAP];
+// Original slot index keeps the sort stable, matching the old odd-even
+// transposition order for depth ties.
+shared uint  sIndex[SORT_CAP];
+
+bool entry_greater(uint a, uint b) {
+    return sDepth[a] > sDepth[b] || (sDepth[a] == sDepth[b] && sIndex[a] > sIndex[b]);
+}
 
 void swap_entries(uint a, uint b) {
     float d = sDepth[a]; sDepth[a] = sDepth[b]; sDepth[b] = d;
@@ -48,6 +55,7 @@ void swap_entries(uint a, uint b) {
         sCmd[b * 5u + k] = t;
     }
     uint e = sDesc[a]; sDesc[a] = sDesc[b]; sDesc[b] = e;
+    uint x = sIndex[a]; sIndex[a] = sIndex[b]; sIndex[b] = x;
 }
 
 void main() {
@@ -67,8 +75,18 @@ void main() {
     if (camDense == INVALID_INDEX) return;
     mat4 view = ctx.data.cameraBufferAddr.data[camDense].view;
 
+    uint n = 1u;
+    while (n < count) n <<= 1u;
+
     uint base = cls * pc.compactClassCapacity;
-    for (uint i = gl_LocalInvocationID.x; i < count; i += SORT_WG) {
+    for (uint i = gl_LocalInvocationID.x; i < n; i += SORT_WG) {
+        if (i >= count) {
+            sDepth[i] = 3.402823466e+38;
+            for (uint k = 0u; k < 5u; ++k) sCmd[i * 5u + k] = 0u;
+            sDesc[i] = 0u;
+            sIndex[i] = i;
+            continue;
+        }
         VkDrawIndexedIndirectCommand c = GET_VK_DRAW_INDEXED_CMD(pc.compactCommandBufferAddr, base + i);
         uint descIdx = GET_COMPACT_DESCRIPTOR_INDEX(pc.compactDescriptorBufferAddr, base + i);
         MeshDrawDescriptor d = GET_DRAW_DESCRIPTOR(ctx.data.globalIndirectCommandDescriptorBufferAddr, descIdx);
@@ -98,17 +116,26 @@ void main() {
         sCmd[i*5u+3u]   = uint(c.vertexOffset);
         sCmd[i*5u+4u]   = c.firstInstance;
         sDesc[i]        = descIdx;
+        sIndex[i]       = i;
     }
     barrier();
 
-    // Odd-even transposition sort, ascending view depth (near first).
-    for (uint phase = 0u; phase < count; ++phase) {
-        for (uint i = gl_LocalInvocationID.x; i + 1u < count; i += SORT_WG) {
-            if (((i & 1u) == (phase & 1u)) && sDepth[i] > sDepth[i + 1u]) {
-                swap_entries(i, i + 1u);
+    // Bitonic sort on the padded power-of-two array, ascending view depth
+    // (near first), stable via the original slot index. O(n log^2 n) passes
+    // instead of the O(n) barrier phases of odd-even transposition.
+    for (uint k = 2u; k <= n; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = gl_LocalInvocationID.x; i < n; i += SORT_WG) {
+                uint ixj = i ^ j;
+                if (ixj > i) {
+                    bool asc = (i & k) == 0u;
+                    if (asc ? entry_greater(i, ixj) : entry_greater(ixj, i)) {
+                        swap_entries(i, ixj);
+                    }
+                }
             }
+            barrier();
         }
-        barrier();
     }
 
     // Write the reordered commands and descriptor indices back in place. The

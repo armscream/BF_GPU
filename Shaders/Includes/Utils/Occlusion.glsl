@@ -259,23 +259,38 @@ float MaxDepthOverScreenRect(sampler2D pyramid, vec2 uvMin, vec2 uvMax, vec2 scr
         lod += 1;
     }
 
+    // The sampler is nearest and max_lod covers every level, so texelFetch reads
+    // the same block maxima as the normalized lookup without filter/clamp math.
+    // Four accumulators expose independent fetches to the scheduler.
     float maxDepth = 0.0;
+    float m1 = 0.0;
+    float m2 = 0.0;
+    float m3 = 0.0;
     for (int y = i0.y; y <= i1.y; ++y) {
-        for (int x = i0.x; x <= i1.x; ++x) {
-            // Top-down texel center: sample the stored image directly (the
-            // luminance channel is the max depth of the block).
-            vec2 uv = (vec2(x, y) + 0.5) / vec2(dim);
-            maxDepth = max(maxDepth, textureLod(pyramid, uv, float(lod)).r);
+        int x = i0.x;
+        for (; x + 3 <= i1.x; x += 4) {
+            float a = texelFetch(pyramid, ivec2(x + 0, y), lod).r;
+            float b = texelFetch(pyramid, ivec2(x + 1, y), lod).r;
+            float c = texelFetch(pyramid, ivec2(x + 2, y), lod).r;
+            float d = texelFetch(pyramid, ivec2(x + 3, y), lod).r;
+            maxDepth = max(maxDepth, a);
+            m1 = max(m1, b);
+            m2 = max(m2, c);
+            m3 = max(m3, d);
+        }
+        for (; x <= i1.x; ++x) {
+            maxDepth = max(maxDepth, texelFetch(pyramid, ivec2(x, y), lod).r);
         }
     }
-    return maxDepth;
+    return max(maxDepth, max(max(m1, m2), m3));
 }
 
-// AABB vs the *current-frame* Hi-Z pyramid. Same corner projection and border
-// handling as the conservative test, but the tight fresh margin and a sub-pixel
-// reject (an occludee smaller than a pixel cannot visibly pop) let it reject
-// geometry that the conservative stale-pyramid test has to keep.
-bool IsAABBOccludedPerspectiveFresh(vec3 worldMin, vec3 worldMax, mat4 view, mat4 proj, float zNear, float zFar, sampler2D depthPyramid, vec2 screenRes) {
+// Projects the eight AABB corners to the y-up clamped UV rect and the nearest
+// normalized depth.
+bool AABBProjectToRect(
+    vec3 worldMin, vec3 worldMax, mat4 view, mat4 proj, float zNear, float zFar,
+    out vec2 uvMinC, out vec2 uvMaxC, out float nearest
+) {
     vec3 corners[8] = vec3[8](
         vec3(worldMin.x, worldMin.y, worldMin.z),
         vec3(worldMax.x, worldMin.y, worldMin.z),
@@ -288,7 +303,7 @@ bool IsAABBOccludedPerspectiveFresh(vec3 worldMin, vec3 worldMax, mat4 view, mat
 
     vec2 uvMin = vec2(1e30);
     vec2 uvMax = vec2(-1e30);
-    float nearest = 1e30;
+    nearest = 1e30;
     for (int i = 0; i < 8; ++i) {
         vec3 v = (view * vec4(corners[i], 1.0)).xyz;
         if (-v.z <= zNear) return false;
@@ -305,12 +320,20 @@ bool IsAABBOccludedPerspectiveFresh(vec3 worldMin, vec3 worldMax, mat4 view, mat
     // Border-crossing boxes are tested on their clamped on-screen footprint:
     // off-screen pixels cannot pop, and the rect query below still bounds every
     // visible pixel's depth.
-    vec2 uvMinC = clamp(uvMin, vec2(0.0), vec2(1.0));
-    vec2 uvMaxC = clamp(uvMax, vec2(0.0), vec2(1.0));
-    vec2 sizePx = (uvMaxC - uvMinC) * screenRes;
-    float footprint = max(sizePx.x, sizePx.y);
-    // Sub-pixel occludee: nothing to pop, so treat it as culled.
-    if (footprint < 1.0) return true;
+    uvMinC = clamp(uvMin, vec2(0.0), vec2(1.0));
+    uvMaxC = clamp(uvMax, vec2(0.0), vec2(1.0));
+    return true;
+}
+
+// AABB vs the *current-frame* Hi-Z pyramid. Same corner projection and border
+// handling as the conservative test, but the tight fresh margin lets it reject
+// geometry that the conservative stale-pyramid test has to keep. Kept aligned
+// with the prepass cull list (no sub-pixel reject) so the prepass depth contains
+// every shade-visible box for the EQUAL depth test.
+bool IsAABBOccludedPerspectiveFresh(vec3 worldMin, vec3 worldMax, mat4 view, mat4 proj, float zNear, float zFar, sampler2D depthPyramid, vec2 screenRes) {
+    vec2 uvMinC, uvMaxC;
+    float nearest;
+    if (!AABBProjectToRect(worldMin, worldMax, view, proj, zNear, zFar, uvMinC, uvMaxC, nearest)) return false;
 
     float maxDepth = MaxDepthOverScreenRect(depthPyramid, uvMinC, uvMaxC, screenRes);
 
@@ -319,7 +342,7 @@ bool IsAABBOccludedPerspectiveFresh(vec3 worldMin, vec3 worldMax, mat4 view, mat
 
 // IsAABBOccludedByMode picks the AABB occlusion test for the frame's Hi-Z state:
 //   0 = fresh pyramid (this frame's depth prepass) -> tight test
-//   1 = occlusion disabled
+//   1 = occlusion disabled (prepass cull)
 //   2 = stale pyramid (MAX_FRAMES_IN_FLIGHT-old) -> conservative test
 bool IsAABBOccludedByMode(vec3 worldMin, vec3 worldMax, mat4 view, mat4 proj, float zNear, float zFar, sampler2D depthPyramid, vec2 screenRes, uint mode) {
     if (mode == 1u) return false;

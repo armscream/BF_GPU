@@ -283,6 +283,9 @@ unregister_gpu_backend :: proc() {
 @(private)
 renderer_a_b_overrides :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Settings {
 	out := settings
+	if env := os.get_env_alloc("BF_GPU_DEPTH_PREPASS", context.temp_allocator); len(env) > 0 {
+		out.depth_prepass = !(env == "0" || env == "off" || env == "false")
+	}
 	if env := os.get_env_alloc("BF_GPU_SHADOW_TAPS", context.temp_allocator); len(env) > 0 {
 		if n, ok := strconv.parse_int(string(env), 10, nil); ok {
 			out.shadow_pcf_taps = shadow_pcf_taps_sanitize(u32(clamp(n, 0, 9)))

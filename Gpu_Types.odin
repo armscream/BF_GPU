@@ -1520,9 +1520,12 @@ PC_ModelMeshCulling :: struct {
 	// cull builds the full frustum-visible list), 2 = conservative stale-pyramid
 	// AABB test (MAX_FRAMES_IN_FLIGHT-old pyramid).
 	occlusion_mode:                   u32,
+	// Workgroups per static chunk in the chunk-model cull. Host computes it from
+	// the largest chunk so wide chunks fan out over all SMs.
+	static_model_splits:              u32,
 }
 
-#assert(size_of(PC_ModelMeshCulling) == 40)
+#assert(size_of(PC_ModelMeshCulling) == 48)
 
 PC_Hiz_Linearize_Depth :: struct {
 	frame_global_context_buffer_addr: u64,

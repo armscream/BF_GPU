@@ -581,7 +581,10 @@ vulkan_record_compaction :: proc(
 	vk.CmdDispatch(cmd_buffer, groups, 1, 1)
 
 	// Front-to-back reorder of opaque regions; counts are unchanged (a permutation).
-	if VULKAN_COMPACTION_STATE.sort_pipeline != nil && front_to_back_enabled() {
+	// When the HZB depth prepass already filled scene depth, opaque order no longer
+	// changes overdraw and reordering only hurts draw locality, so skip it.
+	if VULKAN_COMPACTION_STATE.sort_pipeline != nil && front_to_back_enabled() &&
+	   !vulkan_traditional_hzb_prepass_available() {
 		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
 		sort_pipeline, sort_layout := vulkan_pipeline_vk(VULKAN_COMPACTION_STATE.sort_pipeline)
 		if sort_pipeline != {} && sort_layout != {} {

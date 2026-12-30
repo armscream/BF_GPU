@@ -99,12 +99,14 @@ float bf_fog_shadow_tap(
     float rc = cos(angle);
     float rs = sin(angle);
     float radiusUV = scb.data.params2.x;
+    ivec2 mapSize = ivec2(int(scb.data.params2.y + 0.5));
     float visible = 0.0;
     for (int i = 0; i < 4; ++i) {
         vec2 offset = bf_pcss_disk(i, 4, rc, rs) * radiusUV;
         vec2 suv = clamp(uv + offset, 0.0, 1.0);
-        float d = textureLod(shadowMap, vec3(suv, float(cascade)), 0.0).r;
-        float dd = textureLod(shadowDynamic, vec3(suv, float(cascade)), 0.0).r;
+        ivec3 tc = ivec3(clamp(ivec2(suv * vec2(mapSize)), ivec2(0), mapSize - 1), cascade);
+        float d = texelFetch(shadowMap, tc, 0).r;
+        float dd = texelFetch(shadowDynamic, tc, 0).r;
         visible += (receiver <= d && receiver <= dd) ? 1.0 : 0.0;
     }
     return visible * 0.25;

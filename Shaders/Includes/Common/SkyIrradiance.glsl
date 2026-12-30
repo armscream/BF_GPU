@@ -20,7 +20,9 @@ float bf_sh_basis(int i, vec3 d) {
 // live sun radiance (which already carries sun intensity and cloud attenuation).
 // Uses the raw frame sun radiance, not the atmosphere twilight fallback, so a
 // night returns zero and callers fall back to the analytic sky/moon ambient.
-vec3 bf_sky_irradiance(FrameContextBuffer ctx, vec3 n) {
+// The `_atmo` form reuses the caller's resolved atmosphere instead of copying
+// the whole struct out of the frame context for every lookup.
+vec3 bf_sky_irradiance_atmo(FrameContextBuffer ctx, vec3 n, Bf_Atmosphere a) {
     if (!BF_BUFFER_PRESENT(ctx.data.skyIrradianceBufferAddr)) return vec3(0.0);
     SkyIrradianceBuffer buf = ctx.data.skyIrradianceBufferAddr;
     vec3 e = vec3(0.0);
@@ -31,8 +33,11 @@ vec3 bf_sky_irradiance(FrameContextBuffer ctx, vec3 n) {
     if (dot(rawSun, rawSun) < 1e-8) return vec3(0.0);
     // Use the unattenuated solar illuminance so the overcast dome baked into
     // the probe still lights the scene when direct sun is hidden.
-    Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
     return max(e, vec3(0.0)) * rawSun * bf_atmo_sky_sun_scale(a);
+}
+
+vec3 bf_sky_irradiance(FrameContextBuffer ctx, vec3 n) {
+    return bf_sky_irradiance_atmo(ctx, n, bf_atmosphere_from_ctx(ctx));
 }
 
 #endif

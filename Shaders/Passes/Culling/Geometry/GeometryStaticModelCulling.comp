@@ -51,10 +51,13 @@ void bf_cull_body(FrameContextBuffer ctx) {
     #ifdef ENABLE_WORK_GRAPH
         uint rawChunkId = payloadIn.rawChunkPayload;
     #else
-        // 1 WorkGroup processes 1 Visible Chunk & 1. Unpack chunk state.
-        // The host dispatch is bounded by the scene's total chunk count,
-        // so workgroups past the GPU-side visible count must bail out.
-        uint visibilitySlot = gl_WorkGroupID.x; 
+        // `pc.staticModelSplits` workgroups share each visible chunk so a wide
+        // chunk (dense forest) fans out across SMs instead of running on one.
+        // The host dispatch is bounded by the scene's total chunk count, so
+        // workgroups past the GPU-side visible count must bail out.
+        uint splits = max(pc.staticModelSplits, 1u);
+        uint visibilitySlot = gl_WorkGroupID.x / splits;
+        uint splitIdx = gl_WorkGroupID.x % splits;
         if (visibilitySlot >= GET_DISPATCH_CMD(ctx.data.staticChunkCountBufferAddr).groupCountX) return;
         uint rawChunkId = GET_VISIBLE_CHUNK(ctx.data.staticChunkVisibleIndexBufferAddr, visibilitySlot);
     #endif
@@ -64,6 +67,11 @@ void bf_cull_body(FrameContextBuffer ctx) {
 
     StaticChunk chunk = GET_STATIC_CHUNK(ctx.data.staticChunkDataBufferAddr, pureChunkId);
     uint chunkFirstInstance = chunk.firstEntityIndex;
+    #ifndef ENABLE_WORK_GRAPH
+    // The host sizes splits for the widest chunk; narrower chunks leave trailing
+    // split workgroups with no entities. Skip their camera and table reads.
+    if (splitIdx * gl_WorkGroupSize.x >= chunk.entityCount) return;
+    #endif
 
     // 2. Resolve Main Camera data
     uint cameraIdx = GET_SPARSE_INDEX(ctx.data.cameraSparseMapBufferAddr, ctx.data.cullCameraEntity);
@@ -72,8 +80,11 @@ void bf_cull_body(FrameContextBuffer ctx) {
     float screenSizePixels = 0.0;
     vec2 screenRes = vec2(ctx.data.screenWidth, ctx.data.screenHeight);
 
-    // 3. Collaborative processing of all entities within the chunk
-    for (uint i = gl_LocalInvocationID.x; i < chunk.entityCount; i += gl_WorkGroupSize.x) 
+    // 3. Collaborative processing of all entities within the chunk. Each split
+    // workgroup owns one workgroup-width interleave of the entity list.
+    uint entity_start = splitIdx * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    uint entity_stride = gl_WorkGroupSize.x * splits;
+    for (uint i = entity_start; i < chunk.entityCount; i += entity_stride)
     {     
         // Resolve the render slot through the chunk-local instance list. Render
         // slots are not guaranteed to be contiguous within a chunk (a map

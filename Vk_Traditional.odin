@@ -1743,6 +1743,11 @@ HZB_PREPASS_OVERRIDE_READ: bool
 	// -1 = unset (auto), 0 = forced off, 1 = forced on.
 @(private)
 HZB_PREPASS_OVERRIDE: i8 = -1
+// Frame id whose depth image was filled by the Hi-Z depth prepass this frame.
+// The main Traditional pass reuses that depth instead of running a second
+// identical opaque depth prepass; ~= no frame.
+@(private)
+HZB_PREPASS_FRAME: u64 = ~u64(0)
 
 // Prepass renders opaque + terrain depth-only to seed the pyramid from *this*
 // frame. The temporal N-1 fallback projects with this frame's camera but samples
@@ -1913,6 +1918,7 @@ vulkan_traditional_record_hzb_prepass :: proc(
 		.DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
 		.DEPTH_STENCIL_READ_ONLY_OPTIMAL,
 	)
+	HZB_PREPASS_FRAME = frame_ctx.frame_idx
 	return true
 }
 
@@ -1982,6 +1988,14 @@ vulkan_record_traditional_passes :: proc(
 		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass,
 		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_static,
 	))
+	// The Hi-Z prepass already filled this frame's depth with the frustum-visible
+	// opaque superset + terrain, so the main pass can load it instead of
+	// re-rendering the same depths. The shade-cull list is a subset, and every
+	// visible surface's nearest depth matches; this removes the duplicate pass.
+	reuse_hzb_depth := HZB_PREPASS_FRAME == frame_ctx.frame_idx &&
+		!use_wireframe &&
+		!vulkan_traditional_msaa_active() &&
+		vulkan_traditional_hzb_prepass_available()
 	prepass_active := BF_GPU_STATE.module.settings.depth_prepass &&
 		!use_wireframe &&
 		!render_probe_skip_geometry() &&
@@ -2052,7 +2066,9 @@ vulkan_record_traditional_passes :: proc(
 
 
 	depth_load: vk.AttachmentLoadOp = .CLEAR
-	if prepass_active {
+	if prepass_active && reuse_hzb_depth {
+		depth_load = .LOAD
+	} else if prepass_active {
 		// Combined depth+stencil format needs a stencil attachment; same struct.
 		prepass_depth := vk.RenderingAttachmentInfo {
 			sType       = .RENDERING_ATTACHMENT_INFO,

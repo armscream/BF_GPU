@@ -457,6 +457,11 @@ void main() {
     vec3 diffuse_color = albedo.rgb * (1.0 - metallic);
 
     bool proceduralSky = (ctxRef.data.skyFlags & 2u) != 0u;
+    // Resolve the atmosphere at most once per fragment; the shadow, cloud and
+    // sky-probe terms previously each copied the full struct from the frame
+    // context.
+    Bf_Atmosphere atmo;
+    bool haveAtmo = false;
 
     // Key light. Procedural time-of-day drives sun/moon from the atmosphere and
     // ignores authored directional lights; otherwise authored directional lights
@@ -488,8 +493,11 @@ void main() {
                 ? bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr, inWorldPos, n, NoL, viewDepth, gl_FragCoord.xy, int(ctxRef.data.shadowPcfTaps), ctxRef.data.shadowEnabled != 0u)
                 : 1.0;
             if ((ctxRef.data.skyFlags & 4u) != 0u) {
-                shadow *= bf_cloud_shadow_visibility(
-                    ctxRef, inWorldPos, L, bf_atmosphere_from_ctx(ctxRef));
+                if (!haveAtmo) {
+                    atmo = bf_atmosphere_from_ctx(ctxRef);
+                    haveAtmo = true;
+                }
+                shadow *= bf_cloud_shadow_visibility(ctxRef, inWorldPos, L, atmo);
             }
             direct += eval_direct_light(
                 n, V, NoV, L, light.colour.rgb * light.directionIntensity.w,
@@ -497,7 +505,10 @@ void main() {
             if (direct_luminance(direct) > DIRECT_SATURATION_LUMINANCE) break;
         }
     } else {
-        Bf_Atmosphere atmo = bf_atmosphere_from_ctx(ctxRef);
+        if (!haveAtmo) {
+            atmo = bf_atmosphere_from_ctx(ctxRef);
+            haveAtmo = true;
+        }
         float moonNight = bf_atmo_night_factor(atmo);
         // Swap the key to the moon once the sun is at/below the horizon, matching
         // Composite.frag; the resolved sun radiance is zero there.
@@ -598,36 +609,45 @@ void main() {
 	    // Procedural sky mode supplies its own resolved sky ambient so a night HDRI
 	    // cube does not leave daytime geometry black.
 	    vec3 skyAmbient = vec3(ctxRef.data.skyAmbientR, ctxRef.data.skyAmbientG, ctxRef.data.skyAmbientB);
-	    vec3 skyIrr = proceduralSky ? bf_sky_irradiance(ctxRef, n) : vec3(0.0);
-    // A pure metal has no diffuse lobe, so skip the irradiance cube sample
-    // entirely. `diffuse_color` is albedo * (1 - metallic).
-    vec3 ambient = vec3(0.0);
-    if (max(diffuse_color.r, max(diffuse_color.g, diffuse_color.b)) > 1e-4) {
-        vec3 irradiance = (envIdx == INVALID_INDEX)
-            ? bf_env_cube(bfEnvironment, envIdx, n, envMaxLod)
-            : texture(bfIrradiance, n).rgb;
-		if (proceduralSky) {
-			ambient = diffuse_color * (dot(skyIrr, skyIrr) > 1e-8 ? skyIrr : skyAmbient) * ao;
-		} else {
-			ambient = diffuse_color * irradiance * ao * ambient_scale;
-		}
-    }
+	    vec3 skyIrr = vec3(0.0);
+	    if (proceduralSky) {
+	        if (!haveAtmo) {
+	            atmo = bf_atmosphere_from_ctx(ctxRef);
+	            haveAtmo = true;
+	        }
+	        skyIrr = bf_sky_irradiance_atmo(ctxRef, n, atmo);
+	    }
+	    // A pure metal has no diffuse lobe, so skip the irradiance cube sample
+	    // entirely. `diffuse_color` is albedo * (1 - metallic).
+	    vec3 ambient = vec3(0.0);
+	    if (max(diffuse_color.r, max(diffuse_color.g, diffuse_color.b)) > 1e-4) {
+	        if (proceduralSky) {
+	            ambient = diffuse_color * (dot(skyIrr, skyIrr) > 1e-8 ? skyIrr : skyAmbient) * ao;
+	        } else {
+	            vec3 irradiance = (envIdx == INVALID_INDEX)
+	                ? bf_env_cube(bfEnvironment, envIdx, n, envMaxLod)
+	                : texture(bfIrradiance, n).rgb;
+	            ambient = diffuse_color * irradiance * ao * ambient_scale;
+	        }
+	    }
 
-    // Specular IBL: prefiltered environment along the reflection vector,
-    // scaled by the split-sum BRDF. Roughness picks the mip level, so a
-    // rough metal blurs toward the average while a smooth one mirrors
-    // the sky.
-    vec3 R = reflect(-V, n);
-    vec3 prefiltered = bf_env_cube(bfEnvironment, envIdx, R, roughness * envMaxLod);
-    vec2 ab = env_brdf_lut(NoV, roughness);
-    // Horizon-aware specular occlusion: a high-roughness reflection is covered
-    // by the same surface occlusion that attenuates diffuse IBL.
-    float spec_ao = clamp(pow(NoV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
-	if (proceduralSky) {
-		vec3 probe = bf_sky_irradiance(ctxRef, R);
-		prefiltered = dot(probe, probe) > 1e-8 ? probe : skyAmbient;
-		ambient_scale = 1.0;
-	}
+	    // Specular IBL: prefiltered environment along the reflection vector,
+	    // scaled by the split-sum BRDF. Roughness picks the mip level, so a
+	    // rough metal blurs toward the average while a smooth one mirrors
+	    // the sky.
+	    vec3 R = reflect(-V, n);
+	    vec3 prefiltered;
+	    vec2 ab = env_brdf_lut(NoV, roughness);
+	    // Horizon-aware specular occlusion: a high-roughness reflection is covered
+	    // by the same surface occlusion that attenuates diffuse IBL.
+	    float spec_ao = clamp(pow(NoV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+		if (proceduralSky) {
+			vec3 probe = bf_sky_irradiance_atmo(ctxRef, R, atmo);
+			prefiltered = dot(probe, probe) > 1e-8 ? probe : skyAmbient;
+			ambient_scale = 1.0;
+		} else {
+			prefiltered = bf_env_cube(bfEnvironment, envIdx, R, roughness * envMaxLod);
+		}
     vec3 specular_env = prefiltered * (F0 * ab.x + ab.y) * spec_ao * ambient_scale;
     if (water > 0.0) {
         // Standing water mirrors the sky with Fresnel instead of reading as

@@ -559,8 +559,9 @@ GPU_Scene :: struct {
 	// Distinct (pipeline, material_class) batches.
 	frame_draw_batch_count:          u32,
 	frame_instance_group_count:      u32,
-	frame_static_chunk_count:    u32,
-	frame_static_transforms:     u32,
+	frame_static_chunk_count:      u32,
+	frame_static_chunk_max_entities: u32,
+	frame_static_transforms:       u32,
 	frame_all_transforms:        u32,
 	// Highest render slot index + 1 the claim buffer must cover.
 	frame_instance_slots:        u32,
@@ -847,6 +848,7 @@ gpu_scene_reset_world_switch :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		gpu.chunk_layout_signature = ~u64(0)
 		gpu.draw_groups_cache_valid = false
 		gpu.frame_static_chunk_count = 0
+		gpu.frame_static_chunk_max_entities = 0
 		gpu.frame_main_camera = INVALID_INDEX
 		gpu.frame_active_camera = INVALID_INDEX
 		gpu.frame_main_camera_entity = INVALID_INDEX
@@ -2124,6 +2126,11 @@ gpu_scene_update_chunks :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.static_chunks, gpu.chunk_mirror_scratch = gpu.chunk_mirror_scratch, gpu.static_chunks
 	gpu.chunk_instances, gpu.chunk_instances_scratch = gpu.chunk_instances_scratch, gpu.chunk_instances
 	gpu.frame_static_chunk_count = u32(len(gpu.static_chunks))
+	max_entities: u32 = 0
+	for chunk in gpu.static_chunks {
+		if chunk.entity_count > max_entities do max_entities = chunk.entity_count
+	}
+	gpu.frame_static_chunk_max_entities = max_entities
 
 	// Octree depends only on chunk AABBs, which move only with this layout.
 	chunk_hierarchy_build(&gpu.chunk_hierarchy, gpu.static_chunks[:])
