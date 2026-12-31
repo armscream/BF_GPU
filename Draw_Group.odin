@@ -228,6 +228,7 @@ draw_group_row_batch_less :: proc(a, b: Gpu_Draw_Group) -> bool {
 	if a.shadow_class != b.shadow_class do return a.shadow_class < b.shadow_class
 	if a.command_index != b.command_index do return a.command_index < b.command_index
 	if a.descriptor_index != b.descriptor_index do return a.descriptor_index < b.descriptor_index
+	if a.lod_base != b.lod_base do return a.lod_base < b.lod_base
 	return a.instance_offset < b.instance_offset
 }
 
@@ -239,7 +240,8 @@ draw_group_row_identical :: proc(a, b: Gpu_Draw_Group) -> bool {
 	       a.descriptor_index == b.descriptor_index &&
 	       a.material_class == b.material_class &&
 	       a.pipeline == b.pipeline &&
-	       a.shadow_class == b.shadow_class
+	       a.shadow_class == b.shadow_class &&
+	       a.lod_base == b.lod_base
 }
 
 // Sorts by pipeline state and folds identical duplicate rows in place.
@@ -285,6 +287,8 @@ draw_group_set_build_table :: proc(set: ^Draw_Group_Set, gpu: ^GPU_Scene) {
 		mesh_end = min(mesh_end, len(gpu.mesh_allocations.data))
 		for mesh_index in int(model_alloc.mesh_alloc_offset) ..< mesh_end {
 			mesh_alloc := &gpu.mesh_allocations.data[mesh_index]
+			slot_offset := u32(mesh_index) - model_alloc.mesh_alloc_offset
+			lod_base := model_alloc.mesh_alloc_offset + (slot_offset / ASSET_LOD_SLOTS) * ASSET_LOD_SLOTS
 			for pipeline in 0 ..< PIPELINE_COUNT {
 				if mesh_alloc.active_types[pipeline][0] == 0 do continue
 				command_index := mesh_alloc.indirect_indices[pipeline][0]
@@ -306,6 +310,7 @@ draw_group_set_build_table :: proc(set: ^Draw_Group_Set, gpu: ^GPU_Scene) {
 					material_class    = mesh_alloc.material_class,
 					pipeline          = u32(pipeline),
 					shadow_class      = mesh_alloc.shadow_class,
+					lod_base          = lod_base,
 				})
 			}
 		}

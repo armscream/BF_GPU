@@ -104,6 +104,68 @@ indirect_count_compacted_count_meshlet :: proc(bucket_counts: []u32) -> u32 {
 	return 0
 }
 
+// True when per-layer shadow compaction can supply the shadow draw lists.
+indirect_count_shadow_compaction_active :: proc(frame: ^Frame_Context_State) -> bool {
+	if !indirect_count_compaction_active(frame) do return false
+	if !shadow_compaction_enabled() do return false
+	if VULKAN_COMPACTION_STATE.shadow_pipeline == nil do return false
+	if VULKAN_SHADOW_STATE.pipeline_solid_static == nil do return false
+	if VULKAN_SHADOW_STATE.pipeline_solid_static_back == nil do return false
+	if frame.buffers[Gpu_Buffer_Kind.Global_Shadow_Compact_Indirect_Command].handle == 0 do return false
+	if frame.buffers[Gpu_Buffer_Kind.Global_Shadow_Compact_Draw_Count].handle == 0 do return false
+	return true
+}
+
+// Issues vkCmdDrawIndexedIndirectCount for one (layer, region) shadow compact
+// list. The vertex shader reads the descriptor from the shared descriptor
+// buffer at the shadow region base pushed here.
+indirect_count_record_shadow_region :: proc(
+	cmd_buffer: vk.CommandBuffer,
+	frame: ^Frame_Context_State,
+	layer: u32,
+	region: u32,
+	push_layout: vk.PipelineLayout = {},
+	push_pc: ^PC_Traditional_Meshlet_Pass = nil,
+) -> bool {
+	if cmd_buffer == {} || frame == nil do return false
+	if !indirect_count_shadow_compaction_active(frame) do return false
+	cmd_handle := frame.buffers[Gpu_Buffer_Kind.Global_Shadow_Compact_Indirect_Command].handle
+	cmd_entry, cmd_ok := VULKAN_BUFFER_MAP[cmd_handle]
+	count_handle := frame.buffers[Gpu_Buffer_Kind.Global_Shadow_Compact_Draw_Count].handle
+	count_entry, count_ok := VULKAN_BUFFER_MAP[count_handle]
+	if !cmd_ok || !count_ok || cmd_entry == nil || count_entry == nil do return false
+	if cmd_entry.buffer == {} || count_entry.buffer == {} do return false
+
+	max_draws := u32(min(u64(BF_GPU_STATE.module.gpu.frame_draw_group_count), u64(SHADOW_COMPACT_CLASS_CAPACITY)))
+	if max_draws == 0 do return true
+	class := layer * SHADOW_REGION_COUNT + min(region, SHADOW_REGION_COUNT - 1)
+	if class >= SHADOW_COMPACT_CLASS_COUNT do return false
+
+	if push_layout != {} && push_pc != nil {
+		pc_class := push_pc^
+		pc_class.base_descriptor_offset = SHADOW_COMPACT_DESCRIPTOR_BASE + class * SHADOW_COMPACT_CLASS_CAPACITY
+		vk.CmdPushConstants(
+			cmd_buffer,
+			push_layout,
+			{.VERTEX, .FRAGMENT},
+			0,
+			TR_PC_BYTE_SIZE,
+			cast([^]u8)&pc_class,
+		)
+	}
+
+	vk.CmdDrawIndexedIndirectCount(
+		cmd_buffer,
+		cmd_entry.buffer,
+		vk.DeviceSize(u64(class) * u64(SHADOW_COMPACT_CLASS_CAPACITY) * u64(TR_STRIDE_BYTES)),
+		count_entry.buffer,
+		vk.DeviceSize(u64(class) * 4),
+		max_draws,
+		TR_STRIDE_BYTES,
+	)
+	return true
+}
+
 // Issues vkCmdDrawIndexedIndirectCount over the compacted list, or the sparse
 // full-array draw when compaction is unavailable.
 indirect_count_record_compact_region :: proc(
@@ -246,16 +308,20 @@ indirect_count_record_meshlet :: proc(
 COMPACTION_SHADER_PATH :: "Passes/Compaction/DrawCompaction.comp"
 // Reorders the opaque compact regions front-to-back after compaction.
 SORT_COMPACT_SHADER_PATH :: "Passes/Compaction/SortCompactDraws.comp"
+// Per-layer shadow caster culling and LOD compaction.
+SHADOW_COMPACTION_SHADER_PATH :: "Passes/Compaction/ShadowCompaction.comp"
 // Fallback workgroup size; the actual value comes from the GPU profile.
 COMPACTION_WORKGROUP_SIZE :: u32(64)
 
 @(private)
 Vulkan_Compaction_State :: struct {
-	pipeline:      rawptr,
-	shader:        rawptr,
-	sort_pipeline: rawptr,
-	sort_shader:   rawptr,
-	initialized:   bool,
+	pipeline:        rawptr,
+	shader:          rawptr,
+	sort_pipeline:   rawptr,
+	sort_shader:     rawptr,
+	shadow_pipeline: rawptr,
+	shadow_shader:   rawptr,
+	initialized:     bool,
 }
 
 @(private)
@@ -278,6 +344,26 @@ front_to_back_enabled :: proc() -> bool {
 		}
 	}
 	return FRONT_TO_BACK_ENABLED
+}
+
+@(private)
+SHADOW_COMPACT_READ: bool
+@(private)
+SHADOW_COMPACT_ENABLED: bool
+
+// Per-layer shadow compaction (BF_GPU_SHADOW_COMPACT=0 falls back to the shared
+// shadow regions for A/B runs).
+@(private)
+shadow_compaction_enabled :: proc() -> bool {
+	if !SHADOW_COMPACT_READ {
+		SHADOW_COMPACT_READ = true
+		SHADOW_COMPACT_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_SHADOW_COMPACT", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			SHADOW_COMPACT_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return SHADOW_COMPACT_ENABLED
 }
 
 // Host-visible compact draw-count readback: one slot per frame in flight, one u32
@@ -422,6 +508,26 @@ vulkan_compaction_init :: proc() -> bool {
 		log.warnf("[BF_GPU/Vulkan] compaction: failed to compile %s; front-to-back disabled", SORT_COMPACT_SHADER_PATH)
 	}
 
+	if shadow_shader := vulkan_backend_compile_shader_impl(
+		strings.clone_to_cstring(SHADOW_COMPACTION_SHADER_PATH, context.temp_allocator), "compute",
+	); shadow_shader != nil {
+		sdesc := Compute_Pipeline_Description {
+			name                   = SHADOW_COMPACTION_SHADER_PATH,
+			compute_shader         = shadow_shader,
+			push_constant_size     = u32(size_of(PC_Shadow_Compaction)),
+			descriptor_set_layouts = layouts,
+		}
+		if sp := vulkan_create_compute_pipeline(&sdesc); sp != nil {
+			state.shadow_pipeline = sp
+			state.shadow_shader = shadow_shader
+		} else {
+			log.error("[BF_GPU/Vulkan] shadow compaction pipeline build failed")
+			vulkan_backend_destroy_shader_impl(shadow_shader)
+		}
+	} else {
+		log.warnf("[BF_GPU/Vulkan] compaction: failed to compile %s; shadow per-cascade culling disabled", SHADOW_COMPACTION_SHADER_PATH)
+	}
+
 	state.initialized = true
 	if !vulkan_compact_count_init() {
 		log.warn("[BF_GPU/Vulkan] compaction count readback unavailable; diagnostics report no compact draws")
@@ -432,6 +538,12 @@ vulkan_compaction_init :: proc() -> bool {
 
 vulkan_compaction_shutdown :: proc() {
 	state := &VULKAN_COMPACTION_STATE
+	if state.shadow_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(state.shadow_pipeline)
+	}
+	if state.shadow_shader != nil {
+		vulkan_backend_destroy_shader_impl(state.shadow_shader)
+	}
 	if state.sort_pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(state.sort_pipeline)
 	}
@@ -582,6 +694,46 @@ vulkan_record_compaction :: proc(
 	workgroup := vulkan_compute_workgroup(COMPACTION_WORKGROUP_SIZE)
 	groups := (group_count + workgroup - 1) / workgroup
 	vk.CmdDispatch(cmd_buffer, groups, 1, 1)
+
+	// Per-layer shadow compaction writes the shadow draw lists the shadow pass
+	// consumes. It reads the camera sparse commands and culling outputs, not the
+	// main compact result.
+	if VULKAN_COMPACTION_STATE.shadow_pipeline != nil && shadow_compaction_enabled() {
+		shadow_cmd_handle := frame.buffers[Gpu_Buffer_Kind.Global_Shadow_Compact_Indirect_Command].handle
+		shadow_count_handle := frame.buffers[Gpu_Buffer_Kind.Global_Shadow_Compact_Draw_Count].handle
+		shadow_cmd_entry, shadow_cmd_ok := VULKAN_BUFFER_MAP[shadow_cmd_handle]
+		shadow_count_entry, shadow_count_ok := VULKAN_BUFFER_MAP[shadow_count_handle]
+		fc_addr := frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
+		spipeline, slayout := vulkan_pipeline_vk(VULKAN_COMPACTION_STATE.shadow_pipeline)
+		if shadow_cmd_ok && shadow_count_ok && shadow_cmd_entry != nil && shadow_count_entry != nil &&
+		   shadow_cmd_entry.buffer != {} && shadow_count_entry.buffer != {} && fc_addr != 0 &&
+		   spipeline != {} && slayout != {} {
+			indirect_count_barrier(cmd_buffer, {.COMPUTE_SHADER}, {.SHADER_WRITE}, {.CLEAR, .ALL_TRANSFER}, {.TRANSFER_WRITE})
+			vulkan_cmd_fill_buffer(cmd_buffer, shadow_count_entry.buffer, 0, vk.DeviceSize(4 * SHADOW_COMPACT_CLASS_COUNT), 0)
+			indirect_count_barrier(cmd_buffer, {.CLEAR, .ALL_TRANSFER}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.SHADER_READ, .SHADER_WRITE})
+			vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+
+			vk.CmdBindPipeline(cmd_buffer, .COMPUTE, spipeline)
+			if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
+				vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, slayout, 0, 3, fid, true)
+			}
+			spc := PC_Shadow_Compaction {
+				camera_indirect_command_addr = u64(indirect_entry.device_address),
+				shadow_command_addr          = u64(shadow_cmd_entry.device_address),
+				compact_descriptor_addr      = u64(descriptor_entry.device_address),
+				shadow_count_addr            = u64(shadow_count_entry.device_address),
+				draw_group_addr              = u64(group_entry.device_address),
+				frame_global_context_addr    = fc_addr,
+				group_count                  = group_count,
+				layer_count                  = u32(SHADOW_LAYER_COUNT),
+				shadow_class_capacity        = SHADOW_COMPACT_CLASS_CAPACITY,
+				shadow_descriptor_base       = SHADOW_COMPACT_DESCRIPTOR_BASE,
+			}
+			if vulkan_push_scratch_params(cmd_buffer, slayout, {.COMPUTE}, &spc, size_of(PC_Shadow_Compaction)) {
+				vk.CmdDispatch(cmd_buffer, groups, u32(SHADOW_LAYER_COUNT), 1)
+			}
+		}
+	}
 
 	// Front-to-back reorder of opaque regions; counts are unchanged (a permutation).
 	// When the HZB depth prepass already filled scene depth, opaque order no longer

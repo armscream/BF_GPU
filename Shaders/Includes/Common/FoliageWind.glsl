@@ -41,7 +41,8 @@ void bf_apply_foliage_wind(
     GpuModelAddresses addrs,
     mat4 transform,
     mat4 modelMat,
-    uint realVertexIndex,
+    bool vertexPayloadValid,
+    GpuVertexWind vertexPayload,
     bool hasMeshInstance,
     mat4 meshInstanceMat,
     vec3 instanceWindPivot,
@@ -72,8 +73,8 @@ void bf_apply_foliage_wind(
         packed = instanceWindPacked;
         extra = instanceWindExtra;
     } else {
-        if (!BF_BUFFER_PRESENT(addrs.vertexWind)) return;
-        GpuVertexWind vw = addrs.vertexWind.data[realVertexIndex];
+        if (!vertexPayloadValid) return;
+        GpuVertexWind vw = vertexPayload;
         pivotModel = hasMeshInstance ? (meshInstanceMat * vec4(vw.pivot, 1.0)).xyz : vw.pivot;
         packed = vw.packed;
         extra = vw.extra;

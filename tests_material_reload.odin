@@ -87,12 +87,16 @@ material_reload_refreshes_mesh_allocation_class :: proc(t: ^testing.T) {
 	for _ in 0 ..< ASSET_LOD_SLOTS {
 		append(&gpu.mesh_allocations.data, Gpu_Mesh_Allocation {
 			material_class = COMPACT_CLASS_OPAQUE_BACK,
+			shadow_class   = SHADOW_CASTER_CLASS_SOLID,
 		})
 	}
 	gpu.mesh_allocations.dense_used = u32(len(gpu.mesh_allocations.data))
 
 	loader_refresh_material_allocations(&store, &gpu, id)
 	testing.expect_value(t, gpu.mesh_allocations.data[0].material_class, COMPACT_CLASS_OPAQUE_BACK)
+	testing.expect_value(t,
+		gpu.mesh_allocations.data[0].shadow_class,
+		SHADOW_CASTER_CLASS_SOLID | (SHADOW_CULL_BACK << SHADOW_CULL_SHIFT))
 
 	cooked.transparent = true
 	updated := gpu_asset_sync_material_slot(&store, asset, 0, "Flags", &cooked)
@@ -101,5 +105,17 @@ material_reload_refreshes_mesh_allocation_class :: proc(t: ^testing.T) {
 	loader_refresh_material_allocations(&store, &gpu, id)
 	for lod in 0 ..< ASSET_LOD_SLOTS {
 		testing.expect_value(t, gpu.mesh_allocations.data[lod].material_class, COMPACT_CLASS_TRANSPARENT)
+		testing.expect_value(t, gpu.mesh_allocations.data[lod].shadow_class, SHADOW_CASTER_CLASS_SOLID | SHADOW_CASTER_CLASS_ALPHA)
+	}
+
+	cooked.transparent = false
+	cooked.double_sided = true
+	updated = gpu_asset_sync_material_slot(&store, asset, 0, "Flags", &cooked)
+	testing.expect_value(t, updated, id)
+	_ = gpu_scene_register_material(&gpu, &store, id)
+	loader_refresh_material_allocations(&store, &gpu, id)
+	for lod in 0 ..< ASSET_LOD_SLOTS {
+		testing.expect_value(t, gpu.mesh_allocations.data[lod].material_class, COMPACT_CLASS_OPAQUE_NONE)
+		testing.expect_value(t, gpu.mesh_allocations.data[lod].shadow_class, SHADOW_CASTER_CLASS_SOLID)
 	}
 }

@@ -173,7 +173,9 @@ void main() {
         return;
     }
     GpuVertexPosition v = addrs.vertexPositions.data[realVertexIndex];
+#ifndef BF_SHADOW_SOLID
     GpuVertexAttributes attr = addrs.vertexAttributes.data[realVertexIndex];
+#endif
 
     // The packed index carries the mesh slot in its low 16 bits.
     uint meshIndex = decodeGpuMeshIndex(v);
@@ -194,7 +196,11 @@ void main() {
     localTangent = decodeGpuTangent(attr);
     tangentHandedness = decodeGpuHandedness(attr);
 #endif
+#ifndef BF_SHADOW_SOLID
     vec2 localUV = decodeGpuUV(attr, dequant);
+#else
+    vec2 localUV = vec2(0.0);
+#endif
 
     // Shared modular base meshes are placed by a per-mesh-instance transform.
     // Legacy models have no meshInstances buffer and stay identity here.
@@ -348,9 +354,14 @@ void main() {
     }
 #endif // BF_STATIC_VERTEX
 
-    // 8. Resolve Material Index for the current sub-mesh
+    // 8. Resolve Material Index for the current sub-mesh. The solid shadow
+    // variant uses a depth-only fragment and never reads the material.
+#ifndef BF_SHADOW_SOLID
     uint flatMaterialIndex = materialOffset + meshIndex;
     uint resolvedMaterialId = GET_MATERIAL_INDEX(ctxRef.data.materialLookupBufferAddr, flatMaterialIndex);
+#else
+    uint resolvedMaterialId = 0u;
+#endif
 
     // 9. Calculate Final World Position and Outputs
     vec4 worldPos = transform.transform * finalModelMat * vec4(localPosition, 1.0);
@@ -369,16 +380,21 @@ void main() {
     float windDetail = 1.0;
     float foliageFade = 1.0;
     bool foliageModel = (addrs.windFlags & 2u) != 0u;
-    if (foliageModel) {
+    // Load the wind payload once and pass it to the wind evaluator; the body
+    // and the evaluator both used to fetch it independently.
+    bool hasWindPayload = false;
+    GpuVertexWind windPayload = GpuVertexWind(vec3(0.0), 0u, 0u, 0u, 0u, 0u);
+    if (foliageModel && BF_BUFFER_PRESENT(addrs.vertexWind)) {
+        windPayload = addrs.vertexWind.data[realVertexIndex];
+        hasWindPayload = true;
+#ifndef BF_SHADOW_SOLID
         // Clump interior shadow + leaf-card flag ride the per-vertex wind
         // payload's extra word. Read it even when a modular instance supplies
         // the wind weights, so shared leaf-cluster modules keep their card
         // flag for the grazing fade.
-        if (BF_BUFFER_PRESENT(addrs.vertexWind)) {
-            GpuVertexWind vw = addrs.vertexWind.data[realVertexIndex];
-            outFoliageInterior = clamp(float(vw.extra & 0xFFu) / 255.0, 0.0, 1.0);
-            outFoliageCard = (vw.extra >> 8u) & 1u;
-        }
+        outFoliageInterior = clamp(float(windPayload.extra & 0xFFu) / 255.0, 0.0, 1.0);
+        outFoliageCard = (windPayload.extra >> 8u) & 1u;
+#endif
     }
     if (foliageModel && cameraDenseIndex != INVALID_INDEX) {
         vec4 windEye = (ctxRef.data.cameraBufferAddr).data[cameraDenseIndex].eye;
@@ -390,9 +406,12 @@ void main() {
         // close-up plant into partially dotted-out leaves.
         foliageFade = smoothstep(0.12, 0.40, windDist);
     }
+#ifndef BF_SHADOW_SOLID
     outFoliageFade = foliageFade;
+#endif
     bf_apply_foliage_wind(
-        ctxRef, addrs, transform.transform, finalModelMat, realVertexIndex,
+        ctxRef, addrs, transform.transform, finalModelMat,
+        hasWindPayload, windPayload,
         hasMeshInstance, meshInstanceMat, instanceWindPivot, instanceWindPacked,
         instanceWindExtra, windDetail, windWorldPos, windNormal
     );
@@ -407,6 +426,7 @@ void main() {
     }
     gl_Position = viewProj * worldPos;
     if (skinHidden) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+#ifndef BF_SHADOW_SOLID
     outHidden = skinHidden ? 1.0 : 0.0;
 
     outWorldPos = worldPos.xyz;
@@ -415,6 +435,7 @@ void main() {
     outTangent = vec4((transform.transform * finalModelMat * vec4(localTangent, 0.0)).xyz, tangentHandedness);
 #endif
     outUV = localUV;
+#endif
 
     // Selection-outline mark pass: grow the silhouette a few screen pixels along
     // the projected normal so the stencil ring shows around the object.
@@ -430,8 +451,10 @@ void main() {
     }
 #endif
 
+#ifndef BF_SHADOW_SOLID
     uint packedEntity = PACK_VISIBILITY_ENTITY(entityId, VIS_PIPELINE_TRADITIONAL);
     uint partialPayload = PACK_PARTIAL_TRADITIONAL(desc.lodIndex, meshIndex);
     outId = uvec3(packedEntity, resolvedMaterialId, partialPayload);
     outLodFade = lodFade;
+#endif
 }

@@ -1,0 +1,214 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/ShadowCascade.glsl"
+#include "../../Includes/Common/IndirectCommand.glsl"
+#include "../../Includes/Common/Mesh.glsl"
+#include "../../Includes/Common/Model.glsl"
+#include "../../Includes/Common/Culling.glsl"
+
+// Per-layer shadow compaction (Stage 19b).
+//
+// Walks the host draw-group table once per shadow layer. Solid static casters
+// are culled against that cascade's light frustum and may drop to a coarser
+// baked LOD when the cascade texel budget allows; the remaining caster classes
+// copy the camera-visible command unchanged. Each (layer, region) owns one
+// compact region, so the shadow pass draws one indirect count per region.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#define SHADOW_LAYER_COUNT 5u
+#define SHADOW_REGION_STATIC             0u
+#define SHADOW_REGION_STATIC_BACK        1u
+#define SHADOW_REGION_STATIC_OPAQUE      2u
+#define SHADOW_REGION_STATIC_OPAQUE_BACK 3u
+#define SHADOW_REGION_FOLIAGE            4u
+#define SHADOW_REGION_FROND              5u
+#define SHADOW_REGION_ANIMATED           6u
+#define SHADOW_REGION_ANIMATED_BACK      7u
+#define SHADOW_REGION_COUNT              8u
+#define SHADOW_COMPACT_CLASS_CAPACITY    8192u
+
+#define SHADOW_CASTER_SOLID    (1u << 0)
+#define SHADOW_CASTER_BRANCH   (1u << 1)
+#define SHADOW_CASTER_LEAF     (1u << 2)
+#define SHADOW_CASTER_FROND    (1u << 3)
+#define SHADOW_CASTER_ANIMATED (1u << 4)
+#define SHADOW_CASTER_ALPHA    (1u << 5)
+
+#define SHADOW_CULL_SHIFT 8u
+#define SHADOW_CULL_MASK  3u
+#define SHADOW_CULL_BACK  1u
+
+struct ShadowDrawGroup {
+    uint commandIndex;
+    uint instanceOffset;
+    uint instanceCapacity;
+    uint descriptorIndex;
+    uint materialClass;
+    uint pipeline;
+    uint shadowClass;
+    uint lodBase;
+};
+
+layout(buffer_reference, std430) readonly restrict buffer ShadowDrawGroupBuffer {
+    ShadowDrawGroup data[];
+};
+
+// The host passes the block through a scratch-buffer pointer (8-byte push
+// constant), matching DrawCompaction.comp.
+layout(buffer_reference, std430) readonly restrict buffer ShadowCompactionPC {
+    VkDrawIndexedIndirectBuffer cameraIndirectCommandAddr;
+    VkDrawIndexedIndirectBuffer shadowCommandAddr;
+    CompactDescriptorIndexBuffer compactDescriptorAddr;
+    VkDrawCountArrayBuffer shadowCountAddr;
+    ShadowDrawGroupBuffer drawGroupAddr;
+    FrameContextBuffer frameContextAddr;
+    uint groupCount;
+    uint layerCount;
+    uint shadowClassCapacity;
+    uint shadowDescriptorBase;
+};
+
+layout(push_constant) uniform PushConstants {
+    ShadowCompactionPC pc;
+};
+
+uint bf_shadow_select_lod(
+    LodDescriptorBuffer lods, uint meshIndex, float projected, float radius, uint lodCount
+) {
+    uint count = min(max(lodCount, 1u), 4u);
+    if (radius <= 0.0 || projected <= 0.0 || projected >= 50000.0) return 0u;
+    bool hasError = false;
+    uint best = 0u;
+    for (uint l = 0u; l < count; ++l) {
+        GpuLodDescriptor desc = GET_LOD_DESCRIPTOR(lods, meshIndex * 4u + l);
+        if (desc.indexCount == 0u) continue;
+        float error = desc.targetError;
+        if (error > 0.0) hasError = true;
+        if (error * projected <= 2.0) best = l;
+    }
+    return hasError ? best : 0u;
+}
+
+bool bf_cascade_intersects_sphere(mat4 vp, vec3 centre, float radius) {
+    vec4 clip = vp * vec4(centre, 1.0);
+    vec3 rowX = vec3(vp[0][0], vp[1][0], vp[2][0]);
+    vec3 rowY = vec3(vp[0][1], vp[1][1], vp[2][1]);
+    float rx = radius * length(rowX);
+    float ry = radius * length(rowY);
+    float w = clip.w;
+    if (clip.x + rx < -w || clip.x - rx > w) return false;
+    if (clip.y + ry < -w || clip.y - ry > w) return false;
+    return true;
+}
+
+void main() {
+    uint group = gl_GlobalInvocationID.x;
+    uint layer = gl_GlobalInvocationID.y;
+    if (group >= pc.groupCount || layer >= pc.layerCount) return;
+
+    ShadowDrawGroup dg = (pc.drawGroupAddr).data[group];
+    if (dg.pipeline != 0u) return;
+    if (dg.descriptorIndex == INVALID_INDEX) return;
+
+    VkDrawIndexedIndirectCommand camCmd =
+        GET_VK_DRAW_INDEXED_CMD(pc.cameraIndirectCommandAddr, dg.commandIndex);
+    if (camCmd.instanceCount == 0u) return;
+
+    uint shadowClass = dg.shadowClass;
+    uint cull = (shadowClass >> SHADOW_CULL_SHIFT) & SHADOW_CULL_MASK;
+    bool back = cull == SHADOW_CULL_BACK;
+
+    bool solid = (shadowClass & SHADOW_CASTER_SOLID) != 0u;
+    uint region;
+    if (solid) {
+        bool alpha = (shadowClass & SHADOW_CASTER_ALPHA) != 0u;
+        if (alpha) {
+            region = back ? SHADOW_REGION_STATIC_BACK : SHADOW_REGION_STATIC;
+        } else {
+            region = back ? SHADOW_REGION_STATIC_OPAQUE_BACK : SHADOW_REGION_STATIC_OPAQUE;
+        }
+    } else if ((shadowClass & SHADOW_CASTER_FROND) != 0u) {
+        region = SHADOW_REGION_FROND;
+    } else if ((shadowClass & (SHADOW_CASTER_LEAF | SHADOW_CASTER_BRANCH)) != 0u) {
+        region = SHADOW_REGION_FOLIAGE;
+    } else if ((shadowClass & SHADOW_CASTER_ANIMATED) != 0u) {
+        region = back ? SHADOW_REGION_ANIMATED_BACK : SHADOW_REGION_ANIMATED;
+    } else {
+        return;
+    }
+
+    VkDrawIndexedIndirectCommand outCmd = camCmd;
+
+    if (solid) {
+        FrameContextBuffer ctx = pc.frameContextAddr;
+        MeshDrawDescriptor md = GET_DRAW_DESCRIPTOR(
+            ctx.data.globalIndirectCommandDescriptorBufferAddr, dg.descriptorIndex);
+        ModelAllocationInfo mAlloc =
+            GET_MODEL_ALLOC_BY_ID(ctx.data.globalModelAllocationBufferAddr, md.modelIndex);
+        GpuModelAddresses addrs =
+            GET_MODEL_ADDRESSES(ctx.data.modelAddressBufferAddr, md.modelIndex);
+        if (addrs.isReady == 0u) return;
+        GpuMeshCollider mc = GET_MESH_COLLIDER(addrs.meshColliders, md.meshIndex);
+
+        ShadowCascadeBuffer scb = ctx.data.shadowCascadeBufferAddr;
+        mat4 vp = scb.data.viewProj[layer];
+        bool visible = false;
+        for (uint j = 0u; j < camCmd.instanceCount; ++j) {
+            GpuInstanceMeta meta =
+                GET_INSTANCE_META(ctx.data.globalInstanceMetaBufferAddr, md.instanceOffset + j);
+            TransformComponent t = GET_TRANSFORM(ctx.data.transformBufferAddr, meta.transformDense);
+            vec3 centre = (t.transform * vec4(mc.center, 1.0)).xyz;
+            float scale = max(length(t.transform[0].xyz),
+                              max(length(t.transform[1].xyz), length(t.transform[2].xyz)));
+            if (bf_cascade_intersects_sphere(vp, centre, mc.radius * scale)) {
+                visible = true;
+                break;
+            }
+        }
+        if (!visible) return;
+
+        // Coarser shadow LOD only when the cascade texel budget allows and the
+        // coarser slice shares the camera slice's placement table.
+        if (mAlloc.lodCount > 1u && md.lodIndex + 1u < mAlloc.lodCount) {
+            float texel = layer < 4u ? scb.data.texelWorld[layer] : scb.data.farParams.x;
+            float projected = 2.0 * mc.radius / max(texel, 1e-5);
+            uint lod = bf_shadow_select_lod(
+                addrs.lodDescriptors, md.meshIndex, projected, mc.radius, mAlloc.lodCount);
+            if (lod < md.lodIndex) lod = md.lodIndex;
+            MeshAllocationInfo camSlice =
+                GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, dg.lodBase + md.lodIndex);
+            MeshAllocBuffer meshAllocs = ctx.data.globalMeshAllocationBufferAddr;
+            while (lod > md.lodIndex) {
+                MeshAllocationInfo slice = meshAllocs.data[dg.lodBase + lod];
+                bool samePlacements = slice.instanceStart == camSlice.instanceStart &&
+                    slice.instanceCount == camSlice.instanceCount;
+                bool slice_active = slice.activeTypes[PIPELINE_TRADITIONAL][0] == 1u &&
+                    GET_LOD_DESCRIPTOR(addrs.lodDescriptors, md.meshIndex * 4u + lod).indexCount > 0u;
+                if (slice_active && samePlacements) break;
+                --lod;
+            }
+            if (lod > md.lodIndex) {
+                MeshAllocationInfo coarse = meshAllocs.data[dg.lodBase + lod];
+                uint coarseCmdIdx = coarse.indirectIndices[PIPELINE_TRADITIONAL][0];
+                VkDrawIndexedIndirectCommand coarseCmd =
+                    GET_VK_DRAW_INDEXED_CMD(pc.cameraIndirectCommandAddr, coarseCmdIdx);
+                outCmd.indexCount = coarseCmd.indexCount;
+                outCmd.firstIndex = coarseCmd.firstIndex;
+                outCmd.vertexOffset = coarseCmd.vertexOffset;
+            }
+        }
+    }
+
+    uint cls = layer * SHADOW_REGION_COUNT + region;
+    uint slot = atomicAdd(GET_DISPATCH_DRAW_COUNT_AT(pc.shadowCountAddr, cls), 1u);
+    if (slot < pc.shadowClassCapacity) {
+        uint base = cls * pc.shadowClassCapacity;
+        GET_VK_DRAW_INDEXED_CMD(pc.shadowCommandAddr, base + slot) = outCmd;
+        (pc.compactDescriptorAddr).data[pc.shadowDescriptorBase + base + slot] = dg.descriptorIndex;
+    }
+}

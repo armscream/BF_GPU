@@ -185,6 +185,9 @@ Gpu_Buffer_Kind :: enum {
 	Global_Compact_Indirect_Command,
 	Global_Compact_Indirect_Command_Descriptor,
 	Global_Compact_Draw_Count,
+	// Per-layer shadow compact lists written by ShadowCompaction.comp.
+	Global_Shadow_Compact_Indirect_Command,
+	Global_Shadow_Compact_Draw_Count,
 
 	// Host-built draw group table; no shader reads it.
 	Global_Draw_Group,

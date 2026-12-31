@@ -426,7 +426,14 @@ render_pass_compaction :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	stage: vk.PipelineStageFlags2 = {.COMPUTE_SHADER}
 	reads := []Gpu_Buffer_Kind {
 		.Global_Indirect_Command,
+		.Global_Indirect_Command_Descriptor,
 		.Global_Draw_Group,
+		.Frame_Global_Context,
+		.Global_Model_Allocation,
+		.Global_Mesh_Allocation,
+		.Model_Address,
+		.Transform_Pool,
+		.Global_Instance_Meta,
 	}
 	for kind in reads {
 		render_declare_buffer(&pass, ctx, kind, false, stage, {.SHADER_READ})
@@ -435,6 +442,8 @@ render_pass_compaction :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		.Global_Compact_Indirect_Command,
 		.Global_Compact_Indirect_Command_Descriptor,
 		.Global_Compact_Draw_Count,
+		.Global_Shadow_Compact_Indirect_Command,
+		.Global_Shadow_Compact_Draw_Count,
 	}
 	for kind in writes {
 		render_declare_buffer(&pass, ctx, kind, true, stage, {.SHADER_WRITE})
@@ -571,11 +580,14 @@ render_pass_shadow :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 		// Shadow reuses Traditional.vert, which resolves the draw descriptor then the
 		// per-instance entity id; declaring both orders culling before shadow.
 		.Global_Instance_Index,
+		.Global_Instance_Meta,
 		.Global_Indirect_Command,
 		.Global_Indirect_Command_Descriptor,
 		.Global_Compact_Indirect_Command,
 		.Global_Compact_Indirect_Command_Descriptor,
 		.Global_Compact_Draw_Count,
+		.Global_Shadow_Compact_Indirect_Command,
+		.Global_Shadow_Compact_Draw_Count,
 		// Traditional.vert samples the skin tables, so they must be visible first.
 		.Skin_Model,
 		.Skin_Instance,

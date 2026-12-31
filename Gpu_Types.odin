@@ -463,6 +463,9 @@ Gpu_Draw_Group :: struct {
 	pipeline:          u32,
 	// Shadow caster class bitfield (SHADOW_CASTER_CLASS_*).
 	shadow_class:      u32,
+	// First mesh-allocation slice (LOD 0) of this mesh's four-LOD block.
+	// Shadow compaction reads sibling LOD slices through it.
+	lod_base:          u32,
 }
 
 // Shadow caster categories used to split the static and dynamic cascade maps.
@@ -471,6 +474,18 @@ SHADOW_CASTER_CLASS_BRANCH   :: u32(1 << 1)
 SHADOW_CASTER_CLASS_LEAF     :: u32(1 << 2)
 SHADOW_CASTER_CLASS_FROND    :: u32(1 << 3)
 SHADOW_CASTER_CLASS_ANIMATED :: u32(1 << 4)
+// Material needs the alpha-test shadow fragment (opaque casters use the
+// depth-only solid shadow variant).
+SHADOW_CASTER_CLASS_ALPHA     :: u32(1 << 5)
+
+// Shadow cull bucket lives in bits 8..9 of the shadow_class word so the
+// draw-group row layout stays unchanged. 0 = two-sided, 1 = cull back faces.
+// DrawCompaction.comp mirrors the shift/mask and routes solid/animated casters
+// to the matching compact region.
+SHADOW_CULL_SHIFT :: u32(8)
+SHADOW_CULL_MASK  :: u32(3) << SHADOW_CULL_SHIFT
+SHADOW_CULL_NONE  :: u32(0)
+SHADOW_CULL_BACK  :: u32(1)
 
 // Mirrors Mesh.glsl::GpuMeshletDescriptor.
 Gpu_Meshlet_Descriptor :: struct {
@@ -681,6 +696,44 @@ cull_mode = (flags & MATERIAL_FLAG_DOUBLE_SIDED) != 0 ? .None : .Back
 return
 }
 
+// BF_GPU_SHADOW_CULL=0 disables the Stage A cull-back bucket for A/B runs.
+shadow_cull_back_enabled := true
+
+// Shadow-pass cull rule derived from material flags: closed single-sided opaque
+// geometry renders its light-facing faces; double-sided shells and blended
+// surfaces stay two-sided (the previous behavior). A front-face bucket is
+// reserved for a future explicit material override.
+shadow_cull_for_material :: #force_inline proc(flags: u32) -> u32 {
+	if !shadow_cull_back_enabled do return SHADOW_CULL_NONE
+	if (flags & (MATERIAL_FLAG_TRANSPARENT | MATERIAL_FLAG_DOUBLE_SIDED)) != 0 do return SHADOW_CULL_NONE
+	return SHADOW_CULL_BACK
+}
+
+shadow_class_apply_material :: #force_inline proc(shadow_class, flags: u32) -> u32 {
+	cull := shadow_cull_for_material(flags)
+	out := (shadow_class & ~(SHADOW_CULL_MASK | SHADOW_CASTER_CLASS_ALPHA)) | ((cull & 3) << SHADOW_CULL_SHIFT)
+	if (flags & (MATERIAL_FLAG_ALPHA_TESTED | MATERIAL_FLAG_TRANSPARENT)) != 0 do out |= SHADOW_CASTER_CLASS_ALPHA
+	return out
+}
+
+// Shadow compaction regions (one per caster class x cull/alpha split) and the
+// per-layer compact list layout. Every layer owns SHADOW_REGION_COUNT regions in
+// the shadow compact command/descriptor/count buffers.
+SHADOW_REGION_STATIC             :: u32(0)
+SHADOW_REGION_STATIC_BACK        :: u32(1)
+SHADOW_REGION_STATIC_OPAQUE      :: u32(2)
+SHADOW_REGION_STATIC_OPAQUE_BACK :: u32(3)
+SHADOW_REGION_FOLIAGE            :: u32(4)
+SHADOW_REGION_FROND              :: u32(5)
+SHADOW_REGION_ANIMATED           :: u32(6)
+SHADOW_REGION_ANIMATED_BACK      :: u32(7)
+SHADOW_REGION_COUNT              :: u32(8)
+SHADOW_COMPACT_CLASS_CAPACITY    :: u32(8192)
+SHADOW_COMPACT_CLASS_COUNT       :: SHADOW_REGION_COUNT * u32(SHADOW_LAYER_COUNT)
+// Shadow compact descriptors live after the main compact command capacity in
+// the shared descriptor buffer; the vertex shader still indexes one buffer.
+SHADOW_COMPACT_DESCRIPTOR_BASE   :: u32(131_072)
+
 // Lights. Mirrors Light.glsl. Every struct is 64 bytes so its std430 array
 // stride is 16-byte aligned and matches the host size.
 //
@@ -823,7 +876,7 @@ forward_plus_cluster_light_budget :: #force_inline proc(
 // Shadow caster regions let the shadow pass draw static and dynamic casters
 // into separate maps without re-filtering. Mirrors COMPACT_DRAW_CLASS_COUNT in
 // DrawCompaction.comp.
-COMPACT_DRAW_CLASS_COUNT :: u32(9)
+COMPACT_DRAW_CLASS_COUNT :: u32(11)
 COMPACT_CLASS_OPAQUE_BACK          :: u32(0) // opaque, single-sided (hardware cull back)
 COMPACT_CLASS_OPAQUE_NONE          :: u32(1) // opaque, double-sided (no cull)
 COMPACT_CLASS_TRANSPARENT          :: u32(2) // transparent (no cull)
@@ -833,6 +886,8 @@ COMPACT_CLASS_SHADOW_STATIC        :: u32(5) // static casters (SOLID)
 COMPACT_CLASS_SHADOW_FOLIAGE       :: u32(6) // wind branches + leaves (LEAF/BRANCH)
 COMPACT_CLASS_SHADOW_FROND         :: u32(7) // wind fronds (FROND, skipped in cascade 1)
 COMPACT_CLASS_SHADOW_ANIMATED      :: u32(8) // skinned/animated actors (ANIMATED)
+COMPACT_CLASS_SHADOW_STATIC_BACK    :: u32(9) // single-sided static casters (cull back)
+COMPACT_CLASS_SHADOW_ANIMATED_BACK  :: u32(10) // single-sided skinned casters (cull back)
 // Offset from the static opaque class (back/none) to its skinned sibling.
 COMPACT_CLASS_SKINNED_OFFSET       :: u32(3)
 
@@ -1659,6 +1714,24 @@ PC_Draw_Compaction :: struct {
 }
 
 #assert(size_of(PC_Draw_Compaction) == 48)
+
+// Push-constant block for ShadowCompaction.comp; builds one compact list per
+// shadow layer, culls static casters against each cascade and substitutes a
+// coarser baked LOD where the cascade texel budget allows.
+PC_Shadow_Compaction :: struct {
+	camera_indirect_command_addr: u64,
+	shadow_command_addr:          u64,
+	compact_descriptor_addr:      u64,
+	shadow_count_addr:            u64,
+	draw_group_addr:              u64,
+	frame_global_context_addr:    u64,
+	group_count:                  u32,
+	layer_count:                  u32,
+	shadow_class_capacity:        u32,
+	shadow_descriptor_base:       u32,
+}
+
+#assert(size_of(PC_Shadow_Compaction) == 64)
 
 // Push-constant block for SortCompactDraws.comp; reorders each opaque
 // material-class region of the compact draw list front-to-back by the nearest

@@ -7,6 +7,7 @@
 
 package BF_GPU
 
+import "core:fmt"
 import "core:log"
 import "core:math"
 import "core:strings"
@@ -50,6 +51,12 @@ Vulkan_Shadow_State :: struct {
 	pipeline:        rawptr,
 	// Static-vertex sibling for non-skinned caster classes.
 	pipeline_static: rawptr,
+	// Back-face-culled siblings for single-sided solid and skinned casters.
+	pipeline_back:        rawptr,
+	pipeline_static_back: rawptr,
+	// Opaque static casters: depth-only fragment, no attribute/material work.
+	pipeline_solid_static:      rawptr,
+	pipeline_solid_static_back: rawptr,
 
 	// Fitted cascade state for cascade_buffers. Camera cascades occupy
 	// 0..cascade_count-1; SHADOW_FAR_LAYER holds the cached world-fixed far
@@ -396,6 +403,15 @@ vulkan_shadow_build_pipeline :: proc() -> bool {
 
 	VULKAN_SHADOW_STATE.pipeline = pipeline
 
+	back_desc := desc
+	back_desc.name      = "BF_GPU.Traditional.Shadow.Back"
+	back_desc.cull_mode = {.BACK}
+	if bp := vulkan_create_graphics_pipeline(&back_desc); bp != nil {
+		VULKAN_SHADOW_STATE.pipeline_back = bp
+	} else {
+		log.warn("[BF_GPU/Vulkan] shadow: cull-back pipeline build failed; single-sided casters stay two-sided")
+	}
+
 	if static_vert := vulkan_backend_compile_shader_impl(
 		strings.clone_to_cstring("Passes/Shading/Common/TraditionalDepthStatic.vert", context.temp_allocator),
 		"vertex",
@@ -405,12 +421,68 @@ vulkan_shadow_build_pipeline :: proc() -> bool {
 		static_desc.vertex_shader = static_vert
 		if sp := vulkan_create_graphics_pipeline(&static_desc); sp != nil {
 			VULKAN_SHADOW_STATE.pipeline_static = sp
+			static_back_desc := static_desc
+			static_back_desc.name      = "BF_GPU.Traditional.Shadow.Static.Back"
+			static_back_desc.cull_mode = {.BACK}
+			if sbp := vulkan_create_graphics_pipeline(&static_back_desc); sbp != nil {
+				VULKAN_SHADOW_STATE.pipeline_static_back = sbp
+			} else {
+				log.warn("[BF_GPU/Vulkan] shadow: static cull-back pipeline build failed; single-sided static casters stay two-sided")
+			}
 		} else {
 			log.warn("[BF_GPU/Vulkan] shadow: static pipeline build failed; static casters keep full vertex shader")
 			vulkan_backend_destroy_shader_impl(static_vert)
 		}
 	} else {
 		log.warn("[BF_GPU/Vulkan] shadow: TraditionalDepthStatic.vert unavailable; static casters keep full vertex shader")
+	}
+
+	if solid_vert := vulkan_backend_compile_shader_impl(
+		strings.clone_to_cstring("Passes/Shading/Common/TraditionalShadowSolidStatic.vert", context.temp_allocator),
+		"vertex",
+	); solid_vert != nil {
+		if solid_frag := vulkan_backend_compile_shader_impl(
+			strings.clone_to_cstring("Passes/Shading/Shadow/ShadowSolid.frag", context.temp_allocator),
+			"fragment",
+		); solid_frag != nil {
+			solid_desc := Graphics_Pipeline_Description {
+				name                   = "BF_GPU.Traditional.Shadow.Solid.Static",
+				vertex_shader          = solid_vert,
+				fragment_shader        = solid_frag,
+				push_constant_size     = TR_PC_BYTE_SIZE,
+				descriptor_set_layouts = vulkan_descriptor_pipeline_layouts(),
+				color_formats          = nil,
+				depth_format           = .D24_UNORM_S8_UINT,
+				depth_test             = true,
+				depth_write            = true,
+				depth_bias_constant    = 1.0,
+				depth_bias_slope       = 1.0,
+				cull_mode              = {},
+				front_face             = .CLOCKWISE,
+				samples                = 1,
+				blend_enable           = false,
+			}
+			if sp := vulkan_create_graphics_pipeline(&solid_desc); sp != nil {
+				VULKAN_SHADOW_STATE.pipeline_solid_static = sp
+				solid_back := solid_desc
+				solid_back.name      = "BF_GPU.Traditional.Shadow.Solid.Static.Back"
+				solid_back.cull_mode = {.BACK}
+				if sbp := vulkan_create_graphics_pipeline(&solid_back); sbp != nil {
+					VULKAN_SHADOW_STATE.pipeline_solid_static_back = sbp
+				} else {
+					log.warn("[BF_GPU/Vulkan] shadow: solid cull-back pipeline build failed")
+				}
+			} else {
+				log.warn("[BF_GPU/Vulkan] shadow: solid static pipeline build failed; opaque casters keep the alpha-test path")
+				vulkan_backend_destroy_shader_impl(solid_vert)
+				vulkan_backend_destroy_shader_impl(solid_frag)
+			}
+		} else {
+			log.warn("[BF_GPU/Vulkan] shadow: ShadowSolid.frag unavailable; opaque casters keep full vertex shader")
+			vulkan_backend_destroy_shader_impl(solid_vert)
+		}
+	} else {
+		log.warn("[BF_GPU/Vulkan] shadow: TraditionalShadowSolidStatic.vert unavailable; opaque casters keep full vertex shader")
 	}
 	return true
 }
@@ -426,6 +498,18 @@ vulkan_shadow_shutdown :: proc() {
 			}
 			vulkan_destroy_buffer_now(&st.cascade_buffers[slot])
 		}
+	}
+	if st.pipeline_solid_static_back != nil {
+		vulkan_backend_destroy_pipeline_impl(st.pipeline_solid_static_back)
+	}
+	if st.pipeline_solid_static != nil {
+		vulkan_backend_destroy_pipeline_impl(st.pipeline_solid_static)
+	}
+	if st.pipeline_static_back != nil {
+		vulkan_backend_destroy_pipeline_impl(st.pipeline_static_back)
+	}
+	if st.pipeline_back != nil {
+		vulkan_backend_destroy_pipeline_impl(st.pipeline_back)
 	}
 	if st.pipeline_static != nil {
 		vulkan_backend_destroy_pipeline_impl(st.pipeline_static)
@@ -1157,6 +1241,92 @@ vulkan_shadow_prepare :: proc(worker_id: int = -1) {
 	st.prepared_skip = false
 }
 
+// Nested debug label around one shadow region draw so Nsight markers split the
+// pass by cascade kind/index and caster region. No-op without debug labels.
+@(private)
+shadow_region_label_begin :: proc(cmd: vk.CommandBuffer, kind: string, index: u32, region: string) {
+	if !BF_GPU_STATE.vulkan.diagnostics_gpu.debug_utils_supported do return
+	name := fmt.tprintf("BF_GPU.Shadow.%s%d.%s", kind, index, region)
+	vulkan_diag_begin_frame_label(cmd, strings.clone_to_cstring(name, context.temp_allocator))
+}
+
+@(private)
+shadow_region_draw :: proc(
+	cmd: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+	class: u32,
+	layout: vk.PipelineLayout,
+	pc: ^PC_Traditional_Meshlet_Pass,
+	kind: string,
+	index: u32,
+	region: string,
+) -> bool {
+	shadow_region_label_begin(cmd, kind, index, region)
+	ok := indirect_count_record_compact_region(cmd, frame_ctx, class, layout, pc)
+	vulkan_diag_end_frame_label(cmd)
+	return ok
+}
+
+// Which shadow compaction regions have at least one draw-group row.
+@(private)
+shadow_region_rows_present :: proc() -> [SHADOW_REGION_COUNT]bool {
+	rows: [SHADOW_REGION_COUNT]bool
+	gpu := &BF_GPU_STATE.module.gpu
+	for &row in gpu.draw_groups.table {
+		if row.pipeline != u32(PIPELINE_TRADITIONAL) do continue
+		sc := row.shadow_class
+		back := ((sc >> SHADOW_CULL_SHIFT) & 3) == SHADOW_CULL_BACK
+		if (sc & SHADOW_CASTER_CLASS_SOLID) != 0 {
+			if (sc & SHADOW_CASTER_CLASS_ALPHA) != 0 {
+				rows[back ? SHADOW_REGION_STATIC_BACK : SHADOW_REGION_STATIC] = true
+			} else {
+				rows[back ? SHADOW_REGION_STATIC_OPAQUE_BACK : SHADOW_REGION_STATIC_OPAQUE] = true
+			}
+		} else if (sc & SHADOW_CASTER_CLASS_FROND) != 0 {
+			rows[SHADOW_REGION_FROND] = true
+		} else if (sc & (SHADOW_CASTER_CLASS_LEAF | SHADOW_CASTER_CLASS_BRANCH)) != 0 {
+			rows[SHADOW_REGION_FOLIAGE] = true
+		} else if (sc & SHADOW_CASTER_CLASS_ANIMATED) != 0 {
+			rows[back ? SHADOW_REGION_ANIMATED_BACK : SHADOW_REGION_ANIMATED] = true
+		}
+	}
+	return rows
+}
+
+// Binds the region pipeline and records one per-layer shadow compact region.
+@(private)
+shadow_layer_region_draw :: proc(
+	cmd: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+	pipe: vk.Pipeline,
+	layer: u32,
+	region: u32,
+	layout: vk.PipelineLayout,
+	pc: ^PC_Traditional_Meshlet_Pass,
+	kind: string,
+	label: string,
+) -> bool {
+	if pipe == {} do return false
+	vulkan_cmd_bind_graphics(cmd, pipe)
+	shadow_region_label_begin(cmd, kind, layer, label)
+	ok := indirect_count_record_shadow_region(cmd, frame_ctx, layer, region, layout, pc)
+	vulkan_diag_end_frame_label(cmd)
+	return ok
+}
+
+// True when a draw-group row of this caster class carries the cull-back bucket.
+// Lets the record path skip the extra region draw when no caster qualifies.
+@(private)
+shadow_cull_back_class_has_rows :: proc(caster_bit: u32) -> bool {
+	gpu := &BF_GPU_STATE.module.gpu
+	for &row in gpu.draw_groups.table {
+		if row.pipeline != u32(PIPELINE_TRADITIONAL) do continue
+		if (row.shadow_class & caster_bit) == 0 do continue
+		if (row.shadow_class & SHADOW_CULL_MASK) == (SHADOW_CULL_BACK << SHADOW_CULL_SHIFT) do return true
+	}
+	return false
+}
+
 // Must run inside the frame command buffer, after culling wrote indirect counts
 // and before the traditional shading pass reads the maps.
 vulkan_shadow_record :: proc(
@@ -1200,6 +1370,24 @@ vulkan_shadow_record :: proc(
 		static_pipe, _ = vulkan_pipeline_vk(st.pipeline_static)
 	}
 	if static_pipe == {} do static_pipe = pipeline
+	back_pipe: vk.Pipeline = {}
+	if st.pipeline_back != nil {
+		back_pipe, _ = vulkan_pipeline_vk(st.pipeline_back)
+	}
+	if back_pipe == {} do back_pipe = pipeline
+	static_back_pipe: vk.Pipeline = {}
+	if st.pipeline_static_back != nil {
+		static_back_pipe, _ = vulkan_pipeline_vk(st.pipeline_static_back)
+	}
+	if static_back_pipe == {} do static_back_pipe = static_pipe
+	solid_pipe: vk.Pipeline = {}
+	if st.pipeline_solid_static != nil {
+		solid_pipe, _ = vulkan_pipeline_vk(st.pipeline_solid_static)
+	}
+	solid_back_pipe: vk.Pipeline = {}
+	if st.pipeline_solid_static_back != nil {
+		solid_back_pipe, _ = vulkan_pipeline_vk(st.pipeline_solid_static_back)
+	}
 	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT do return false
 	if !shadow_write_cascade_data(fid) do return false
@@ -1219,6 +1407,11 @@ vulkan_shadow_record :: proc(
 		extent = vk.Extent2D{width = map_size, height = map_size},
 	}
 	compaction_active := indirect_count_compaction_active(frame_ctx)
+	shadow_compact := indirect_count_shadow_compaction_active(frame_ctx) && solid_pipe != {} && solid_back_pipe != {}
+	present: [SHADOW_REGION_COUNT]bool
+	if shadow_compact do present = shadow_region_rows_present()
+	has_static_back := compaction_active && !shadow_compact && shadow_cull_back_class_has_rows(SHADOW_CASTER_CLASS_SOLID)
+	has_animated_back := compaction_active && !shadow_compact && shadow_cull_back_class_has_rows(SHADOW_CASTER_CLASS_ANIMATED)
 	recorded := false
 
 	if any_static {
@@ -1278,19 +1471,47 @@ vulkan_shadow_record :: proc(
 				shadow_cascade_index             = u32(layer),
 				override_entity                  = INVALID_INDEX,
 			}
-			if compaction_active {
-				vulkan_cmd_bind_graphics(cmd_buffer, static_pipe)
-				if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_STATIC, layout, &pc) {
-					recorded = true
+			if shadow_compact {
+				layer_u := u32(layer)
+				if present[SHADOW_REGION_STATIC] {
+					if shadow_layer_region_draw(cmd_buffer, frame_ctx, static_pipe, layer_u, SHADOW_REGION_STATIC, layout, &pc, "Static", "Static") do recorded = true
+				}
+				if present[SHADOW_REGION_STATIC_BACK] {
+					if shadow_layer_region_draw(cmd_buffer, frame_ctx, static_back_pipe, layer_u, SHADOW_REGION_STATIC_BACK, layout, &pc, "Static", "StaticBack") do recorded = true
+				}
+				if present[SHADOW_REGION_STATIC_OPAQUE] {
+					if shadow_layer_region_draw(cmd_buffer, frame_ctx, solid_pipe, layer_u, SHADOW_REGION_STATIC_OPAQUE, layout, &pc, "Static", "StaticOpaque") do recorded = true
+				}
+				if present[SHADOW_REGION_STATIC_OPAQUE_BACK] {
+					if shadow_layer_region_draw(cmd_buffer, frame_ctx, solid_back_pipe, layer_u, SHADOW_REGION_STATIC_OPAQUE_BACK, layout, &pc, "Static", "StaticOpaqueBack") do recorded = true
 				}
 				if layer == SHADOW_FAR_LAYER {
 					// The far layer is cached and static-only, but canopy shadows must
 					// still reach beyond the last camera cascade. Wind foliage and fronds
 					// are unskinned, so they draw with the same static-vertex pipeline.
-					if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FOLIAGE, layout, &pc) {
+					if present[SHADOW_REGION_FOLIAGE] {
+						if shadow_layer_region_draw(cmd_buffer, frame_ctx, static_pipe, layer_u, SHADOW_REGION_FOLIAGE, layout, &pc, "Static", "Foliage") do recorded = true
+					}
+					if present[SHADOW_REGION_FROND] {
+						if shadow_layer_region_draw(cmd_buffer, frame_ctx, static_pipe, layer_u, SHADOW_REGION_FROND, layout, &pc, "Static", "Frond") do recorded = true
+					}
+				}
+			} else if compaction_active {
+				vulkan_cmd_bind_graphics(cmd_buffer, static_pipe)
+				if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_STATIC, layout, &pc, "Static", u32(layer), "Static") {
+					recorded = true
+				}
+				if layer == SHADOW_FAR_LAYER {
+					if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FOLIAGE, layout, &pc, "Static", u32(layer), "Foliage") {
 						recorded = true
 					}
-					if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FROND, layout, &pc) {
+					if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FROND, layout, &pc, "Static", u32(layer), "Frond") {
+						recorded = true
+					}
+				}
+				if has_static_back {
+					vulkan_cmd_bind_graphics(cmd_buffer, static_back_pipe)
+					if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_STATIC_BACK, layout, &pc, "Static", u32(layer), "StaticBack") {
 						recorded = true
 					}
 				}
@@ -1336,22 +1557,44 @@ vulkan_shadow_record :: proc(
 				shadow_cascade_index             = u32(i),
 				override_entity                  = INVALID_INDEX,
 			}
-			if compaction_active {
+			if shadow_compact {
+				i_u := u32(i)
+				if present[SHADOW_REGION_FOLIAGE] {
+					if shadow_layer_region_draw(cmd_buffer, frame_ctx, static_pipe, i_u, SHADOW_REGION_FOLIAGE, layout, &pc, "Dynamic", "Foliage") do recorded = true
+				}
+				if i == 0 && present[SHADOW_REGION_FROND] {
+					if shadow_layer_region_draw(cmd_buffer, frame_ctx, static_pipe, i_u, SHADOW_REGION_FROND, layout, &pc, "Dynamic", "Frond") do recorded = true
+				}
+				if i < 2 {
+					if present[SHADOW_REGION_ANIMATED] {
+						if shadow_layer_region_draw(cmd_buffer, frame_ctx, pipeline, i_u, SHADOW_REGION_ANIMATED, layout, &pc, "Dynamic", "Animated") do recorded = true
+					}
+					if present[SHADOW_REGION_ANIMATED_BACK] {
+						if shadow_layer_region_draw(cmd_buffer, frame_ctx, back_pipe, i_u, SHADOW_REGION_ANIMATED_BACK, layout, &pc, "Dynamic", "AnimatedBack") do recorded = true
+					}
+				}
+			} else if compaction_active {
 				// Cascade 0 refreshes every frame with every dynamic class; cascade 1
 				// skips fronds (every 2 frames); cascade 2 draws only foliage (every 4
 				// frames). Farther cascades have no dynamic layer. Wind foliage is
 				// unskinned, so its classes use the static-vertex pipeline.
 				vulkan_cmd_bind_graphics(cmd_buffer, static_pipe)
-				if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FOLIAGE, layout, &pc) {
+				if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FOLIAGE, layout, &pc, "Dynamic", u32(i), "Foliage") {
 					recorded = true
 				}
-				if i == 0 && indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FROND, layout, &pc) {
+				if i == 0 && shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FROND, layout, &pc, "Dynamic", u32(i), "Frond") {
 					recorded = true
 				}
 				if i < 2 {
 					vulkan_cmd_bind_graphics(cmd_buffer, pipeline)
-					if indirect_count_record_compact_region(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_ANIMATED, layout, &pc) {
+					if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_ANIMATED, layout, &pc, "Dynamic", u32(i), "Animated") {
 						recorded = true
+					}
+					if has_animated_back {
+						vulkan_cmd_bind_graphics(cmd_buffer, back_pipe)
+						if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_ANIMATED_BACK, layout, &pc, "Dynamic", u32(i), "AnimatedBack") {
+							recorded = true
+						}
 					}
 				}
 			} else if indirect_count_record_traditional(cmd_buffer, frame_ctx, TR_DRAW_CLASS_ALL, layout, &pc) {

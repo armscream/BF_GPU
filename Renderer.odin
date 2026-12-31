@@ -544,6 +544,9 @@ renderer_init :: proc(settings: GPU_Runtime_Settings, allocator := context.alloc
 	if env := os.get_env_alloc("BF_GPU_SHADOW_CACHE", context.temp_allocator); len(env) > 0 {
 		s.settings.static_shadow_cache = !(env == "0" || env == "off" || env == "false")
 	}
+	if env := os.get_env_alloc("BF_GPU_SHADOW_CULL", context.temp_allocator); len(env) > 0 {
+		shadow_cull_back_enabled = !(env == "0" || env == "off" || env == "false")
+	}
 	if env := os.get_env_alloc("BF_GPU_PARTICLES", context.temp_allocator); len(env) > 0 {
 		s.settings.particles_enabled = !(env == "0" || env == "off" || env == "false")
 	}

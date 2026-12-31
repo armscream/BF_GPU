@@ -143,8 +143,18 @@ vulkan_buffer_layout_init :: proc() {
 		.Global_Mesh_Allocation                 = {capacity = 65_536, stride = size_of(Gpu_Mesh_Allocation)},
 
 		.Global_Compact_Indirect_Command        = {capacity = 131_072, stride = size_of(GPU_Indirect_Command)},
-		.Global_Compact_Indirect_Command_Descriptor = {capacity = 131_072, stride = 4},
+		// Main compact descriptors occupy [0, SHADOW_COMPACT_DESCRIPTOR_BASE);
+		// shadow compact descriptors follow in the same buffer.
+		.Global_Compact_Indirect_Command_Descriptor = {
+			capacity = u64(SHADOW_COMPACT_DESCRIPTOR_BASE) + u64(SHADOW_COMPACT_CLASS_COUNT) * u64(SHADOW_COMPACT_CLASS_CAPACITY),
+			stride   = 4,
+		},
 		.Global_Compact_Draw_Count              = {capacity = u64(COMPACT_DRAW_CLASS_COUNT), stride = 4},
+		.Global_Shadow_Compact_Indirect_Command = {
+			capacity = u64(SHADOW_COMPACT_CLASS_COUNT) * u64(SHADOW_COMPACT_CLASS_CAPACITY),
+			stride   = size_of(GPU_Indirect_Command),
+		},
+		.Global_Shadow_Compact_Draw_Count       = {capacity = u64(SHADOW_COMPACT_CLASS_COUNT), stride = 4},
 		// One per (mesh, material, lod, raster, pipeline, domain); a Bistro-scale
 		// map has ~19k. Mid-stream resize corrupts in-flight GPU state.
 		.Global_Draw_Group                      = {capacity = 65_536, stride = size_of(Gpu_Draw_Group)},
@@ -347,6 +357,8 @@ vulkan_persistent_buffer_usage :: proc(kind: Gpu_Buffer_Kind) -> vk.BufferUsageF
 	     .Global_Draw_Count,
 	     .Global_Compact_Indirect_Command,
 	     .Global_Compact_Draw_Count,
+	     .Global_Shadow_Compact_Indirect_Command,
+	     .Global_Shadow_Compact_Draw_Count,
 	     .Morton_Chunk_Indirect_Dispatch,
 	     .Morton_Chunk_Indirect_Draw,
 	     .Morton_Chunk_Visible_Indirect_Dispatch,

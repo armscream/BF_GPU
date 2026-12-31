@@ -589,6 +589,18 @@ terrain_chunk_aabb_frustum_rejects_outside :: proc(t: ^testing.T) {
 }
 
 @(test)
+aabb_containing_camera_is_never_frustum_culled :: proc(t: ^testing.T) {
+	vp := mat4_mul(mat4_perspective(math.PI / 3, 1.0, 0.1, 1000.0), mth.MAT4_IDENTITY)
+	planes := frustum_planes_from_view_proj(vp)
+	// The eye is inside this box, but the box's forward extent is inside the near
+	// plane, so the plane-only test rejects it.
+	box_min := mth.Vec3{-0.05, -0.05, -0.05}
+	box_max := mth.Vec3{1, 1, 1}
+	testing.expect_value(t, aabb_frustum_state(box_min, box_max, planes), u8(0))
+	testing.expect_value(t, aabb_frustum_state(box_min, box_max, mth.Vec3{0, 0, 0}, planes), u8(2))
+}
+
+@(test)
 chunk_encoder_never_emits_the_invalid_sentinel :: proc(t: ^testing.T) {
 	// Regression: the (-1,-1,-1) cell packed to all-ones, which is exactly
 	// CHUNK_INVALID. Scene art that crosses the origin then failed to stream
@@ -761,28 +773,29 @@ cpu_bridge_cache_key_invalidates_on_camera_and_scene_changes :: proc(t: ^testing
 compact_draw_regions_split_by_material_class :: proc(t: ^testing.T) {
 	// The compact command list is split into equal regions, one per compact
 	// class (static and skinned opaque cull-back/no-cull, transparent, plus
-	// shadow static, shadow foliage, shadow frond, shadow animated). The
-	// compaction push constant and the draw offsets both derive from
-	// compact_draw_class_capacity, so a mismatch would let a pass read another
-	// class's region (or run past the buffer).
-	testing.expect_value(t, COMPACT_DRAW_CLASS_COUNT, u32(9))
-	// 7 x u32: command_index, instance_offset, instance_capacity, descriptor_index,
-	// material_class, pipeline, shadow_class. DrawCompaction.comp and
+	// shadow static, foliage, frond, animated and the cull-back static/animated
+	// regions). The compaction push constant and the draw offsets both derive
+	// from compact_draw_class_capacity, so a mismatch would let a pass read
+	// another class's region (or run past the buffer).
+	testing.expect_value(t, COMPACT_DRAW_CLASS_COUNT, u32(11))
+	// 8 x u32: command_index, instance_offset, instance_capacity, descriptor_index,
+	// material_class, pipeline, shadow_class, lod_base. DrawCompaction.comp and
 	// GeometryCullingCommandReset.comp index these rows as raw u32 offsets.
-	testing.expect_value(t, size_of(Gpu_Draw_Group), 28)
+	testing.expect_value(t, size_of(Gpu_Draw_Group), 32)
 	testing.expect_value(t, offset_of(Gpu_Draw_Group, command_index), 0)
 	testing.expect_value(t, offset_of(Gpu_Draw_Group, pipeline), 20)
 	testing.expect_value(t, offset_of(Gpu_Draw_Group, shadow_class), 24)
+	testing.expect_value(t, offset_of(Gpu_Draw_Group, lod_base), 28)
 	testing.expect_value(t, size_of(PC_Draw_Compaction), 48)
 
 	total := u64(2048)
 	class_capacity := compact_draw_class_capacity(total)
-	testing.expect_value(t, class_capacity, u64(227))
+	testing.expect_value(t, class_capacity, u64(186))
 	testing.expect_value(t, compact_draw_class_region(total, 0), u64(0))
-	testing.expect_value(t, compact_draw_class_region(total, 1), u64(227))
+	testing.expect_value(t, compact_draw_class_region(total, 1), u64(186))
 	// An out-of-range class clamps to the last region instead of indexing past
 	// the buffer.
-	testing.expect_value(t, compact_draw_class_region(total, 9), u64(1816))
+	testing.expect_value(t, compact_draw_class_region(total, 11), u64(1860))
 
 	// gl_DrawID restarts at zero for each class's indirect draw, so the shader
 	// adds the class region base to it. The host-side base must match the
@@ -791,7 +804,7 @@ compact_draw_regions_split_by_material_class :: proc(t: ^testing.T) {
 		testing.expect_value(t, compact_descriptor_class_base(total, class), u32(compact_draw_class_region(total, class)))
 	}
 	testing.expect_value(t, compact_descriptor_class_base(total, 0), u32(0))
-	testing.expect_value(t, compact_descriptor_class_base(total, 1), u32(227))
+	testing.expect_value(t, compact_descriptor_class_base(total, 1), u32(186))
 
 	for class in u32(0) ..< COMPACT_DRAW_CLASS_COUNT {
 		offset := compact_draw_class_region(total, class)

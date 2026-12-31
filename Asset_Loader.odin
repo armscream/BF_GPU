@@ -1854,6 +1854,11 @@ loader_refresh_material_allocations :: proc(
 					alloc.material_class = new_class
 					changed = true
 				}
+				new_shadow_class := shadow_class_apply_material(alloc.shadow_class, material.flags)
+				if alloc.shadow_class != new_shadow_class {
+					alloc.shadow_class = new_shadow_class
+					changed = true
+				}
 			}
 		}
 	}
@@ -3928,8 +3933,10 @@ loader_build_allocations :: proc(
 		// command, so cull mode is carried here rather than per matType.
 		skinned := (slot.shadow_class & SHADOW_CASTER_CLASS_ANIMATED) != 0
 		material_class: u32 = skinned ? COMPACT_CLASS_OPAQUE_BACK + COMPACT_CLASS_SKINNED_OFFSET : COMPACT_CLASS_OPAQUE_BACK
+		shadow_class := slot.shadow_class
 		if material := gpu_material_get(store, material_id); material != nil {
 			material_class = material_compact_class(material.flags, skinned)
+			shadow_class = shadow_class_apply_material(shadow_class, material.flags)
 		}
 
 		// Host-only mirror of the cook data the CPU bridge needs to repeat the GPU
@@ -3948,7 +3955,7 @@ loader_build_allocations :: proc(
 		for lod in 0 ..< ASSET_LOD_SLOTS {
 			alloc := Gpu_Mesh_Allocation {
 				material_class = material_class,
-				shadow_class   = slot.shadow_class,
+				shadow_class   = shadow_class,
 				instance_start = slot.instance_starts[lod],
 				instance_count = slot.instance_counts[lod],
 			}

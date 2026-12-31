@@ -21,7 +21,7 @@
 // One workgroup sorts one class region in shared memory; regions above SORT_CAP
 // keep the compaction order (still correct, just unsorted).
 
-#define COMPACT_DRAW_CLASS_COUNT 9u
+#define COMPACT_DRAW_CLASS_COUNT 11u
 #define SORT_CAP 512u
 #define SORT_WG 256u
 // Opaque classes: back/none, static then skinned (see Gpu_Types.odin).

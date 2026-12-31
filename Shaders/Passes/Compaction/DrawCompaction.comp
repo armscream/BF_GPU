@@ -24,18 +24,25 @@ layout(local_size_x = 64, local_size_x_id = 0, local_size_y = 1, local_size_z = 
 
 // Shadow caster regions appended after the material regions (see
 // Gpu_Types.odin COMPACT_CLASS_SHADOW_*). Material classes 0..2 are static
-// opaque/transparent; 3..4 are the skinned opaque siblings.
-#define COMPACT_DRAW_CLASS_COUNT 9u
-#define COMPACT_CLASS_SHADOW_STATIC   5u
-#define COMPACT_CLASS_SHADOW_FOLIAGE  6u
-#define COMPACT_CLASS_SHADOW_FROND    7u
-#define COMPACT_CLASS_SHADOW_ANIMATED 8u
+// opaque/transparent; 3..4 are the skinned opaque siblings. Static and
+// animated casters split into two-sided and cull-back regions.
+#define COMPACT_DRAW_CLASS_COUNT 11u
+#define COMPACT_CLASS_SHADOW_STATIC        5u
+#define COMPACT_CLASS_SHADOW_FOLIAGE       6u
+#define COMPACT_CLASS_SHADOW_FROND         7u
+#define COMPACT_CLASS_SHADOW_ANIMATED      8u
+#define COMPACT_CLASS_SHADOW_STATIC_BACK   9u
+#define COMPACT_CLASS_SHADOW_ANIMATED_BACK 10u
 
 #define SHADOW_CASTER_SOLID    (1u << 0)
 #define SHADOW_CASTER_BRANCH   (1u << 1)
 #define SHADOW_CASTER_LEAF     (1u << 2)
 #define SHADOW_CASTER_FROND    (1u << 3)
 #define SHADOW_CASTER_ANIMATED (1u << 4)
+
+#define SHADOW_CULL_SHIFT 8u
+#define SHADOW_CULL_MASK  3u
+#define SHADOW_CULL_BACK  1u
 
 struct DrawGroup {
     uint commandIndex;
@@ -45,6 +52,7 @@ struct DrawGroup {
     uint materialClass;
     uint pipeline;
     uint shadowClass;
+    uint lodBase;
 };
 
 layout(buffer_reference, std430) readonly restrict buffer DrawGroupBuffer { DrawGroup data[]; };
@@ -96,11 +104,17 @@ void main() {
     // owns this mesh's shadow class so the static/dynamic shadow passes draw it
     // without re-filtering the candidate list. Foliage branches share the leaf
     // region (trunk/bark/roots stay static).
+    uint shadowCull = (drawGroup.shadowClass >> SHADOW_CULL_SHIFT) & SHADOW_CULL_MASK;
     uint shadowRegion = 0xFFFFFFFFu;
-    if ((drawGroup.shadowClass & SHADOW_CASTER_SOLID) != 0u) shadowRegion = COMPACT_CLASS_SHADOW_STATIC;
-    else if ((drawGroup.shadowClass & SHADOW_CASTER_FROND) != 0u) shadowRegion = COMPACT_CLASS_SHADOW_FROND;
-    else if ((drawGroup.shadowClass & (SHADOW_CASTER_LEAF | SHADOW_CASTER_BRANCH)) != 0u) shadowRegion = COMPACT_CLASS_SHADOW_FOLIAGE;
-    else if ((drawGroup.shadowClass & SHADOW_CASTER_ANIMATED) != 0u) shadowRegion = COMPACT_CLASS_SHADOW_ANIMATED;
+    if ((drawGroup.shadowClass & SHADOW_CASTER_SOLID) != 0u) {
+        shadowRegion = shadowCull == SHADOW_CULL_BACK ? COMPACT_CLASS_SHADOW_STATIC_BACK : COMPACT_CLASS_SHADOW_STATIC;
+    } else if ((drawGroup.shadowClass & SHADOW_CASTER_FROND) != 0u) {
+        shadowRegion = COMPACT_CLASS_SHADOW_FROND;
+    } else if ((drawGroup.shadowClass & (SHADOW_CASTER_LEAF | SHADOW_CASTER_BRANCH)) != 0u) {
+        shadowRegion = COMPACT_CLASS_SHADOW_FOLIAGE;
+    } else if ((drawGroup.shadowClass & SHADOW_CASTER_ANIMATED) != 0u) {
+        shadowRegion = shadowCull == SHADOW_CULL_BACK ? COMPACT_CLASS_SHADOW_ANIMATED_BACK : COMPACT_CLASS_SHADOW_ANIMATED;
+    }
     if (shadowRegion != 0xFFFFFFFFu) {
         uint shadowBase = shadowRegion * pc.compactClassCapacity;
         uint shadowSlot = atomicAdd(GET_DISPATCH_DRAW_COUNT_AT(pc.compactCountBufferAddr, shadowRegion), 1u);
