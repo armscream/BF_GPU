@@ -19,6 +19,7 @@
 #include "Weather.glsl"
 #include "../Utils/Color.glsl"
 #include "../PushConstants/TraditionalMeshletPassPC.glsl"
+#include "SunContact.glsl"
 
 layout(push_constant) uniform PushConstants {
    TraditionalMeshletPassPC pc;
@@ -331,7 +332,7 @@ vec4 bf_shade_geometry(vec3 worldPos, Geometry_Surface s) {
             vec3 L = normalize(light.directionIntensity.xyz);
             float NoL = max(dot(n, L), 0.0);
             float shadow = (light.flags.y != 0u)
-                ? bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr, worldPos, n, NoL, viewDepth, int(ctxRef.data.shadowPcfTaps), ctxRef.data.shadowEnabled != 0u)
+                ? bf_sample_directional_shadow(bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr, worldPos, n, NoL, viewDepth, int(ctxRef.data.shadowPcfTaps), ctxRef.data.shadowEnabled != 0u, ctxRef.data.hasDynamicShadowCasters != 0u)
                 : 1.0;
             if ((ctxRef.data.skyFlags & 4u) != 0u) {
                 if (!haveAtmo) {
@@ -339,6 +340,10 @@ vec4 bf_shade_geometry(vec3 worldPos, Geometry_Surface s) {
                     haveAtmo = true;
                 }
                 shadow *= bf_cloud_shadow_visibility(ctxRef, worldPos, L, atmo);
+            }
+            // The contact-shadow map is marched for the key (first) light only.
+            if (i == 0u) {
+                shadow *= bf_sun_contact_shadow(pc.shadingFlags, pc.materialRenderType);
             }
             vec3 lightRadiance = light.colour.rgb * light.directionIntensity.w;
             direct += eval_direct_light(
@@ -350,7 +355,7 @@ vec4 bf_shade_geometry(vec3 worldPos, Geometry_Surface s) {
                     sssShadow = bf_sample_directional_shadow_simple(
                         bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr,
                         worldPos, n, NoL, viewDepth,
-                        ctxRef.data.shadowEnabled != 0u);
+                        ctxRef.data.shadowEnabled != 0u, ctxRef.data.hasDynamicShadowCasters != 0u);
                     if ((ctxRef.data.skyFlags & 4u) != 0u) {
                         sssShadow *= bf_cloud_shadow_visibility(ctxRef, worldPos, L, atmo);
                     }
@@ -388,10 +393,12 @@ vec4 bf_shade_geometry(vec3 worldPos, Geometry_Surface s) {
             keyShadow = bf_sample_directional_shadow(
                 bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr,
                 worldPos, n, shadowNoL, viewDepth,
-                int(ctxRef.data.shadowPcfTaps), ctxRef.data.shadowEnabled != 0u);
+                int(ctxRef.data.shadowPcfTaps), ctxRef.data.shadowEnabled != 0u,
+                ctxRef.data.hasDynamicShadowCasters != 0u);
             if (shadowSun && (ctxRef.data.skyFlags & 4u) != 0u) {
                 keyShadow *= bf_cloud_shadow_visibility(ctxRef, worldPos, keyL, atmo);
             }
+            keyShadow *= bf_sun_contact_shadow(pc.shadingFlags, pc.materialRenderType);
         }
         if (shadowSun) {
             vec3 sunRadiance = keyRadiance * (proceduralSky ? BF_ATMO_SUN_SCALE : 1.0);
@@ -402,7 +409,7 @@ vec4 bf_shade_geometry(vec3 worldPos, Geometry_Surface s) {
                 float sunShadow = keyNoL > 0.0 ? keyShadow : bf_sample_directional_shadow_simple(
                     bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr,
                     worldPos, n, keyNoL, viewDepth,
-                    ctxRef.data.shadowEnabled != 0u) * keyShadow;
+                    ctxRef.data.shadowEnabled != 0u, ctxRef.data.hasDynamicShadowCasters != 0u) * keyShadow;
                 direct += eval_subsurface(n, V, keyL, sunRadiance, sssColor, sunShadow);
             }
         }
@@ -421,7 +428,7 @@ vec4 bf_shade_geometry(vec3 worldPos, Geometry_Surface s) {
                 float sssMoonShadow = moonNoL > 0.0 ? moonShadow : bf_sample_directional_shadow_simple(
                     bfShadowMap, bfShadowMapDynamic, ctxRef.data.shadowCascadeBufferAddr,
                     worldPos, n, moonNoL, viewDepth,
-                    ctxRef.data.shadowEnabled != 0u) * keyShadow;
+                    ctxRef.data.shadowEnabled != 0u, ctxRef.data.hasDynamicShadowCasters != 0u) * keyShadow;
                 direct += eval_subsurface(n, V, moonL, moonRad, sssColor, sssMoonShadow);
             }
         }

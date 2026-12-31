@@ -604,6 +604,7 @@ graphics_settings_from_runtime :: proc(
 		specular_antialiasing = rt.specular_antialiasing,
 		shadow_pcf_taps    = rt.shadow_pcf_taps,
 		static_shadow_cache = rt.static_shadow_cache,
+		sun_contact_shadows = rt.sun_contact_shadows,
 		shadow_max_distance = rt.shadow_max_distance,
 		shadow_light_angular_deg = rt.shadow_light_angular_deg,
 		shadow_softness    = rt.shadow_softness,
@@ -646,6 +647,7 @@ graphics_settings_to_runtime :: proc(
 	rt.specular_antialiasing = gs.specular_antialiasing
 	rt.shadow_pcf_taps     = gs.shadow_pcf_taps
 	rt.static_shadow_cache = gs.static_shadow_cache
+	rt.sun_contact_shadows = gs.sun_contact_shadows
 	rt.shadow_max_distance = gs.shadow_max_distance
 	rt.shadow_light_angular_deg = gs.shadow_light_angular_deg
 	rt.shadow_softness     = gs.shadow_softness
@@ -771,8 +773,8 @@ renderer_service_stats :: proc(out: ^Core.Renderer_Stats) {
 		materials         = u32(max(len(s.store.materials) - 1, 0)),
 		textures          = u32(max(len(s.store.textures) - 1, 0)),
 		instances         = u32(len(s.scene.instances)),
-		visible_instances = s.gpu.frame_model_count,
-		draw_calls        = s.gpu.frame_traditional_cmd_count,
+		visible_instances = gpu_scene_visible_instance_count(&s.gpu),
+		draw_calls        = gpu_scene_draw_call_count(&s.gpu),
 		cameras           = s.stats.cameras,
 		pending_assets    = s.stats.pending_assets,
 		active_camera     = handle_from_entity(s.scene.active_camera_entity),
@@ -951,6 +953,25 @@ renderer_service_overlay_layer_mesh_set :: proc(
 
 renderer_service_overlay_layer_mesh_clear :: proc(layer: u32) {
 	overlay_layer_mesh_clear(layer)
+}
+
+renderer_service_overlay_preview_textures_set :: proc(
+	textures: [^]Core.Overlay_Preview_Texture,
+	count: u32,
+) -> bool {
+	return overlay_preview_textures_set(textures, count)
+}
+
+renderer_service_overlay_layer_preview_mesh_set :: proc(
+	layer: u32,
+	vertices: [^]Core.Overlay_Preview_Vertex,
+	count: u32,
+) -> bool {
+	return overlay_layer_preview_mesh_set(layer, vertices, count)
+}
+
+renderer_service_overlay_layer_preview_mesh_clear :: proc(layer: u32) {
+	overlay_layer_preview_mesh_clear(layer)
 }
 
 renderer_service_set_preview_mode :: proc(active: bool) {
@@ -1259,6 +1280,9 @@ new_renderer_service :: proc(allocator := context.allocator) -> ^Core.Renderer_S
 	svc.overlay_mesh_clear  = renderer_service_overlay_mesh_clear
 	svc.overlay_layer_mesh_set   = renderer_service_overlay_layer_mesh_set
 	svc.overlay_layer_mesh_clear = renderer_service_overlay_layer_mesh_clear
+	svc.overlay_preview_textures_set    = renderer_service_overlay_preview_textures_set
+	svc.overlay_layer_preview_mesh_set  = renderer_service_overlay_layer_preview_mesh_set
+	svc.overlay_layer_preview_mesh_clear = renderer_service_overlay_layer_preview_mesh_clear
 	svc.set_preview_mode         = renderer_service_set_preview_mode
 	svc.terrain_mesh_set         = renderer_service_terrain_mesh_set
 	svc.terrain_mesh_clear       = renderer_service_terrain_mesh_clear

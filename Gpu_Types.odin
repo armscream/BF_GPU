@@ -1462,6 +1462,10 @@ Gpu_Frame_Global_Context :: struct {
 	cull_camera_dense:              u32,
 	camera_dense_pad0:              u32,
 	camera_dense_pad1:              u32,
+
+	// 1 when any dynamic shadow caster class has draw-group rows. Receivers
+	// skip the dynamic shadow map fetch when this is 0.
+	has_dynamic_shadow_casters:     u32,
 }
 
 #assert(size_of(Gpu_Frame_Global_Context) == 2192)
@@ -1519,6 +1523,7 @@ Gpu_Frame_Global_Context :: struct {
 #assert(offset_of(Gpu_Frame_Global_Context, shadow_cascade_buffer_addr) == 2104)
 #assert(offset_of(Gpu_Frame_Global_Context, shadow_pcf_taps) == 2112)
 #assert(offset_of(Gpu_Frame_Global_Context, shadow_enabled) == 2116)
+#assert(offset_of(Gpu_Frame_Global_Context, has_dynamic_shadow_casters) == 2188)
 #assert(offset_of(Gpu_Frame_Global_Context, post_color_saturation) == 2120)
 #assert(offset_of(Gpu_Frame_Global_Context, post_color_tint_b) == 2152)
 #assert(offset_of(Gpu_Frame_Global_Context, wind_field_buffer_addr) == 1840)
@@ -1575,9 +1580,12 @@ PC_Light_Culling :: struct {
 	tile_counts_addr:                 u64,
 	tile_light_cap:                   u32,
 	mode:                             u32,
+	// 1 forces the full-pool fallback in the cluster pass (tile pass skipped).
+	fallback:                          u32,
+	pad0:                              u32,
 }
 
-#assert(size_of(PC_Light_Culling) == 40)
+#assert(size_of(PC_Light_Culling) == 48)
 
 // Push constant for every geometry culling compute shader (static-chunk,
 // static-model, morton-model, dynamic-model, mesh, morton-chunk). Layout
@@ -1693,6 +1701,9 @@ TR_SHADING_BINDLESS_BYPASS :: u32(1 << 1)
 // MSAA alpha-to-coverage: alpha-tested materials emit real alpha instead of
 // hard-discarding, so the sample mask comes from the coverage.
 TR_SHADING_ALPHA_TO_COVERAGE :: u32(1 << 2)
+// Screen-space sun contact-shadow map is bound and should modulate the key
+// sun term (must match SunContact.glsl).
+TR_SHADING_SUN_CONTACT_SHADOWS :: u32(1 << 3)
 
 #assert(size_of(PC_Traditional_Meshlet_Pass) == 40)
 // Shadow cascade address/taps/enabled and compact descriptor routing live in
@@ -1790,7 +1801,8 @@ GPU_Runtime_Settings :: struct {
 	// comparison; positive biases toward higher detail.
 	lod_bias:            f32,
 	// Internal render resolution fraction of the swapchain; always clamped to
-	// [RENDER_SCALE_MIN, 1.0].
+	// [RENDER_SCALE_MIN, RENDER_SCALE_MAX]. Values above 1 supersample and are
+	// box-filtered in the composite resolve.
 	render_scale:        f32,
 	// Directional shadow PCF taps per pixel; snapped to 0, 1, 4 or 9 by
 	// renderer_apply_settings.
@@ -1805,6 +1817,10 @@ GPU_Runtime_Settings :: struct {
 	// Fill depth in a prepass so shading tests LESS_OR_EQUAL without writing
 	// depth (one shaded fragment per pixel).
 	depth_prepass:       bool,
+	// Screen-space sun contact shadows: marches the prepass depth toward the sun
+	// for fine contact detail CSM/PCSS miss. Enabling it also forces the depth
+	// prepass on single-sample targets; when off, no pass or fetch is recorded.
+	sun_contact_shadows: bool,
 	// Widen roughness by screen-space normal variance to clamp specular aliasing.
 	specular_antialiasing: bool,
 	// A vsync change recreates the swapchain; the cap is enforced by present.
@@ -1876,8 +1892,10 @@ Vsync_Mode :: enum u8 {
 DEFAULT_GPU_LOD_COUNT :: u32(4)
 
 // Lowest accepted internal render resolution; the composite upscales the HDR
-// target so the swapchain stays native size.
+// target so the swapchain stays native size. Values above 1 supersample and
+// resolve down to the swapchain through the composite box filter.
 RENDER_SCALE_MIN :: f32(0.25)
+RENDER_SCALE_MAX :: f32(2.0)
 
 // Snaps an author-supplied tap count to a supported kernel (0/1/4/9).
 shadow_pcf_taps_sanitize :: proc(taps: u32) -> u32 {
@@ -1939,7 +1957,7 @@ shadow_blend_band_sanitize :: proc(band: f32) -> f32 {
 // Clamps an author-supplied render scale; non-positive falls back to native.
 render_scale_sanitize :: proc(scale: f32) -> f32 {
 	if !(scale > 0) do return 1.0
-	return clamp(scale, RENDER_SCALE_MIN, 1.0)
+	return clamp(scale, RENDER_SCALE_MIN, RENDER_SCALE_MAX)
 }
 
 // Low-tier budget caps. Explicit presets keep their requested tier label, but
@@ -1963,7 +1981,8 @@ low_tier_effective_render_scale :: proc(
 	pixels := u64(width) * u64(height)
 	if pixels == 0 do return s
 	budget_scale := f32(math.sqrt(f64(LOW_TIER_RENDER_PIXEL_BUDGET) / f64(pixels)))
-	return min(s, render_scale_sanitize(budget_scale))
+	// Low-tier devices never supersample; their budget caps at native.
+	return min(s, min(render_scale_sanitize(budget_scale), 1.0))
 }
 
 // Pass + material descriptors extensions hand to BF_GPU's

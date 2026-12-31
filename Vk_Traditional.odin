@@ -231,7 +231,7 @@ vulkan_traditional_render_extent :: proc() -> vk.Extent2D {
 		BF_GPU_STATE.vulkan.swapchain.extent.height,
 		gpu_low_tier(),
 	)
-	if scale < 0.999 {
+	if scale < 0.999 || scale > 1.001 {
 		extent = vk.Extent2D {
 			width  = max(u32(f32(extent.width) * scale + 0.5), 1),
 			height = max(u32(f32(extent.height) * scale + 0.5), 1),
@@ -601,10 +601,11 @@ vulkan_apply_pending_aa_mode :: proc() {
 	// Proxy pass bakes the sample count; tear down so it lazily re-inits later.
 	vulkan_imposter_shutdown()
 
-	// Debug line pipeline draws in geometry scope and bakes the same count.
-	vulkan_debug_shutdown()
 	ok := vulkan_traditional_set_msaa_samples(want)
-	_ = vulkan_debug_init()
+	// Terrain and debug pipelines bake the same count. Rebuild only those
+	// pipelines in place so terrain buffers, upload caches and the generated
+	// terrain material survive the switch.
+	vulkan_debug_rebuild_msaa_pipelines()
 
 	got := vulkan_traditional_msaa_samples()
 	if !ok {
@@ -1076,7 +1077,7 @@ vulkan_traditional_write_msaa_resolve_descriptor :: proc() {
 // Resolves hdr_msaa + depth_msaa into single-sample hdr + depth_image; performs
 // all layout transitions around its rendering scope.
 @(private)
-vulkan_traditional_record_msaa_resolve :: proc(cmd: vk.CommandBuffer) -> bool {
+vulkan_traditional_record_msaa_resolve :: proc(cmd: vk.CommandBuffer, hzb_prepass_ran: bool) -> bool {
 	state := &VULKAN_TRADITIONAL_STATE
 	st := &BF_GPU_STATE.vulkan.post_chain
 	pipeline, layout := vulkan_pipeline_vk(state.msaa_resolve_pipeline)
@@ -1088,10 +1089,16 @@ vulkan_traditional_record_msaa_resolve :: proc(cmd: vk.CommandBuffer) -> bool {
 	vulkan_traditional_transition_depth_image(cmd, state.depth_msaa_image, state.depth_msaa_layout, .DEPTH_STENCIL_READ_ONLY_OPTIMAL)
 	state.depth_msaa_layout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL
 
-	// Single-sample destinations -> attachment layouts.
+	// Single-sample destinations -> attachment layouts. When the Hi-Z prepass
+	// ran, the depth image was read by Hi-Z linearize; wait for that read before
+	// overwriting it (WAR).
 	post_chain_transition_color(cmd, st.hdr.image, st.hdr.layout, .COLOR_ATTACHMENT_OPTIMAL)
 	st.hdr.layout = .COLOR_ATTACHMENT_OPTIMAL
-	vulkan_traditional_transition_depth_image(cmd, state.depth_image, .UNDEFINED, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+	depth_resolve_old_layout: vk.ImageLayout = .UNDEFINED
+	if hzb_prepass_ran {
+		depth_resolve_old_layout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL
+	}
+	vulkan_traditional_transition_depth_image(cmd, state.depth_image, depth_resolve_old_layout, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
 
 	extent := st.render_extent
 	color_attachment := vk.RenderingAttachmentInfo {
@@ -1290,6 +1297,15 @@ vulkan_traditional_write_scene_sets :: proc(slot: int) {
 		shadow_dynamic_sampler = shadow_sampler
 	}
 
+	// Screen-space sun contact shadows: fall back to the HDR view so the
+	// descriptor stays well-formed when the feature is off/unavailable; the
+	// shading flag prevents any fetch in that case.
+	chain := &BF_GPU_STATE.vulkan.post_chain
+	sun_contact_view := chain.sun_contact.view
+	sun_contact_sampler: vk.Sampler
+	if s, ok := VULKAN_SAMPLER_MAP[chain.post_sampler]; ok do sun_contact_sampler = s
+	if sun_contact_view == {} do sun_contact_view = chain.hdr.view
+
 	vulkan_descriptor_update_per_pass_scene(
 		slot,
 		shadow_view, shadow_sampler,
@@ -1297,6 +1313,7 @@ vulkan_traditional_write_scene_sets :: proc(slot: int) {
 		env_view, env_sampler,
 		irr_view, irr_sampler,
 		brdf_view, brdf_sampler,
+		sun_contact_view, sun_contact_sampler,
 	)
 }
 
@@ -1908,6 +1925,22 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 }
 
 
+// Screen-space sun contact shadows need the depth prepass, single-sample depth
+// (the map samples depth_sample_view) and the post chain's march/filter
+// resources. When any prerequisite is missing the feature is inert and the
+// shading flag stays clear so nothing is sampled.
+vulkan_traditional_sun_contact_shadows_active :: proc() -> bool {
+	s := &BF_GPU_STATE.module.settings
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if !s.sun_contact_shadows || gpu_low_tier() do return false
+	if vulkan_traditional_msaa_active() do return false
+	if VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass == nil do return false
+	if !st.initialized do return false
+	if st.pipeline_sun_contact == nil || st.pipeline_sun_contact_filter == nil do return false
+	if st.sun_contact.image == {} || st.sun_contact_raw.image == {} do return false
+	return true
+}
+
 // Packs per-frame shading toggles into the `shading_flags` word (shader parity).
 traditional_shading_flags :: proc() -> u32 {
 	flags: u32 = 0
@@ -1915,6 +1948,8 @@ traditional_shading_flags :: proc() -> u32 {
 	if BF_GPU_STATE.module.bindless_ab_bypass do flags |= TR_SHADING_BINDLESS_BYPASS
 	// Gates shader's opt-in A2C path; only meaningful while multisampled.
 	if vulkan_traditional_msaa_active() do flags |= TR_SHADING_ALPHA_TO_COVERAGE
+	// Screenspace sun contact-shadow map bound this frame.
+	if vulkan_traditional_sun_contact_shadows_active() do flags |= TR_SHADING_SUN_CONTACT_SHADOWS
 	return flags
 }
 
@@ -1987,7 +2022,9 @@ hzb_prepass_env_enabled :: proc() -> bool {
 	return terrain_hzb_env_enabled() && terrain_mesh_active()
 }
 
-// MSAA and the mesh-shader path fall back to the end-of-frame pyramid.
+// The Hi-Z prepass renders single-sample depth even when geometry is multisampled
+// (see vulkan_traditional_record_hzb_prepass); only the mesh-shader path falls
+// back to the end-of-frame pyramid.
 // Static per frame: culling and pass-order decisions read it once.
 vulkan_traditional_hzb_prepass_available :: proc() -> bool {
 	if !BF_GPU_STATE.module.settings.hiz_occlusion do return false
@@ -1998,7 +2035,7 @@ vulkan_traditional_hzb_prepass_available :: proc() -> bool {
 	if !vulkan_traditional_initialized() do return false
 	if !vulkan_traditional_geometry_ready() do return false
 	if VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass == nil do return false
-	if vulkan_traditional_msaa_active() do return false
+	if vulkan_traditional_msaa_active() && VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_single == nil do return false
 	if vulkan_meshlet_initialized() do return false
 	// Async compute: frame records leading compute (upload + prepass cull +
 	// compaction) then graphics (prepass -> Hi-Z -> shade cull -> draw). The
@@ -2039,8 +2076,16 @@ vulkan_traditional_record_hzb_prepass :: proc(
 	depth_view := VULKAN_TRADITIONAL_STATE.depth_image_view
 	if depth_image == {} || depth_view == {} do return true
 
+	// The Hi-Z target and linearize consume single-sample depth, so under MSAA
+	// use the single-sample depth-only pipelines instead of the multisampled
+	// ones; the main geometry pass still owns its own multisampled prepass.
+	hzb_msaa := vulkan_traditional_msaa_active()
 	full_depth := VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass
 	static_depth := VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_static
+	if hzb_msaa {
+		full_depth = VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_single
+		static_depth = VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_single_static
+	}
 	pipeline, layout := vulkan_pipeline_vk(traditional_pick(full_depth, static_depth))
 	if pipeline == {} || layout == {} do return true
 
@@ -2098,6 +2143,9 @@ vulkan_traditional_record_hzb_prepass :: proc(
 	vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
 
 	base_pc := vulkan_traditional_base_pc(frame_ctx)
+	// This single-sample pass seeds occlusion only; keep A2C materials in the
+	// depth image instead of discarding them as the multisampled prepass does.
+	if hzb_msaa do base_pc.shading_flags &= ~TR_SHADING_ALPHA_TO_COVERAGE
 	split_opaque := !BF_GPU_STATE.module.gpu.cpu_visibility && indirect_count_compaction_active(frame_ctx)
 	ok := true
 	if split_opaque {
@@ -2155,6 +2203,7 @@ vulkan_record_traditional_passes :: proc(
 	// With MSAA geometry targets the multisampled pair; resolve folds into
 	// single-sample hdr + depth_image. Otherwise targets them directly.
 	msaa := vulkan_traditional_msaa_active()
+	hzb_prepass_ran := HZB_PREPASS_FRAME == frame_ctx.frame_idx
 	color_target := &st.hdr
 	if msaa do color_target = &st.hdr_msaa
 	depth_image := VULKAN_TRADITIONAL_STATE.depth_image
@@ -2165,9 +2214,12 @@ vulkan_record_traditional_passes :: proc(
 	}
 
 	// Depth+stencil -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL; prepass opens its own
-	// depth-only scope. Hi-Z prepass left read-only layout, so WAR syncs here.
+	// depth-only scope. The Hi-Z prepass leaves the single-sample depth in
+	// read-only layout, while the MSAA sibling tracks its own layout.
 	depth_old_layout: vk.ImageLayout = .UNDEFINED
-	if vulkan_traditional_hzb_prepass_available() {
+	if msaa {
+		depth_old_layout = VULKAN_TRADITIONAL_STATE.depth_msaa_layout
+	} else if hzb_prepass_ran {
 		depth_old_layout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL
 	}
 	vulkan_traditional_transition_depth_image(cmd_buffer, depth_image, depth_old_layout, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
@@ -2203,11 +2255,11 @@ vulkan_record_traditional_passes :: proc(
 	// opaque superset + terrain, so the main pass can load it instead of
 	// re-rendering the same depths. The shade-cull list is a subset, and every
 	// visible surface's nearest depth matches; this removes the duplicate pass.
-	reuse_hzb_depth := HZB_PREPASS_FRAME == frame_ctx.frame_idx &&
+	reuse_hzb_depth := hzb_prepass_ran &&
 		!use_wireframe &&
-		!vulkan_traditional_msaa_active() &&
-		vulkan_traditional_hzb_prepass_available()
-	prepass_active := BF_GPU_STATE.module.settings.depth_prepass &&
+		!vulkan_traditional_msaa_active()
+	prepass_active := (BF_GPU_STATE.module.settings.depth_prepass ||
+		vulkan_traditional_sun_contact_shadows_active()) &&
 		!use_wireframe &&
 		!render_probe_skip_geometry() &&
 		prepass_pipeline != {} &&
@@ -2267,6 +2319,12 @@ vulkan_record_traditional_passes :: proc(
 	}
 
 	base_pc := vulkan_traditional_base_pc(frame_ctx)
+	// The contact-shadow flag is only valid when this frame actually marches
+	// the prepass depth (skip wireframe/debug paths that disable the prepass).
+	contact_shadows_active := vulkan_traditional_sun_contact_shadows_active() && prepass_active && !msaa
+	if !contact_shadows_active {
+		base_pc.shading_flags &= ~TR_SHADING_SUN_CONTACT_SHADOWS
+	}
 
 	fid := int(BF_GPU_STATE.vulkan.frame_index)
 	if fid < 0 || fid >= MAX_FRAMES_IN_FLIGHT {
@@ -2323,6 +2381,25 @@ vulkan_record_traditional_passes :: proc(
 		}
 		vk.CmdEndRendering(cmd_buffer)
 		depth_load = .LOAD
+	}
+
+	// Screen-space sun contact shadows: the prepass depth is complete and in
+	// DEPTH_STENCIL_ATTACHMENT_OPTIMAL. Sample it for the march and spatial
+	// filter, then hand the depth back to the shading scope. Off by default: no
+	// pass, transition or shader fetch happens when the setting is disabled.
+	if contact_shadows_active {
+		vulkan_traditional_transition_depth_image(
+			cmd_buffer, depth_image,
+			.DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+		)
+		if !post_chain_record_sun_contact(cmd_buffer, frame_ctx) {
+			log.warn("[BF_GPU/Vulkan] traditional: sun contact-shadow pass failed; skipping")
+			base_pc.shading_flags &= ~TR_SHADING_SUN_CONTACT_SHADOWS
+		}
+		vulkan_traditional_transition_depth_image(
+			cmd_buffer, depth_image,
+			.DEPTH_STENCIL_READ_ONLY_OPTIMAL, .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		)
 	}
 
 	// HDR colour target: previous layout -> COLOR_ATTACHMENT_OPTIMAL.
@@ -2457,7 +2534,7 @@ vulkan_record_traditional_passes :: proc(
 	// Held until next frame's culling and AO pass.
 	if msaa {
 		// Resolve unfolds into single-sample targets and leaves sampled layouts.
-		if !vulkan_traditional_record_msaa_resolve(cmd_buffer) {
+		if !vulkan_traditional_record_msaa_resolve(cmd_buffer, hzb_prepass_ran) {
 			log.error("[BF_GPU/Vulkan] traditional: MSAA resolve failed")
 			return false
 		}

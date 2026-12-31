@@ -67,6 +67,25 @@ post_settings_smaa_depth_is_single_sample_and_survives_sanitize :: proc(t: ^test
 }
 
 @(test)
+post_settings_msaa_smaa_hybrids_keep_sample_counts_and_survive_sanitize :: proc(t: ^testing.T) {
+	testing.expect_value(t, anti_aliasing_samples(.Msaa2xSmaa), u32(2))
+	testing.expect_value(t, anti_aliasing_samples(.Msaa4xSmaa), u32(4))
+	for mode in ([2]Anti_Aliasing_Mode{.Msaa2xSmaa, .Msaa4xSmaa}) {
+		out := post_settings_sanitize(Post_Settings{aa = mode})
+		testing.expect_value(t, out.aa, mode)
+	}
+}
+
+@(test)
+render_scale_supports_two_x_supersampling :: proc(t: ^testing.T) {
+	testing.expect_value(t, render_scale_sanitize(2.0), f32(2.0))
+	testing.expect_value(t, render_scale_sanitize(3.0), RENDER_SCALE_MAX)
+	// Low-tier devices still cap at native resolution.
+	at_1080 := low_tier_effective_render_scale(2.0, 1920, 1080, true)
+	testing.expect(t, at_1080 <= 1.0)
+}
+
+@(test)
 cmaa2_candidate_capacity_covers_odd_extents :: proc(t: ^testing.T) {
 	testing.expect_value(t, cmaa2_candidate_capacity(800, 600), u32(800 * 600))
 
@@ -325,6 +344,7 @@ graphics_settings_round_trip_preserves_runtime_fields :: proc(t: ^testing.T) {
 	rt.specular_antialiasing = false
 	rt.shadow_pcf_taps      = 4
 	rt.static_shadow_cache  = false
+	rt.sun_contact_shadows  = true
 	rt.shadow_max_distance  = 123.0
 	rt.shadow_light_angular_deg = 0.7
 	rt.shadow_softness      = 3.0
@@ -360,6 +380,7 @@ graphics_settings_round_trip_preserves_runtime_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, restored.specular_antialiasing, rt.specular_antialiasing)
 	testing.expect_value(t, restored.shadow_pcf_taps, rt.shadow_pcf_taps)
 	testing.expect_value(t, restored.static_shadow_cache, rt.static_shadow_cache)
+	testing.expect_value(t, restored.sun_contact_shadows, rt.sun_contact_shadows)
 	testing.expect_value(t, restored.shadow_max_distance, rt.shadow_max_distance)
 	testing.expect_value(t, restored.shadow_light_angular_deg, rt.shadow_light_angular_deg)
 	testing.expect_value(t, restored.shadow_softness, rt.shadow_softness)
