@@ -181,6 +181,9 @@ Vulkan_Context :: struct {
 	// Set by vulkan_frame when record_frame aborts off-thread without a logger.
 	last_record_fail:                           cstring,
 	last_record_fail_code:                      i32,
+	// Sticky after VK_ERROR_DEVICE_LOST: the device cannot make progress, so
+	// later frames short-circuit instead of waiting on a dead timeline forever.
+	device_lost:                                bool,
 	// Skipped acquires and swapchain recreations.
 	acquire_skip_count:                         u64,
 	swapchain_recreate_count:                   u64,

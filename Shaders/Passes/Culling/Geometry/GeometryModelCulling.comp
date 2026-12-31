@@ -75,6 +75,7 @@ void bf_cull_body(FrameContextBuffer ctx)
     // 3. Resolve Transform and Main Camera data
     TransformComponent transform = GET_TRANSFORM(ctx.data.transformBufferAddr, transformDenseIndex);
     uint cameraIdx = ctx.data.cullCameraDense;
+    if (cameraIdx == INVALID_INDEX) return;
     CullCamera camera = LoadCullCamera(ctx.data.cameraBufferAddr, cameraIdx);
 
     // 4. Resolve Model metadata and addresses

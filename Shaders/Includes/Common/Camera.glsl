@@ -28,18 +28,27 @@ struct CullCamera {
     vec4 frustum[6];
 };
 
+// Dense camera indices come from the sparse map and are INVALID_INDEX when
+// the frame has no active/cull camera (map load, hidden viewport). Indexing
+// CameraPool at 0xFFFFFFFF faults the GPU, so unresolved indices alias slot 0
+// (allocated even when empty) instead.
+uint SafeCameraIndex(uint idx) {
+    return idx == 0xFFFFFFFFu ? 0u : idx;
+}
+
 CullCamera LoadCullCamera(CameraPool pool, uint idx) {
     CullCamera cam;
-    cam.view = pool.data[idx].view;
-    cam.projVulkan = pool.data[idx].projVulkan;
-    cam.eye = pool.data[idx].eye;
-    cam.params = pool.data[idx].params;
-    for (int i = 0; i < 6; ++i) cam.frustum[i] = pool.data[idx].frustum[i];
+    uint i = SafeCameraIndex(idx);
+    cam.view = pool.data[i].view;
+    cam.projVulkan = pool.data[i].projVulkan;
+    cam.eye = pool.data[i].eye;
+    cam.params = pool.data[i].params;
+    for (int f = 0; f < 6; ++f) cam.frustum[f] = pool.data[i].frustum[f];
     return cam;
 }
 
 #define GET_CAMERA_POOL(addr)   (addr)
-#define GET_CAMERA(addr, idx)   (addr).data[idx]
+#define GET_CAMERA(addr, idx)   (addr).data[SafeCameraIndex(idx)]
 
 #define GET_CAMERA_NEAR(cam)    ((cam).params.x)
 #define GET_CAMERA_FAR(cam)     ((cam).params.y)

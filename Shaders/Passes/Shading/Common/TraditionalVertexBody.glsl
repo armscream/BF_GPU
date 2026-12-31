@@ -417,7 +417,7 @@ void main() {
     );
     worldPos = vec4(windWorldPos, 1.0);
     // The shadow pass reuses this shader with the cascade's light view-projection.
-    mat4 viewProj = (ctxRef.data.cameraBufferAddr).data[cameraDenseIndex].viewProjVulkan;
+    mat4 viewProj = (ctxRef.data.cameraBufferAddr).data[SafeCameraIndex(cameraDenseIndex)].viewProjVulkan;
     if (pc.renderMode == 1u) {
         // Load only the selected cascade's matrix straight from the buffer
         // reference; GET_SHADOW_CASCADE would copy the whole 368-byte cascade

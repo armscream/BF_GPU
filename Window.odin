@@ -521,6 +521,14 @@ window_set_surface :: proc(surface: u64) {
 window_resize_pending :: proc() -> bool { return WINDOW_STATE_VALUE.resize_pending }
 window_clear_resize :: proc() { WINDOW_STATE_VALUE.resize_pending = false }
 
+// Requests a graceful engine shutdown from a fatal renderer error (device loss);
+// the engine loop exits on its next frame boundary.
+window_request_engine_quit :: proc() {
+	if WINDOW_STATE_VALUE.engine_state != nil {
+		WINDOW_STATE_VALUE.engine_state.quit_requested = true
+	}
+}
+
 // window_is_occluded is true when the compositor has no visible surface for the
 // window; presenting/acquiring then wedges Windows WSI for seconds, so the
 // renderer skips the frame and keeps streaming assets instead.

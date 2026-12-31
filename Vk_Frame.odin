@@ -34,7 +34,10 @@ vulkan_graphics_timeline_counter :: proc() -> u64 {
 	counter: u64 = 0
 	result := vk.GetSemaphoreCounterValue(BF_GPU_STATE.vulkan.device, BF_GPU_STATE.vulkan.graphics_timeline, &counter)
 	if result != .SUCCESS {
-		log.errorf("[BF_GPU/Vulkan] vkGetSemaphoreCounterValue failed: %v", result)
+		if !BF_GPU_STATE.vulkan.device_lost {
+			log.errorf("[BF_GPU/Vulkan] vkGetSemaphoreCounterValue failed: %v", result)
+		}
+		vulkan_note_device_lost(result)
 		return 0
 	}
 	return counter
@@ -61,7 +64,10 @@ vulkan_compute_timeline_counter :: proc() -> u64 {
 	counter: u64 = 0
 	result := vk.GetSemaphoreCounterValue(BF_GPU_STATE.vulkan.device, BF_GPU_STATE.vulkan.compute_timeline, &counter)
 	if result != .SUCCESS {
-		log.errorf("[BF_GPU/Vulkan] compute vkGetSemaphoreCounterValue failed: %v", result)
+		if !BF_GPU_STATE.vulkan.device_lost {
+			log.errorf("[BF_GPU/Vulkan] compute vkGetSemaphoreCounterValue failed: %v", result)
+		}
+		vulkan_note_device_lost(result)
 		return 0
 	}
 	return counter
@@ -147,6 +153,21 @@ vkprof_on :: proc() -> bool {
 	return VKPROF
 }
 
+// Reports whether the device was lost and rendering has been stopped.
+vulkan_device_lost :: proc() -> bool {
+	return BF_GPU_STATE.vulkan.device_lost
+}
+
+// Latches device loss once; a lost device never recovers, so keep the error
+// single-shot and let the caller request shutdown instead of retrying waits.
+@(private)
+vulkan_note_device_lost :: proc(result: vk.Result) {
+	if result != .ERROR_DEVICE_LOST do return
+	if BF_GPU_STATE.vulkan.device_lost do return
+	BF_GPU_STATE.vulkan.device_lost = true
+	log.errorf("[BF_GPU/Vulkan] GPU device lost (%v); stopping rendering", result)
+}
+
 // Records the abort stage and returns false; the DAG worker has no logger, so
 // callers report the label via printfln.
 @(private)
@@ -183,6 +204,7 @@ vulkan_swapchain_recreate_count :: proc() -> u64 {
 
 vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	if !BF_GPU_STATE.vulkan.initialized do return vulkan_frame_fail("not-initialized")
+	if BF_GPU_STATE.vulkan.device_lost do return vulkan_frame_fail("device-lost")
 	BF_GPU_STATE.vulkan.last_record_fail = nil
 	BF_GPU_STATE.vulkan.last_record_fail_code = 0
 
@@ -303,6 +325,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	}
 
 	if acquire_result != .SUCCESS && acquire_result != .SUBOPTIMAL_KHR {
+		vulkan_note_device_lost(acquire_result)
 		log.errorf("[BF_GPU/Vulkan] vkAcquireNextImageKHR failed: %v", acquire_result)
 		return vulkan_frame_fail_code("acquire", i32(acquire_result))
 	}
@@ -596,6 +619,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 			if present_result == .ERROR_OUT_OF_DATE_KHR || present_result == .SUBOPTIMAL_KHR {
 				if !vulkan_recreate_swapchain() do return vulkan_frame_fail("capture-recreate")
 			} else if present_result != .SUCCESS {
+				vulkan_note_device_lost(present_result)
 				log.errorf("[BF_GPU/Vulkan] capture present failed: %v", present_result)
 				return vulkan_frame_fail("capture-present")
 			}
@@ -625,6 +649,7 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 	if present_result == .ERROR_OUT_OF_DATE_KHR || present_result == .SUBOPTIMAL_KHR {
 		if !vulkan_recreate_swapchain() do return vulkan_frame_fail("present-recreate")
 	} else if present_result != .SUCCESS {
+		vulkan_note_device_lost(present_result)
 		log.errorf("[BF_GPU/Vulkan] vQueuePresentKHR failed: %v", present_result)
 		return vulkan_frame_fail("present")
 	}
@@ -730,6 +755,7 @@ vulkan_submit_compute :: proc(frame: ^Vulkan_Frame) -> bool {
 	}
 	result := vk.QueueSubmit2(BF_GPU_STATE.vulkan.compute_queue, 1, &submit_info, {})
 	if result != .SUCCESS {
+		vulkan_note_device_lost(result)
 		log.errorf("[BF_GPU/Vulkan] compute vkQueueSubmit2 failed: %v", result)
 		BF_GPU_STATE.vulkan.compute_timeline_value -= 1
 		BF_GPU_STATE.vulkan.last_record_fail_code = i32(result)
@@ -857,6 +883,7 @@ vulkan_submit_graphics :: proc(frame: ^Vulkan_Frame, image_index: u32, compute_w
 	}
 	result := vk.QueueSubmit2(BF_GPU_STATE.vulkan.graphics_queue, 1, &submit_info, {})
 	if result != .SUCCESS {
+		vulkan_note_device_lost(result)
 		log.errorf("[BF_GPU/Vulkan] vkQueueSubmit2 failed: %v", result)
 		// Do not leave the counter in an inconsistent state
 		BF_GPU_STATE.vulkan.graphics_timeline_value -= 1
@@ -1097,7 +1124,16 @@ vulkan_wait_graphics_timeline :: proc(value: u64) -> bool {
 
 	result := vk.WaitSemaphores(BF_GPU_STATE.vulkan.device, &wait_info, 0xFFFFFFFFFFFFFFFF)
 	if result != .SUCCESS {
-		log.errorf("[BF_GPU/Vulkan] vkWaitSemaphores failed: %v", result)
+		if !BF_GPU_STATE.vulkan.device_lost {
+			counter: u64 = 0
+			_ = vk.GetSemaphoreCounterValue(BF_GPU_STATE.vulkan.device, BF_GPU_STATE.vulkan.graphics_timeline, &counter)
+			fmt.printfln(
+				"[BF_GPU/Vulkan] vkWaitSemaphores failed: %v value=%d counter=%d submitted=%d",
+				result, value, counter, BF_GPU_STATE.vulkan.graphics_timeline_value,
+			)
+		}
+		vulkan_note_device_lost(result)
+		BF_GPU_STATE.vulkan.last_record_fail_code = i32(result)
 		return false
 	}
 	return true
@@ -1120,7 +1156,11 @@ vulkan_wait_compute_timeline :: proc(value: u64) -> bool {
 	}
 	result := vk.WaitSemaphores(BF_GPU_STATE.vulkan.device, &wait_info, 0xFFFFFFFFFFFFFFFF)
 	if result != .SUCCESS {
-		log.errorf("[BF_GPU/Vulkan] compute vkWaitSemaphores failed: %v", result)
+		if !BF_GPU_STATE.vulkan.device_lost {
+			log.errorf("[BF_GPU/Vulkan] compute vkWaitSemaphores failed: %v", result)
+		}
+		vulkan_note_device_lost(result)
+		BF_GPU_STATE.vulkan.last_record_fail_code = i32(result)
 		return false
 	}
 	return true

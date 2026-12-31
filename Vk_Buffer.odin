@@ -178,7 +178,7 @@ vulkan_buffer_layout_init :: proc() {
 		.Model_Pool                             = {capacity = 16_384, stride = size_of(Gpu_Model_Component)},
 		.Model_Sparse_Map                       = {capacity = 65_536, stride = 4},
 		.Model_Count                           = {capacity = 1,    stride = 4},
-		.Model_Visible_Index                    = {capacity = 16_384, stride = 4},
+		.Model_Visible_Index                    = {capacity = 16_384, stride = size_of(Gpu_Visible_Model)},
 
 		.Animation_Address                     = {capacity = 64,   stride = size_of(Gpu_Animation_Addresses)},
 		.Animation_Pool                         = {capacity = 64,   stride = size_of(Gpu_Animation_Component)},
@@ -1141,6 +1141,12 @@ vulkan_upload_scene :: proc(
 	if gpu.frame_instance_slots > 0 {
 		ok &= vulkan_pool_reserve(
 			cmd_buffer, frame, gpu, .Static_Chunk_Claim, gpu.frame_instance_slots, 4,
+		)
+		// One visible-model entry per render slot (two u32 per entry). Gpu_Written
+		// so only capacity grows; the culling reset clears the count each frame.
+		ok &= vulkan_pool_reserve(
+			cmd_buffer, frame, gpu, .Model_Visible_Index,
+			gpu.frame_instance_slots, size_of(Gpu_Visible_Model),
 		)
 	}
 	frame.frame_ctx.static_chunk_claim_count = gpu.frame_instance_slots

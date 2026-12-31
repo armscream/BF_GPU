@@ -2129,6 +2129,15 @@ render_submit_step :: proc(raw_ctx: rawptr) {
 				fmt.printfln("[BF_GPU] record_frame failed at frame=%d; dropping frame", s.frame_ctx.frame_idx)
 			}
 		}
+		// A lost device never recovers; dropping frames forever leaves the window
+		// frozen, so ask the engine to shut down instead of spinning.
+		if vulkan_device_lost() {
+			if !DEVICE_LOST_SHUTDOWN_LOGGED {
+				DEVICE_LOST_SHUTDOWN_LOGGED = true
+				fmt.printfln("[BF_GPU] GPU device lost; requesting engine shutdown")
+			}
+			window_request_engine_quit()
+		}
 		s.frame_skipped = true
 		frame_context_advance(&s.frame_ctx)
 		diag_finish_stage(&BF_GPU_STATE.diagnostics.cpu.submit, s.frame_ctx.frame_idx, submit_begin_ns)
@@ -2164,6 +2173,8 @@ RENDER_PROBE_ENABLED: bool
 RENDER_PROBE_INIT: bool
 @(private)
 RECORD_FAIL_LOG_COUNT: int
+@(private)
+DEVICE_LOST_SHUTDOWN_LOGGED: bool
 @(private)
 FORCE_RENDER_ENABLED: bool
 @(private)

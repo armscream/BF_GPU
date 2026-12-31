@@ -58,6 +58,10 @@ void main() {
 
     // The pyramid is built from the camera the traditional pass renders with.
     uint cameraIdx = ctx.data.cullCameraDense;
+    if (cameraIdx == INVALID_INDEX) {
+        if (i == 0u) pc.candidateCountAddr.count = 0u;
+        return;
+    }
     CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
 
     vec4 boundsMin = pc.boundsAddr.data[i * 2u];
