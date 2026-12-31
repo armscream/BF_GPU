@@ -319,6 +319,7 @@ gpu_asset_sync_mesh :: proc(
 		vertex_offset  = 0,
 		index_offset   = 0,
 		index_count    = cooked.index_count,
+		lod_index_count = {cooked.index_count, 0, 0, 0},
 		meshlet_offset = 0,
 		meshlet_count  = 0,
 		bounds         = cooked.bounds,

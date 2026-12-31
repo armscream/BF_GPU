@@ -782,6 +782,9 @@ vulkan_submit_graphics :: proc(frame: ^Vulkan_Frame, image_index: u32, compute_w
 	   !render_probe_no_transfer_wait() {
 		wait_semaphores[wait_count] = BF_GPU_STATE.vulkan.transfer_timeline
 		wait_stages[wait_count] = {.VERTEX_SHADER, .COMPUTE_SHADER, .FRAGMENT_SHADER}
+		if BF_GPU_STATE.vulkan.ray_tracing_available {
+			wait_stages[wait_count] += {.ACCELERATION_STRUCTURE_BUILD_KHR}
+		}
 		wait_values[wait_count] = BF_GPU_STATE.vulkan.transfer_timeline_value
 		wait_count += 1
 	}
@@ -790,6 +793,9 @@ vulkan_submit_graphics :: proc(frame: ^Vulkan_Frame, image_index: u32, compute_w
 		// The compute segment ends with the compaction transport clear + host copy;
 		// include TRANSFER so the graphics-queue compaction is ordered after them.
 		wait_stages[wait_count] = {.DRAW_INDIRECT, .VERTEX_SHADER, .FRAGMENT_SHADER, .COMPUTE_SHADER, .TRANSFER}
+		if BF_GPU_STATE.vulkan.ray_tracing_available {
+			wait_stages[wait_count] += {.ACCELERATION_STRUCTURE_BUILD_KHR}
+		}
 		wait_values[wait_count] = compute_wait_value
 		wait_count += 1
 	} else {
@@ -799,6 +805,9 @@ vulkan_submit_graphics :: proc(frame: ^Vulkan_Frame, image_index: u32, compute_w
 		if bind_value > 0 && bind_sem != {} {
 			wait_semaphores[wait_count] = bind_sem
 			wait_stages[wait_count] = {.TRANSFER, .VERTEX_SHADER, .FRAGMENT_SHADER, .COMPUTE_SHADER}
+			if BF_GPU_STATE.vulkan.ray_tracing_available {
+				wait_stages[wait_count] += {.ACCELERATION_STRUCTURE_BUILD_KHR}
+			}
 			wait_values[wait_count] = bind_value
 			wait_count += 1
 		}

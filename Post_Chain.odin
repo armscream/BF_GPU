@@ -194,7 +194,7 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 		CMAA2_EDGE_THRESHOLD_MAX,
 	)
 	switch out.ao_mode {
-	case .Off, .SSAO, .GTAO, .Cortao:
+	case .Off, .SSAO, .GTAO, .Cortao, .RTAO:
 	case:
 		out.ao_mode = .Off
 	}
@@ -262,6 +262,9 @@ post_settings_for_profile :: proc(settings: Post_Settings) -> Post_Settings {
 		if out.ao_mode == .Cortao do out.ao_mode = .GTAO
 		out.gtao_slices = min(out.gtao_slices, GTAO_LOW_TIER_SLICES)
 		out.gtao_steps = min(out.gtao_steps, GTAO_LOW_TIER_STEPS)
+	}
+	if out.ao_mode == .RTAO && (gpu_low_tier() || !vulkan_rtao_supported()) {
+		out.ao_mode = .GTAO
 	}
 	return out
 }
@@ -454,6 +457,8 @@ Post_Chain_State :: struct {
 	atmosphere:         Atmosphere_State,
 	// CORTAO occlusion targets, descriptors and pipelines (Cortao.odin).
 	cortao:             Cortao_State,
+	// Hardware ray-traced AO targets, TLAS/BLAS state and pipelines (Rtao.odin).
+	rtao:               Rtao_State,
 
 	// Cached descriptor bindings; sets are only rewritten when a target view,
 	// sampler or layout actually changes.
@@ -707,6 +712,9 @@ vulkan_post_chain_init :: proc() -> bool {
 	// CORTAO is optional; on low-tier devices or unsupported formats the AO
 	// mode falls back to GTAO without touching geometry pipelines.
 	_ = vulkan_cortao_init()
+	// RTAO is optional; without hardware ray-query support it reports
+	// unavailable and the AO mode falls back to GTAO.
+	_ = vulkan_rtao_init()
 	post_chain_seed_exposure()
 
 	// Spatial pass over LDR, resident after init; switching AA modes needs no
@@ -735,6 +743,7 @@ vulkan_post_chain_shutdown :: proc() {
 	vulkan_smaa_shutdown()
 	vulkan_cmaa2_shutdown()
 	vulkan_cortao_shutdown()
+	vulkan_rtao_shutdown()
 	// A partially initialized chain may still own targets / pipelines.
 	post_chain_destroy_pipelines()
 	post_chain_destroy_targets(false)
@@ -755,6 +764,7 @@ vulkan_post_chain_recreate :: proc() {
 	old_bloom := st.bloom.handle
 	old_ldr := st.ldr.handle
 	vulkan_cortao_destroy_targets()
+	vulkan_rtao_destroy_targets()
 	post_chain_destroy_targets(true)
 	if !post_chain_create_targets(false) {
 		log.error("[BF_GPU/Vulkan] post chain: target recreation failed")
@@ -791,6 +801,8 @@ vulkan_post_chain_recreate :: proc() {
 	// CORTAO rebuilds its extent-bound packed/raw targets and re-points its
 	// descriptor set at the new AO view.
 	vulkan_cortao_recreate_targets()
+	// RTAO rebuilds its packed/raw/out targets and re-points its descriptors.
+	vulkan_rtao_recreate_targets()
 }
 
 // Recreates only the multisampled colour target for the current geometry sample
@@ -1338,20 +1350,28 @@ post_chain_write_sets :: proc(slot: int) {
 	if depth_view == {} do depth_view = st.hdr.view
 
 	ao_view := st.ao.view
-	if BF_GPU_STATE.module.settings.post.ao_mode == .Cortao &&
+	effective_post := post_settings_for_profile(post_settings_sanitize(BF_GPU_STATE.module.settings.post))
+	rtao_active := false
+	if effective_post.ao_mode == .Cortao &&
 	   !gpu_low_tier() && vulkan_cortao_available() && st.cortao.ao_out.view != {} {
 		ao_view = st.cortao.ao_out.view
+	} else if effective_post.ao_mode == .RTAO &&
+	   vulkan_rtao_available() && st.rtao.ao_out.view != {} {
+		ao_view = st.rtao.ao_out.view
+		rtao_active = true
 	}
 	if ao_view == {} do ao_view = st.hdr.view
-	effective_gtao := BF_GPU_STATE.module.settings.post.ao_mode == .GTAO
+	effective_gtao := effective_post.ao_mode == .GTAO
 	when ODIN_DEBUG {
 		if BF_GPU_STATE.module.debug.view == .AmbientOcclusion &&
-		   BF_GPU_STATE.module.settings.post.ao_mode == .Off {
+		   effective_post.ao_mode == .Off {
 			effective_gtao = true
 		}
 	}
 	ao_raw_view := st.ao_raw.view
-	if ao_raw_view == {} || !effective_gtao {
+	if rtao_active && st.rtao.raw_ao.view != {} {
+		ao_raw_view = st.rtao.raw_ao.view
+	} else if ao_raw_view == {} || !effective_gtao {
 		ao_raw_view = ao_view
 	}
 	ldr_view := st.ldr.view
@@ -2180,6 +2200,15 @@ post_chain_record :: proc(
 			} else if st.pipeline_gtao != nil && st.pipeline_gtao_denoise != nil && st.ao_raw.image != {} {
 				// Low-tier devices and devices without CORTAO storage support keep
 				// the GTAO path.
+				post_chain_record_gtao(cmd, frame_addr, settings)
+				ao_active = true
+			}
+		case .RTAO:
+			if !gpu_low_tier() && vulkan_rtao_record(cmd, frame_ctx, settings) {
+				ao_active = true
+			} else if st.pipeline_gtao != nil && st.pipeline_gtao_denoise != nil && st.ao_raw.image != {} {
+				// Without hardware ray tracing or when RTAO failed to initialize
+				// the device keeps the GTAO path.
 				post_chain_record_gtao(cmd, frame_addr, settings)
 				ao_active = true
 			}

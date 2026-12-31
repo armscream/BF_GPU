@@ -1,0 +1,102 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+
+// RTAO main pass: traces cosine-weighted hemisphere rays from each visible
+// surface point against the scene TLAS. The unpremultiplied visibility lands
+// in rawAO and is spatial-filtered by RtaoFilter.comp.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Camera.glsl"
+#include "../../Includes/Utils/DepthMath.glsl"
+#include "../../Includes/Common/Cortao.glsl"
+#include "../../Includes/PushConstants/RtaoPC.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    RtaoMainPC pc;
+};
+
+layout(set = 0, binding = 1, r8) uniform image2D rawAO;
+layout(set = 0, binding = 3) uniform usampler2D packedFull;
+layout(set = 0, binding = 6) uniform accelerationStructureEXT topLevelAS;
+
+#define RTAO_SAMPLE_COUNT 8
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= pc.width || pixel.y >= pc.height) return;
+
+    uint packedCenter = texelFetch(packedFull, ivec2(pixel), 0).r;
+    float linearDepth = uintBitsToFloat(packedCenter);
+    if (linearDepth <= 0.0 || pc.tlasValid == 0u) {
+        imageStore(rawAO, ivec2(pixel), vec4(1.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    uint dense = ctx.data.activeCameraDense;
+    if (dense == INVALID_INDEX) {
+        imageStore(rawAO, ivec2(pixel), vec4(1.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
+
+    vec3 normal = cortao_decode_normal(packedCenter);
+    vec2 resolution = vec2(float(pc.width), float(pc.height));
+    vec2 texCoords = (vec2(pixel) + 0.5) / resolution;
+
+    float invProjX = cam.projVulkanInv[0][0];
+    float invProjY = cam.projVulkanInv[1][1];
+    vec2 unprojectMul = vec2(2.0 * invProjX, 2.0 * invProjY);
+    vec2 unprojectAdd = vec2(-invProjX, -invProjY);
+    vec2 centerDir = texCoords * unprojectMul + unprojectAdd;
+    vec3 viewPosition = vec3(centerDir * linearDepth, -linearDepth);
+
+    float pixelSize = (abs(invProjX) / max(float(pc.width), 1.0)) * 1.41421356 * linearDepth;
+    float bias = clamp(pixelSize * 0.5, 0.001, 0.05);
+    vec3 worldPosition = (cam.viewInv * vec4(viewPosition + normal * bias, 1.0)).xyz;
+    vec3 worldNormal = normalize(mat3(cam.viewInv) * normal);
+
+    vec3 tangent;
+    vec3 bitangent;
+    cortao_construct_tangent_basis(worldNormal, tangent, bitangent);
+    uint pixelSeed = cortao_hash(cortao_seed(pixel) + 0x9E3779B9u);
+    float rotation = float(pixelSeed) * (CORTAO_PI2 / 4294967295.0);
+    float s = sin(rotation);
+    float c = cos(rotation);
+    vec3 rotatedTangent = c * tangent + s * bitangent;
+    vec3 rotatedBitangent = c * bitangent - s * tangent;
+
+    float radius = max(pc.radius, 1e-4);
+    float occlusion = 0.0;
+    for (uint i = 0u; i < RTAO_SAMPLE_COUNT; ++i) {
+        float angle = float(i) * CORTAO_GOLDEN_ANGLE;
+        float radial = sqrt((float(i) + 0.5) / float(RTAO_SAMPLE_COUNT));
+        vec3 localDir = vec3(cos(angle) * radial, sin(angle) * radial, sqrt(max(1.0 - radial * radial, 0.0)));
+        vec3 rayDir = normalize(
+            rotatedTangent * localDir.x +
+            rotatedBitangent * localDir.y +
+            worldNormal * localDir.z
+        );
+
+        rayQueryEXT query;
+        rayQueryInitializeEXT(
+            query, topLevelAS,
+            gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+            0xFFu, worldPosition, 0.001, rayDir, radius
+        );
+        while (rayQueryProceedEXT(query)) { }
+        if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+            float hitDistance = rayQueryGetIntersectionTEXT(query, true);
+            occlusion += clamp(1.0 - hitDistance / radius, 0.0, 1.0);
+        }
+    }
+
+    float visibility = clamp(1.0 - occlusion / float(RTAO_SAMPLE_COUNT), 0.0, 1.0);
+    visibility = pow(visibility, max(pc.power, 0.0001));
+    visibility = clamp(1.0 - (1.0 - visibility) * max(pc.intensity, 0.0), 0.0, 1.0);
+    imageStore(rawAO, ivec2(pixel), vec4(visibility, 0.0, 0.0, 1.0));
+}

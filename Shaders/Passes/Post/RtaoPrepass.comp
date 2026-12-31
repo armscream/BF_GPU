@@ -1,0 +1,76 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// RTAO prepass: derives linear view depth and a compact 10-bit view-space
+// normal from the full-resolution scene depth and packs them into R32_UINT.
+// The ray-query main pass and the spatial filter read this packed grid.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/FrameGlobalContext.glsl"
+#include "../../Includes/Common/Camera.glsl"
+#include "../../Includes/Utils/DepthMath.glsl"
+#include "../../Includes/Common/Cortao.glsl"
+#include "../../Includes/PushConstants/RtaoPC.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    RtaoPrepassPC pc;
+};
+
+layout(set = 0, binding = 0) uniform sampler2D sceneDepth;
+layout(set = 0, binding = 2, r32ui) uniform uimage2D packedAO;
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= pc.width || pixel.y >= pc.height) return;
+
+    uint packedData = 0u;
+    FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    uint dense = ctx.data.activeCameraDense;
+    if (dense != INVALID_INDEX) {
+        CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
+        vec2 resolution = vec2(float(pc.width), float(pc.height));
+        vec2 depthSize = vec2(textureSize(sceneDepth, 0));
+        vec2 baseUV = (vec2(pixel) + 0.5) / resolution;
+        vec2 uv = clamp(
+            (floor(baseUV * depthSize) + 0.5) / depthSize,
+            0.5 / depthSize,
+            1.0 - 0.5 / depthSize
+        );
+        float depth = textureLod(sceneDepth, uv, 0.0).r;
+
+        if (depth < 1.0) {
+            float nearZ = cam.params.x;
+            float farZ = cam.params.y;
+            float depthScale = (nearZ - farZ) / max(nearZ * farZ, 1e-8);
+            float depthOffset = 1.0 / max(nearZ, 1e-5);
+            float linearDepth = 1.0 / max(depth * depthScale + depthOffset, 1e-8);
+
+            vec2 texel = 1.0 / depthSize;
+            float depthR = textureLod(sceneDepth, uv + vec2(texel.x, 0.0), 0.0).r;
+            float depthU = textureLod(sceneDepth, uv + vec2(0.0, texel.y), 0.0).r;
+            vec3 p = ReconstructViewPosition(uv, depth, cam.projVulkanInv);
+
+            vec3 normal;
+            if (depthR >= 1.0 || depthU >= 1.0) {
+                normal = normalize(-p);
+            } else {
+                vec3 pr = ReconstructViewPosition(uv + vec2(texel.x, 0.0), depthR, cam.projVulkanInv);
+                vec3 pu = ReconstructViewPosition(uv + vec2(0.0, texel.y), depthU, cam.projVulkanInv);
+                vec3 n = cross(pr - p, pu - p);
+                float nLength = length(n);
+                normal = nLength > 1e-8 ? n / nLength : normalize(-p);
+                if (dot(normal, -p) < 0.0) normal = -normal;
+            }
+
+            uint seed = cortao_hash(cortao_seed(pixel));
+            vec2 dither = vec2(cortao_unpack16(seed)) * (1.0 / 65535.0);
+            const uint mask = (1u << CORTAO_PACKED_NORMAL_BITS) - 1u;
+            uint packedNormal = cortao_encode_normal(normal, dither);
+            packedData = (floatBitsToUint(linearDepth) & ~mask) | (packedNormal & mask);
+        }
+    }
+
+    imageStore(packedAO, ivec2(pixel), uvec4(packedData, 0u, 0u, 0u));
+}

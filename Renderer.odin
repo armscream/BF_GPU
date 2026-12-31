@@ -293,6 +293,7 @@ post_settings_apply_a_b_overrides :: proc(post: Post_Settings) -> Post_Settings 
 		case env == "ssao" || env == "SSAO":            out.ao_mode = .SSAO
 		case env == "gtao" || env == "GTAO":            out.ao_mode = .GTAO
 		case env == "cortao" || env == "CORTAO":        out.ao_mode = .Cortao
+		case env == "rtao" || env == "RTAO":            out.ao_mode = .RTAO
 		}
 	}
 	return out

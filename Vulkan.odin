@@ -107,6 +107,8 @@ Vulkan_Context :: struct {
 	// requests only what the physical device reports.
 	descriptor_buffer_available:                bool, // VK_EXT_descriptor_buffer
 	mesh_shader_extension_available:            bool, // VK_EXT_mesh_shader extension presence
+	// VK_KHR_acceleration_structure + VK_KHR_ray_query features enabled; drives RTAO.
+	ray_tracing_available:                      bool,
 	scalar_block_layout_available:              bool,
 	storage_buffer_8bit_access_available:       bool,
 	uniform_and_storage_buffer_8bit_access_available: bool,
@@ -1055,11 +1057,20 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []
 	descriptor_buffer_ext := device_extension_present(extensions, "VK_EXT_descriptor_buffer")
 	memory_priority_ext := device_extension_present(extensions, "VK_EXT_memory_priority")
 	pageable_ext := device_extension_present(extensions, "VK_EXT_pageable_device_local_memory") && memory_priority_ext
+	accel_ext := device_extension_present(extensions, "VK_KHR_acceleration_structure")
+	ray_query_ext := device_extension_present(extensions, "VK_KHR_ray_query")
+	deferred_ext := device_extension_present(extensions, "VK_KHR_deferred_host_operations")
 	memory_priority_features := vk.PhysicalDeviceMemoryPriorityFeaturesEXT {
 		sType = .PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
 	}
 	pageable_features := vk.PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT {
 		sType = .PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT,
+	}
+	accel_features := vk.PhysicalDeviceAccelerationStructureFeaturesKHR {
+		sType = .PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+	}
+	ray_query_features := vk.PhysicalDeviceRayQueryFeaturesKHR {
+		sType = .PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
 	}
 	feature_chain: rawptr = nil
 	if memory_priority_ext {
@@ -1074,8 +1085,24 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []
 		descriptor_buffer_features.pNext = feature_chain
 		feature_chain = &descriptor_buffer_features
 	}
+	if accel_ext {
+		accel_features.pNext = feature_chain
+		feature_chain = &accel_features
+	}
+	if ray_query_ext {
+		ray_query_features.pNext = feature_chain
+		feature_chain = &ray_query_features
+	}
 	features13.pNext = feature_chain
 	vk.GetPhysicalDeviceFeatures2(device, &features2)
+	BF_GPU_STATE.vulkan.ray_tracing_available =
+		accel_ext && ray_query_ext && deferred_ext &&
+		accel_features.accelerationStructure == true && ray_query_features.rayQuery == true
+	if BF_GPU_STATE.vulkan.ray_tracing_available {
+		log.info("[BF_GPU/Vulkan] hardware ray tracing available (VK_KHR_acceleration_structure + VK_KHR_ray_query)")
+	} else if accel_ext || ray_query_ext {
+		log.info("[BF_GPU/Vulkan] hardware ray tracing unavailable; RTAO falls back to GTAO")
+	}
 	if !features13.dynamicRendering {
 		log.error("[BF_GPU/Vulkan] Dynamic rendering is required but not supported")
 		return false
@@ -1797,6 +1824,12 @@ vulkan_create_device :: proc() -> bool {
 		append(&enabled_extensions, extension)
 	}
 
+	if BF_GPU_STATE.vulkan.ray_tracing_available {
+		append(&enabled_extensions, "VK_KHR_deferred_host_operations")
+		append(&enabled_extensions, "VK_KHR_acceleration_structure")
+		append(&enabled_extensions, "VK_KHR_ray_query")
+	}
+
 	// robustness2 bounds bad streamed accesses to zero instead of crashing the
 	// device; only requested when the driver reports the feature. Prefer the
 	// promoted KHR extension name when both are exposed.
@@ -1976,6 +2009,23 @@ vulkan_create_device :: proc() -> bool {
 		var_chain = &mesh_shader_features
 	}
 
+	accel_features := vk.PhysicalDeviceAccelerationStructureFeaturesKHR{}
+	ray_query_features := vk.PhysicalDeviceRayQueryFeaturesKHR{}
+	if BF_GPU_STATE.vulkan.ray_tracing_available {
+		accel_features = vk.PhysicalDeviceAccelerationStructureFeaturesKHR {
+			sType                 = .PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+			accelerationStructure = true,
+		}
+		accel_features.pNext = var_chain
+		var_chain = &accel_features
+		ray_query_features = vk.PhysicalDeviceRayQueryFeaturesKHR {
+			sType    = .PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+			rayQuery = true,
+		}
+		ray_query_features.pNext = var_chain
+		var_chain = &ray_query_features
+	}
+
 	// Descriptor-buffer chain only when enabled, plain feature only.
 	descriptor_buffer_features: vk.PhysicalDeviceDescriptorBufferFeaturesEXT
 	descriptor_buffer_enabled := descriptor_buffer_opt_in
@@ -2066,6 +2116,9 @@ vulkan_create_device :: proc() -> bool {
 			"KHR" if robustness2_khr else "EXT",
 			robust_ba,
 		)
+	}
+	if BF_GPU_STATE.vulkan.ray_tracing_available {
+		log.info("[BF_GPU/Vulkan] VK_KHR_acceleration_structure + VK_KHR_ray_query enabled")
 	}
 	if memory_priority_enabled {
 		log.infof("[BF_GPU/Vulkan] VK_EXT_memory_priority enabled (pageable=%v)", pageable_enabled)

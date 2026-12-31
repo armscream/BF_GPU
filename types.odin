@@ -36,8 +36,11 @@ GPU_Model :: struct {
 	// triangle indices / draw descriptors). The GPU reads only the device
 	// addresses in Gpu_Model_Addresses. Eviction destroys these; they are never
 	// uploaded or serialized, so GPU_Model's GPU-visible layout is unchanged.
-	payload_buffers: [11]Gpu_Buffer_Handle,
+	payload_buffers: [12]Gpu_Buffer_Handle,
 	payload_count:   u8,
+	// Host-only device address of the decoded float3 position copy used as BLAS
+	// vertex input when hardware ray tracing is available; 0 otherwise.
+	rt_positions_addr: u64,
 	// Host-only named node hierarchy for static socket resolution. Names are
 	// owned by the store allocator; eviction/destroy frees them.
 	socket_nodes:    []Socket_Node,
@@ -48,6 +51,10 @@ GPU_Mesh :: struct {
 	vertex_offset:  u32,
 	index_offset:   u32,
 	index_count:    u32,
+	// Per-LOD index ranges inside the model's index payload; RTAO builds one BLAS
+	// per baked LOD and follows the renderer's active LOD selection.
+	lod_index_offset: [ASSET_LOD_SLOTS]u32,
+	lod_index_count:  [ASSET_LOD_SLOTS]u32,
 	meshlet_offset: u32,
 	meshlet_count:  u32,
 	bounds:         mth.AABB,

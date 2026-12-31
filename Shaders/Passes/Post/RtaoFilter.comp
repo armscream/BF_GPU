@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// RTAO spatial filter: 5x5 bilateral blur over the raw ray-traced visibility,
+// weighted by packed linear depth and reconstructed normal so silhouettes and
+// creases stay sharp.
+
+#include "../../Includes/Core.glsl"
+#include "../../Includes/Common/Cortao.glsl"
+#include "../../Includes/PushConstants/RtaoPC.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    RtaoFilterPC pc;
+};
+
+layout(set = 0, binding = 3) uniform usampler2D packedFull;
+layout(set = 0, binding = 4) uniform sampler2D rawAO;
+layout(set = 0, binding = 5, r8) uniform image2D outputAO;
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= pc.width || pixel.y >= pc.height) return;
+
+    ivec2 coord = ivec2(pixel);
+    ivec2 maxCoord = ivec2(int(pc.width), int(pc.height)) - 1;
+    uint centerPacked = texelFetch(packedFull, coord, 0).r;
+    if (centerPacked == 0u) {
+        imageStore(outputAO, coord, vec4(1.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float centerDepth = uintBitsToFloat(centerPacked);
+    vec3 centerNormal = cortao_decode_normal(centerPacked);
+    float sum = 0.0;
+    float weightSum = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            ivec2 sampleCoord = clamp(coord + ivec2(dx, dy), ivec2(0), maxCoord);
+            uint samplePacked = texelFetch(packedFull, sampleCoord, 0).r;
+            if (samplePacked == 0u) continue;
+            float sampleDepth = uintBitsToFloat(samplePacked);
+            vec3 sampleNormal = cortao_decode_normal(samplePacked);
+            float relativeDepth = abs(sampleDepth - centerDepth) / max(centerDepth, 1e-4);
+            float depthWeight = exp2(-relativeDepth * pc.depthSensitivity);
+            float normalWeight = exp2(-(1.0 - max(dot(sampleNormal, centerNormal), 0.0)) * pc.normalSensitivity);
+            float weight = depthWeight * normalWeight;
+            sum += texelFetch(rawAO, sampleCoord, 0).r * weight;
+            weightSum += weight;
+        }
+    }
+    float ao = weightSum > 1e-5 ? sum / weightSum : texelFetch(rawAO, coord, 0).r;
+    imageStore(outputAO, coord, vec4(clamp(ao, 0.0, 1.0), 0.0, 0.0, 1.0));
+}

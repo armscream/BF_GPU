@@ -2214,6 +2214,9 @@ Decoded_Model :: struct {
 	attr_blob:           []u8,
 	index_blob:          []u8,
 	meta_blob:            []u8,
+	// Float3 positions decoded for hardware ray-tracing BLAS input; empty unless
+	// the device supports ray queries.
+	rt_pos_blob:          []u8,
 	// Per-vertex GPU wind payload (model-global vertices), empty for non-foliage.
 	wind_blob:           []u8,
 	meshlet_descriptors: []formats.Gpu_Meshlet_Descriptor,
@@ -2304,6 +2307,7 @@ decoded_model_destroy :: proc(loader: ^Asset_Loader, d: ^Decoded_Model) {
 	if d.attr_blob != nil do delete(d.attr_blob, loader.allocator)
 	if d.index_blob != nil do delete(d.index_blob, loader.allocator)
 	if d.meta_blob != nil do delete(d.meta_blob, loader.allocator)
+	if d.rt_pos_blob != nil do delete(d.rt_pos_blob, loader.allocator)
 	if d.wind_blob != nil do delete(d.wind_blob, loader.allocator)
 	if d.meshlet_descriptors != nil do delete(d.meshlet_descriptors, loader.allocator)
 	if d.meshlet_colliders != nil do delete(d.meshlet_colliders, loader.allocator)
@@ -2806,9 +2810,10 @@ loader_decode_model :: proc(
 		total_vertices += slot.submesh.vertex_count
 		slot.lod_count = min(slot.lod_count, ASSET_LOD_SLOTS)
 		slot.index_count = 0
-		if slot.use_meshlets {
+		if slot.use_meshlets && !BF_GPU_STATE.vulkan.ray_tracing_available {
 			// The meshlet path reads only cluster indices; leaving this slot out of
 			// the shared index buffer saves the whole LOD chain's worth of VRAM.
+			// With hardware ray tracing the per-LOD ranges are kept for the BLASes.
 			continue
 		}
 		for lod_i in 0 ..< int(slot.lod_count) {
@@ -2864,6 +2869,10 @@ loader_decode_model :: proc(
 	pos_bytes := int(total_vertices) * size_of(Gpu_Vertex_Position)
 	attr_bytes := int(total_vertices) * size_of(Gpu_Vertex_Attributes)
 	index_bytes := int(total_indices) * 4
+	rt_pos_bytes := 0
+	if BF_GPU_STATE.vulkan.ray_tracing_available && total_vertices > 0 {
+		rt_pos_bytes = int(total_vertices) * size_of([3]f32)
+	}
 	collider_bytes_size := len(slots) * size_of(Gpu_Mesh_Collider)
 	lod_bytes := len(slots) * ASSET_LOD_SLOTS * size_of(Gpu_LOD_Descriptor)
 	dequant_bytes := len(slots) * size_of(Gpu_Mesh_Dequant)
@@ -2936,6 +2945,9 @@ loader_decode_model :: proc(
 	decoded.attr_blob = make([]u8, attr_bytes, loader.allocator)
 	decoded.index_blob = make([]u8, index_bytes, loader.allocator)
 	decoded.meta_blob = make([]u8, meta_size, loader.allocator)
+	if rt_pos_bytes > 0 {
+		decoded.rt_pos_blob = make([]u8, rt_pos_bytes, loader.allocator)
+	}
 	if wind_bytes > 0 {
 		decoded.wind_blob = make([]u8, wind_bytes, loader.allocator)
 	}
@@ -2961,7 +2973,14 @@ loader_decode_model :: proc(
 				raw_data(view.gpu_positions[src_pos_off:]),
 				src_count * size_of(Gpu_Vertex_Position),
 			)
-				src_attr_off := int(sub.vertex_offset) * size_of(Gpu_Vertex_Attributes)
+			if len(decoded.rt_pos_blob) > 0 {
+				rt_dst := cast([^][3]f32)raw_data(decoded.rt_pos_blob)
+				src_positions := cast([^]Gpu_Vertex_Position)raw_data(view.gpu_positions[src_pos_off:])
+				for i in 0 ..< src_count {
+					rt_dst[dst_vertex + i] = decode_packed_position(src_positions[i], slot.submesh_dequant)
+				}
+			}
+			src_attr_off := int(sub.vertex_offset) * size_of(Gpu_Vertex_Attributes)
 			runtime.mem_copy(
 				raw_data(decoded.attr_blob[vertex_dst_attr:]),
 				raw_data(view.gpu_attributes[src_attr_off:]),
@@ -2997,7 +3016,7 @@ loader_decode_model :: proc(
 		// Copy the submesh's LOD index ranges, rebased to model-global vertex
 		// indices and expanded to 32 bits (the GPU index buffer is uint[]).
 		// Meshlet slots have no traditional index range.
-		if slot.use_meshlets do continue
+		if slot.use_meshlets && !BF_GPU_STATE.vulkan.ray_tracing_available do continue
 		index_stride := int(formats.bmesh_index_stride(view))
 		vertex_delta := i64(slot.vertex_base) - i64(sub.vertex_offset)
 		flip_winding := submesh_winding_flip(view, slot.submesh_dequant, slot.lods)
@@ -3101,6 +3120,7 @@ loader_decode_model :: proc(
 	decoded.global_min = global_min
 	decoded.global_max = global_max
 	decoded.payload_bytes = u64(pos_bytes + attr_bytes + index_bytes + meta_size +
+		rt_pos_bytes +
 		wind_bytes + meshlet_descriptor_bytes + meshlet_collider_bytes + meshlet_vertex_bytes +
 		meshlet_triangle_bytes + meshlet_draw_bytes +
 		len(decoded.mesh_instances) * size_of(Gpu_Mesh_Instance))
@@ -3180,6 +3200,7 @@ loader_commit_model :: proc(
 	pos_bytes := len(d.pos_blob)
 	attr_bytes := len(d.attr_blob)
 	index_bytes := len(d.index_blob)
+	rt_pos_bytes := len(d.rt_pos_blob)
 	meta_size := len(d.meta_blob)
 	collider_bytes_size := len(slots) * size_of(Gpu_Mesh_Collider)
 	lod_bytes := len(slots) * ASSET_LOD_SLOTS * size_of(Gpu_LOD_Descriptor)
@@ -3271,6 +3292,22 @@ loader_commit_model :: proc(
 		return .Failed, d.total_bytes
 	}
 
+	rt_pos_buffer, rt_pos_ok := loader_alloc_payload(
+		loader, backend, record_id, record_source,
+		Gpu_Buffer_Usage{.Vertex_Buffer, .Storage_Buffer, .Shader_Device_Address},
+		rt_pos_bytes,
+		"ray tracing position buffer creation failed",
+	)
+	if !rt_pos_ok {
+		if pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(pos_buffer)
+		if attr_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(attr_buffer)
+		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
+		if meta_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meta_buffer)
+		if wind_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(wind_buffer)
+		if instance_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(instance_buffer)
+		return .Failed, d.total_bytes
+	}
+
 	meshlet_desc_buffer, md_ok := loader_alloc_payload(
 		loader, backend, record_id, record_source,
 		Gpu_Buffer_Usage{.Meshlet_Descriptor_Data, .Storage_Buffer, .Shader_Device_Address},
@@ -3308,6 +3345,7 @@ loader_commit_model :: proc(
 		if meta_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meta_buffer)
 		if wind_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(wind_buffer)
 		if instance_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(instance_buffer)
+		if rt_pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(rt_pos_buffer)
 		if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_desc_buffer)
 		if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_coll_buffer)
 		if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_vtx_buffer)
@@ -3327,6 +3365,7 @@ loader_commit_model :: proc(
 	if index_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, index_buffer, d.index_blob)
 	if wind_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, wind_buffer, d.wind_blob)
 	if instance_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, instance_buffer, mem.slice_to_bytes(d.mesh_instances))
+	if rt_pos_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, rt_pos_buffer, d.rt_pos_blob)
 	if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_desc_buffer, mem.slice_to_bytes(d.meshlet_descriptors))
 	if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_coll_buffer, mem.slice_to_bytes(d.meshlet_colliders))
 	if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do upload_ok &= queue_asset_upload(gpu, meshlet_vtx_buffer, mem.slice_to_bytes(d.meshlet_vertices))
@@ -3339,6 +3378,7 @@ loader_commit_model :: proc(
 		if index_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(index_buffer)
 		if wind_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(wind_buffer)
 		if instance_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(instance_buffer)
+		if rt_pos_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(rt_pos_buffer)
 		if meshlet_desc_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_desc_buffer)
 		if meshlet_coll_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_coll_buffer)
 		if meshlet_vtx_buffer != Gpu_Buffer_Handle(0) do backend.destroy_buffer(meshlet_vtx_buffer)
@@ -3354,6 +3394,7 @@ loader_commit_model :: proc(
 	index_address := index_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(index_buffer) : u64(0)
 	wind_address := wind_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(wind_buffer) : u64(0)
 	instance_address := instance_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(instance_buffer) : u64(0)
+	rt_pos_address := rt_pos_buffer != Gpu_Buffer_Handle(0) ? backend.get_device_address(rt_pos_buffer) : u64(0)
 	// Real-index draws bind the shared index arena once and use absolute
 	// firstIndex values, so this model's index base inside the arena (in u32
 	// units) is folded into every command. A per-asset (non-arena) index buffer
@@ -3448,12 +3489,25 @@ loader_commit_model :: proc(
 			)
 		}
 
+		lod_offsets: [ASSET_LOD_SLOTS]u32
+		lod_counts:  [ASSET_LOD_SLOTS]u32
+		lod_running: u32 = 0
+		for lod in 0 ..< ASSET_LOD_SLOTS {
+			if lod < int(slot.lod_count) && lod < len(slot.lods) {
+				entry := slot.lods[lod]
+				lod_offsets[lod] = slot.index_base + lod_running
+				lod_counts[lod] = entry.index_count
+				lod_running += entry.index_count
+			}
+		}
 		gpu_mesh := GPU_Mesh {
 			vertex_buffer  = 0,
 			index_buffer   = 0,
 			vertex_offset  = slot.vertex_base,
 			index_offset   = slot.index_base,
 			index_count    = slot.index_count,
+			lod_index_offset = lod_offsets,
+			lod_index_count  = lod_counts,
 			meshlet_offset = slot.meshlet_base,
 			meshlet_count  = u32(len(slot.meshlet_descriptors)),
 			bounds = mth.AABB{min = slot.bounds_min, max = slot.bounds_max},
@@ -3479,15 +3533,16 @@ loader_commit_model :: proc(
 		meshes_count  = u32(len(slots)),
 		bounds        = mth.AABB{min = global_min, max = global_max},
 		flags         = d.model_flags,
+		rt_positions_addr = rt_pos_address,
 	}
 	// Own the arena payloads so eviction can free them. A zero handle is a
 	// zero-size payload and destroy_buffer treats it as a no-op.
 	model.payload_buffers = {
 		pos_buffer, attr_buffer, index_buffer, meta_buffer, wind_buffer,
 		meshlet_desc_buffer, meshlet_coll_buffer, meshlet_vtx_buffer,
-		meshlet_tri_buffer, meshlet_draw_buffer, instance_buffer,
+		meshlet_tri_buffer, meshlet_draw_buffer, instance_buffer, rt_pos_buffer,
 	}
-	model.payload_count   = 11
+	model.payload_count   = 12
 	model.socket_nodes    = d.socket_nodes
 	d.socket_nodes        = nil
 	model_id := gpu_model_register(store, record_id, model)
@@ -3846,7 +3901,7 @@ loader_build_allocations :: proc(
 	// CPU bridge mirror: only materialise the host copy when the bridge is
 	// active; the GPU path reads the device buffer.
 	instance_base: u32 = INVALID_INDEX
-	if gpu.cpu_visibility && len(instances) > 0 {
+	if (gpu.cpu_visibility || BF_GPU_STATE.vulkan.ray_tracing_available) && len(instances) > 0 {
 		instance_base = u32(len(gpu.cpu_mesh_instances))
 		append(&gpu.cpu_mesh_instances, ..instances)
 	}

@@ -159,13 +159,18 @@ gpu_arena_create_backing :: proc(
 	// Arenas are written by the upload pass and read by shaders on the graphics
 	// queue, so they follow the shared resource policy.
 	sharing_mode, sharing_count, sharing_families := vulkan_resource_sharing()
+	usage := vk.BufferUsageFlags{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST, .TRANSFER_SRC, .INDEX_BUFFER, .VERTEX_BUFFER}
+	if BF_GPU_STATE.vulkan.ray_tracing_available {
+		// RTAO builds BLAS from the quantized-index and decoded-position arenas.
+		usage += {.ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR}
+	}
 	create := vk.BufferCreateInfo {
 		sType                 = .BUFFER_CREATE_INFO,
 		size                  = vk.DeviceSize(capacity),
 		// INDEX/VERTEX_BUFFER let the arena serve as a bindable index source for
 		// the traditional pass (real-index draws); TRANSFER_SRC lets grow copy
 		// the live prefix into a larger backing.
-		usage                 = {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .TRANSFER_DST, .TRANSFER_SRC, .INDEX_BUFFER, .VERTEX_BUFFER},
+		usage                 = usage,
 		sharingMode           = sharing_mode,
 		queueFamilyIndexCount = sharing_count,
 		pQueueFamilyIndices   = &sharing_families[0] if sharing_count > 0 else nil,

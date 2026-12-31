@@ -611,7 +611,15 @@ VULKAN_UPLOAD_COMPUTE_TARGET: bool
 // Destination stage mask for an upload barrier on the queue currently recording.
 @(private)
 vulkan_upload_barrier_stages :: proc() -> vk.PipelineStageFlags2 {
-	if VULKAN_UPLOAD_COMPUTE_TARGET do return {.COMPUTE_SHADER, .DRAW_INDIRECT}
+	if VULKAN_UPLOAD_COMPUTE_TARGET {
+		if BF_GPU_STATE.vulkan.ray_tracing_available {
+			return {.COMPUTE_SHADER, .DRAW_INDIRECT, .ACCELERATION_STRUCTURE_BUILD_KHR}
+		}
+		return {.COMPUTE_SHADER, .DRAW_INDIRECT}
+	}
+	if BF_GPU_STATE.vulkan.ray_tracing_available {
+		return {.COMPUTE_SHADER, .VERTEX_SHADER, .FRAGMENT_SHADER, .DRAW_INDIRECT, .ACCELERATION_STRUCTURE_BUILD_KHR}
+	}
 	return {.COMPUTE_SHADER, .VERTEX_SHADER, .FRAGMENT_SHADER, .DRAW_INDIRECT}
 }
 

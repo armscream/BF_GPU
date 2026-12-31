@@ -850,6 +850,29 @@ low_tier_post_profile_clamps_expensive_paths :: proc(t: ^testing.T) {
 }
 
 @(test)
+rtao_falls_back_on_low_tier :: proc(t: ^testing.T) {
+	old_read := GPU_LOW_TIER_OVERRIDE_READ
+	old_set := GPU_LOW_TIER_OVERRIDE_SET
+	old_value := GPU_LOW_TIER_OVERRIDE
+	defer {
+		GPU_LOW_TIER_OVERRIDE_READ = old_read
+		GPU_LOW_TIER_OVERRIDE_SET = old_set
+		GPU_LOW_TIER_OVERRIDE = old_value
+	}
+	GPU_LOW_TIER_OVERRIDE_READ = true
+	GPU_LOW_TIER_OVERRIDE_SET = true
+
+	settings := post_settings_default()
+	settings.ao_mode = .RTAO
+	GPU_LOW_TIER_OVERRIDE = true
+	testing.expect_value(t, post_settings_for_profile(settings).ao_mode, Ambient_Occlusion_Mode.GTAO)
+
+	// Without a device the hardware capability is unresolved; high tier keeps it.
+	GPU_LOW_TIER_OVERRIDE = false
+	testing.expect_value(t, post_settings_for_profile(settings).ao_mode, Ambient_Occlusion_Mode.RTAO)
+}
+
+@(test)
 cortao_configuration_is_spatial_and_matches_reference :: proc(t: ^testing.T) {
 	testing.expect_value(t, CORTAO_PACKED_MIPS, u32(6))
 	testing.expect_value(t, CORTAO_LUT_SIZE, u32(24))
