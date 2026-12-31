@@ -1,9 +1,25 @@
 #ifndef BF_GPU_INCLUDES_UTILS_DEPTH_MATH_GLSL
 #define BF_GPU_INCLUDES_UTILS_DEPTH_MATH_GLSL
 
+#include "../Common/Camera.glsl"
+
 // Converts non-linear hardware depth to linear view-space depth
 float ConvertDepthToLinear(float depth, float nearPlane, float farPlane) {
     return (nearPlane * farPlane) / (farPlane - depth * (farPlane - nearPlane));
+}
+
+// Perspective projections store -1 in the w-from-z matrix element; orthographic
+// projections leave it 0 and write linear NDC depth.
+bool IsPerspectiveProjection(mat4 projVulkan) {
+    return abs(projVulkan[2][3]) > 0.5;
+}
+
+// Converts hardware depth to linear view depth for the active camera.
+float ConvertDepthToLinearCamera(float depth, CameraComponent cam) {
+    if (!IsPerspectiveProjection(cam.projVulkan)) {
+        return mix(cam.params.x, cam.params.y, depth);
+    }
+    return ConvertDepthToLinear(depth, cam.params.x, cam.params.y);
 }
 
 // Converts non-linear hardware depth to a 0..1 normalized linear depth

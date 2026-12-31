@@ -21,10 +21,23 @@ Ambient_Occlusion_Mode :: Core.Ambient_Occlusion_Mode
 anti_aliasing_samples :: proc(mode: Anti_Aliasing_Mode) -> u32 {
 	switch mode {
 	case .Off, .Fxaa, .Smaa, .SmaaDepth, .Cmaa2: return 1
-	case .Msaa2x:              return 2
-	case .Msaa4x:              return 4
+	case .Msaa2x, .Msaa2xSmaa: return 2
+	case .Msaa4x, .Msaa4xSmaa: return 4
 	}
 	return 1
+}
+
+// Output-resolution LDR extent. An upscaled render extent composites at render
+// resolution and lets FXAA/blit scale up; a supersampled (render_scale > 1)
+// extent resolves down to swapchain size with box filtering inside composite.
+post_chain_ldr_extent :: proc() -> vk.Extent2D {
+	extent := vulkan_traditional_render_extent()
+	swap_extent := BF_GPU_STATE.vulkan.swapchain.extent
+	if swap_extent.width > 0 && swap_extent.height > 0 {
+		extent.width = min(extent.width, swap_extent.width)
+		extent.height = min(extent.height, swap_extent.height)
+	}
+	return extent
 }
 
 // Follows the traditional pass; collapses to 1 when MSAA target creation failed.
@@ -177,7 +190,8 @@ post_settings_sanitize :: proc(settings: Post_Settings) -> Post_Settings {
 		out.tonemap = .Aces
 	}
 	switch out.aa {
-		case .Off, .Fxaa, .Msaa2x, .Msaa4x, .Smaa, .SmaaDepth, .Cmaa2:
+		case .Off, .Fxaa, .Msaa2x, .Msaa4x, .Smaa, .SmaaDepth, .Cmaa2,
+		     .Msaa2xSmaa, .Msaa4xSmaa:
 		case:
 			out.aa = .Off
 		}
@@ -376,6 +390,8 @@ Post_Chain_State :: struct {
 	pipeline_precip:             rawptr,
 	pipeline_godrays:            rawptr,
 	pipeline_analytic_fog:       rawptr,
+	pipeline_sun_contact:        rawptr,
+	pipeline_sun_contact_filter: rawptr,
 
 	post_vertex_shader:    rawptr,
 	post_sky_shader:       rawptr,
@@ -395,6 +411,8 @@ Post_Chain_State :: struct {
 	post_precip_frag_shader:        rawptr,
 	post_godrays_shader:            rawptr,
 	post_analytic_fog_shader:       rawptr,
+	post_sun_contact_shader:        rawptr,
+	post_sun_contact_filter_shader: rawptr,
 
 	// HDR and bloom are bindless; AO, AO raw, LDR, Hi-Z and shadow are sampled
 	// through the chain's static descriptor set.
@@ -410,6 +428,10 @@ Post_Chain_State :: struct {
 	godray:      Post_Target,
 	// Full-res analytic height-fog target (rgb = in-scatter, a = transmittance).
 	fog: Post_Target,
+	// Sun screen-space contact-shadow march result and its filtered copy sampled
+	// by the traditional shading pass. Only populated above the low tier.
+	sun_contact_raw: Post_Target,
+	sun_contact:     Post_Target,
 	// Per-slot static-set variant with binding 19 redirected off the
 	// precipitation overlay, used while that overlay is the render target.
 	// Bindings 15/16 are redirected off the god-ray targets as well, so the
@@ -571,6 +593,29 @@ PC_GTAO :: struct {
 }
 
 #assert(size_of(PC_GTAO) == 32)
+
+// Push constants for the sun screen-space contact-shadow march and filter.
+PC_SunContact :: struct {
+	frame_global_context_buffer_addr: u64,
+	surface_thickness:                f32,
+	bilinear_threshold:               f32,
+	strength:                         f32,
+	fade_samples:                     f32,
+	steps:                            u32,
+	_pad:                             u32,
+}
+
+#assert(size_of(PC_SunContact) == 32)
+
+// Tunables for the contact-shadow march. Thickness is a fraction of the
+// remaining non-linear depth (Bend Studio's SurfaceThickness); the sample
+// budget is lower than the reference's 60 because this fragment pass has no
+// wavefront-shared sample reuse. See SunContact.frag.
+SUN_CONTACT_SURFACE_THICKNESS   :: f32(0.005)
+SUN_CONTACT_BILINEAR_THRESHOLD  :: f32(0.02)
+SUN_CONTACT_STRENGTH            :: f32(1.0)
+SUN_CONTACT_FADE_SAMPLES        :: f32(8.0)
+SUN_CONTACT_STEPS               :: u32(32)
 
 // Flags carried in PC_Post_Pass.flags.
 POST_FLAG_DEBUG_AO      :: u32(1 << 0)
@@ -921,11 +966,12 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	}
 
 	ldr_format := vk_to_image_format(BF_GPU_STATE.vulkan.swapchain.format)
+	ldr_extent := post_chain_ldr_extent()
 	ldr, ldr_ok := Post_Target{}, false
 	if ldr_format != .Undefined {
 		ldr, ldr_ok = post_chain_create_target(
 			ldr_format,
-			Image_Extent_2D{width = extent.width, height = extent.height},
+			Image_Extent_2D{width = ldr_extent.width, height = ldr_extent.height},
 			{.Color_Attachment, .Sampled, .Transfer_Src, .Transfer_Dst},
 			"Post.LDR",
 		)
@@ -1076,6 +1122,25 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	}
 	st.fog = fog_target
 
+	// Full-res screen-space sun contact-shadow targets: the march writes raw and
+	// the spatial filter writes the copy sampled during shading. Low tier never
+	// records the pass, so skip both targets; failure leaves the feature off.
+	if !gpu_low_tier() {
+		full_extent := Image_Extent_2D{width = extent.width, height = extent.height}
+		raw_target, raw_ok := post_chain_create_target(
+			.R8_Unorm, full_extent, {.Color_Attachment, .Sampled}, "Post.SunContact.Raw")
+		final_target, final_ok := post_chain_create_target(
+			.R8_Unorm, full_extent, {.Color_Attachment, .Sampled}, "Post.SunContact")
+		if raw_ok && final_ok {
+			st.sun_contact_raw = raw_target
+			st.sun_contact = final_target
+		} else {
+			log.warn("[BF_GPU/Vulkan] post chain: sun contact-shadow targets unavailable")
+			post_chain_destroy_target(&raw_target)
+			post_chain_destroy_target(&final_target)
+		}
+	}
+
 	post_chain_init_target_layouts()
 
 	// First creation mints fresh slots; recreation transfers old ones.
@@ -1109,6 +1174,7 @@ post_chain_init_target_layouts :: proc() {
 	targets := [?]^Post_Target{
 		&st.hdr, &st.bloom, &st.ao, &st.ao_raw, &st.ldr, &st.hdr_msaa,
 		&st.overdraw, &st.precip, &st.fog, &st.godray_mask, &st.godray,
+		&st.sun_contact_raw, &st.sun_contact,
 	}
 	need := false
 	for t in targets {
@@ -1212,6 +1278,8 @@ post_chain_destroy_targets :: proc(keep_bindless: bool) {
 	post_chain_destroy_target(&st.ldr)
 	post_chain_destroy_target(&st.godray)
 	post_chain_destroy_target(&st.godray_mask)
+	post_chain_destroy_target(&st.sun_contact)
+	post_chain_destroy_target(&st.sun_contact_raw)
 	post_chain_destroy_target(&st.fog)
 	post_chain_destroy_target(&st.precip)
 	post_chain_destroy_target(&st.ao_raw)
@@ -1408,6 +1476,10 @@ post_chain_write_sets :: proc(slot: int) {
 	if godray_mask_view == {} do godray_mask_view = st.hdr.view
 	fog_view := st.fog.view
 	if fog_view == {} do fog_view = st.hdr.view
+	// Slot 18 is unused by the other post passes; the sun contact-shadow filter
+	// reads its raw march output through it.
+	sun_contact_raw_view := st.sun_contact_raw.view
+	if sun_contact_raw_view == {} do sun_contact_raw_view = st.hdr.view
 	precip_view := st.precip.view
 	if precip_view == {} do precip_view = st.hdr.view
 
@@ -1430,7 +1502,7 @@ post_chain_write_sets :: proc(slot: int) {
 		{sampler = sampler, imageView = godray_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = godray_mask_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = fog_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
-		{sampler = sampler, imageView = fog_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = sun_contact_raw_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = precip_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
@@ -1799,7 +1871,49 @@ post_chain_build_pipelines :: proc() -> bool {
 		}
 	}
 
-	// Sample HDR through the bindless set	// Sample HDR through the bindless set, so they need the full layout triple.
+	// Optional screen-space sun contact-shadow march + spatial filter. Recorded
+	// from the geometry pass only when the runtime setting is on; failure, or the
+	// low tier, simply leaves the feature unavailable.
+	if !gpu_low_tier() {
+		if sun_shader := vulkan_backend_compile_shader_impl(
+			cstring_source("Passes/Post/SunContact.frag"), cstring_source("fragment"),
+		); sun_shader != nil {
+			filter_shader := vulkan_backend_compile_shader_impl(
+				cstring_source("Passes/Post/SunContactFilter.frag"), cstring_source("fragment"))
+			if filter_shader != nil {
+				sun_desc := common
+				sun_desc.name = "BF_GPU.Post.SunContact"
+				sun_desc.fragment_shader = sun_shader
+				sun_desc.push_constant_size = u32(size_of(PC_SunContact))
+				sun_formats := [1]vk.Format{.R8_UNORM}
+				sun_desc.color_formats = sun_formats[:]
+				sun_desc.depth_format = .UNDEFINED
+				sun_pipeline := vulkan_create_graphics_pipeline(&sun_desc)
+				filter_desc := sun_desc
+				filter_desc.name = "BF_GPU.Post.SunContactFilter"
+				filter_desc.fragment_shader = filter_shader
+				filter_pipeline := vulkan_create_graphics_pipeline(&filter_desc)
+				if sun_pipeline != nil && filter_pipeline != nil {
+					st.post_sun_contact_shader = sun_shader
+					st.post_sun_contact_filter_shader = filter_shader
+					st.pipeline_sun_contact = sun_pipeline
+					st.pipeline_sun_contact_filter = filter_pipeline
+				} else {
+					if sun_pipeline != nil do vulkan_backend_destroy_pipeline_impl(sun_pipeline)
+					if filter_pipeline != nil do vulkan_backend_destroy_pipeline_impl(filter_pipeline)
+					vulkan_backend_destroy_shader_impl(filter_shader)
+					vulkan_backend_destroy_shader_impl(sun_shader)
+					log.warn("[BF_GPU/Vulkan] post chain: sun contact-shadow pipelines unavailable")
+				}
+			} else {
+				vulkan_backend_destroy_shader_impl(sun_shader)
+				log.warn("[BF_GPU/Vulkan] post chain: sun contact-shadow shaders unavailable")
+			}
+		}
+	}
+
+	// Sample HDR through the bindless set, so these compute passes need the
+	// full frame/persistent/per-pass layout triple.
 	compute_layouts := vulkan_descriptor_pipeline_layouts()
 	histogram_shader := vulkan_backend_compile_shader_impl(
 		cstring_source("Passes/Post/ExposureHistogram.comp"),
@@ -1929,6 +2043,7 @@ post_chain_destroy_pipelines :: proc() {
 		st.pipeline_exposure_histogram, st.pipeline_exposure_adapt, st.pipeline_froxel,
 		st.pipeline_froxel_filter, st.pipeline_froxel_integrate, st.pipeline_precip,
 		st.pipeline_godrays, st.pipeline_analytic_fog,
+		st.pipeline_sun_contact, st.pipeline_sun_contact_filter,
 	}) {
 		if p != nil do vulkan_backend_destroy_pipeline_impl(p)
 	}
@@ -1940,6 +2055,7 @@ post_chain_destroy_pipelines :: proc() {
 		st.post_froxel_filter_shader, st.post_froxel_integrate_shader,
 		st.post_precip_vert_shader, st.post_precip_frag_shader, st.post_godrays_shader,
 		st.post_analytic_fog_shader,
+		st.post_sun_contact_shader, st.post_sun_contact_filter_shader,
 	}) {
 		if s != nil do vulkan_backend_destroy_shader_impl(s)
 	}
@@ -2272,26 +2388,35 @@ post_chain_record :: proc(
 		st.overdraw.layout = .SHADER_READ_ONLY_OPTIMAL
 	}
 
+	swap_extent := BF_GPU_STATE.vulkan.swapchain.extent
+	smaa_mode := settings.aa == .Smaa || settings.aa == .SmaaDepth ||
+		settings.aa == .Msaa2xSmaa || settings.aa == .Msaa4xSmaa
+	smaa_depth := settings.aa == .SmaaDepth ||
+		settings.aa == .Msaa2xSmaa || settings.aa == .Msaa4xSmaa
 	fxaa_active := settings.aa == .Fxaa && st.ldr.image != {} && st.pipeline_fxaa != nil
-	smaa_active := (settings.aa == .Smaa || settings.aa == .SmaaDepth) && st.ldr.image != {} && vulkan_smaa_ready()
+	smaa_active := smaa_mode && st.ldr.image != {} && vulkan_smaa_ready()
 	cmaa2_active := settings.aa == .Cmaa2 && st.ldr.image != {} && vulkan_cmaa2_ready()
 	aa_active := fxaa_active || smaa_active || cmaa2_active
-	scaled := st.render_extent.width != BF_GPU_STATE.vulkan.swapchain.extent.width ||
-	          st.render_extent.height != BF_GPU_STATE.vulkan.swapchain.extent.height
+	upscaled := st.render_extent.width < swap_extent.width ||
+		st.render_extent.height < swap_extent.height
+	downscaled := st.render_extent.width > swap_extent.width ||
+		st.render_extent.height > swap_extent.height
 	ext_post := extension_has_post_hooks()
-	use_ldr := (scaled || aa_active || ext_post) && st.ldr.image != {}
+	// Supersampled with no AA/post work resolves straight into the swapchain
+	// from composite; everything else needs the LDR target (output sized).
+	use_ldr := (upscaled || aa_active || ext_post) && st.ldr.image != {}
 
 	composite_view: vk.ImageView
 	composite_extent: vk.Extent2D
 	if use_ldr {
 		composite_view = st.ldr.view
-		composite_extent = st.render_extent
+		composite_extent = st.ldr.extent
 		post_chain_transition_ldr(cmd, st.ldr.layout, .COLOR_ATTACHMENT_OPTIMAL)
 		st.ldr.layout = .COLOR_ATTACHMENT_OPTIMAL
 	} else {
 		vulkan_transition_swapchain_to_color_attachment(cmd, image_index)
 		composite_view = BF_GPU_STATE.vulkan.swapchain.image_views[image_index]
-		composite_extent = BF_GPU_STATE.vulkan.swapchain.extent
+		composite_extent = swap_extent
 	}
 
 	flags := debug_flags
@@ -2308,8 +2433,15 @@ post_chain_record :: proc(
 
 	composite_pipeline, composite_layout := vulkan_pipeline_vk(st.pipeline_composite)
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
-	display_px_per_target_px := f32(max(BF_GPU_STATE.vulkan.swapchain.extent.height, 1)) /
-		f32(max(composite_extent.height, 1))
+	// param2 is the supersample ratio the composite box-filters scatter source
+	// reads by; 1 disables the box path.
+	downsample_ratio := f32(1.0)
+	if downscaled && composite_extent.height > 0 {
+		downsample_ratio = max(
+			f32(max(st.render_extent.height, 1)) / f32(max(composite_extent.height, 1)),
+			f32(1.0),
+		)
+	}
 	post_chain_begin_rendering(cmd, composite_view, .COLOR_ATTACHMENT_OPTIMAL, composite_extent, {0, 0, 0, 0})
 	vulkan_cmd_bind_graphics(cmd, composite_pipeline)
 	post_chain_set_viewport(cmd, composite_extent)
@@ -2317,7 +2449,7 @@ post_chain_record :: proc(
 		frame_global_context_buffer_addr = frame_addr,
 		exposure_state_buffer_addr       = exposure_state_addr,
 		param                            = bloom_available ? settings.bloom_strength : 0.0,
-		param2                           = display_px_per_target_px,
+		param2                           = downsample_ratio,
 		exposure                         = exposure,
 		tonemap                          = u32(settings.tonemap),
 		flags                            = flags,
@@ -2340,7 +2472,7 @@ post_chain_record :: proc(
 		post_chain_transition_ldr(cmd, st.ldr.layout, .SHADER_READ_ONLY_OPTIMAL)
 		st.ldr.layout = .SHADER_READ_ONLY_OPTIMAL
 		if smaa_active {
-			if vulkan_smaa_record(cmd, image_index, frame_addr, settings.aa == .SmaaDepth) do return true
+			if vulkan_smaa_record(cmd, image_index, frame_addr, smaa_depth) do return true
 			if BF_GPU_STATE.vulkan.swapchain.image_layouts[image_index] != .COLOR_ATTACHMENT_OPTIMAL {
 				vulkan_transition_swapchain_to_color_attachment(cmd, image_index)
 			}
@@ -2362,6 +2494,7 @@ post_chain_record :: proc(
 	if use_ldr {
 		// A scaled resolve with no AA pass still sharpens on upscale instead of
 		// falling through to a blurry hardware blit.
+		scaled := upscaled || downscaled
 		if scaled && st.pipeline_fxaa != nil {
 			post_chain_transition_ldr(cmd, st.ldr.layout, .SHADER_READ_ONLY_OPTIMAL)
 			st.ldr.layout = .SHADER_READ_ONLY_OPTIMAL
@@ -2584,6 +2717,79 @@ post_chain_draw_fullscreen_gtao :: proc(
 	vk.CmdDraw(cmd, 3, 1, 0, 0)
 }
 
+// Records the sun contact-shadow march (raw target) and its spatial filter
+// (final target sampled during opaque shading). Called from the traditional
+// geometry pass between the depth prepass and shading; the caller transitions
+// the depth attachment to read-only around this call. Returns false when the
+// feature is unavailable so the caller can leave the shading flag off.
+post_chain_record_sun_contact :: proc(
+	cmd: vk.CommandBuffer,
+	frame_ctx: ^Frame_Context_State,
+) -> bool {
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if cmd == {} || frame_ctx == nil do return false
+	if st.pipeline_sun_contact == nil || st.pipeline_sun_contact_filter == nil do return false
+	if st.sun_contact.image == {} || st.sun_contact_raw.image == {} do return false
+	slot := int(BF_GPU_STATE.vulkan.frame_index)
+	if slot < 0 || slot >= POST_STATIC_SET_COUNT do return false
+	if st.post_sets[slot] == {} do return false
+	frame_addr := frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
+	if frame_addr == 0 do return false
+
+	pc := PC_SunContact {
+		frame_global_context_buffer_addr = frame_addr,
+		surface_thickness                = SUN_CONTACT_SURFACE_THICKNESS,
+		bilinear_threshold               = SUN_CONTACT_BILINEAR_THRESHOLD,
+		strength                         = SUN_CONTACT_STRENGTH,
+		fade_samples                     = SUN_CONTACT_FADE_SAMPLES,
+		steps                            = SUN_CONTACT_STEPS,
+	}
+
+	// March into the raw target.
+	post_chain_transition_color(cmd, st.sun_contact_raw.image, st.sun_contact_raw.layout, .COLOR_ATTACHMENT_OPTIMAL)
+	st.sun_contact_raw.layout = .COLOR_ATTACHMENT_OPTIMAL
+	march_pipeline, march_layout := vulkan_pipeline_vk(st.pipeline_sun_contact)
+	post_chain_begin_rendering(cmd, st.sun_contact_raw.view, .COLOR_ATTACHMENT_OPTIMAL, st.sun_contact_raw.extent)
+	vulkan_cmd_bind_graphics(cmd, march_pipeline)
+	post_chain_set_viewport(cmd, st.sun_contact_raw.extent)
+	post_chain_draw_fullscreen_sun_contact(cmd, march_layout, st.post_sets[slot], pc)
+	vk.CmdEndRendering(cmd)
+	post_chain_transition_color(cmd, st.sun_contact_raw.image, st.sun_contact_raw.layout, .SHADER_READ_ONLY_OPTIMAL)
+	st.sun_contact_raw.layout = .SHADER_READ_ONLY_OPTIMAL
+
+	// Depth-aware 3x3 filter into the target the shading pass samples.
+	post_chain_transition_color(cmd, st.sun_contact.image, st.sun_contact.layout, .COLOR_ATTACHMENT_OPTIMAL)
+	st.sun_contact.layout = .COLOR_ATTACHMENT_OPTIMAL
+	filter_pipeline, filter_layout := vulkan_pipeline_vk(st.pipeline_sun_contact_filter)
+	post_chain_begin_rendering(cmd, st.sun_contact.view, .COLOR_ATTACHMENT_OPTIMAL, st.sun_contact.extent)
+	vulkan_cmd_bind_graphics(cmd, filter_pipeline)
+	post_chain_set_viewport(cmd, st.sun_contact.extent)
+	post_chain_draw_fullscreen_sun_contact(cmd, filter_layout, st.post_sets[slot], pc)
+	vk.CmdEndRendering(cmd)
+	post_chain_transition_color(cmd, st.sun_contact.image, st.sun_contact.layout, .SHADER_READ_ONLY_OPTIMAL)
+	st.sun_contact.layout = .SHADER_READ_ONLY_OPTIMAL
+	return true
+}
+
+@(private)
+post_chain_draw_fullscreen_sun_contact :: proc(
+	cmd: vk.CommandBuffer,
+	layout: vk.PipelineLayout,
+	set: vk.DescriptorSet,
+	pc: PC_SunContact,
+) {
+	if set != {} {
+		sets := [1]vk.DescriptorSet{set}
+		vulkan_descriptor_bind_classic_sets(cmd, .GRAPHICS, layout, 0, 1, &sets[0])
+	}
+	pc_copy := pc
+	vk.CmdPushConstants(
+		cmd, layout, {.VERTEX, .FRAGMENT}, 0,
+		u32(size_of(PC_SunContact)), transmute([^]u8)&pc_copy,
+	)
+	vk.CmdDraw(cmd, 3, 1, 0, 0)
+}
+
 @(private)
 post_chain_record_fxaa :: proc(
 	cmd: vk.CommandBuffer, image_index: u32, frame_addr: u64, sharpen_only := false,
@@ -2596,15 +2802,17 @@ post_chain_record_fxaa :: proc(
 	post_chain_begin_rendering_rect(cmd, BF_GPU_STATE.vulkan.swapchain.image_views[image_index], .COLOR_ATTACHMENT_OPTIMAL, clip, {0, 0, 0, 0})
 	vulkan_cmd_bind_graphics(cmd, pipeline)
 	post_chain_set_viewport_rect(cmd, clip)
-	scaled_fxaa := st.render_extent.width != swap_extent.width ||
-		st.render_extent.height != swap_extent.height
+	source_extent := st.ldr.extent
+	if source_extent.width == 0 || source_extent.height == 0 do source_extent = st.render_extent
+	scaled_fxaa := source_extent.width != swap_extent.width ||
+		source_extent.height != swap_extent.height
 	flags: u32 = BF_GPU_STATE.vulkan.profile.discrete ? 0 : POST_FLAG_FXAA_LOW
 	if sharpen_only do flags |= POST_FLAG_FXAA_SHARPEN_ONLY
 	if scaled_fxaa do flags |= POST_FLAG_FXAA_SHARPEN
 	post_chain_draw_fullscreen(cmd, layout, st.post_sets[slot], PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_addr,
-		param  = 1.0 / f32(max(st.render_extent.width, 1)),
-		param2 = 1.0 / f32(max(st.render_extent.height, 1)),
+		param  = 1.0 / f32(max(source_extent.width, 1)),
+		param2 = 1.0 / f32(max(source_extent.height, 1)),
 		// Integrated GPUs use the shorter FXAA edge search.
 		flags  = flags,
 	})
@@ -2701,6 +2909,34 @@ post_chain_record_exposure :: proc(
 // Grid of 8x8 16x16 workgroups covers a 128x128 sample grid.
 EXPOSURE_HISTOGRAM_GROUPS :: u32(8)
 
+// froxel_rain_spray_active mirrors the rain-spray term shared by Froxel.comp
+// and HeightFog.glsl: rain or sleet with enough wind to lift a ground spray veil.
+froxel_rain_spray_active :: proc(fc: ^Gpu_Frame_Global_Context) -> bool {
+	if fc == nil do return false
+	if fc.weather_precip_type != u32(Core.Precip_Type.Rain) &&
+	   fc.weather_precip_type != u32(Core.Precip_Type.Sleet) {
+		return false
+	}
+	if !(fc.weather_precip_intensity > 0.001) do return false
+	speed := math.sqrt(fc.sky_wind_x * fc.sky_wind_x + fc.sky_wind_z * fc.sky_wind_z)
+	return speed > 2.0
+}
+
+// froxel_medium_wanted reports whether this frame's fog has a term the froxel
+// grid can resolve. Thresholds mirror Froxel.comp. Base height fog and aerosol
+// shafts are scaled by (1 - height_fog_blend) inside the grid, so blend == 1
+// leaves it empty and the three froxel passes are skipped.
+froxel_medium_wanted :: proc(fc: ^Gpu_Frame_Global_Context) -> bool {
+	if fc == nil do return false
+	if fc.fog_volume_count > 0 do return true
+	if fc.weather_drift_intensity > 0.001 || fc.weather_squall > 0.001 do return true
+	if froxel_rain_spray_active(fc) do return true
+	blend := clamp(fc.fog_height_fog_blend, 0.0, 1.0)
+	if blend >= 1.0 do return false
+	base_fog := fc.fog_density * max(fc.fog_density_scale, 0.0) > 0.0
+	return base_fog || fc.sky_haze > 0.01
+}
+
 // post_chain_froxel_wanted is the single activation predicate shared by the
 // renderer (when publishing the grid to the frame context) and the recorder, so
 // Composite never samples a grid that was not produced this frame.
@@ -2709,11 +2945,26 @@ post_chain_froxel_wanted :: proc(
 	vfog: Core.Volumetric_Fog_Settings,
 ) -> bool {
 	if fc == nil || gpu_low_tier() || !vfog.enabled do return false
-	return fc.fog_density * max(fc.fog_density_scale, 0.0) > 0.0 ||
-		fc.fog_volume_count > 0 ||
-		fc.sky_haze > 0.01 ||
-		fc.weather_drift_intensity > 0.0 ||
-		fc.weather_squall > 0.0
+	return froxel_medium_wanted(fc)
+}
+
+// post_chain_froxel_filter_active reports whether the spatial filter pass runs
+// this frame. Zero strength is a no-op per cell, so the dispatch is skipped and
+// integration reads the injection grid directly.
+post_chain_froxel_filter_active :: proc(vfog: Core.Volumetric_Fog_Settings) -> bool {
+	if !(vfog.filter_strength > 0.0) do return false
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if st.pipeline_froxel_filter == nil || st.froxel_filtered_addr == 0 do return false
+	_, layout := vulkan_pipeline_vk(st.pipeline_froxel_filter)
+	return layout != {}
+}
+
+// post_chain_froxel_grid_addr is the buffer holding this frame's integrated
+// froxel result.
+post_chain_froxel_grid_addr :: proc(vfog: Core.Volumetric_Fog_Settings) -> u64 {
+	st := &BF_GPU_STATE.vulkan.post_chain
+	if post_chain_froxel_filter_active(vfog) do return st.froxel_filtered_addr
+	return st.froxel_grid_addr
 }
 
 // Dispatches the froxel fog injection pass. The grid is built every frame from
@@ -2768,12 +3019,16 @@ post_chain_record_froxel :: proc(
 	)
 	post_chain_compute_barrier(cmd)
 
-	filter_pipeline, filter_layout := vulkan_pipeline_vk(st.pipeline_froxel_filter)
-	if filter_pipeline != {} && filter_layout != {} {
+	// A zero filter strength is a no-op per cell; skipping the dispatch avoids a
+	// full-resolution shared-tile load and lets integration read the raw grid.
+	filter_strength := clamp(vfog.filter_strength, 0.0, 1.0)
+	use_filter := post_chain_froxel_filter_active(vfog)
+	if use_filter {
+		filter_pipeline, filter_layout := vulkan_pipeline_vk(st.pipeline_froxel_filter)
 		fpc := PC_FroxelFilter {
 			src_addr = st.froxel_grid_addr,
 			dst_addr = st.froxel_filtered_addr,
-			strength = clamp(vfog.filter_strength, 0.0, 1.0),
+			strength = filter_strength,
 		}
 		vk.CmdBindPipeline(cmd, .COMPUTE, filter_pipeline)
 		vk.CmdPushConstants(cmd, filter_layout, {.COMPUTE}, 0, u32(size_of(PC_FroxelFilter)), transmute([^]u8)&fpc)
@@ -2783,13 +3038,14 @@ post_chain_record_froxel :: proc(
 			(FROXEL_GRID_HEIGHT + 3) / 4,
 			(FROXEL_GRID_SLICES + 3) / 4,
 		)
+		post_chain_compute_barrier(cmd)
 	}
-	post_chain_compute_barrier(cmd)
 
+	integrate_addr := use_filter ? st.froxel_filtered_addr : st.froxel_grid_addr
 	if integrate_pipeline, integrate_layout := vulkan_pipeline_vk(st.pipeline_froxel_integrate);
 	   integrate_pipeline != {} && integrate_layout != {} {
 		ipc := PC_FroxelIntegrate {
-			grid_addr = st.froxel_filtered_addr,
+			grid_addr = integrate_addr,
 			width     = FROXEL_GRID_WIDTH,
 			height    = FROXEL_GRID_HEIGHT,
 			slices    = FROXEL_GRID_SLICES,
@@ -2826,10 +3082,7 @@ post_chain_record_analytic_fog :: proc(
 	blend := froxel_active ? clamp(fc.fog_height_fog_blend, 0.0, 1.0) : 1.0
 	if !(blend > 0.0) do return false
 	has_terms := fc.fog_density * max(fc.fog_density_scale, 0.0) > 0.0 || fc.sky_haze > 0.01
-	if !froxel_active {
-		has_terms = has_terms || fc.fog_volume_count > 0 ||
-			fc.weather_drift_intensity > 0.001 || fc.weather_squall > 0.001
-	}
+	if !froxel_active do has_terms = has_terms || froxel_medium_wanted(fc)
 	if !has_terms do return false
 
 	slot := int(BF_GPU_STATE.vulkan.frame_index)
@@ -2904,7 +3157,7 @@ post_chain_blit_to_swapchain :: proc(cmd: vk.CommandBuffer, image_index: u32) {
 		},
 		srcOffsets     = {
 			vk.Offset3D{0, 0, 0},
-			vk.Offset3D{i32(st.render_extent.width), i32(st.render_extent.height), 1},
+			vk.Offset3D{i32(st.ldr.extent.width), i32(st.ldr.extent.height), 1},
 		},
 		dstSubresource = vk.ImageSubresourceLayers {
 			aspectMask     = {.COLOR},

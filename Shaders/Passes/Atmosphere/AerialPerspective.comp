@@ -8,6 +8,7 @@
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../Includes/Common/Camera.glsl"
+#include "../../Includes/Utils/DepthMath.glsl"
 #include "../../Includes/Common/Atmosphere.glsl"
 #include "../../Includes/PushConstants/AtmospherePC.glsl"
 
@@ -39,17 +40,26 @@ void main() {
 
         vec2 uv = (vec2(voxel.xy) + 0.5) / vec2(float(pc.width), float(pc.height));
         vec2 ndc = uv * 2.0 - 1.0;
-        float px = cam.projVulkan[0][0];
-        float py = cam.projVulkan[1][1];
-        float ox = cam.projVulkan[2][0];
-        float oy = cam.projVulkan[2][1];
         vec3 worldDir = normalize(vec3(0.0, 0.0, -1.0));
-        if (abs(px) > 1e-6 && abs(py) > 1e-6) {
-            vec3 viewDir = normalize(vec3((ndc.x + ox) / px, (ndc.y + oy) / py, -1.0));
-            worldDir = normalize((cam.viewInv * vec4(viewDir, 0.0)).xyz);
+        float originAltitude = cam.eye.y;
+        if (IsPerspectiveProjection(cam.projVulkan)) {
+            float px = cam.projVulkan[0][0];
+            float py = cam.projVulkan[1][1];
+            float ox = cam.projVulkan[2][0];
+            float oy = cam.projVulkan[2][1];
+            if (abs(px) > 1e-6 && abs(py) > 1e-6) {
+                vec3 viewDir = normalize(vec3((ndc.x + ox) / px, (ndc.y + oy) / py, -1.0));
+                worldDir = normalize((cam.viewInv * vec4(viewDir, 0.0)).xyz);
+            }
+        } else {
+            // Orthographic rays are parallel; each column starts on the camera
+            // plane (view z = 0) so distance matches the analytic fog path.
+            worldDir = normalize(-cam.view[2].xyz);
+            vec3 nearWorld = ReconstructWorldPosition(uv, 0.0, cam.viewProjVulkanInv);
+            originAltitude = (nearWorld - worldDir * cam.params.x).y;
         }
 
-        float altitude = max(cam.eye.y, 0.0);
+        float altitude = max(originAltitude, BF_ATMO_MIN_ALTITUDE);
         vec3 origin = bf_atmo_planet_origin(altitude);
 
         float sliceCount = float(pc.depth);

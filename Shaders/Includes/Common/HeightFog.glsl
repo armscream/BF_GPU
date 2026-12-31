@@ -185,16 +185,37 @@ vec4 bf_height_fog_term(
     float weatherBlend = (froxelActive || depth >= 1.0) ? 0.0 : 1.0;
     float driftIntensity = clamp(ctx.data.weatherDriftIntensity, 0.0, 1.0) * weatherBlend;
     float squallIntensity = clamp(ctx.data.weatherSquall, 0.0, 1.0) * weatherBlend;
+    float windSpeedForSpray = length(vec2(ctx.data.skyWindX, ctx.data.skyWindZ));
+    float rainSpray = 0.0;
+    if ((ctx.data.weatherPrecipType == BF_PRECIP_RAIN || ctx.data.weatherPrecipType == BF_PRECIP_SLEET) &&
+        ctx.data.weatherPrecipIntensity > 0.001) {
+        rainSpray = clamp(ctx.data.weatherPrecipIntensity, 0.0, 1.0) *
+            smoothstep(2.0, 11.0, windSpeedForSpray) * weatherBlend;
+    }
     if (density <= 0.0 && aerosolDensity <= 0.0 && !localFallback &&
-        driftIntensity <= 0.001 && squallIntensity <= 0.001) return vec4(0.0, 0.0, 0.0, 1.0);
+        driftIntensity <= 0.001 && squallIntensity <= 0.001 && rainSpray <= 0.001)
+        return vec4(0.0, 0.0, 0.0, 1.0);
     uint dense = ctx.data.activeCameraDense;
     if (dense == INVALID_INDEX) return vec4(0.0, 0.0, 0.0, 1.0);
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 
     vec3 worldPos = ReconstructWorldPosition(uv, depth, cam.viewProjVulkanInv);
-    vec3 toPoint = worldPos - cam.eye.xyz;
-    float distance = length(toPoint);
-    vec3 dir = distance > 1e-5 ? toPoint / distance : vec3(0.0, 0.0, -1.0);
+    bool perspective = IsPerspectiveProjection(cam.projVulkan);
+    vec3 rayOrigin;
+    vec3 dir;
+    float distance;
+    if (perspective) {
+        vec3 toPoint = worldPos - cam.eye.xyz;
+        distance = length(toPoint);
+        dir = distance > 1e-5 ? toPoint / distance : vec3(0.0, 0.0, -1.0);
+        rayOrigin = cam.eye.xyz;
+    } else {
+        // Orthographic camera forward; this pixel's parallel ray is anchored on
+        // its near-plane point so distance stays view depth.
+        dir = normalize(-cam.view[2].xyz);
+        distance = ConvertDepthToLinearCamera(depth, cam);
+        rayOrigin = worldPos - dir * distance;
+    }
     // With the aerial-perspective LUT active the analytic height fog is a local
     // ground-mist layer only; the LUT owns long-range scattering.
     float fogMax = ctx.data.fogMaxDistance;
@@ -210,19 +231,13 @@ vec4 bf_height_fog_term(
     bool sand = (weatherFlags & WEATHER_FLAG_SANDSTORM) != 0u;
     vec2 weatherWind = vec2(ctx.data.skyWindX, ctx.data.skyWindZ);
     float weatherTime = ctx.data.weatherTime;
-    float weatherSpeed = length(weatherWind);
+    float weatherSpeed = windSpeedForSpray;
     float driftDensity = 0.0;
     float squallDensity = 0.0;
     float sprayDensity = 0.0;
     float driftOd = 0.0;
     float squallOd = 0.0;
     float sprayOd = 0.0;
-    float rainSpray = 0.0;
-    if ((ctx.data.weatherPrecipType == BF_PRECIP_RAIN || ctx.data.weatherPrecipType == BF_PRECIP_SLEET) &&
-        ctx.data.weatherPrecipIntensity > 0.001) {
-        rainSpray = clamp(ctx.data.weatherPrecipIntensity, 0.0, 1.0) *
-            smoothstep(2.0, 11.0, weatherSpeed);
-    }
     float rayStart = max(ctx.data.fogStart, 0.0);
     float rayEnd = fogMax > 0.0 ? min(distance, fogMax) : distance;
     // Flat-map fog and weather media live on the terrain footprint: clip the
@@ -230,7 +245,7 @@ vec4 bf_height_fog_term(
     float weatherStart = rayStart;
     float weatherEnd = rayEnd;
     bool hasFootprint = bf_weather_footprint_span(
-        ctx.data, cam.eye.xyz, dir, rayStart, rayEnd, weatherStart, weatherEnd);
+        ctx.data, rayOrigin, dir, rayStart, rayEnd, weatherStart, weatherEnd);
     if (hasFootprint &&
         (driftIntensity > 0.001 || squallIntensity > 0.001 || rainSpray > 0.001)) {
         float driftLift = bf_weather_gust_lift(driftIntensity, weatherSpeed);
@@ -251,7 +266,7 @@ vec4 bf_height_fog_term(
         for (int i = 0; i < WEATHER_SAMPLES; ++i) {
             float s0 = weatherStart + span * float(i);
             float s1 = (i == WEATHER_SAMPLES - 1) ? weatherEnd : s0 + span;
-            vec3 samplePos = cam.eye.xyz + dir * (0.5 * (s0 + s1));
+            vec3 samplePos = rayOrigin + dir * (0.5 * (s0 + s1));
             if (bf_weather_sheltered(ctx.data, samplePos)) continue;
             float coverage = bf_weather_ground_coverage(ctx.data, samplePos.xz);
             if (coverage <= 0.0) continue;
@@ -270,7 +285,7 @@ vec4 bf_height_fog_term(
                     float d = densityScale * driftIntensity * noise * shape * gust * 0.85 * coverage;
                     driftSum += d;
                     driftOd += bf_fog_optical_depth(
-                        cam.eye.y, dir.y, s1, d, driftFalloff,
+                        rayOrigin.y, dir.y, s1, d, driftFalloff,
                         ground, s0, s1);
                 }
             }
@@ -289,7 +304,7 @@ vec4 bf_height_fog_term(
                     float q = BF_WEATHER_SQUALL_DENSITY * wall * squallShape * squallMod * squallMist * 0.85 * coverage;
                     squallSum += q;
                     squallOd += bf_fog_optical_depth(
-                        cam.eye.y, dir.y, s1, q, squallFalloff, ground, s0, s1);
+                        rayOrigin.y, dir.y, s1, q, squallFalloff, ground, s0, s1);
                 }
             }
             if (rainSpray > 0.001) {
@@ -304,7 +319,7 @@ vec4 bf_height_fog_term(
                     float d = BF_WEATHER_RAIN_SPRAY_DENSITY * rainSpray * noise * shape * gust * 0.85 * coverage;
                     spraySum += d;
                     sprayOd += bf_fog_optical_depth(
-                        cam.eye.y, dir.y, s1, d, sprayFalloff, ground, s0, s1);
+                        rayOrigin.y, dir.y, s1, d, sprayFalloff, ground, s0, s1);
                 }
             }
         }
@@ -315,12 +330,12 @@ vec4 bf_height_fog_term(
     float weatherDensity = driftDensity + squallDensity + sprayDensity;
 
     float od = bf_fog_optical_depth_footprint(
-        ctx.data, cam.eye.xyz, dir, distance,
+        ctx.data, rayOrigin, dir, distance,
         density, ctx.data.fogFalloff, ctx.data.fogBaseHeight,
         ctx.data.fogStart, fogMax);
     if (aerosolDensity > 0.0) {
         od += bf_fog_optical_depth(
-            cam.eye.y, dir.y, distance,
+            rayOrigin.y, dir.y, distance,
             aerosolDensity, BF_ATMO_AEROSOL_SHAFT_FALLOFF, ctx.data.fogBaseHeight,
             ctx.data.fogStart, fogMax);
     }
@@ -331,7 +346,7 @@ vec4 bf_height_fog_term(
     if (localFallback) {
         float localMax = fogMax > 0.0 ? min(distance, fogMax) : distance;
         bf_local_fog_volumes(
-            ctx, cam.eye.xyz, dir, localMax, localOd, localColourWeighted, localAnisoWeighted);
+            ctx, rayOrigin, dir, localMax, localOd, localColourWeighted, localAnisoWeighted);
         od += localOd;
     }
     float transmittance = exp(-max(od, 0.0));
@@ -415,7 +430,7 @@ vec4 bf_height_fog_term(
     // their hue so ochre dust does not wash out to overcast white.
     float overcastDesat = clamp(ctx.data.weatherOvercast, 0.0, 1.0) * (1.0 - 0.85 * weatherWeight);
     fogColour = bf_atmo_overcast_fog_colour(fogColour, overcastDesat);
-    vec3 samplePos = cam.eye.xyz + dir * min(distance, fogMax);
+    vec3 samplePos = rayOrigin + dir * min(distance, fogMax);
     float viewDepth = -(cam.view * vec4(samplePos, 1.0)).z;
     float shadow = 1.0;
     if (!moonKey) shadow *= bf_fog_shadow_tap(samplePos, viewDepth, keyL, scb, shadowMap, shadowDynamic);

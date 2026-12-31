@@ -145,7 +145,13 @@ Module_State :: struct {
 	debug:       Renderer_Debug_Settings,
 	// Map-free preview: extraction draws no MapDB entities so an editor tool can
 	// show its own preview through the overlay layers. Scene passes still run.
-	preview_active: bool,
+	// preview_active is owned by the render thread's extract step; service
+	// callers publish the request through preview_requested/preview_request_active
+	// so the UI never mutates extraction state while it is being read.
+	preview_active:           bool,
+	preview_request_lock:     sync.Mutex,
+	preview_requested:        bool,
+	preview_request_active:   bool,
 	initialized: bool,
 	// aa_switch_pending is set when a live post-settings push changed the
 	// geometry sample count; consumed at the top of the next upload step.
@@ -306,6 +312,9 @@ renderer_a_b_overrides :: proc(settings: GPU_Runtime_Settings) -> GPU_Runtime_Se
 	if env := os.get_env_alloc("BF_GPU_DEPTH_PREPASS", context.temp_allocator); len(env) > 0 {
 		out.depth_prepass = !(env == "0" || env == "off" || env == "false")
 	}
+	if env := os.get_env_alloc("BF_GPU_SUN_CONTACT_SHADOWS", context.temp_allocator); len(env) > 0 {
+		out.sun_contact_shadows = !(env == "0" || env == "off" || env == "false")
+	}
 	if env := os.get_env_alloc("BF_GPU_SHADOW_TAPS", context.temp_allocator); len(env) > 0 {
 		if n, ok := strconv.parse_int(string(env), 10, nil); ok {
 			out.shadow_pcf_taps = shadow_pcf_taps_sanitize(u32(clamp(n, 0, 9)))
@@ -355,6 +364,7 @@ apply_low_tier_caps :: proc(s: ^GPU_Runtime_Settings) {
 	s.render_scale = min(render_scale_sanitize(s.render_scale), LOW_TIER_RENDER_SCALE_MAX)
 	s.shadow_pcf_taps = min(s.shadow_pcf_taps, LOW_TIER_SHADOW_TAPS_MAX)
 	s.depth_prepass = false
+	s.sun_contact_shadows = false
 	if s.terrain_quality != u8(Core.Terrain_Quality.Off) {
 		s.terrain_quality = u8(Core.Terrain_Quality.Low)
 	}
@@ -1096,7 +1106,31 @@ renderer_set_extraction_scope :: proc(scope: Extraction_Scope) {
 // when the level view returns.
 renderer_set_preview_mode :: proc(active: bool) {
 	s := &BF_GPU_STATE.module
-	if s.preview_active == active do return
+	if !s.initialized {
+		s.preview_active = active
+		return
+	}
+	sync.mutex_lock(&s.preview_request_lock)
+	defer sync.mutex_unlock(&s.preview_request_lock)
+	if s.preview_requested {
+		if s.preview_request_active == active do return
+	} else if s.preview_active == active {
+		return
+	}
+	s.preview_request_active = active
+	s.preview_requested = true
+}
+
+// renderer_apply_preview_request consumes a queued preview-mode toggle on the
+// render thread before extraction reads the applied flag or its caches.
+@(private)
+renderer_apply_preview_request :: proc(s: ^Module_State) {
+	sync.mutex_lock(&s.preview_request_lock)
+	requested := s.preview_requested
+	active := s.preview_request_active
+	s.preview_requested = false
+	sync.mutex_unlock(&s.preview_request_lock)
+	if !requested || s.preview_active == active do return
 	s.preview_active = active
 	if s.initialized {
 		extraction_plan_invalidate_cache(&s.extract_plan)
@@ -1139,6 +1173,7 @@ scene_extract_plan_step :: proc(raw_ctx: rawptr) {
 	renderer_trace("extract_plan")
 	s.extract_active = false
 	if !s.initialized do return
+	renderer_apply_preview_request(s)
 	if s.world == nil do return
 
 	// A project with no authored camera still needs a view; create the default once.
@@ -1700,6 +1735,8 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	atmo := s.effective_atmosphere
 	weather := s.weather
 	weather_time := Core.weather_preview_time(s.weather_preview, s.frame_time)
+	off_t := weather_time
+	_ = off_t
 	sky_mode_u := u32(atmo.mode)
 	proc_mode := sky_mode_u == u32(Core.Atmosphere_Mode.Procedural)
 	// Procedural skies carry their own sun/ambient brightness (time of day and
@@ -1997,7 +2034,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	             st.froxel_filtered_addr != 0 && st.pipeline_froxel != nil &&
 	             st.pipeline_froxel_filter != nil && st.pipeline_froxel_integrate != nil
 	if froxel_on {
-		fc.froxel_grid_buffer_addr = st.froxel_filtered_addr
+		fc.froxel_grid_buffer_addr = post_chain_froxel_grid_addr(vfog)
 		fc.froxel_width = FROXEL_GRID_WIDTH
 		fc.froxel_height = FROXEL_GRID_HEIGHT
 		fc.froxel_slices = FROXEL_GRID_SLICES
@@ -2519,6 +2556,9 @@ renderer_apply_settings :: proc(settings: GPU_Runtime_Settings) {
 	sanitized := sanitize_gpu_settings(settings)
 	if env := os.get_env_alloc("BF_GPU_DEPTH_PREPASS", context.temp_allocator); len(env) > 0 {
 		sanitized.depth_prepass = !(env == "0" || env == "off" || env == "false")
+	}
+	if env := os.get_env_alloc("BF_GPU_SUN_CONTACT_SHADOWS", context.temp_allocator); len(env) > 0 {
+		sanitized.sun_contact_shadows = !(env == "0" || env == "off" || env == "false")
 	}
 	if env := os.get_env_alloc("BF_GPU_SHADOW_CACHE", context.temp_allocator); len(env) > 0 {
 		sanitized.static_shadow_cache = !(env == "0" || env == "off" || env == "false")

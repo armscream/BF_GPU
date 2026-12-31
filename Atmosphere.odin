@@ -118,12 +118,15 @@ Atmosphere_State :: struct {
 	aerosol_tint:  [3]f32,
 
 	// Aerial volume cache key: skip the compute bake while the camera pose,
-	// projection and atmosphere inputs are unchanged.
+	// projection and atmosphere inputs are unchanged. Near/far are part of the
+	// key because orthographic near-plane ray origins depend on them.
 	have_aerial_cam: bool,
 	aerial_eye:      [3]f32,
 	aerial_forward:  [3]f32,
 	aerial_proj0:    f32,
 	aerial_proj1:    f32,
+	aerial_near:     f32,
+	aerial_far:      f32,
 }
 
 @(private)
@@ -806,12 +809,16 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 	aerial_forward: [3]f32
 	aerial_proj0: f32
 	aerial_proj1: f32
+	aerial_near: f32
+	aerial_far: f32
 	if cam_valid {
 		camera := &BF_GPU_STATE.module.gpu.cameras.data[cam_idx]
 		aerial_eye = [3]f32{camera.eye[0], camera.eye[1], camera.eye[2]}
 		aerial_forward = [3]f32{-camera.view[8], -camera.view[9], -camera.view[10]}
 		aerial_proj0 = camera.proj_vulkan[0]
 		aerial_proj1 = camera.proj_vulkan[5]
+		aerial_near = camera.params[0]
+		aerial_far = camera.params[1]
 		dx := aerial_eye[0] - st.aerial_eye[0]
 		dy := aerial_eye[1] - st.aerial_eye[1]
 		dz := aerial_eye[2] - st.aerial_eye[2]
@@ -820,7 +827,9 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 			aerial_forward[2] * st.aerial_forward[2]
 		if !st.have_aerial_cam || dx*dx + dy*dy + dz*dz > 0.25 || forward_dot < 0.9995 ||
 		   abs(st.aerial_proj0 - aerial_proj0) > 1e-4 ||
-		   abs(st.aerial_proj1 - aerial_proj1) > 1e-4 {
+		   abs(st.aerial_proj1 - aerial_proj1) > 1e-4 ||
+		   abs(st.aerial_near - aerial_near) > 1e-4 ||
+		   abs(st.aerial_far - aerial_far) > 1e-2 {
 			rebuild_aerial = true
 		}
 	}
@@ -843,6 +852,8 @@ vulkan_atmosphere_record :: proc(cmd: vk.CommandBuffer, frame_ctx: ^Frame_Contex
 			st.aerial_forward = aerial_forward
 			st.aerial_proj0 = aerial_proj0
 			st.aerial_proj1 = aerial_proj1
+			st.aerial_near = aerial_near
+			st.aerial_far = aerial_far
 			st.have_aerial_cam = true
 		}
 	}

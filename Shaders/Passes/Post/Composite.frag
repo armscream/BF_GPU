@@ -137,6 +137,20 @@ bool bf_is_geometry_debug(uint view) {
            view == BF_DEBUG_UNLIT;
 }
 
+// Supersampled source resolve. pc.param2 carries the source-to-output pixel
+// ratio; when > 1 the four taps sample the centered 2x2-box (exact 2x
+// downsample) or a tent-weighted footprint for fractional oversampling.
+vec3 bf_composite_source(vec2 uv) {
+    if (pc.param2 <= 1.001) return texture(compositeSource, uv).rgb;
+    vec2 d = dFdx(uv) * 0.25;
+    vec2 e = dFdy(uv) * 0.25;
+    vec3 c = texture(compositeSource, uv + d + e).rgb;
+    c += texture(compositeSource, uv - d + e).rgb;
+    c += texture(compositeSource, uv + d - e).rgb;
+    c += texture(compositeSource, uv - d - e).rgb;
+    return c * 0.25;
+}
+
 vec4 bf_froxel_fetch(FroxelGridBuffer grid, int x, int y, int z, uint w, uint h) {
     x = clamp(x, 0, int(w) - 1);
     y = clamp(y, 0, int(h) - 1);
@@ -269,7 +283,7 @@ void main() {
     // Geometry debug views are written into the HDR target by Traditional.frag;
     // they are already display-ready (normals remapped, albedo linear, ...).
     if (bf_is_geometry_debug(pc.debugView)) {
-        vec3 dbg = texture(compositeSource, outUV).rgb;
+        vec3 dbg = bf_composite_source(outUV);
         outColor = vec4(clamp(dbg, 0.0, 1.0), 1.0);
         return;
     }
@@ -337,7 +351,7 @@ void main() {
     }
     FrameContextBuffer fogCtx = pc.frameGlobalContextBufferAddr;
     vec2 sampleUV = outUV;
-    vec3 hdr   = texture(compositeSource, outUV).rgb;
+    vec3 hdr   = bf_composite_source(outUV);
     vec3 bloom = vec3(0.0);
     if ((pc.flags & BF_POST_FLAG_BLOOM_ACTIVE) != 0u) {
         bloom = texture(compositeBloom, outUV).rgb;
@@ -392,11 +406,12 @@ void main() {
             worldPos = ReconstructWorldPosition(sampleUV, sceneDepth, cam.viewProjVulkanInv);
         }
     }
-    if (dense != INVALID_INDEX) {
+    if (dense != INVALID_INDEX && sceneDepth < 1.0) {
         if (fogCtx.data.skyMode >= 1u) {
             // Aerial perspective from the per-frame camera volume. Slice z is
             // distributed by sqrt(distance / (slices * sliceMeters)).
-            float distance = length(worldPos - cam.eye.xyz);
+            float distance = IsPerspectiveProjection(cam.projVulkan) ?
+                length(worldPos - cam.eye.xyz) : ConvertDepthToLinearCamera(sceneDepth, cam);
             float slices = max(float(textureSize(compositeAerial, 0).z), 1.0);
             float slice = distance / BF_AERIAL_SLICE_METERS;
             float weight = 1.0;
@@ -411,7 +426,7 @@ void main() {
             scene = scene * ap.a + ap.rgb;
         }
         if (froxel_active) {
-            float viewDepth = ConvertDepthToLinear(sceneDepth, cam.params.x, cam.params.y);
+            float viewDepth = ConvertDepthToLinearCamera(sceneDepth, cam);
             vec4 froxel = bf_froxel_sample(fogCtx, sampleUV, viewDepth, cam.params.x, cam.params.y);
             scene = scene * froxel.a + froxel.rgb;
         }
