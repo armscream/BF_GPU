@@ -1743,6 +1743,8 @@ PC_Shadow_Compaction :: struct {
 	// Error budget for far cascades/far layer; env BF_GPU_SHADOW_LOD_FAR_ERROR
 	// overrides for same-build A/B runs.
 	far_error:                    f32,
+	// 1 enables per-cascade culling for foliage/frond/animated classes.
+	dynamic_cull:                 u32,
 }
 
 #assert(size_of(PC_Shadow_Compaction) == 72)

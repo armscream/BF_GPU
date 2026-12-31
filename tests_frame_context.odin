@@ -277,6 +277,7 @@ shadow_and_compaction_glsl_mirrors_match_host_layouts :: proc(t: ^testing.T) {
 	pc_aliases := []Mirror_Alias{
 		{"frame_global_context_addr", "frameContextAddr"},
 		{"far_error", "farError"},
+		{"dynamic_cull", "dynamicCull"},
 	}
 	mirror_check_host_struct(t, PC_Shadow_Compaction, SHADOW_COMPACTION_SHADER, "ShadowCompactionPC", pc_aliases)
 }

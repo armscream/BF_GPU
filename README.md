@@ -131,11 +131,12 @@ Ordering constraints:
 
 ### Shadows
 
-- 4-cascade CSM (quality presets 2/3/4), practical split selection, light-space texel snapping, dithered cascade blend.
-- PCSS blocker/penumbra/PCF filtering with 8/12/16 taps, low-tier 4/2.
+- Up to 4 camera cascades plus a cached far layer (`SHADOW_LAYER_COUNT=5`), practical split selection, world-anchored texel snapping, dithered cascade blend.
+- PCSS blocker/penumbra/PCF filtering with compile-time `4/2`, `8/8`, `24/16` and `32/16` kernels; world-position-anchored PCSS/cascade noise; the dynamic map fetch is skipped when no dynamic caster classes are present.
 - Static shadow cache and separate cloud shadows.
+- Solid opaque casters use the depth-only `TraditionalShadowSolidStatic.vert`/`ShadowSolid.frag` path; alpha/foliage casters use `TraditionalShadowAlphaStatic.vert` which skips lit-only outputs while keeping wind, UV and material alpha test (`BF_GPU_SHADOW_ALPHA_FAST=0` falls back). Terrain shadows use `TerrainShadow.vert` (position/morph/weld only, no normals/UV/LOD; `BF_GPU_TERRAIN_SHADOW_FAST=0` falls back).
+- Per-layer shadow compaction (`ShadowCompaction.comp`) culls solid casters against each cascade and substitutes a coarser baked LOD using `BF_GPU_SHADOW_LOD_FAR_ERROR` for far layers (2.0 near, 3.0 far default). Foliage/frond/animated classes are culled per cascade with a conservative 4 m wind/skin margin (`BF_GPU_SHADOW_DYNAMIC_CULL=0` disables for A/B; `BF_GPU_SHADOW_COMPACT=0` falls back to shared regions). Point/spot shadow atlases remain planned.
 - Screen-space sun contact shadows (opt-in `sun_contact_shadows`): projects the sun into screen space and marches the depth prepass toward it for fine contact detail CSM/PCSS miss, using edge-aware bilinear depth sampling and a depth-aware 3x3 spatial filter, with no dithering or history. Enabling it forces the depth prepass; it is disabled on the low tier and under MSAA. Off by default: no pass, transitions, or shading fetch is recorded.
-- Per-cascade caster culling is available behind measured-cost gates; point/spot shadow atlases remain planned.
 
 ### Ambient occlusion
 

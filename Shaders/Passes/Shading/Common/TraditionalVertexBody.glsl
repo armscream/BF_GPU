@@ -375,7 +375,7 @@ void main() {
 #endif
     // Anchor the foliage fade stipple to the pre-wind card position so wind
     // displacement does not slide the dissolve pattern across the leaf.
-#ifndef BF_SHADOW_SOLID
+#if !defined(BF_SHADOW_SOLID) && !defined(BF_SHADOW_ALPHA)
     outFoliageAnchor = worldPos.xyz;
 #endif
     // Shadow and main passes share this displacement so casters match receivers.
@@ -386,7 +386,9 @@ void main() {
     // makes a caster's displacement disagree with the receiver's at the same
     // world position, so the shadow edge detaches and wobbles.
     float windDetail = 1.0;
+#if !defined(BF_SHADOW_SOLID) && !defined(BF_SHADOW_ALPHA)
     float foliageFade = 1.0;
+#endif
     bool foliageModel = (addrs.windFlags & 2u) != 0u;
     // Load the wind payload once and pass it to the wind evaluator; the body
     // and the evaluator both used to fetch it independently.
@@ -395,7 +397,7 @@ void main() {
     if (foliageModel && BF_BUFFER_PRESENT(addrs.vertexWind)) {
         windPayload = addrs.vertexWind.data[realVertexIndex];
         hasWindPayload = true;
-#ifndef BF_SHADOW_SOLID
+#if !defined(BF_SHADOW_SOLID) && !defined(BF_SHADOW_ALPHA)
         // Clump interior shadow + leaf-card flag ride the per-vertex wind
         // payload's extra word. Read it even when a modular instance supplies
         // the wind weights, so shared leaf-cluster modules keep their card
@@ -408,13 +410,15 @@ void main() {
         vec4 windEye = (ctxRef.data.cameraBufferAddr).data[cameraDenseIndex].eye;
         float windDist = length(windWorldPos - windEye.xyz);
         windDetail = 1.0 - smoothstep(35.0, 90.0, windDist);
+#if !defined(BF_SHADOW_SOLID) && !defined(BF_SHADOW_ALPHA)
         // Near-camera dither fade dissolves a leaf card before it clips the
         // near plane instead of filling the screen with a hard-edged slice.
         // Keep the band tight around the near plane: a wide band turns every
         // close-up plant into partially dotted-out leaves.
         foliageFade = smoothstep(0.12, 0.40, windDist);
+#endif
     }
-#ifndef BF_SHADOW_SOLID
+#if !defined(BF_SHADOW_SOLID) && !defined(BF_SHADOW_ALPHA)
     outFoliageFade = foliageFade;
 #endif
     bf_apply_foliage_wind(
@@ -436,7 +440,9 @@ void main() {
     if (skinHidden) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 #ifndef BF_SHADOW_SOLID
     outHidden = skinHidden ? 1.0 : 0.0;
+#ifndef BF_SHADOW_ALPHA
     outWorldPos = worldPos.xyz;
+#endif
 #ifndef BF_DEPTH_VERTEX
     outNormal = windNormal;
     outTangent = vec4((transform.transform * finalModelMat * vec4(localTangent, 0.0)).xyz, tangentHandedness);

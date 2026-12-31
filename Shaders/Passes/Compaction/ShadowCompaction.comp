@@ -72,6 +72,7 @@ layout(buffer_reference, std430) readonly restrict buffer ShadowCompactionPC {
     uint shadowClassCapacity;
     uint shadowDescriptorBase;
     float farError;
+    uint dynamicCull;
 };
 
 layout(push_constant) uniform PushConstants {
@@ -84,6 +85,10 @@ layout(push_constant) uniform PushConstants {
 // push constant so it can be A/B-tuned without recompiling shaders.
 #define SHADOW_LOD_FAR_LAYER_START      2u
 #define SHADOW_LOD_NEAR_ERROR_PIXELS    2.0
+// Conservative margin for non-solid casters: wind sway and skin deformation can
+// move vertices outside the baked mesh collider. Keep enough slack that a culled
+// group cannot reappear inside the cascade, while still rejecting far groups.
+#define SHADOW_DYNAMIC_CULL_MARGIN      4.0
 
 uint bf_shadow_select_lod(
     LodDescriptorBuffer lods, uint meshIndex, float projected, float radius, uint lodCount,
@@ -152,13 +157,12 @@ void main() {
     }
 
     VkDrawIndexedIndirectCommand outCmd = camCmd;
+    bool cullDynamic = !solid && pc.dynamicCull != 0u;
 
-    if (solid) {
+    if (solid || cullDynamic) {
         FrameContextBuffer ctx = pc.frameContextAddr;
         MeshDrawDescriptor md = GET_DRAW_DESCRIPTOR(
             ctx.data.globalIndirectCommandDescriptorBufferAddr, dg.descriptorIndex);
-        ModelAllocationInfo mAlloc =
-            GET_MODEL_ALLOC_BY_ID(ctx.data.globalModelAllocationBufferAddr, md.modelIndex);
         GpuModelAddresses addrs =
             GET_MODEL_ADDRESSES(ctx.data.modelAddressBufferAddr, md.modelIndex);
         if (addrs.isReady == 0u) return;
@@ -166,6 +170,7 @@ void main() {
 
         ShadowCascadeBuffer scb = ctx.data.shadowCascadeBufferAddr;
         mat4 vp = scb.data.viewProj[layer];
+        float margin = solid ? 0.0 : SHADOW_DYNAMIC_CULL_MARGIN;
         bool visible = false;
         for (uint j = 0u; j < camCmd.instanceCount; ++j) {
             GpuInstanceMeta meta =
@@ -174,44 +179,48 @@ void main() {
             vec3 centre = (t.transform * vec4(mc.center, 1.0)).xyz;
             float scale = max(length(t.transform[0].xyz),
                               max(length(t.transform[1].xyz), length(t.transform[2].xyz)));
-            if (bf_cascade_intersects_sphere(vp, centre, mc.radius * scale)) {
+            if (bf_cascade_intersects_sphere(vp, centre, mc.radius * scale + margin)) {
                 visible = true;
                 break;
             }
         }
         if (!visible) return;
 
-        // Coarser shadow LOD only when the cascade texel budget allows and the
-        // coarser slice shares the camera slice's placement table.
-        if (mAlloc.lodCount > 1u && md.lodIndex + 1u < mAlloc.lodCount) {
-            float texel = layer < 4u ? scb.data.texelWorld[layer] : scb.data.farParams.x;
-            float projected = 2.0 * mc.radius / max(texel, 1e-5);
-            float errorBudget = layer >= SHADOW_LOD_FAR_LAYER_START
-                ? pc.farError : SHADOW_LOD_NEAR_ERROR_PIXELS;
-            uint lod = bf_shadow_select_lod(
-                addrs.lodDescriptors, md.meshIndex, projected, mc.radius, mAlloc.lodCount,
-                errorBudget);
-            if (lod < md.lodIndex) lod = md.lodIndex;
-            MeshAllocationInfo camSlice =
-                GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, dg.lodBase + md.lodIndex);
-            MeshAllocBuffer meshAllocs = ctx.data.globalMeshAllocationBufferAddr;
-            while (lod > md.lodIndex) {
-                MeshAllocationInfo slice = meshAllocs.data[dg.lodBase + lod];
-                bool samePlacements = slice.instanceStart == camSlice.instanceStart &&
-                    slice.instanceCount == camSlice.instanceCount;
-                bool slice_active = slice.activeTypes[PIPELINE_TRADITIONAL][0] == 1u &&
-                    GET_LOD_DESCRIPTOR(addrs.lodDescriptors, md.meshIndex * 4u + lod).indexCount > 0u;
-                if (slice_active && samePlacements) break;
-                --lod;
-            }
-            if (lod > md.lodIndex) {
-                MeshAllocationInfo coarse = meshAllocs.data[dg.lodBase + lod];
-                uint coarseCmdIdx = coarse.indirectIndices[PIPELINE_TRADITIONAL][0];
-                VkDrawIndexedIndirectCommand coarseCmd =
-                    GET_VK_DRAW_INDEXED_CMD(pc.cameraIndirectCommandAddr, coarseCmdIdx);
-                outCmd.indexCount = coarseCmd.indexCount;
-                outCmd.firstIndex = coarseCmd.firstIndex;
-                outCmd.vertexOffset = coarseCmd.vertexOffset;
+        if (solid) {
+            ModelAllocationInfo mAlloc =
+                GET_MODEL_ALLOC_BY_ID(ctx.data.globalModelAllocationBufferAddr, md.modelIndex);
+            // Coarser shadow LOD only when the cascade texel budget allows and the
+            // coarser slice shares the camera slice's placement table.
+            if (mAlloc.lodCount > 1u && md.lodIndex + 1u < mAlloc.lodCount) {
+                float texel = layer < 4u ? scb.data.texelWorld[layer] : scb.data.farParams.x;
+                float projected = 2.0 * mc.radius / max(texel, 1e-5);
+                float errorBudget = layer >= SHADOW_LOD_FAR_LAYER_START
+                    ? pc.farError : SHADOW_LOD_NEAR_ERROR_PIXELS;
+                uint lod = bf_shadow_select_lod(
+                    addrs.lodDescriptors, md.meshIndex, projected, mc.radius, mAlloc.lodCount,
+                    errorBudget);
+                if (lod < md.lodIndex) lod = md.lodIndex;
+                MeshAllocationInfo camSlice =
+                    GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, dg.lodBase + md.lodIndex);
+                MeshAllocBuffer meshAllocs = ctx.data.globalMeshAllocationBufferAddr;
+                while (lod > md.lodIndex) {
+                    MeshAllocationInfo slice = meshAllocs.data[dg.lodBase + lod];
+                    bool samePlacements = slice.instanceStart == camSlice.instanceStart &&
+                        slice.instanceCount == camSlice.instanceCount;
+                    bool slice_active = slice.activeTypes[PIPELINE_TRADITIONAL][0] == 1u &&
+                        GET_LOD_DESCRIPTOR(addrs.lodDescriptors, md.meshIndex * 4u + lod).indexCount > 0u;
+                    if (slice_active && samePlacements) break;
+                    --lod;
+                }
+                if (lod > md.lodIndex) {
+                    MeshAllocationInfo coarse = meshAllocs.data[dg.lodBase + lod];
+                    uint coarseCmdIdx = coarse.indirectIndices[PIPELINE_TRADITIONAL][0];
+                    VkDrawIndexedIndirectCommand coarseCmd =
+                        GET_VK_DRAW_INDEXED_CMD(pc.cameraIndirectCommandAddr, coarseCmdIdx);
+                    outCmd.indexCount = coarseCmd.indexCount;
+                    outCmd.firstIndex = coarseCmd.firstIndex;
+                    outCmd.vertexOffset = coarseCmd.vertexOffset;
+                }
             }
         }
     }

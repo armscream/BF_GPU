@@ -388,6 +388,26 @@ shadow_lod_far_error :: proc() -> f32 {
 	return SHADOW_LOD_FAR_ERROR
 }
 
+@(private)
+SHADOW_DYNAMIC_CULL_READ: bool
+@(private)
+SHADOW_DYNAMIC_CULL_ENABLED: bool
+
+// Non-solid (foliage/frond/animated) per-cascade culling; BF_GPU_SHADOW_DYNAMIC_CULL=0
+// keeps the legacy camera-visible draw for parity checks.
+@(private)
+shadow_dynamic_cull_enabled :: proc() -> bool {
+	if !SHADOW_DYNAMIC_CULL_READ {
+		SHADOW_DYNAMIC_CULL_READ = true
+		SHADOW_DYNAMIC_CULL_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_SHADOW_DYNAMIC_CULL", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			SHADOW_DYNAMIC_CULL_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return SHADOW_DYNAMIC_CULL_ENABLED
+}
+
 // Host-visible compact draw-count readback: one slot per frame in flight, one u32
 // per material class. The host samples a slot it is about to reuse (one frame old).
 Compact_Count_Slot :: struct {
@@ -751,6 +771,7 @@ vulkan_record_compaction :: proc(
 				shadow_class_capacity        = SHADOW_COMPACT_CLASS_CAPACITY,
 				shadow_descriptor_base       = SHADOW_COMPACT_DESCRIPTOR_BASE,
 				far_error                    = shadow_lod_far_error(),
+				dynamic_cull                 = shadow_dynamic_cull_enabled() ? 1 : 0,
 			}
 			if vulkan_push_scratch_params(cmd_buffer, slayout, {.COMPUTE}, &spc, size_of(PC_Shadow_Compaction)) {
 				vk.CmdDispatch(cmd_buffer, groups, u32(SHADOW_LAYER_COUNT), 1)

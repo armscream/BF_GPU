@@ -29,6 +29,26 @@ Renderer_Debug_Settings :: Core.Renderer_Debug_Settings
 DEBUG_VIEW_ENV :: "BF_GPU_DEBUG_VIEW"
 
 @(private)
+TERRAIN_SHADOW_FAST_READ: bool
+@(private)
+TERRAIN_SHADOW_FAST_ENABLED: bool
+
+// BF_GPU_TERRAIN_SHADOW_FAST=0 keeps Terrain.vert for the shadow cascades for
+// same-build A/B runs.
+@(private)
+terrain_shadow_fast_enabled :: proc() -> bool {
+	if !TERRAIN_SHADOW_FAST_READ {
+		TERRAIN_SHADOW_FAST_READ = true
+		TERRAIN_SHADOW_FAST_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_TERRAIN_SHADOW_FAST", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			TERRAIN_SHADOW_FAST_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return TERRAIN_SHADOW_FAST_ENABLED
+}
+
+@(private)
 DEBUG_VIEW_NAMES := [Debug_View]string {
 	.Off              = "Off",
 	.Wireframe        = "Wireframe",
@@ -1086,6 +1106,9 @@ terrain_build_generated_from_spirv :: proc(
 		}
 		sdesc := ddesc
 		sdesc.name         = "BF_GPU.Terrain.GeneratedShadow"
+		if st.terrain_shadow_vertex_shader != nil {
+			sdesc.vertex_shader = st.terrain_shadow_vertex_shader
+		}
 		sdesc.depth_format = .D24_UNORM_S8_UINT
 		sdesc.depth_compare = .LESS
 		sdesc.depth_bias_constant = 1.0
@@ -1344,6 +1367,9 @@ Debug_GPU_State :: struct {
 	terrain_overdraw_depth_pipeline: rawptr,
 	terrain_overdraw_shader:   rawptr,
 	terrain_vertex_shader:   rawptr,
+	// Depth-only shadow sibling of terrain_vertex_shader: keeps morph/weld
+	// position, skips normals/UV/LOD outputs the lit pass alone consumes.
+	terrain_shadow_vertex_shader: rawptr,
 	terrain_fragment_shader: rawptr,
 	// Generated graph material, kept apart from the prototype so clearing the
 	// material can switch back without recompiling the prototype shader.
@@ -2145,9 +2171,23 @@ vulkan_debug_init :: proc() -> bool {
 		)
 		if tvert != nil && tfrag != nil {
 			tdesc := terrain_surface_pipeline_desc(tvert, tfrag, formats[:])
+			shadow_vert := tvert
+			shadow_vert_owned := false
+			if terrain_shadow_fast_enabled() {
+				if ts := vulkan_backend_compile_shader_impl(
+					strings.clone_to_cstring("Passes/Terrain/TerrainShadow.vert", context.temp_allocator),
+					strings.clone_to_cstring("vertex", context.temp_allocator),
+				); ts != nil {
+					shadow_vert = ts
+					shadow_vert_owned = true
+				} else {
+					log.warn("[BF_GPU/Vulkan] terrain: shadow vertex shader failed; shadow pass keeps the surface vertex shader")
+				}
+			}
 			if tp := vulkan_create_graphics_pipeline(&tdesc); tp != nil {
 				st.terrain_pipeline = tp
 				st.terrain_vertex_shader = tvert
+				st.terrain_shadow_vertex_shader = shadow_vert_owned ? shadow_vert : nil
 				st.terrain_fragment_shader = tfrag
 
 				// No-depth sibling for the path that reuses Hi-Z prepass depth:
@@ -2199,6 +2239,7 @@ vulkan_debug_init :: proc() -> bool {
 					// dynamic depth bias for the cascade texel slope scale.
 					sd := tdesc
 					sd.name            = "BF_GPU.Terrain.Shadow"
+					sd.vertex_shader   = shadow_vert
 					sd.fragment_shader = depth_frag
 					sd.color_formats   = nil
 					sd.depth_format    = .D24_UNORM_S8_UINT
@@ -2282,6 +2323,7 @@ vulkan_debug_init :: proc() -> bool {
 				}
 			} else {
 				log.warn("[BF_GPU/Vulkan] terrain: surface pipeline build failed; using debug solid")
+				if shadow_vert_owned do vulkan_backend_destroy_shader_impl(shadow_vert)
 				vulkan_backend_destroy_shader_impl(tfrag)
 				vulkan_backend_destroy_shader_impl(tvert)
 			}
@@ -2794,6 +2836,10 @@ vulkan_debug_shutdown :: proc() {
 	st.terrain_generated = false
 	if st.terrain_fragment_shader != nil {
 		vulkan_backend_destroy_shader_impl(st.terrain_fragment_shader)
+	}
+	if st.terrain_shadow_vertex_shader != nil {
+		vulkan_backend_destroy_shader_impl(st.terrain_shadow_vertex_shader)
+		st.terrain_shadow_vertex_shader = nil
 	}
 	if st.terrain_vertex_shader != nil {
 		vulkan_backend_destroy_shader_impl(st.terrain_vertex_shader)
