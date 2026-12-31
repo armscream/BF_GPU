@@ -25,6 +25,15 @@ layout(set = 0, binding = 6) uniform accelerationStructureEXT topLevelAS;
 
 #define RTAO_SAMPLE_COUNT 8
 
+// Hash without sine, evaluated on the reconstructed world position. A
+// screen-fixed seed re-rolls every surface point's hemisphere rotation as the
+// camera moves, so the filtered AO swims even when the scene is static.
+float rtao_world_hash(vec3 p) {
+    vec3 p3 = fract(p * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
 void main() {
     uvec2 pixel = gl_GlobalInvocationID.xy;
     if (pixel.x >= pc.width || pixel.y >= pc.height) return;
@@ -63,8 +72,7 @@ void main() {
     vec3 tangent;
     vec3 bitangent;
     cortao_construct_tangent_basis(worldNormal, tangent, bitangent);
-    uint pixelSeed = cortao_hash(cortao_seed(pixel) + 0x9E3779B9u);
-    float rotation = float(pixelSeed) * (CORTAO_PI2 / 4294967295.0);
+    float rotation = rtao_world_hash(worldPosition * 17.8363) * CORTAO_PI2;
     float s = sin(rotation);
     float c = cos(rotation);
     vec3 rotatedTangent = c * tangent + s * bitangent;

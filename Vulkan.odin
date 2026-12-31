@@ -109,6 +109,8 @@ Vulkan_Context :: struct {
 	mesh_shader_extension_available:            bool, // VK_EXT_mesh_shader extension presence
 	// VK_KHR_acceleration_structure + VK_KHR_ray_query features enabled; drives RTAO.
 	ray_tracing_available:                      bool,
+	// VK_EXT/KHR_opacity_micromap feature reported (checked only; no consumer yet).
+	opacity_micromap_available:                 bool,
 	scalar_block_layout_available:              bool,
 	storage_buffer_8bit_access_available:       bool,
 	uniform_and_storage_buffer_8bit_access_available: bool,
@@ -1060,6 +1062,8 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []
 	accel_ext := device_extension_present(extensions, "VK_KHR_acceleration_structure")
 	ray_query_ext := device_extension_present(extensions, "VK_KHR_ray_query")
 	deferred_ext := device_extension_present(extensions, "VK_KHR_deferred_host_operations")
+	opacity_ext := device_extension_present(extensions, "VK_EXT_opacity_micromap")
+	opacity_khr := device_extension_present(extensions, "VK_KHR_opacity_micromap")
 	memory_priority_features := vk.PhysicalDeviceMemoryPriorityFeaturesEXT {
 		sType = .PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
 	}
@@ -1071,6 +1075,12 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []
 	}
 	ray_query_features := vk.PhysicalDeviceRayQueryFeaturesKHR {
 		sType = .PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+	}
+	opacity_features_ext := vk.PhysicalDeviceOpacityMicromapFeaturesEXT {
+		sType = .PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT,
+	}
+	opacity_features_khr := vk.PhysicalDeviceOpacityMicromapFeaturesKHR {
+		sType = .PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_KHR,
 	}
 	feature_chain: rawptr = nil
 	if memory_priority_ext {
@@ -1093,15 +1103,34 @@ vulkan_check_required_features :: proc(device: vk.PhysicalDevice, extensions: []
 		ray_query_features.pNext = feature_chain
 		feature_chain = &ray_query_features
 	}
+	if opacity_khr {
+		opacity_features_khr.pNext = feature_chain
+		feature_chain = &opacity_features_khr
+	} else if opacity_ext {
+		opacity_features_ext.pNext = feature_chain
+		feature_chain = &opacity_features_ext
+	}
 	features13.pNext = feature_chain
 	vk.GetPhysicalDeviceFeatures2(device, &features2)
 	BF_GPU_STATE.vulkan.ray_tracing_available =
 		accel_ext && ray_query_ext && deferred_ext &&
 		accel_features.accelerationStructure == true && ray_query_features.rayQuery == true
+	opacity_available := false
+	if opacity_khr {
+		opacity_available = opacity_features_khr.micromap == true
+	} else if opacity_ext {
+		opacity_available = opacity_features_ext.micromap == true
+	}
+	BF_GPU_STATE.vulkan.opacity_micromap_available = opacity_available
 	if BF_GPU_STATE.vulkan.ray_tracing_available {
 		log.info("[BF_GPU/Vulkan] hardware ray tracing available (VK_KHR_acceleration_structure + VK_KHR_ray_query)")
 	} else if accel_ext || ray_query_ext {
 		log.info("[BF_GPU/Vulkan] hardware ray tracing unavailable; RTAO falls back to GTAO")
+	}
+	if opacity_available {
+		log.info("[BF_GPU/Vulkan] opacity micromap available (feature check only; no consumer yet)")
+	} else if opacity_ext || opacity_khr {
+		log.info("[BF_GPU/Vulkan] opacity micromap extension present but feature disabled")
 	}
 	if !features13.dynamicRendering {
 		log.error("[BF_GPU/Vulkan] Dynamic rendering is required but not supported")

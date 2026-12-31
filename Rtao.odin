@@ -77,6 +77,8 @@ Rtao_Model_State :: struct {
 	vertex_count: u32,
 	mesh_count:   u32,
 	built:        bool,
+	blas_count:   u32,
+	blas_bytes:   u64,
 	blas_buffer:  Vulkan_Buffer,
 	meshes:       []Rtao_Mesh_BLAS,
 }
@@ -138,6 +140,16 @@ Rtao_State :: struct {
 	tlas_overflow_logged:    bool,
 	tlas_logged:             bool,
 	no_geometry_logged:      bool,
+
+	// Diagnostics snapshot (updated on the render thread).
+	tlas_bytes:              vk.DeviceSize,
+	tlas_instances:          u32,
+	tlas_lod_instances:      [ASSET_LOD_SLOTS]u32,
+	tlas_builds:             u64,
+	generated_lod_instances: [ASSET_LOD_SLOTS]u32,
+	blas_count:              u32,
+	blas_bytes:              u64,
+	last_frame_active:       bool,
 
 	last_transform_epoch:   u64,
 	last_geometry_revision: u64,
@@ -221,6 +233,14 @@ rtao_release_retired :: proc(st: ^Rtao_State) {
 @(private)
 rtao_retire_model :: proc(st: ^Rtao_State, state: Rtao_Model_State) {
 	if state.meshes == nil && state.blas_buffer.buffer == {} do return
+	if state.blas_count > 0 {
+		if st.blas_count >= state.blas_count do st.blas_count -= state.blas_count
+		else do st.blas_count = 0
+	}
+	if state.blas_bytes > 0 {
+		if st.blas_bytes >= state.blas_bytes do st.blas_bytes -= state.blas_bytes
+		else do st.blas_bytes = 0
+	}
 	append(&st.retiring_models, Rtao_Retiring_Model {
 		state = state,
 		tag   = BF_GPU_STATE.vulkan.graphics_timeline_value,
@@ -349,6 +369,7 @@ rtao_create_model_state :: proc(
 	meshes := make([]Rtao_Mesh_BLAS, int(mesh_count) * int(ASSET_LOD_SLOTS))
 	defer if !ok do delete(meshes)
 	total_blas_bytes: u64 = 0
+	blas_count: u32 = 0
 	max_vertex := addr.vertex_count - 1
 
 	for mesh_i in 0 ..< int(mesh_count) {
@@ -384,6 +405,7 @@ rtao_create_model_state :: proc(
 			if sizes.accelerationStructureSize == 0 do continue
 			offset := align_up_u64(total_blas_bytes, RTAO_AS_OFFSET_ALIGNMENT)
 			total_blas_bytes = offset + u64(sizes.accelerationStructureSize)
+			blas_count += 1
 			meshes[mesh_i * int(ASSET_LOD_SLOTS) + int(lod)] = Rtao_Mesh_BLAS {
 				index_offset    = index_offset,
 				primitive_count = primitive_count,
@@ -436,6 +458,8 @@ rtao_create_model_state :: proc(
 		vertex_count = addr.vertex_count,
 		mesh_count   = mesh_count,
 		built        = false,
+		blas_count   = blas_count,
+		blas_bytes   = total_blas_bytes,
 		blas_buffer  = blas_buffer,
 		meshes       = meshes,
 	}
@@ -763,6 +787,7 @@ vulkan_rtao_init :: proc() -> bool {
 		return false
 	}
 	st.tlas_scratch_size = sizes.buildScratchSize
+	st.tlas_bytes = sizes.accelerationStructureSize
 
 	instance_bytes := vk.DeviceSize(capacity) * vk.DeviceSize(size_of(vk.AccelerationStructureInstanceKHR))
 	for i in 0 ..< MAX_FRAMES_IN_FLIGHT {
@@ -1024,6 +1049,7 @@ rtao_generate_tlas_instances :: proc(
 	gpu := &BF_GPU_STATE.module.gpu
 	scene := &BF_GPU_STATE.module.scene
 	buf := &st.tlas_instances_buffer[slot]
+	st.generated_lod_instances = {}
 	if buf.mapped == nil do return 0, false, 0
 	capacity := st.tlas_capacity
 
@@ -1178,6 +1204,7 @@ rtao_generate_tlas_instances :: proc(
 							overflow = true
 							break
 						}
+						st.generated_lod_instances[resolved_lod] += 1
 						hash = rtao_hash_mix(hash, u64(slot_i))
 						hash = rtao_hash_mix(hash, u64(mesh_i))
 						hash = rtao_hash_mix(hash, u64(resolved_lod))
@@ -1190,6 +1217,8 @@ rtao_generate_tlas_instances :: proc(
 				if mesh_blas.accel == {} do continue
 				if !rtao_append_instance(buf, &count, capacity, entity_world, mesh_blas.address) {
 					overflow = true
+				} else {
+					st.generated_lod_instances[mesh_lod] += 1
 				}
 				hash = rtao_hash_mix(hash, u64(slot_i))
 				hash = rtao_hash_mix(hash, u64(mesh_i))
@@ -1279,6 +1308,8 @@ vulkan_rtao_record :: proc(
 				continue
 			}
 			st.models[model_id] = created
+			st.blas_count += created.blas_count
+			st.blas_bytes += created.blas_bytes
 			state = created
 		}
 		if !state.built {
@@ -1423,6 +1454,9 @@ vulkan_rtao_record :: proc(
 				cmd, 1, cast([^]vk.AccelerationStructureBuildGeometryInfoKHR)&tlas_info, &range_ptr,
 			)
 			st.tlas_built = true
+			st.tlas_instances = instance_count
+			st.tlas_lod_instances = st.generated_lod_instances
+			st.tlas_builds += 1
 			tlas_recorded = true
 			rtao_acceleration_barrier(cmd, {.COMPUTE_SHADER}, {.ACCELERATION_STRUCTURE_READ_KHR})
 			if !st.tlas_logged {
@@ -1439,7 +1473,11 @@ vulkan_rtao_record :: proc(
 			st.last_lod_signature = selection_sig
 			st.lod_signature_valid = true
 		}
-		if instance_count == 0 do st.tlas_built = false
+		if instance_count == 0 {
+			st.tlas_built = false
+			st.tlas_instances = 0
+			st.tlas_lod_instances = {}
+		}
 	}
 
 	if dirty && (total_scratch == 0 || builds_recorded || tlas_recorded) {

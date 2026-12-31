@@ -2182,6 +2182,7 @@ post_chain_record :: proc(
 	ao_mode := settings.ao_mode
 	if debug_ao && ao_mode == .Off do ao_mode = .GTAO
 	ao_active := false
+	st.rtao.last_frame_active = false
 	if !debug_raw && ao_mode != .Off && st.ao.image != {} {
 		switch ao_mode {
 		case .SSAO:
@@ -2205,6 +2206,7 @@ post_chain_record :: proc(
 			}
 		case .RTAO:
 			if !gpu_low_tier() && vulkan_rtao_record(cmd, frame_ctx, settings) {
+				st.rtao.last_frame_active = true
 				ao_active = true
 			} else if st.pipeline_gtao != nil && st.pipeline_gtao_denoise != nil && st.ao_raw.image != {} {
 				// Without hardware ray tracing or when RTAO failed to initialize

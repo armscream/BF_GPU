@@ -311,6 +311,21 @@ Renderer_Diagnostics :: struct {
 		ao_mode:       u32,
 		aa:            u32,
 	},
+	// Hardware RT / RTAO snapshot from the latest render-thread sample.
+	rt: struct {
+		ray_tracing:      bool,
+		opacity_micromap: bool,
+		rtao_available:   bool,
+		rtao_active:      bool,
+		models:           u32,
+		blas_count:       u32,
+		blas_bytes:       u64,
+		tlas_instances:   u32,
+		tlas_capacity:    u32,
+		tlas_bytes:       u64,
+		tlas_builds:      u64,
+		lod_instances:    [ASSET_LOD_SLOTS]u32,
+	},
 	upload: struct {
 		bytes_submitted:  Stage_Timing, // host->device bytes
 		uploads:          Stage_Timing, // upload_buffer call count
@@ -586,6 +601,23 @@ diag_record_post_state :: proc(settings: Post_Settings, exposure: f32) {
 		bloom         = settings.bloom,
 		ao_mode       = u32(settings.ao_mode),
 		aa            = u32(settings.aa),
+	}
+	rtao := rtao_state()
+	rtao_models: u32 = 0
+	if rtao.models != nil do rtao_models = u32(len(rtao.models))
+	BF_GPU_STATE.diagnostics.rt = {
+		ray_tracing      = BF_GPU_STATE.vulkan.ray_tracing_available,
+		opacity_micromap = BF_GPU_STATE.vulkan.opacity_micromap_available,
+		rtao_available   = rtao.available,
+		rtao_active      = rtao.available && rtao.last_frame_active,
+		models           = rtao_models,
+		blas_count       = rtao.blas_count,
+		blas_bytes       = rtao.blas_bytes,
+		tlas_instances   = rtao.tlas_instances,
+		tlas_capacity    = rtao.tlas_capacity,
+		tlas_bytes       = u64(rtao.tlas_bytes),
+		tlas_builds      = rtao.tlas_builds,
+		lod_instances    = rtao.tlas_lod_instances,
 	}
 }
 // diag_record_scalar writes a scalar (visible count, indirect count, upload
@@ -1433,6 +1465,16 @@ strings.write_string(&sb, "\"cpu_bridge\":")
 	wf(&sb, "{\"exposure_mode\":%d,\"exposure\":%.4f,\"tonemap\":%d,\"bloom\":%d,\"ao_mode\":%d,\"aa\":%d},",
 		d.post.exposure_mode, f64(d.post.exposure), d.post.tonemap,
 		int(d.post.bloom), d.post.ao_mode, d.post.aa)
+	strings.write_string(&sb, "\"rt\":")
+	rt := d.rt
+	wf(&sb, "{\"ray_tracing\":%d,\"opacity_micromap\":%d,\"rtao_available\":%d,\"rtao_active\":%d," +
+		"\"models\":%d,\"blas_count\":%d,\"blas_bytes\":%d," +
+		"\"tlas_instances\":%d,\"tlas_capacity\":%d,\"tlas_bytes\":%d,\"tlas_builds\":%d," +
+		"\"lod_instances\":[%d,%d,%d,%d]},",
+		int(rt.ray_tracing), int(rt.opacity_micromap), int(rt.rtao_available), int(rt.rtao_active),
+		rt.models, rt.blas_count, rt.blas_bytes,
+		rt.tlas_instances, rt.tlas_capacity, rt.tlas_bytes, rt.tlas_builds,
+		rt.lod_instances[0], rt.lod_instances[1], rt.lod_instances[2], rt.lod_instances[3])
 	strings.write_string(&sb, "\"pipelines\":")
 	p := d.pipelines
 	wf(&sb, "{\"active\":%d,\"graphics\":%d,\"compute\":%d,\"graphics_built\":%d,\"compute_built\":%d," +
@@ -2017,6 +2059,16 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 		d.post.bloom,
 		d.post.ao_mode,
 		d.post.aa,
+	)
+	rt := d.rt
+	appendf(&sb,
+		"RT - ray_tracing=%v opacity_micromap=%v rtao_available=%v rtao_active=%v models=%d " +
+			"blas=%d blas_mb=%.2f tlas=%d/%d tlas_mb=%.2f builds=%d lod=[%d,%d,%d,%d]\n",
+		rt.ray_tracing, rt.opacity_micromap, rt.rtao_available, rt.rtao_active, rt.models,
+		rt.blas_count, f64(rt.blas_bytes) / (1024.0 * 1024.0),
+		rt.tlas_instances, rt.tlas_capacity, f64(rt.tlas_bytes) / (1024.0 * 1024.0),
+		rt.tlas_builds,
+		rt.lod_instances[0], rt.lod_instances[1], rt.lod_instances[2], rt.lod_instances[3],
 	)
 	appendf(&sb,
 		"Hi-Z - mips=%d camera_cuts=%d invalidated_last=%d temporal_prepass=%d (previous-frame pyramid; cleared on first frame / resize)\n",
