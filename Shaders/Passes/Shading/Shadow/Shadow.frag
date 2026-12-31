@@ -19,10 +19,21 @@ layout(push_constant) uniform PushConstants {
 
 layout(location = 2) in vec2 inUV;
 layout(location = 3) in flat uvec3 inId;
+layout(location = 5) in flat uint inLodFade;
 layout(location = 6) in float inHidden;
 
 void main() {
     if (inHidden > 0.0) discard;
+    // Camera-LOD crossfade: draw one side of the pair in the shadow map instead
+    // of the union of both levels. A screen-door pattern in light space would
+    // punch holes in the shadow, while drawing both leaves a double-density
+    // shadow that pops when the band is entered or left. Keep the fine level for
+    // the first half of the band and the coarse level for the second.
+    uint lodThreshold = inLodFade & 0xFFu;
+    if (lodThreshold != 0u) {
+        bool coarse = (inLodFade & (1u << 31u)) != 0u;
+        if (coarse != (lodThreshold >= 128u)) discard;
+    }
     uint material_id = inId.y;
     if (material_id == INVALID_INDEX) return;
 

@@ -707,6 +707,55 @@ shadow_fit_cascade_produces_finite_projection :: proc(t: ^testing.T) {
 	testing.expect(t, VULKAN_SHADOW_STATE.depth_far[0] > VULKAN_SHADOW_STATE.depth_near[0])
 }
 
+@(test)
+shadow_fit_cascade_snaps_to_whole_texels_under_camera_translation :: proc(t: ^testing.T) {
+	// Camera translation must move a cascade by whole shadow-map texels only.
+	// Snapping in the moving light-view frame quantized nothing and let the
+	// world texel grid slide continuously, shimmering foliage shadow edges.
+	defer VULKAN_SHADOW_STATE = {}
+	VULKAN_SHADOW_STATE.map_size = SHADOW_MAP_SIZE_HIGH
+	make_camera :: proc(eye: mth.Vec3) -> Gpu_Camera {
+		view := mth.MAT4_IDENTITY
+		view[12] = -eye.x
+		view[13] = -eye.y
+		view[14] = -eye.z
+		proj := mat4_y_flip(mat4_perspective(1.0, 4.0 / 3.0, 0.1, 200.0))
+		vp := mat4_mul(proj, view)
+		camera := Gpu_Camera {
+			view                 = view,
+			proj_vulkan          = proj,
+			view_proj_vulkan     = vp,
+			eye                  = mth.Vec4{eye.x, eye.y, eye.z, 1},
+			params               = mth.Vec4{0.1, 200.0, 0, 0},
+		}
+		camera.proj_vulkan_inv, _ = mat4_inverse(proj)
+		camera.view_proj_vulkan_inv, _ = mat4_inverse(vp)
+		return camera
+	}
+	texel_pos :: proc(camera: ^Gpu_Camera, light: mth.Vec3, near, far: f32, layer: int, p: mth.Vec3) -> (mth.Vec2, f32) {
+		ok := shadow_fit_cascade(camera, light, near, far, far, layer)
+		if !ok do return {}, -1
+		lp := mat4_transform_point(VULKAN_SHADOW_STATE.light_view_projs[layer], p)
+		uv := mth.Vec2{lp.x * 0.5 + 0.5, lp.y * 0.5 + 0.5}
+		return uv * f32(VULKAN_SHADOW_STATE.map_size), VULKAN_SHADOW_STATE.texel_worlds[layer]
+	}
+	light := vec3_normalize(mth.Vec3{0.4, 0.8, 0.3})
+	base_eye := mth.Vec3{0, 2, 0}
+	near, far, layer := f32(45.3), f32(200.0), 2
+	base_camera := make_camera(base_eye)
+	base_texel, _ := texel_pos(&base_camera, light, near, far, layer, {0, 2, -100})
+	for offset in ([2]mth.Vec3{{0.5, 0, 0}, {0, 0.5, 0}}) {
+		translated := base_eye + offset
+		camera := make_camera(translated)
+		texel, _ := texel_pos(&camera, light, near, far, layer, {0, 2, -100})
+		delta := texel - base_texel
+		frac_x := delta.x - math.round(delta.x)
+		frac_y := delta.y - math.round(delta.y)
+		testing.expectf(t, abs(frac_x) < 1e-3, "camera offset %v shifted cascade X by %.4f texels", offset, delta.x)
+		testing.expectf(t, abs(frac_y) < 1e-3, "camera offset %v shifted cascade Y by %.4f texels", offset, delta.y)
+	}
+}
+
 
 @(test)
 cpu_screen_size_projection_tracks_distance_and_fov :: proc(t: ^testing.T) {

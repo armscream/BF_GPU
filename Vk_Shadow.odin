@@ -745,24 +745,27 @@ shadow_fit_cascade :: proc(
 	extent = math.ceil(extent / texel) * texel
 	texel = (extent * 2.0) / map_size
 
+	// Snap the slice's world-space AABB centre on an absolute light-space
+	// texel grid. The light view origin follows centre, so the slice's relative
+	// light coordinates (center_x/y) are translation-invariant; snapping those
+	// quantizes nothing and lets the world texel grid slide continuously under
+	// the camera. Anchoring the snap in the fixed light basis makes pure camera
+	// translation shift each cascade by whole texels only.
 	center_x := (min_x + max_x) * 0.5
 	center_y := (min_y + max_y) * 0.5
-	snapped_x := math.floor(center_x / texel + 0.5) * texel
-	snapped_y := math.floor(center_y / texel + 0.5) * texel
-	// Move world-space centre along light-space basis so the snapped projection
-	// is centred on the texel grid.
-	delta_x := snapped_x - center_x
-	delta_y := snapped_y - center_y
-	if math.abs(delta_x) > 1e-6 || math.abs(delta_y) > 1e-6 {
-		f := mth.Vec3{-light[0], -light[1], -light[2]}
-		up := mth.Vec3{0, 1, 0}
-		if math.abs(f[1]) > 0.99 do up = mth.Vec3{1, 0, 0}
-		s := vec3_normalize(vec3_cross(f, up))
-		u := vec3_cross(s, f)
-		center += s * delta_x + u * delta_y
-		eye = center + light * dist
-		view = shadow_make_light_view(light, eye)
-	}
+	f := mth.Vec3{-light[0], -light[1], -light[2]}
+	up := mth.Vec3{0, 1, 0}
+	if math.abs(f[1]) > 0.99 do up = mth.Vec3{1, 0, 0}
+	s := vec3_normalize(vec3_cross(f, up))
+	u := vec3_cross(s, f)
+	aabb_center := center + s * center_x + u * center_y
+	abs_x := vec3_dot(s, aabb_center)
+	abs_y := vec3_dot(u, aabb_center)
+	snapped_x := math.floor(abs_x / texel + 0.5) * texel
+	snapped_y := math.floor(abs_y / texel + 0.5) * texel
+	center = aabb_center + s * (snapped_x - abs_x) + u * (snapped_y - abs_y)
+	eye = center + light * dist
+	view = shadow_make_light_view(light, eye)
 
 	near := -max_z - 1.0
 	far := -min_z + 1.0

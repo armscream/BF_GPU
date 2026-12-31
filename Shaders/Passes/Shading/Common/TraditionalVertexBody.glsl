@@ -455,6 +455,7 @@ void main() {
     uint packedEntity = PACK_VISIBILITY_ENTITY(entityId, VIS_PIPELINE_TRADITIONAL);
     uint partialPayload = PACK_PARTIAL_TRADITIONAL(desc.lodIndex, meshIndex);
     outId = uvec3(packedEntity, resolvedMaterialId, partialPayload);
-    outLodFade = lodFade;
 #endif
+    // Shadows use the fade word to pick one side of the crossfade pair.
+    outLodFade = lodFade;
 }
