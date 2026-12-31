@@ -41,7 +41,7 @@ void main() {
 
     Bf_Atmosphere a = bf_atmosphere_from_ctx(ctx);
     vec2 res = vec2(textureSize(skyViewLut, 0));
-    float altitude = max(pc.cameraAltitude, 0.0);
+    float altitude = max(pc.cameraAltitude, BF_ATMO_MIN_ALTITUDE);
     float overcast = bf_atmo_overcast(a);
 
     vec3 sh[9];

@@ -29,6 +29,7 @@ layout(location = 5) in flat uint inLodFade;
 layout(location = 6) in float inHidden;
 layout(location = 7) in float inFoliageFade;
 layout(location = 9) flat in uint inFoliageCard;
+layout(location = 10) in vec3 inFoliageAnchor;
 
 void main() {
     if (inHidden > 0.0) discard;
@@ -45,7 +46,7 @@ void main() {
             foliageFade *= bf_foliage_grazing_fade(inWorldPos, fadeEye);
         }
     }
-    if (bf_foliage_fade_discard(foliageFade, inWorldPos)) discard;
+    if (bf_foliage_fade_discard(foliageFade, inFoliageAnchor)) discard;
 
     uint material_id = inId.y;
     // Missing material: Traditional.frag draws it opaque, so keep the depth.
@@ -59,11 +60,13 @@ void main() {
     // Transparent geometry is drawn by the sorted blended pass after this one.
     if (HAS_FLAG(materialFlags, 1)) return;
 
-    // Under MSAA, opted-in A2C materials get per-sample depth from the shading
-    // pass; a depth-only prepass cannot express coverage, so leave their depth
-    // unwritten there. Outside MSAA they are an ordinary hard-discarded opaque.
+    // Under MSAA, opted-in alpha-tested A2C materials get per-sample depth from
+    // the shading pass; a depth-only prepass cannot express coverage, so leave
+    // their depth unwritten there. Opaque materials that carry the flag still
+    // write prepass depth normally.
     const uint BF_SHADING_ALPHA_TO_COVERAGE = 4u;
-    if ((pc.shadingFlags & BF_SHADING_ALPHA_TO_COVERAGE) != 0u && HAS_FLAG(materialFlags, 3)) discard;
+    if ((pc.shadingFlags & BF_SHADING_ALPHA_TO_COVERAGE) != 0u &&
+        HAS_FLAG(materialFlags, 3) && HAS_FLAG(materialFlags, 2)) discard;
 
     // Only alpha-tested materials can discard. Sampling the albedo for an
     // opaque material would be a needless bindless fetch across the whole

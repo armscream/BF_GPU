@@ -54,6 +54,12 @@ struct Bf_Atmosphere {
 const float BF_PLANET_RADIUS = 6360000.0;
 const float BF_ATMOSPHERE_HEIGHT = 100000.0;
 const float BF_ATMOSPHERE_TOP_RADIUS = BF_PLANET_RADIUS + BF_ATMOSPHERE_HEIGHT;
+// Minimum observer altitude for atmosphere ray integration. A ray starting
+// exactly on the planet sphere has a zero-length ground intersection, which
+// collapses the sky-view LUT and SH probe to zero for any camera near ground
+// level (the CPU quantises altitude to 0 below 16 m). One metre is far below
+// any authored geometry and keeps the planet intersection well-conditioned.
+const float BF_ATMO_MIN_ALTITUDE = 1.0;
 const float BF_RAYLEIGH_HEIGHT = 8000.0;
 const float BF_MIE_HEIGHT = 1200.0;
 // Haze is a taller, broadly scattering aerosol veil, distinct from the low,
@@ -536,7 +542,7 @@ void bf_skyview_params_to_uv(
 }
 
 vec2 bf_skyview_uv(vec3 dir, vec3 sunDir, float cameraAltitude, vec2 res) {
-    float cameraRadius = BF_PLANET_RADIUS + max(cameraAltitude, 0.0);
+    float cameraRadius = BF_PLANET_RADIUS + max(cameraAltitude, BF_ATMO_MIN_ALTITUDE);
     vec3 origin = vec3(0.0, cameraRadius, 0.0);
     bool ground = bf_ray_sphere_nearest(origin, dir, BF_PLANET_RADIUS) >= 0.0;
     float viewZenithCos = clamp(dir.y, -1.0, 1.0);
@@ -564,7 +570,7 @@ vec3 bf_multiscatter_lookup(sampler2D multiLut, float sunZenithCos, float altitu
 
 // Planet-centred origin for an observer at `altitude` metres above the surface.
 vec3 bf_atmo_planet_origin(float altitude) {
-    return vec3(0.0, BF_PLANET_RADIUS + max(altitude, 0.0), 0.0);
+    return vec3(0.0, BF_PLANET_RADIUS + max(altitude, BF_ATMO_MIN_ALTITUDE), 0.0);
 }
 
 // True when a unit view direction lies below the local geometric horizon for an
@@ -572,7 +578,7 @@ vec3 bf_atmo_planet_origin(float altitude) {
 // when the observer is exactly at sea level (the ray starts on the sphere).
 bool bf_atmo_view_hits_planet(float altitude, vec3 dir) {
     if (dir.y >= 0.0) return false;
-    float radius = BF_PLANET_RADIUS + max(altitude, 0.0);
+    float radius = BF_PLANET_RADIUS + max(altitude, BF_ATMO_MIN_ALTITUDE);
     float horizonSin = sqrt(max(1.0 - (BF_PLANET_RADIUS / radius) * (BF_PLANET_RADIUS / radius), 0.0));
     return dir.y < -horizonSin;
 }
@@ -584,7 +590,11 @@ vec3 bf_atmo_optical_depth(vec3 origin, vec3 dir, Bf_Atmosphere a, int sampleCou
     float tBottom = bf_ray_sphere_nearest(origin, dir, BF_PLANET_RADIUS);
     float tTop = bf_ray_sphere_nearest(origin, dir, BF_ATMOSPHERE_TOP_RADIUS);
     float tMax = 0.0;
-    if (tBottom < 0.0) {
+    // A ray starting exactly on the planet surface reports a zero-length
+    // ground hit even when it points outward; only block rays heading into
+    // the planet.
+    bool leavesSurface = tBottom == 0.0 && dot(origin, dir) >= 0.0;
+    if (tBottom < 0.0 || leavesSurface) {
         if (tTop < 0.0) return vec3(0.0);
         tMax = tTop;
     } else if (tTop > 0.0) {
@@ -633,7 +643,7 @@ vec3 bf_atmo_sun_disc_radiance(
     // The disc is clipped per pixel by the planet horizon in the sky pass, so
     // it can sink into the horizon instead of vanishing when its centre does.
     // Use the horizon transmittance while the centre is still below the sky.
-    float cameraRadius = BF_PLANET_RADIUS + max(altitude, 0.0);
+    float cameraRadius = BF_PLANET_RADIUS + max(altitude, BF_ATMO_MIN_ALTITUDE);
     vec3 trans = bf_transmittance_lookup(transLut, cameraRadius, max(sunDir.y, 0.0));
     return bf_atmo_scaled_sun_radiance(a) * trans * BF_ATMO_SUN_DISC_SCALE;
 }
@@ -662,7 +672,11 @@ Bf_Integrate bf_atmo_integrate(
     float tBottom = bf_ray_sphere_nearest(origin, dir, BF_PLANET_RADIUS);
     float tTop = bf_ray_sphere_nearest(origin, dir, BF_ATMOSPHERE_TOP_RADIUS);
     float tMax = 0.0;
-    if (tBottom < 0.0) {
+    // A ray starting exactly on the planet surface reports a zero-length
+    // ground hit even when it points outward; only block rays heading into
+    // the planet.
+    bool leavesSurface = tBottom == 0.0 && dot(origin, dir) >= 0.0;
+    if (tBottom < 0.0 || leavesSurface) {
         if (tTop < 0.0) return result;
         tMax = tTop;
     } else {

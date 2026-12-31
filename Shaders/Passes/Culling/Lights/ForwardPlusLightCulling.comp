@@ -81,33 +81,44 @@ bool sphere_intersects_aabb(vec3 center, float radius, vec3 lo, vec3 hi) {
     return dot(d, d) <= radius * radius;
 }
 
-// Conservative cone-vs-sphere test for spot lights. The cluster is represented
-// by its bounding sphere; if that sphere does not intersect the cone, no
-// fragment in the cluster can be lit by it.
+// Conservative cone-vs-sphere test for spot lights. Uses the unit cone axis and
+// cosOuter directly (no normalize/acos/asin) and inflates the lateral margin by
+// the sphere radius, so the result can only over-admit lights, never drop one.
 bool cone_intersects_sphere(vec3 apex, vec3 axis, float cosOuter, float range, vec3 center, float radius) {
-    vec3 toCenter = center - apex;
-    float dist = length(toCenter);
-    if (dist <= radius) return true;
+    vec3 v = center - apex;
+    float vv = dot(v, v);
+    if (vv <= radius * radius) return true;
+    float dist = sqrt(vv);
     if (dist - radius > range) return false;
-
-    float outerAngle = acos(clamp(cosOuter, -1.0, 1.0));
-    float sphereAngle = asin(clamp(radius / dist, 0.0, 1.0));
-    float angle = acos(clamp(dot(toCenter / dist, axis), -1.0, 1.0));
-    return angle <= outerAngle + sphereAngle;
+    float p = dot(v, axis);
+    if (p + radius <= 0.0) return false;
+    if (p <= 0.0) return true; // conservative near the apex plane
+    float c = clamp(cosOuter, 0.0, 1.0);
+    float s = sqrt(max(1.0 - c * c, 0.0));
+    float qq = max(vv - p * p, 0.0);
+    float rhs = (p + radius) * s + radius * c;
+    return qq * c * c <= rhs * rhs;
 }
 
-// Reserve a contiguous range for this invocation. A subgroup exclusive scan
-// computes the offset within the subgroup; one elected lane bumps the global
-// counter by the subgroup total. The ordering of cluster ranges is arbitrary,
-// which is fine: consumers read the per-cluster [base, base+stored) range.
-uint reserve_range(VkDrawCountArrayBuffer counter, uint counter_index, uint count) {
-    uint prefix = subgroupExclusiveAdd(count);
-    uint total  = subgroupAdd(count);
-    uint base = 0u;
-    if (subgroupElect() && total > 0u) {
-        base = atomicAdd(GET_DISPATCH_DRAW_COUNT_AT(counter, counter_index), total);
-    }
-    return subgroupBroadcastFirst(base) + prefix;
+// Light admission helpers read only the fields the cull needs (16 B point,
+// 32 B spot) instead of loading the full 64-byte shading records.
+bool point_admitted(FrameContextBuffer ctx, uint i, vec3 lo, vec3 hi) {
+    vec4 pr = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i).positionRadius;
+    return sphere_intersects_aabb(pr.xyz, pr.w, lo, hi);
+}
+
+bool spot_tile_admitted(FrameContextBuffer ctx, uint i, vec3 lo, vec3 hi) {
+    vec4 pr = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i).positionRadius;
+    return sphere_intersects_aabb(pr.xyz, pr.w, lo, hi);
+}
+
+bool spot_admitted(
+    FrameContextBuffer ctx, uint i, vec3 lo, vec3 hi, vec3 center, float radius
+) {
+    vec4 pr = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i).positionRadius;
+    if (!sphere_intersects_aabb(pr.xyz, pr.w, lo, hi)) return false;
+    vec4 dir = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i).directionCosOuter;
+    return cone_intersects_sphere(pr.xyz, dir.xyz, dir.w, pr.w, center, radius);
 }
 
 // AABB of one 16x16 tile column between two NDC depth planes. The column pass
@@ -157,6 +168,11 @@ void record_tile(uint tileIndex, FrameContextBuffer ctx, CameraComponent camera)
     uint tilesPerSlice = ctx.data.tileCountX * ctx.data.tileCountY;
     if (tileIndex >= tilesPerSlice) return;
 
+    // The tile pass owns the tile counts every frame. Seeding them here removes
+    // the per-frame CPU mem.set + whole-allocation flush of the counts buffer.
+    GET_TILE_POINT_COUNT(pc.tileCounts, tileIndex) = 0u;
+    GET_TILE_SPOT_COUNT(pc.tileCounts, tileIndex) = 0u;
+
     uint tileY = tileIndex / ctx.data.tileCountX;
     uint tileX = tileIndex - tileY * ctx.data.tileCountX;
 
@@ -185,8 +201,7 @@ void record_tile(uint tileIndex, FrameContextBuffer ctx, CameraComponent camera)
 
     uint pointCount = 0u;
     for (uint i = 0u; i < ctx.data.pointLightCount; ++i) {
-        GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i);
-        if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
+        if (!point_admitted(ctx, i, lo, hi)) continue;
         if (pointCount < cap) {
             GET_TILE_POINT_INDEX(pc.tilePointIndices, base + pointCount) = i;
         }
@@ -197,8 +212,7 @@ void record_tile(uint tileIndex, FrameContextBuffer ctx, CameraComponent camera)
 
     uint spotCount = 0u;
     for (uint i = 0u; i < ctx.data.spotLightCount; ++i) {
-        GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i);
-        if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
+        if (!spot_tile_admitted(ctx, i, lo, hi)) continue;
         if (spotCount < cap) {
             GET_TILE_SPOT_INDEX(pc.tileSpotIndices, base + spotCount) = i;
         }
@@ -218,10 +232,24 @@ void record_cluster(uint clusterIndex, FrameContextBuffer ctx, CameraComponent c
     uint clusterCount = tilesPerSlice * sliceCount;
     if (clusterIndex >= clusterCount) return;
 
+    // The range buffer is not cleared elsewhere; seed zero so any early-out
+    // never leaves a stale range for the shading pass to read.
+    GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex) =
+        ForwardPlusClusterRange(0u, 0u, 0u, 0u);
+
     uint slice = clusterIndex / tilesPerSlice;
     uint tileIndex = clusterIndex - slice * tilesPerSlice;
     uint tileY = tileIndex / ctx.data.tileCountX;
     uint tileX = tileIndex - tileY * ctx.data.tileCountX;
+
+    bool fallback = pc.fallback != 0u;
+    uint tilePointCount = fallback ? TILE_LIGHT_OVERFLOW : GET_TILE_POINT_COUNT(pc.tileCounts, tileIndex);
+    uint tileSpotCount  = fallback ? TILE_LIGHT_OVERFLOW : GET_TILE_SPOT_COUNT(pc.tileCounts, tileIndex);
+    bool pointWork = ctx.data.pointLightCount > 0u && tilePointCount != 0u;
+    bool spotWork  = ctx.data.spotLightCount > 0u && tileSpotCount != 0u;
+
+    CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_TILE_COUNT);
+    if (!pointWork && !spotWork) return;
 
     // Exponential depth slice bounds in view space, decoupled from the camera
     // planes (see cluster_depth_bounds).
@@ -250,154 +278,84 @@ void record_cluster(uint clusterIndex, FrameContextBuffer ctx, CameraComponent c
 
     uint cap = max(pc.tileLightCap, 1u);
     uint tileBase = tileIndex * cap;
-    // Deterministic per-cluster budget. The host sizes the pool to
-    // cluster_count * budget, so clamping each cluster here keeps the total
-    // demand inside the buffer and removes the atomic-order dependence when a
-    // dense scene would otherwise overrun the global list.
+    // Deterministic fixed slice per cluster: the host sizes each index pool to
+    // cluster_count * budget, so every cluster owns [clusterIndex * budget, ...).
+    // Writing admitted lights in the single test pass removes the global
+    // atomic range reservation and the second (store) test pass.
     uint pointBudget = min(
         max(ctx.data.pointLightCount, FORWARD_PLUS_CLUSTER_POINT_LIST_FACTOR),
         FORWARD_PLUS_CLUSTER_POINT_LIST_MAX);
     uint spotBudget = min(
         max(ctx.data.spotLightCount, FORWARD_PLUS_CLUSTER_SPOT_LIST_FACTOR),
         FORWARD_PLUS_CLUSTER_SPOT_LIST_MAX);
+    uint pointBase = clusterIndex * pointBudget;
+    uint spotBase = clusterIndex * spotBudget;
 
     // ---- Point lights ------------------------------------------------------
-    uint tilePointCount = GET_TILE_POINT_COUNT(pc.tileCounts, tileIndex);
     uint pointCount = 0u;
-    if (tilePointCount == TILE_LIGHT_OVERFLOW) {
-        for (uint i = 0u; i < ctx.data.pointLightCount; ++i) {
-            GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i);
-            if (sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) {
-                pointCount += 1u;
-            }
-        }
-    } else {
-        for (uint k = 0u; k < tilePointCount; ++k) {
-            uint i = GET_TILE_POINT_INDEX(pc.tilePointIndices, tileBase + k);
-            GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i);
-            if (sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) {
-                pointCount += 1u;
-            }
-        }
-    }
-
-    uint pointClamped = (pointCount > pointBudget) ? (pointCount - pointBudget) : 0u;
-    pointCount = min(pointCount, pointBudget);
-
-    uint pointCapacity = clusterCount * pointBudget;
-    uint pointBase = reserve_range(ctx.data.forwardPlusClusterTotalCountBufferAddr, 0u, pointCount);
-    uint pointStored = (pointBase < pointCapacity) ? min(pointCount, pointCapacity - pointBase) : 0u;
-
-    if (pointStored > 0u) {
-        uint written = 0u;
+    if (pointWork) {
         if (tilePointCount == TILE_LIGHT_OVERFLOW) {
             for (uint i = 0u; i < ctx.data.pointLightCount; ++i) {
-                GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i);
-                if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
-                GET_CLUSTER_POINT_INDEX(ctx.data.forwardPlusClusterPointIndexListBufferAddr, pointBase + written) = i;
-                written += 1u;
-                if (written >= pointStored) break;
+                if (!point_admitted(ctx, i, lo, hi)) continue;
+                if (pointCount < pointBudget) {
+                    GET_CLUSTER_POINT_INDEX(ctx.data.forwardPlusClusterPointIndexListBufferAddr, pointBase + pointCount) = i;
+                }
+                pointCount += 1u;
             }
         } else {
             for (uint k = 0u; k < tilePointCount; ++k) {
                 uint i = GET_TILE_POINT_INDEX(pc.tilePointIndices, tileBase + k);
-                GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i);
-                if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
-                GET_CLUSTER_POINT_INDEX(ctx.data.forwardPlusClusterPointIndexListBufferAddr, pointBase + written) = i;
-                written += 1u;
-                if (written >= pointStored) break;
+                if (!point_admitted(ctx, i, lo, hi)) continue;
+                if (pointCount < pointBudget) {
+                    GET_CLUSTER_POINT_INDEX(ctx.data.forwardPlusClusterPointIndexListBufferAddr, pointBase + pointCount) = i;
+                }
+                pointCount += 1u;
             }
         }
     }
+    uint pointStored = min(pointCount, pointBudget);
+    uint pointClamped = pointCount - pointStored;
 
     // ---- Spot lights -------------------------------------------------------
-    uint tileSpotCount = GET_TILE_SPOT_COUNT(pc.tileCounts, tileIndex);
     uint spotCount = 0u;
-    if (tileSpotCount == TILE_LIGHT_OVERFLOW) {
-        for (uint i = 0u; i < ctx.data.spotLightCount; ++i) {
-            GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i);
-            if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
-            vec3 axis = normalize(light.directionCosOuter.xyz);
-            if (cone_intersects_sphere(
-                light.positionRadius.xyz, axis, light.directionCosOuter.w,
-                light.positionRadius.w, center, radius
-            )) {
-                spotCount += 1u;
-            }
-        }
-    } else {
-        for (uint k = 0u; k < tileSpotCount; ++k) {
-            uint i = GET_TILE_SPOT_INDEX(pc.tileSpotIndices, tileBase + k);
-            GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i);
-            if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
-            vec3 axis = normalize(light.directionCosOuter.xyz);
-            if (cone_intersects_sphere(
-                light.positionRadius.xyz, axis, light.directionCosOuter.w,
-                light.positionRadius.w, center, radius
-            )) {
-                spotCount += 1u;
-            }
-        }
-    }
-
-    uint spotClamped = (spotCount > spotBudget) ? (spotCount - spotBudget) : 0u;
-    spotCount = min(spotCount, spotBudget);
-
-    uint spotCapacity = clusterCount * spotBudget;
-    uint spotBase = reserve_range(ctx.data.forwardPlusClusterTotalCountBufferAddr, 1u, spotCount);
-    uint spotStored = (spotBase < spotCapacity) ? min(spotCount, spotCapacity - spotBase) : 0u;
-
-    GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex) =
-        ForwardPlusClusterRange(pointBase, pointStored, spotBase, spotStored);
-
-    if (spotStored > 0u) {
-        uint written = 0u;
+    if (spotWork) {
         if (tileSpotCount == TILE_LIGHT_OVERFLOW) {
             for (uint i = 0u; i < ctx.data.spotLightCount; ++i) {
-                GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i);
-                if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
-                vec3 axis = normalize(light.directionCosOuter.xyz);
-                if (!cone_intersects_sphere(
-                    light.positionRadius.xyz, axis, light.directionCosOuter.w,
-                    light.positionRadius.w, center, radius
-                )) continue;
-                GET_CLUSTER_SPOT_INDEX(ctx.data.forwardPlusClusterSpotIndexListBufferAddr, spotBase + written) = i;
-                written += 1u;
-                if (written >= spotStored) break;
+                if (!spot_admitted(ctx, i, lo, hi, center, radius)) continue;
+                if (spotCount < spotBudget) {
+                    GET_CLUSTER_SPOT_INDEX(ctx.data.forwardPlusClusterSpotIndexListBufferAddr, spotBase + spotCount) = i;
+                }
+                spotCount += 1u;
             }
         } else {
             for (uint k = 0u; k < tileSpotCount; ++k) {
                 uint i = GET_TILE_SPOT_INDEX(pc.tileSpotIndices, tileBase + k);
-                GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, i);
-                if (!sphere_intersects_aabb(light.positionRadius.xyz, light.positionRadius.w, lo, hi)) continue;
-                vec3 axis = normalize(light.directionCosOuter.xyz);
-                if (!cone_intersects_sphere(
-                    light.positionRadius.xyz, axis, light.directionCosOuter.w,
-                    light.positionRadius.w, center, radius
-                )) continue;
-                GET_CLUSTER_SPOT_INDEX(ctx.data.forwardPlusClusterSpotIndexListBufferAddr, spotBase + written) = i;
-                written += 1u;
-                if (written >= spotStored) break;
+                if (!spot_admitted(ctx, i, lo, hi, center, radius)) continue;
+                if (spotCount < spotBudget) {
+                    GET_CLUSTER_SPOT_INDEX(ctx.data.forwardPlusClusterSpotIndexListBufferAddr, spotBase + spotCount) = i;
+                }
+                spotCount += 1u;
             }
         }
     }
+    uint spotStored = min(spotCount, spotBudget);
+    uint spotClamped = spotCount - spotStored;
 
-    uint overflowed = pointClamped + spotClamped +
-        (pointCount - pointStored) + (spotCount - spotStored);
+    GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex) =
+        ForwardPlusClusterRange(pointBase, pointStored, spotBase, spotStored);
+
+    uint overflowed = pointClamped + spotClamped;
     if (overflowed > 0u && BF_BUFFER_PRESENT(ctx.data.forwardPlusOverflowCountBufferAddr)) {
         atomicAdd(GET_FORWARD_PLUS_OVERFLOW(ctx.data.forwardPlusOverflowCountBufferAddr), overflowed);
     }
 
-    CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_TILE_COUNT);
     CULLING_STAT_ADD_N(ctx.data.cullingStatsBufferAddr, CULLING_STAT_POINT_LIGHT_ADMITTED, pointStored);
     CULLING_STAT_ADD_N(
-        ctx.data.cullingStatsBufferAddr, CULLING_STAT_POINT_LIGHT_OVERFLOW,
-        pointClamped + (pointCount - pointStored));
+        ctx.data.cullingStatsBufferAddr, CULLING_STAT_POINT_LIGHT_OVERFLOW, pointClamped);
     CULLING_STAT_MAX(ctx.data.cullingStatsBufferAddr, CULLING_STAT_POINT_LIGHT_MAX_PER_TILE, pointStored);
     CULLING_STAT_ADD_N(ctx.data.cullingStatsBufferAddr, CULLING_STAT_SPOT_LIGHT_ADMITTED, spotStored);
     CULLING_STAT_ADD_N(
-        ctx.data.cullingStatsBufferAddr, CULLING_STAT_SPOT_LIGHT_OVERFLOW,
-        spotClamped + (spotCount - spotStored));
+        ctx.data.cullingStatsBufferAddr, CULLING_STAT_SPOT_LIGHT_OVERFLOW, spotClamped);
     CULLING_STAT_MAX(ctx.data.cullingStatsBufferAddr, CULLING_STAT_SPOT_LIGHT_MAX_PER_TILE, spotStored);
 }
 

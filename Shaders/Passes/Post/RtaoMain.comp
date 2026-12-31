@@ -38,7 +38,11 @@ void main() {
     uvec2 pixel = gl_GlobalInvocationID.xy;
     if (pixel.x >= pc.width || pixel.y >= pc.height) return;
 
-    uint packedCenter = texelFetch(packedFull, ivec2(pixel), 0).r;
+    uvec2 traceSize = uvec2(pc.width, pc.height);
+    uvec2 fullSize = textureSize(packedFull, 0);
+    // Trace at half resolution using the nearest full-res packed texel centre.
+    uvec2 fullPixel = min(((2u * pixel + 1u) * fullSize) / (2u * traceSize), fullSize - 1u);
+    uint packedCenter = texelFetch(packedFull, ivec2(fullPixel), 0).r;
     float linearDepth = uintBitsToFloat(packedCenter);
     if (linearDepth <= 0.0 || pc.tlasValid == 0u) {
         imageStore(rawAO, ivec2(pixel), vec4(1.0, 0.0, 0.0, 1.0));
@@ -54,8 +58,8 @@ void main() {
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 
     vec3 normal = cortao_decode_normal(packedCenter);
-    vec2 resolution = vec2(float(pc.width), float(pc.height));
-    vec2 texCoords = (vec2(pixel) + 0.5) / resolution;
+    vec2 resolution = vec2(fullSize);
+    vec2 texCoords = (vec2(fullPixel) + 0.5) / resolution;
 
     float invProjX = cam.projVulkanInv[0][0];
     float invProjY = cam.projVulkanInv[1][1];
@@ -64,7 +68,7 @@ void main() {
     vec2 centerDir = texCoords * unprojectMul + unprojectAdd;
     vec3 viewPosition = vec3(centerDir * linearDepth, -linearDepth);
 
-    float pixelSize = (abs(invProjX) / max(float(pc.width), 1.0)) * 1.41421356 * linearDepth;
+    float pixelSize = (abs(invProjX) / max(resolution.x, 1.0)) * 1.41421356 * linearDepth;
     float bias = clamp(pixelSize * 0.5, 0.001, 0.05);
     vec3 worldPosition = (cam.viewInv * vec4(viewPosition + normal * bias, 1.0)).xyz;
     vec3 worldNormal = normalize(mat3(cam.viewInv) * normal);

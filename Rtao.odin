@@ -110,6 +110,9 @@ Rtao_State :: struct {
 	available: bool,
 
 	width, height: u32,
+	// Half-resolution ray-trace grid; the full-res packed grid feeds both the
+	// trace pass and the joint-bilateral filter.
+	trace_width, trace_height: u32,
 
 	packed_image:  Vulkan_Image,
 	packed_view:   vk.ImageView,
@@ -564,6 +567,8 @@ rtao_destroy_targets :: proc() {
 	st.packed_layout = .UNDEFINED
 	st.width = 0
 	st.height = 0
+	st.trace_width = 0
+	st.trace_height = 0
 	st.set_valid = false
 }
 
@@ -580,6 +585,8 @@ rtao_create_targets :: proc() -> bool {
 
 	w := max(extent.width, 1)
 	h := max(extent.height, 1)
+	trace_w := max(w / 2, 1)
+	trace_h := max(h / 2, 1)
 
 	desc := image_description_default(.R32_Uint, {width = w, height = h}, {.Sampled, .Storage})
 	desc.mip_count = 1
@@ -602,7 +609,7 @@ rtao_create_targets :: proc() -> bool {
 
 	raw, raw_ok := post_chain_create_target(
 		.R8_Unorm,
-		Image_Extent_2D{width = w, height = h},
+		Image_Extent_2D{width = trace_w, height = trace_h},
 		{.Sampled, .Storage},
 		"Rtao.RawAO",
 	)
@@ -628,6 +635,8 @@ rtao_create_targets :: proc() -> bool {
 	st.packed_layout = .UNDEFINED
 	st.width = w
 	st.height = h
+	st.trace_width = trace_w
+	st.trace_height = trace_h
 
 	if !rtao_write_set() {
 		rtao_destroy_targets()
@@ -1535,14 +1544,14 @@ vulkan_rtao_record :: proc(
 		radius                           = settings.ao_radius,
 		intensity                        = settings.ao_intensity,
 		power                            = settings.ao_power,
-		width                            = st.width,
-		height                           = st.height,
+		width                            = st.trace_width,
+		height                           = st.trace_height,
 		tlas_valid                       = st.tlas_built ? u32(1) : u32(0),
 	}
 	vk.CmdBindPipeline(cmd, .COMPUTE, pipeline_main)
 	vulkan_descriptor_bind_classic_sets(cmd, .COMPUTE, layout_main, 0, 1, &sets[0])
 	vk.CmdPushConstants(cmd, layout_main, {.COMPUTE}, 0, u32(size_of(pc_main)), transmute([^]u8)&pc_main)
-	vk.CmdDispatch(cmd, (st.width + 15) / 16, (st.height + 15) / 16, 1)
+	vk.CmdDispatch(cmd, (st.trace_width + 15) / 16, (st.trace_height + 15) / 16, 1)
 	post_chain_compute_barrier(cmd)
 
 	pc_filter := PC_Rtao_Filter {

@@ -25,7 +25,9 @@ void main() {
 
     ivec2 coord = ivec2(pixel);
     ivec2 maxCoord = ivec2(int(pc.width), int(pc.height)) - 1;
+    vec2 rawSize = vec2(textureSize(rawAO, 0));
     uint centerPacked = texelFetch(packedFull, coord, 0).r;
+    float centerRaw = textureLod(rawAO, (vec2(coord) + 0.5) / rawSize, 0.0).r;
     if (centerPacked == 0u) {
         imageStore(outputAO, coord, vec4(1.0, 0.0, 0.0, 1.0));
         return;
@@ -46,10 +48,11 @@ void main() {
             float depthWeight = exp2(-relativeDepth * pc.depthSensitivity);
             float normalWeight = exp2(-(1.0 - max(dot(sampleNormal, centerNormal), 0.0)) * pc.normalSensitivity);
             float weight = depthWeight * normalWeight;
-            sum += texelFetch(rawAO, sampleCoord, 0).r * weight;
+            float sampleRaw = textureLod(rawAO, (vec2(sampleCoord) + 0.5) / rawSize, 0.0).r;
+            sum += sampleRaw * weight;
             weightSum += weight;
         }
     }
-    float ao = weightSum > 1e-5 ? sum / weightSum : texelFetch(rawAO, coord, 0).r;
+    float ao = weightSum > 1e-5 ? sum / weightSum : centerRaw;
     imageStore(outputAO, coord, vec4(clamp(ao, 0.0, 1.0), 0.0, 0.0, 1.0));
 }

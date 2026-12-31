@@ -3449,7 +3449,7 @@ vulkan_format_block_metrics :: proc(format: vk.Format) -> (block_w, block_h, blo
 		return 1, 1, 1
 	case .R8G8_UNORM:
 		return 1, 1, 2
-	case .R16_UNORM:
+	case .R16_UNORM, .R16_UINT:
 		return 1, 1, 2
 	case .R16G16B16A16_SFLOAT, .R32G32_SFLOAT:
 		return 1, 1, 8

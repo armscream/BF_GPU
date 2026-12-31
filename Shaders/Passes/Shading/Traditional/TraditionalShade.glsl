@@ -24,6 +24,7 @@ layout(location = 6) in float inHidden;
 layout(location = 7) in float inFoliageFade;
 layout(location = 8) in float inFoliageInterior;
 layout(location = 9) flat in uint inFoliageCard;
+layout(location = 10) in vec3 inFoliageAnchor;
 
 layout(location = 0) out vec4 outColor;
 
@@ -152,7 +153,7 @@ void main() {
             foliageFade *= bf_foliage_grazing_fade(inWorldPos, fadeEye);
         }
     }
-    if (bf_foliage_fade_discard(foliageFade, inWorldPos)) discard;
+    if (bf_foliage_fade_discard(foliageFade, inFoliageAnchor)) discard;
 
     uint entity  = UNPACK_VISIBILITY_ENTITY(inId.x);
     uint payload = inId.z;
@@ -196,7 +197,7 @@ void main() {
     // 0.5 cutoff. Everything else keeps the crisp discard and alpha 1.0.
     bool alpha_to_coverage =
         (pc.shadingFlags & BF_SHADING_ALPHA_TO_COVERAGE) != 0u &&
-        IS_ALPHA_TO_COVERAGE(mat) && !IS_TRANSPARENT(mat);
+        IS_ALPHA_TO_COVERAGE(mat) && IS_ALPHA_TESTED(mat) && !IS_TRANSPARENT(mat);
     if (IS_ALPHA_TESTED(mat)) {
         if (alpha_to_coverage) {
             if (alpha <= 0.0) discard;

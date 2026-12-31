@@ -999,7 +999,6 @@ Light_Culling_Tile_Slot :: struct {
 	point_indices:  Vulkan_Buffer,
 	spot_indices:   Vulkan_Buffer,
 	counts:         Vulkan_Buffer,
-	counts_mapped:  [^]u32,
 	tile_capacity:  u32,
 	light_capacity: u32,
 }
@@ -1117,7 +1116,7 @@ vulkan_light_culling_ensure_tile_buffers :: proc(
 ) -> bool {
 	if slot_index < 0 || slot_index >= MAX_FRAMES_IN_FLIGHT do return false
 	slot := &st.slots[slot_index]
-	if slot.counts_mapped != nil &&
+	if slot.counts.buffer != {} &&
 	   slot.tile_capacity >= tile_count &&
 	   slot.light_capacity >= light_cap {
 		return true
@@ -1148,26 +1147,13 @@ vulkan_light_culling_ensure_tile_buffers :: proc(
 	counts, counts_ok := vulkan_create_buffer(
 		vk.DeviceSize(counts_bytes),
 		{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
-		.CPU_TO_GPU,
+		.GPU_ONLY,
 	)
 	if !counts_ok {
 		vulkan_destroy_buffer_now(&point)
 		vulkan_destroy_buffer_now(&spot)
 		return false
 	}
-
-	mapped: rawptr
-	if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, counts.allocation, &mapped) != .SUCCESS ||
-	   mapped == nil {
-		vulkan_destroy_buffer_now(&point)
-		vulkan_destroy_buffer_now(&spot)
-		vulkan_destroy_buffer_now(&counts)
-		return false
-	}
-	mem.set(mapped, 0, int(counts_bytes))
-	_ = vma.FlushAllocation(
-		BF_GPU_STATE.vulkan.allocator, counts.allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE),
-	)
 
 	vulkan_light_culling_retire_buffer(&slot.point_indices)
 	vulkan_light_culling_retire_buffer(&slot.spot_indices)
@@ -1176,7 +1162,6 @@ vulkan_light_culling_ensure_tile_buffers :: proc(
 	slot.point_indices = point
 	slot.spot_indices = spot
 	slot.counts = counts
-	slot.counts_mapped = cast([^]u32)mapped
 	slot.tile_capacity = new_tile_capacity
 	slot.light_capacity = new_light_capacity
 	return true
@@ -1186,8 +1171,8 @@ vulkan_light_culling_initialized :: proc() -> bool {
 	return VULKAN_LIGHT_CULLING_STATE.initialized
 }
 
-// Validation/A-B switch: skip the tile pass and seed every tile counter with the
-// overflow sentinel to prove the fallback matches the normal path.
+// Validation/A-B switch: skip the tile pass and force the cluster pass to scan
+// the full light pools to prove the fallback matches the normal path.
 @(private)
 LIGHT_CULLING_TILE_FALLBACK_READ: bool
 @(private)
@@ -1262,17 +1247,10 @@ vulkan_record_light_culling :: proc(
 	}
 	slot := &st.slots[slot_index]
 
-	// Zero this slot's tile counters; fallback mode seeds the 0xFF sentinel instead.
+	// The tile pass owns and seeds the tile counters on the GPU; no host clear
+	// or flush is needed. Fallback skips the tile pass and flags the cluster
+	// pass to scan the full pools.
 	force_fallback := light_culling_tile_fallback()
-	counts_bytes := u64(tile_count) * 2 * 4
-	if force_fallback {
-		mem.set(rawptr(slot.counts_mapped), 0xFF, int(counts_bytes))
-	} else {
-		mem.set(rawptr(slot.counts_mapped), 0, int(counts_bytes))
-	}
-	_ = vma.FlushAllocation(
-		BF_GPU_STATE.vulkan.allocator, slot.counts.allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE),
-	)
 
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline)
 	if pipeline == {} || layout == {} do return true
@@ -1287,6 +1265,7 @@ vulkan_record_light_culling :: proc(
 		tile_counts_addr                 = u64(slot.counts.device_address),
 		tile_light_cap                   = light_cap,
 		mode                             = LIGHT_CULLING_MODE_TILE,
+		fallback                         = force_fallback ? 1 : 0,
 	}
 
 	workgroup := vulkan_compute_workgroup(LIGHT_CULLING_WORKGROUP_SIZE)

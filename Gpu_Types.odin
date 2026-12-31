@@ -1740,9 +1740,12 @@ PC_Shadow_Compaction :: struct {
 	layer_count:                  u32,
 	shadow_class_capacity:        u32,
 	shadow_descriptor_base:       u32,
+	// Error budget for far cascades/far layer; env BF_GPU_SHADOW_LOD_FAR_ERROR
+	// overrides for same-build A/B runs.
+	far_error:                    f32,
 }
 
-#assert(size_of(PC_Shadow_Compaction) == 64)
+#assert(size_of(PC_Shadow_Compaction) == 72)
 
 // Push-constant block for SortCompactDraws.comp; reorders each opaque
 // material-class region of the compact draw list front-to-back by the nearest

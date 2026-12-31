@@ -36,6 +36,8 @@ layout(location = 8) out float outFoliageInterior;
 // 1 when the vertex belongs to a foliage leaf-card submesh (grazing-angle
 // dissolve), 0 for everything else.
 layout(location = 9) flat out uint outFoliageCard;
+// Pre-wind world position used to anchor the foliage fade dither to the card.
+layout(location = 10) out vec3 outFoliageAnchor;
 
 #include "../../../Includes/PushConstants/TraditionalMeshletPassPC.glsl"
 
@@ -55,6 +57,7 @@ void main() {
     outFoliageFade = 1.0;
     outFoliageInterior = 1.0;
     outFoliageCard = 0u;
+    outFoliageAnchor = vec3(0.0);
 
     // 1. Fetch Draw Descriptor
     //    Direct draws (sorted transparent) name the descriptor explicitly.
@@ -370,6 +373,11 @@ void main() {
 #else
     vec3 windNormal = vec3(0.0, 1.0, 0.0);
 #endif
+    // Anchor the foliage fade stipple to the pre-wind card position so wind
+    // displacement does not slide the dissolve pattern across the leaf.
+#ifndef BF_SHADOW_SOLID
+    outFoliageAnchor = worldPos.xyz;
+#endif
     // Shadow and main passes share this displacement so casters match receivers.
     vec3 windWorldPos = worldPos.xyz;
     // Distance-driven wind detail: near foliage gets full per-branch motion and
@@ -428,7 +436,6 @@ void main() {
     if (skinHidden) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 #ifndef BF_SHADOW_SOLID
     outHidden = skinHidden ? 1.0 : 0.0;
-
     outWorldPos = worldPos.xyz;
 #ifndef BF_DEPTH_VERTEX
     outNormal = windNormal;

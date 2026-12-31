@@ -157,7 +157,7 @@ cmaa2_candidate_capacity :: proc(width, height: u32) -> u32 {
 
 cmaa2_create_buffers :: proc() -> bool {
 	st := &CMAA2_STATE
-	extent := vulkan_traditional_render_extent()
+	extent := post_chain_ldr_extent()
 	if extent.width == 0 || extent.height == 0 do return false
 
 	// One edge word (four nibbles) and one deferred head per 2x2 block.
@@ -515,7 +515,10 @@ vulkan_cmaa2_record :: proc(cmd: vk.CommandBuffer, image_index: u32, _frame_addr
 	sl := &st.slots[slot]
 	if sl.set == {} do return false
 
-	extent := chain.render_extent
+	extent := chain.ldr.extent
+	if extent.width == 0 || extent.height == 0 {
+		extent = chain.render_extent
+	}
 	if extent.width == 0 || extent.height == 0 do return false
 
 	pc := PC_CMAA2 {

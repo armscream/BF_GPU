@@ -15,6 +15,11 @@
 const float BF_FOLIAGE_BEND_SCALE = 2.5;
 const float BF_FOLIAGE_FLUTTER_SCALE = 5.5;
 const float BF_FOLIAGE_FLUTTER_MAX = 0.35;
+// High-frequency leaf/limb motion whose screen-space amplitude is below the
+// pixel grid is indistinct under a spatial AA path and reads as boiling edges.
+// Fade it out between these bounds (pixels) so visible motion stays full.
+const float BF_FOLIAGE_MOTION_MIN_PX = 0.35;
+const float BF_FOLIAGE_MOTION_FULL_PX = 2.5;
 
 // Stateless 3-channel spatial hash for per-plant / per-limb variation. The
 // input position is constant for a plant or a top-level limb pivot, so every
@@ -34,6 +39,26 @@ vec3 bf_foliage_spatial_hash(vec3 p, uint salt) {
         float((h >> 10) & 0x3FFu),
         float((h >> 20) & 0x3FFu)
     ) / 1023.0;
+}
+
+// Pixels per metre at worldPos for the active camera. Returns 0 when the
+// camera is unavailable so callers keep full motion instead of freezing wind.
+float bf_foliage_pixels_per_metre(FrameContextBuffer ctx, vec3 worldPos) {
+    uint camDense = ctx.data.activeCameraDense;
+    if (camDense == INVALID_INDEX || ctx.data.screenHeight <= 0.0) return 0.0;
+    // Read only the projection/view fields instead of copying the 432-byte
+    // CameraComponent into registers on every vertex.
+    CameraPool camBuf = ctx.data.cameraBufferAddr;
+    float focal = abs((camBuf).data[camDense].projVulkan[1][1]) * 0.5 * ctx.data.screenHeight;
+    if (abs((camBuf).data[camDense].projVulkan[3][3]) > 0.5) return focal;
+    float depth = max(-((camBuf).data[camDense].view * vec4(worldPos, 1.0)).z, 0.01);
+    return focal / depth;
+}
+
+float bf_foliage_motion_weight(float amplitude, float pixelsPerMetre) {
+    if (pixelsPerMetre <= 0.0) return 1.0;
+    float px = abs(amplitude) * pixelsPerMetre;
+    return smoothstep(BF_FOLIAGE_MOTION_MIN_PX, BF_FOLIAGE_MOTION_FULL_PX, px);
 }
 
 void bf_apply_foliage_wind(
@@ -107,6 +132,7 @@ void bf_apply_foliage_wind(
     // and leaves keep their independent movement and rustle.
     float stiffness = clamp(addrs.windParams1.z, 0.0, 1.0);
     float time = ctxRef.data.weatherTime;
+    float pixelsPerMetre = bf_foliage_pixels_per_metre(ctxRef, worldPos);
 
     // One macro-wind cell lookup per vertex drives the whole plant: trunk and
     // every limb share its direction/speed, while stateless spatial hashes add
@@ -272,6 +298,9 @@ void bf_apply_foliage_wind(
         float localSway = localC * sin(localTheta) + localS * cos(localTheta);
         float localSway2 = localC2 * sin(localTheta2) + localS2 * cos(localTheta2);
         float limbGain = limbAmp * limbSwell;
+        float sway2Amp = softBend * limbGain * (abs(localC2) + abs(localS2)) *
+            max(sway2Mix, 0.45) * 1.1;
+        localSway2 *= bf_foliage_motion_weight(sway2Amp, pixelsPerMetre);
         branchWave = tanh(localSway + localSway2 * sway2Mix);
         worldPos += limbDir3 * (softBend * (localSway + localSway2 * sway2Mix) * limbGain);
         worldPos += limbSide * (softBend * localSway2 * 0.45 * limbGain);
@@ -281,7 +310,9 @@ void bf_apply_foliage_wind(
             tLimb * speed * 2.9 + modelPhase * 1.3 + limbPhase * 2.1 + spatialPhase * 1.6);
         float whipFast = sin(
             tLimb * speed * 7.4 + modelPhase * 0.7 + limbPhase * 3.1 + spatialPhase * 2.9);
-        float whipGain = softBend * variation * limbAmp * (0.45 * whipWave + 0.20 * whipFast);
+        float whipAmp = softBend * variation * limbAmp * 0.65 * 1.14;
+        float whipGain = softBend * variation * limbAmp * (0.45 * whipWave + 0.20 * whipFast) *
+            bf_foliage_motion_weight(whipAmp, pixelsPerMetre);
         worldPos += limbDir3 * whipGain;
         worldPos += limbSide * (whipGain * 0.55);
     } else {
@@ -292,17 +323,21 @@ void bf_apply_foliage_wind(
         float legacyWave = sin(tLimb * speed * 1.7 + legacyPhase);
         float legacyWave2 = sin(tLimb * speed * 3.1 + legacyPhase * 1.7) * rolling;
         float whipWave = sin(tLimb * speed * 2.9 + legacyPhase * 2.1 + spatialPhase * 1.6);
+        float legReach = branchRamp * min(leverDist, 4.5) * softBend * limbAmp;
+        legacyWave2 *= bf_foliage_motion_weight(legReach * 0.20 * rolling, pixelsPerMetre);
+        float legacyWhip = whipWave *
+            bf_foliage_motion_weight(legReach * variation * 0.35, pixelsPerMetre);
         float stormWave = (0.11 + 0.08 * variation) * legacyWave + 0.04 * legacyWave2;
         float stormEnvelope = (1.0 + stormWave) * (0.92 + 0.08 * min(gustTotal, 1.8));
         float calmEnvelope = 0.72 + 0.28 * legacyWave + 0.16 * legacyWave2;
         float envelope = mix(calmEnvelope, stormEnvelope, coherence);
         float travel = 1.0 + 0.5 * variation;
-        float swayFactor = softBend * limbAmp * (travel * envelope + variation * whipWave * 0.35);
+        float swayFactor = softBend * limbAmp * (travel * envelope + variation * legacyWhip * 0.35);
         swayFactor = 1.5 * tanh(swayFactor / 1.5);
         float legSway = branchRamp * swayFactor * min(leverDist, 4.5);
         branchWave = legacyWave;
         worldPos += limbDir3 * legSway;
-        worldPos += limbSide * (legSway * 0.40 * whipWave);
+        worldPos += limbSide * (legSway * 0.40 * legacyWhip);
     }
 
     // High-frequency leaf flutter perpendicular to the limb direction; leaf
@@ -313,9 +348,13 @@ void bf_apply_foliage_wind(
     float flutterFreq = (0.80 + 0.40 * fract(leafPhase * 7.13)) * (1.0 + 0.35 * variation);
     float flutterWave = sin(tLimb * speed * 6.3 * flutterFreq + flutterPhase) +
         0.5 * variation * sin(tLimb * speed * 9.7 * flutterFreq + leafPhase * 61.0 + modelPhase * 1.3);
-    float flutter = tanh(
-        flutterWave * amplitude * strength * flow * BF_FOLIAGE_FLUTTER_SCALE *
-        (1.0 + 1.6 * variation) * detail) * BF_FOLIAGE_FLUTTER_MAX * flutterWeight * limbAmp;
+    float flutterDrive = amplitude * strength * flow * BF_FOLIAGE_FLUTTER_SCALE *
+        (1.0 + 1.6 * variation) * detail;
+    float flutter = tanh(flutterWave * flutterDrive) *
+        BF_FOLIAGE_FLUTTER_MAX * flutterWeight * limbAmp;
+    float flutterAmp = min(1.0, flutterDrive * (1.0 + 0.5 * variation)) *
+        BF_FOLIAGE_FLUTTER_MAX * flutterWeight * limbAmp;
+    flutter *= bf_foliage_motion_weight(flutterAmp, pixelsPerMetre);
     worldPos += limbSide * flutter;
     worldPos.y += sin(tLimb * speed * 4.7 + spatialPhase * 1.1 +
         mix(leafPhase * 2.3, modelPhase * 2.3, branchCoherence)) * flutter * 0.8;

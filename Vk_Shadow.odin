@@ -10,6 +10,7 @@ package BF_GPU
 import "core:fmt"
 import "core:log"
 import "core:math"
+import "core:os"
 import "core:strings"
 import Core "../../Core"
 import mth "../../Core/BF_Math"
@@ -862,6 +863,20 @@ shadow_cascade_splits :: proc(near, far: f32, count: u32) -> [SHADOW_CASCADE_MAX
 }
 
 @(private)
+SHADOW_FIT_DUMP_READ: bool
+@(private)
+SHADOW_FIT_DUMP: bool
+
+@(private)
+shadow_fit_dump_enabled :: proc() -> bool {
+	if !SHADOW_FIT_DUMP_READ {
+		SHADOW_FIT_DUMP_READ = true
+		SHADOW_FIT_DUMP = len(os.get_env_alloc("BF_GPU_DUMP_SHADOW_FIT", context.temp_allocator)) > 0
+	}
+	return SHADOW_FIT_DUMP
+}
+
+@(private)
 shadow_write_cascade_data :: proc(slot: int) -> bool {
 	st := &VULKAN_SHADOW_STATE
 	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return false
@@ -902,6 +917,18 @@ shadow_write_cascade_data :: proc(slot: int) -> bool {
 		0,
 		vk.DeviceSize(vk.WHOLE_SIZE),
 	)
+	if shadow_fit_dump_enabled() {
+		fmt.printfln("[SHADOWFIT] map=%d count=%d far=%d", st.map_size, st.cascade_count, st.far_enabled ? 1 : 0)
+		for i in 0 ..< SHADOW_LAYER_COUNT {
+			vp := st.light_view_projs[i]
+			fmt.printfln(
+				"[SHADOWFIT] layer=%d texel=%.9f m=%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f",
+				i, st.texel_worlds[i],
+				vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], vp[6], vp[7],
+				vp[8], vp[9], vp[10], vp[11], vp[12], vp[13], vp[14], vp[15],
+			)
+		}
+	}
 	return true
 }
 
@@ -1294,6 +1321,39 @@ shadow_region_rows_present :: proc() -> [SHADOW_REGION_COUNT]bool {
 		}
 	}
 	return rows
+}
+
+// True when the shading passes must sample the dynamic shadow map. Defaults to
+// whether any dynamic caster class has draw-group rows; BF_GPU_SHADOW_DYNAMIC_SKIP
+// overrides it for A/B runs (0 = always sample, 1 = always skip).
+@(private)
+SHADOW_DYNAMIC_SKIP_ENV_READ: bool
+@(private)
+SHADOW_DYNAMIC_SKIP_ENV: i32
+
+@(private)
+shadow_dynamic_skip_override :: proc() -> i32 {
+	if !SHADOW_DYNAMIC_SKIP_ENV_READ {
+		SHADOW_DYNAMIC_SKIP_ENV_READ = true
+		SHADOW_DYNAMIC_SKIP_ENV = -1
+		if env := os.get_env_alloc("BF_GPU_SHADOW_DYNAMIC_SKIP", context.temp_allocator); len(env) > 0 {
+			switch env {
+			case "0", "off", "false": SHADOW_DYNAMIC_SKIP_ENV = 0
+			case "1", "on", "true":   SHADOW_DYNAMIC_SKIP_ENV = 1
+			}
+		}
+	}
+	return SHADOW_DYNAMIC_SKIP_ENV
+}
+
+shadow_has_dynamic_map_samples :: proc() -> bool {
+	switch shadow_dynamic_skip_override() {
+	case 0: return true
+	case 1: return false
+	}
+	rows := shadow_region_rows_present()
+	return rows[SHADOW_REGION_FOLIAGE] || rows[SHADOW_REGION_FROND] ||
+		rows[SHADOW_REGION_ANIMATED] || rows[SHADOW_REGION_ANIMATED_BACK]
 }
 
 // Binds the region pipeline and records one per-layer shadow compact region.

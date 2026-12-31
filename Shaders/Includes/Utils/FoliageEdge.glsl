@@ -6,9 +6,9 @@
 // not exist.
 
 // bf_foliage_world_dither returns a world-anchored stipple value in [0, 1).
-// Anchoring the dither to the shaded surface instead of the screen keeps the
-// dissolve pattern attached to the leaf card while the camera moves, so it does
-// not crawl or shimmer across the foliage.
+// Anchoring the dither to the leaf card's rest position instead of the screen
+// keeps the dissolve pattern attached to the card while the camera moves, so
+// it does not crawl or shimmer across the foliage.
 float bf_foliage_world_dither(vec3 worldPos) {
     vec3 p = fract(worldPos * 173.0 * 0.1031);
     p += dot(p, p.yzx + 33.33);
@@ -17,11 +17,12 @@ float bf_foliage_world_dither(vec3 worldPos) {
 
 // bf_foliage_fade_discard dissolves a foliage card as its fade weight falls
 // below 1. The shading pass and the depth prepass apply the same test with the
-// same per-vertex weight so their coverage stays in step. World-anchored
-// stippling avoids the screen-space shimmer a camera-fixed pattern produces.
-bool bf_foliage_fade_discard(float fade, vec3 worldPos) {
+// same per-vertex weight so their coverage stays in step. The anchor is the
+// pre-wind world position, so wind displacement does not slide the stipple
+// across the moving card.
+bool bf_foliage_fade_discard(float fade, vec3 stableWorldPos) {
     if (fade >= 1.0) return false;
-    return bf_foliage_world_dither(worldPos) >= fade;
+    return bf_foliage_world_dither(stableWorldPos) >= fade;
 }
 
 // bf_foliage_grazing_fade returns 0 only for a card viewed almost exactly

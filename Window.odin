@@ -405,9 +405,14 @@ window_update_title :: proc(st: ^Window_State) {
 	fps := f64(0)
 	if avg_ms > 0 do fps = 1000.0 / avg_ms
 
+	gpu := &BF_GPU_STATE.module.gpu
 	buf: [192]u8
-	title := fmt.bprintf(buf[:len(buf) - 1], "%s - %.1f FPS | %.2f ms | %d draws",
-		st.base_title, fps, avg_ms, BF_GPU_STATE.module.gpu.frame_indirect_cmd_count)
+	title := fmt.bprintf(
+		buf[:len(buf) - 1], "%s - %.1f FPS | %.2f ms | %d draws | %d instances",
+		st.base_title, fps, avg_ms,
+		gpu_scene_draw_call_count(gpu),
+		gpu_scene_visible_instance_count(gpu),
+	)
 	buf[len(title)] = 0
 	_ = sdl.SetWindowTitle(st.window, cstring(&buf[0]))
 }

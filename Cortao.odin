@@ -1,12 +1,11 @@
 // BF_GPU/Cortao.odin
 //
 // CORTAO (Circular Occluder Ray-Traced Ambient Occlusion) integration.
-// Three compute passes run at the AO resolution (half the internal render
-// extent): a packed depth/normal prepass with a mip chain, the circular
-// occluder main pass and a spatial bilateral filter. The packed data and raw
-// occlusion targets stay in GENERAL; the final visibility lands in the post
-// chain's AO target so Composite samples it like GTAO/SSAO. No temporal
-// history is read or written.
+// Three compute passes run at the internal render extent: a packed depth/normal
+// prepass with a mip chain, the circular occluder main pass and a gather-based
+// spatial filter. The packed data and raw occlusion targets stay in GENERAL;
+// the final visibility lands in the post chain's AO target so Composite samples
+// it like GTAO/SSAO. No temporal history is read or written.
 //
 // The prepass derives view-space normals from the full-resolution scene depth
 // so the path needs no G-buffer and no MRT pipeline variants; geometry shaders
@@ -96,7 +95,7 @@ Cortao_State :: struct {
 	// from the color-render-target AO so no render target needs STORAGE_BIT.
 	ao_out:            Post_Target,
 
-	// 24x24x16 R16_UNORM occluder lookup table.
+	// 24x24x16 R16_UINT occluder lookup table.
 	lut_handle: Gpu_Image_Handle,
 	lut_view:   vk.ImageView,
 
@@ -188,35 +187,37 @@ cortao_write_set :: proc() -> bool {
 
 	depth_sampler: vk.Sampler
 	if s, ok := VULKAN_SAMPLER_MAP[chain.post_depth_sampler]; ok do depth_sampler = s
-	raw_sampler: vk.Sampler
-	if s, ok := VULKAN_SAMPLER_MAP[chain.post_sampler]; ok do raw_sampler = s
 	if depth_sampler == {} || st.packed_sampler == {} || st.lut_sampler == {} do return false
 
-	bindings := [11]u32{0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
-	types := [11]vk.DescriptorType{
+	bindings := [12]u32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+	types := [12]vk.DescriptorType{
 		.COMBINED_IMAGE_SAMPLER,
+		.STORAGE_IMAGE,
 		.STORAGE_IMAGE, .STORAGE_IMAGE, .STORAGE_IMAGE, .STORAGE_IMAGE, .STORAGE_IMAGE, .STORAGE_IMAGE,
 		.COMBINED_IMAGE_SAMPLER,
 		.COMBINED_IMAGE_SAMPLER,
 		.COMBINED_IMAGE_SAMPLER,
 		.STORAGE_IMAGE,
 	}
-	infos: [11]vk.DescriptorImageInfo
+	infos: [12]vk.DescriptorImageInfo
 	infos[0] = {sampler = depth_sampler, imageView = depth_view, imageLayout = .DEPTH_STENCIL_READ_ONLY_OPTIMAL}
+	// Main writes raw AO here; the filter samples the same image via binding 10.
+	infos[1] = {sampler = {}, imageView = st.raw_ao.view, imageLayout = .GENERAL}
 	for i in 0 ..< int(CORTAO_PACKED_MIPS) {
-		infos[1 + i] = {
+		infos[2 + i] = {
 			sampler     = {},
 			imageView   = st.packed_mip_views[i],
 			imageLayout = .GENERAL,
 		}
 	}
-	infos[7] = {sampler = st.packed_sampler, imageView = st.packed_full_view, imageLayout = .GENERAL}
-	infos[8] = {sampler = st.lut_sampler, imageView = st.lut_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL}
-	infos[9] = {sampler = raw_sampler, imageView = st.raw_ao.view, imageLayout = .GENERAL}
-	infos[10] = {sampler = {}, imageView = st.ao_out.view, imageLayout = .GENERAL}
+	infos[8] = {sampler = st.packed_sampler, imageView = st.packed_full_view, imageLayout = .GENERAL}
+	infos[9] = {sampler = st.lut_sampler, imageView = st.lut_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL}
+	// Filter gathers raw AO with the same nearest/border-zero sampler as the packed data.
+	infos[10] = {sampler = st.packed_sampler, imageView = st.raw_ao.view, imageLayout = .GENERAL}
+	infos[11] = {sampler = {}, imageView = st.ao_out.view, imageLayout = .GENERAL}
 
-	writes: [11]vk.WriteDescriptorSet
-	for i in 0 ..< 11 {
+	writes: [12]vk.WriteDescriptorSet
+	for i in 0 ..< 12 {
 		writes[i] = vk.WriteDescriptorSet {
 			sType           = .WRITE_DESCRIPTOR_SET,
 			dstSet          = st.set,
@@ -235,9 +236,10 @@ cortao_write_set :: proc() -> bool {
 cortao_create_targets :: proc() -> bool {
 	st := cortao_state()
 	chain := &BF_GPU_STATE.vulkan.post_chain
-	extent := chain.ao.extent
+	// CORTAO expects the packed grid to match the depth buffer resolution;
+	// running at the internal render extent keeps every fetch texel-aligned.
+	extent := chain.render_extent
 	if extent.width == 0 || extent.height == 0 do return false
-	if chain.ao.view == {} do return false
 
 	w := max(extent.width, 1)
 	h := max(extent.height, 1)
@@ -410,9 +412,10 @@ vulkan_cortao_init :: proc() -> bool {
 	}
 	st.lut_sampler = lut_sampler
 
-	// Occluder lookup table: 24x24x16 R16_UNORM array.
+	// Occluder lookup table: 24x24x16 R16_UINT array. The raw 16-bit ray masks
+	// are sampled directly as uint, matching the reference LUT payload.
 	lut_image_desc := image_description_default(
-		.R16_Unorm,
+		.R16_Uint,
 		{width = CORTAO_LUT_SIZE, height = CORTAO_LUT_SIZE},
 		{.Sampled, .Transfer_Dst},
 	)
@@ -430,7 +433,7 @@ vulkan_cortao_init :: proc() -> bool {
 		vulkan_cortao_shutdown()
 		return false
 	}
-	lut_view_desc := image_view_description_default(lut_handle, .View_2D_Array, .R16_Unorm)
+	lut_view_desc := image_view_description_default(lut_handle, .View_2D_Array, .R16_Uint)
 	lut_view_desc.base_mip = 0
 	lut_view_desc.mip_count = 1
 	lut_view_desc.base_layer = 0
@@ -456,8 +459,9 @@ vulkan_cortao_init :: proc() -> bool {
 	}
 
 	// Descriptor set layout / pool / set shared by all three passes.
-	bindings := [11]vk.DescriptorSetLayoutBinding {
+	bindings := [12]vk.DescriptorSetLayoutBinding {
 		{binding = 0, descriptorType = .COMBINED_IMAGE_SAMPLER, descriptorCount = 1, stageFlags = {.COMPUTE}},
+		{binding = 1, descriptorType = .STORAGE_IMAGE,          descriptorCount = 1, stageFlags = {.COMPUTE}},
 		{binding = 2, descriptorType = .STORAGE_IMAGE,          descriptorCount = 1, stageFlags = {.COMPUTE}},
 		{binding = 3, descriptorType = .STORAGE_IMAGE,          descriptorCount = 1, stageFlags = {.COMPUTE}},
 		{binding = 4, descriptorType = .STORAGE_IMAGE,          descriptorCount = 1, stageFlags = {.COMPUTE}},
@@ -481,7 +485,7 @@ vulkan_cortao_init :: proc() -> bool {
 	}
 	pool_sizes := [2]vk.DescriptorPoolSize {
 		{type = .COMBINED_IMAGE_SAMPLER, descriptorCount = 4},
-		{type = .STORAGE_IMAGE,          descriptorCount = 7},
+		{type = .STORAGE_IMAGE,          descriptorCount = 8},
 	}
 	pool_info := vk.DescriptorPoolCreateInfo {
 		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
@@ -618,12 +622,13 @@ vulkan_cortao_record :: proc(
 		}
 	}
 
-	// Previous frame's composite sampled AO; make sure this frame's compute
-	// writes and reads are ordered after it.
+	// Previous frame's composite sampled AO and previous compute passes wrote
+	// packed/raw targets; make sure this frame's compute reads and writes are
+	// ordered after both.
 	barrier := vk.MemoryBarrier2 {
 		sType         = .MEMORY_BARRIER_2,
 		srcStageMask  = {.FRAGMENT_SHADER, .COMPUTE_SHADER},
-		srcAccessMask = {.SHADER_READ},
+		srcAccessMask = {.SHADER_READ, .SHADER_WRITE},
 		dstStageMask  = {.COMPUTE_SHADER},
 		dstAccessMask = {.SHADER_READ, .SHADER_WRITE},
 	}
@@ -688,7 +693,8 @@ vulkan_cortao_record :: proc(
 	vk.CmdDispatch(cmd, (st.width + 15) / 16, (st.height + 15) / 16, 1)
 	post_chain_compute_barrier(cmd)
 
-	// Filter: spatial edge-aware blur into CORTAO's sampled AO target.
+	// Filter: sparse gather-based edge-aware blur into CORTAO's sampled AO target.
+	// Each thread covers a 2x2 pixel block, so an 8x8 workgroup owns 16x16 pixels.
 	pc_filter := PC_Cortao_Filter {
 		width              = st.width,
 		height             = st.height,
@@ -698,7 +704,7 @@ vulkan_cortao_record :: proc(
 	vk.CmdBindPipeline(cmd, .COMPUTE, pipeline_filter)
 	vulkan_descriptor_bind_classic_sets(cmd, .COMPUTE, layout_filter, 0, 1, &sets[0])
 	vk.CmdPushConstants(cmd, layout_filter, {.COMPUTE}, 0, u32(size_of(pc_filter)), transmute([^]u8)&pc_filter)
-	vk.CmdDispatch(cmd, (st.width + 7) / 8, (st.height + 7) / 8, 1)
+	vk.CmdDispatch(cmd, (st.width + 15) / 16, (st.height + 15) / 16, 1)
 
 	// Publish AO to the composite fragment shader.
 	vulkan_image_barrier(

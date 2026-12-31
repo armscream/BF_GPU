@@ -1028,6 +1028,7 @@ vulkan_upload_scene :: proc(
 	frame.frame_ctx.shadow_cascade_buffer_addr = vulkan_shadow_cascade_buffer_addr(fid)
 	frame.frame_ctx.shadow_pcf_taps = BF_GPU_STATE.module.settings.shadow_pcf_taps
 	frame.frame_ctx.shadow_enabled = VULKAN_SHADOW_STATE.initialized && VULKAN_SHADOW_STATE.pipeline != nil ? 1 : 0
+	frame.frame_ctx.has_dynamic_shadow_casters = shadow_has_dynamic_map_samples() ? 1 : 0
 	if indirect_count_compaction_active(frame) {
 		frame.frame_ctx.compact_descriptor_buffer_addr =
 			frame.buffers[Gpu_Buffer_Kind.Global_Compact_Indirect_Command_Descriptor].device_addr

@@ -393,8 +393,10 @@ Chunk_Plan :: struct {
 	// copies the base entries verbatim and re-resolves only this tail.
 	prev_spill_count: u32,
 
-	// Emitted chunk bounds: the exact grid cell, expanded only for instances that
-	// span too many cells to be listed in each one.
+	// Emitted chunk bounds: the exact grid cell expanded to cover every accepted
+	// member's world AABB, so chunk culling can never reject geometry the chunk
+	// owns (including a map whose single chunk sits in one cell while its model
+	// spans several).
 	render_bounds: mth.AABB,
 	// Fresh cross-cell spill entries, resolved to render slots during merge and
 	// laid out at [spill_first, spill_first + spill_count).
@@ -948,10 +950,9 @@ spill_fill_visit :: proc(user: rawptr, target_index: int) {
 // assignment deterministic regardless of how the parallel pass was scheduled.
 //
 // Multi-cell membership: an instance is listed in every cell its world AABB
-// overlaps, so a chunk's own bounds stay the exact grid cell. Duplicates across
-// cells are collapsed at draw time by the GPU claim buffer. Oversized finite
-// instances are listed by each emitted cell's exact bounds; only non-finite
-// instances keep content-expanded home bounds.
+// overlaps. Duplicates across cells are collapsed at draw time by the GPU claim
+// buffer. Each emitted chunk's bounds are widened to cover its members so chunk
+// culling stays conservative even when the overlapping cells are not streamed.
 extraction_merge :: proc(
 	scene: ^Render_Scene,
 	src: ^Extraction_Source,
@@ -995,17 +996,17 @@ extraction_merge :: proc(
 		}
 	}
 
-	// Phase 2: count fresh cross-cell spills. Only a non-finite instance
-	// expands its home chunk's bounds.
+	// Phase 2: count fresh cross-cell spills and widen each chunk's cull bounds
+	// to cover its members.
 	if chunk_size > 0 {
 		for &chunk in plan.chunks {
 			if chunk.skip || !chunk.emit do continue
 			for k in 0 ..< chunk.accepted {
 				staged := &plan.staging[chunk.first + k]
-				finite := spill_visit_targets(plan, chunk.id, staged, chunk_size, plan, spill_count_visit)
-				if !finite {
-					chunk.render_bounds = aabb_union(chunk.render_bounds, staged.bounds)
-				}
+				// The chunk is the only render entry for a member whose other
+				// cells are not streamed, so its bounds must contain the member.
+				chunk.render_bounds = aabb_union(chunk.render_bounds, staged.bounds)
+				_ = spill_visit_targets(plan, chunk.id, staged, chunk_size, plan, spill_count_visit)
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 // Pins multi-cell chunk membership: an instance whose AABB crosses a cell
-// boundary is listed under every visible cell it overlaps, chunk bounds stay the
-// exact grid cell, and the chunk cache keeps spill entries across frames.
+// boundary is listed under every visible cell it overlaps, each emitting
+// chunk's cull bounds cover its members, and the chunk cache keeps spill entries
+// across frames.
 
 package BF_GPU
 
@@ -130,8 +131,11 @@ oversized_finite_instance_is_listed_by_visible_chunk_overlap :: proc(t: ^testing
 	_ = extraction_merge(&scene, &src, &plan)
 
 	testing.expect_value(t, len(scene.chunks), 3)
-	// No content-expanded fallback: every chunk keeps its exact grid cell.
-	testing.expect_value(t, scene.chunks[0].bounds, a_bounds)
+	// The owning chunk widens to cover its member; empty spill-only cells keep
+	// their grid cell.
+	owner_bounds := a_bounds
+	owner_bounds.max.x = max(owner_bounds.max.x, bounds.max.x)
+	testing.expect_value(t, scene.chunks[0].bounds, owner_bounds)
 	testing.expect_value(t, scene.chunks[1].bounds, b_bounds)
 	testing.expect_value(t, scene.chunks[2].bounds, d_bounds)
 
@@ -221,7 +225,7 @@ new_chunk_pulls_spills_from_skipped_neighbor_without_full_walk :: proc(t: ^testi
 }
 
 @(test)
-straddling_instance_is_listed_in_every_cell_and_bounds_stay_exact :: proc(t: ^testing.T) {
+straddling_instance_is_listed_in_every_cell_and_bounds_cover_members :: proc(t: ^testing.T) {
 	world, _ := extract_test_world(t)
 	if world == nil do return
 	defer ECS.world_destroy(world)
@@ -278,8 +282,11 @@ straddling_instance_is_listed_in_every_cell_and_bounds_stay_exact :: proc(t: ^te
 	_ = extraction_merge(&scene, &src, &plan)
 
 	testing.expect_value(t, len(scene.chunks), 2)
-	// Chunk bounds remain the exact grid cells.
-	testing.expect_value(t, scene.chunks[0].bounds, a_bounds)
+	// Cell A widens to cover its straddling member; cell B keeps its grid cell
+	// because its own member lies inside it.
+	owner_bounds := a_bounds
+	owner_bounds.max.x = max(owner_bounds.max.x, crossing.max.x)
+	testing.expect_value(t, scene.chunks[0].bounds, owner_bounds)
 	testing.expect_value(t, scene.chunks[1].bounds, b_bounds)
 
 	// Cell A owns entity 0. Cell B owns entity 1 and also lists the straddling

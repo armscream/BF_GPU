@@ -47,6 +47,10 @@ uint cortao_hash(uint n) {
     return n * (n ^ (n >> 15u));
 }
 
+uvec2 cortao_hash(uvec2 n) {
+    return n * (n ^ (n >> 15u));
+}
+
 uvec2 cortao_unpack16(uint x) {
     return uvec2(x & 0xFFFFu, x >> 16u);
 }

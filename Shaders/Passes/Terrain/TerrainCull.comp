@@ -147,7 +147,7 @@ void main() {
 		// AABB frustum test: tighter than a bounding sphere for these wide, flat
 		// terrain leaves, so chunks straddling a plane (e.g. behind the near plane)
 		// are rejected instead of surviving on their sphere.
-		if (useFrustum && TestAABBFrustum(bmin, bmax, camera.frustum) == INTERSECTION_OUTSIDE) {
+		if (useFrustum && TestAABBFrustum(bmin, bmax, camera.eye.xyz, camera.frustum) == INTERSECTION_OUTSIDE) {
         			atomicAdd(sRejected, 1u);
         			continue;
         		}

@@ -271,9 +271,11 @@ Renderer_Diagnostics :: struct {
 		selected: [LOD_BUCKET_COUNT]Stage_Timing,
 	},
 	indirect: struct {
+		// Live non-pending instances per pipeline, not draw calls.
 		traditional_cmds: Stage_Timing,
 		meshlet_cmds:     Stage_Timing,
 		total_cmds:       Stage_Timing,
+		// Submitted geometry draw calls (compacted draws, or the host fallback).
 		draw_calls:       Stage_Timing,
 		// Compaction shape: draw group table rows, reserved instance slots, live
 		// instances mapped onto the table.
@@ -738,7 +740,6 @@ diag_record_extraction :: proc(frame_index: u64, stats: ^Extraction_Stats) {
 	d := &BF_GPU_STATE.diagnostics
 	diag_record_scalar(&d.visible.chunks,           frame_index, u64(stats.chunks_visited))
 	diag_record_scalar(&d.visible.models,           frame_index, u64(stats.entities_visited))
-	diag_record_scalar(&d.indirect.draw_calls,      frame_index, u64(stats.instances_retained))
 	diag_record_scalar(&d.visible.pending_assets,   frame_index, u64(stats.pending_assets))
 
 	// Change-set shape and sub-stage cost. A frame with all three sets empty is
@@ -772,6 +773,7 @@ diag_record_gpu_scene :: proc(frame_index: u64, gpu: ^GPU_Scene) {
 	diag_record_scalar(&d.indirect.traditional_cmds,frame_index, u64(gpu.frame_traditional_cmd_count))
 	diag_record_scalar(&d.indirect.meshlet_cmds,    frame_index, u64(gpu.frame_meshlet_cmd_count))
 	diag_record_scalar(&d.indirect.total_cmds,      frame_index, u64(gpu.frame_indirect_cmd_count))
+	diag_record_scalar(&d.indirect.draw_calls,      frame_index, u64(gpu_scene_draw_call_count(gpu)))
 	diag_record_scalar(&d.indirect.compact_groups,  frame_index, u64(gpu.frame_draw_group_count))
 	diag_record_scalar(&d.indirect.compact_instances, frame_index, u64(gpu.frame_draw_group_instance_slots))
 	diag_record_scalar(&d.indirect.mapped_instances, frame_index, u64(gpu.frame_instance_group_count))

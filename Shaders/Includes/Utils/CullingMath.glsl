@@ -45,6 +45,10 @@ uint TestSphereFrustum(vec3 center, float radius, vec4 planes[6]) {
     return isIntersecting ? INTERSECTION_INTERSECT : INTERSECTION_INSIDE;
 }
 
+bool BfPointInsideAABB(vec3 p, vec3 aabbMin, vec3 aabbMax) {
+    return all(greaterThanEqual(p, aabbMin)) && all(lessThanEqual(p, aabbMax));
+}
+
 uint TestAABBFrustum(vec3 aabbMin, vec3 aabbMax, vec4 planes[6]) {
     vec3 extents = (aabbMax - aabbMin) * 0.5;
     vec3 center = (aabbMax + aabbMin) * 0.5;
@@ -62,6 +66,13 @@ uint TestAABBFrustum(vec3 aabbMin, vec3 aabbMax, vec4 planes[6]) {
         if (dist < re) isIntersecting = true;
     }
     return isIntersecting ? INTERSECTION_INTERSECT : INTERSECTION_INSIDE;
+}
+
+uint TestAABBFrustum(vec3 aabbMin, vec3 aabbMax, vec3 eye, vec4 planes[6]) {
+    // A box the camera is inside can never be outside the frustum, regardless of
+    // plane precision or a near plane that cuts through the box.
+    if (BfPointInsideAABB(eye, aabbMin, aabbMax)) return INTERSECTION_INSIDE;
+    return TestAABBFrustum(aabbMin, aabbMax, planes);
 }
 
 bool TestSphereSphere(vec3 centerA, float radiusA, vec3 centerB, float radiusB) {
@@ -252,10 +263,11 @@ uint TestSphereFrustum(vec3 center, float radius, CameraComponent camera) {
 }
 
 uint TestAABBFrustum(vec3 aabbMin, vec3 aabbMax, CameraComponent camera) {
-    return TestAABBFrustum(aabbMin, aabbMax, camera.frustum);
+    return TestAABBFrustum(aabbMin, aabbMax, camera.eye.xyz, camera.frustum);
 }
 
 uint TestFrustum(vec3 center, float radius, vec3 aabbMin, vec3 aabbMax, CameraComponent camera) {
+    if (BfPointInsideAABB(camera.eye.xyz, aabbMin, aabbMax)) return INTERSECTION_INSIDE;
     return TestFrustum(center, radius, aabbMin, aabbMax, camera.frustum);
 }
 
@@ -264,13 +276,14 @@ uint TestSphereFrustum(GpuMeshCollider collider, CameraComponent camera) {
 }
 
 uint TestAABBFrustum(GpuMeshCollider collider, CameraComponent camera) {
-    return TestAABBFrustum(collider.aabbMin, collider.aabbMax, camera.frustum);
+    return TestAABBFrustum(collider.aabbMin, collider.aabbMax, camera.eye.xyz, camera.frustum);
 }
 
 uint TestFrustum(GpuMeshCollider collider, CameraComponent camera) {
+    if (BfPointInsideAABB(camera.eye.xyz, collider.aabbMin, collider.aabbMax)) return INTERSECTION_INSIDE;
     uint sphereResult = TestSphereFrustum(collider.center, collider.radius, camera.frustum);
     if (sphereResult != INTERSECTION_INTERSECT) return sphereResult;
-    return TestAABBFrustum(collider.aabbMin, collider.aabbMax, camera.frustum);
+    return TestAABBFrustum(collider.aabbMin, collider.aabbMax, camera.eye.xyz, camera.frustum);
 }
 
 // CullCamera (half-size view) wrappers for the geometry culling passes.
@@ -279,10 +292,11 @@ uint TestSphereFrustum(vec3 center, float radius, CullCamera camera) {
 }
 
 uint TestAABBFrustum(vec3 aabbMin, vec3 aabbMax, CullCamera camera) {
-    return TestAABBFrustum(aabbMin, aabbMax, camera.frustum);
+    return TestAABBFrustum(aabbMin, aabbMax, camera.eye.xyz, camera.frustum);
 }
 
 uint TestFrustum(vec3 center, float radius, vec3 aabbMin, vec3 aabbMax, CullCamera camera) {
+    if (BfPointInsideAABB(camera.eye.xyz, aabbMin, aabbMax)) return INTERSECTION_INSIDE;
     return TestFrustum(center, radius, aabbMin, aabbMax, camera.frustum);
 }
 
@@ -291,13 +305,14 @@ uint TestSphereFrustum(GpuMeshCollider collider, CullCamera camera) {
 }
 
 uint TestAABBFrustum(GpuMeshCollider collider, CullCamera camera) {
-    return TestAABBFrustum(collider.aabbMin, collider.aabbMax, camera.frustum);
+    return TestAABBFrustum(collider.aabbMin, collider.aabbMax, camera.eye.xyz, camera.frustum);
 }
 
 uint TestFrustum(GpuMeshCollider collider, CullCamera camera) {
+    if (BfPointInsideAABB(camera.eye.xyz, collider.aabbMin, collider.aabbMax)) return INTERSECTION_INSIDE;
     uint sphereResult = TestSphereFrustum(collider.center, collider.radius, camera.frustum);
     if (sphereResult != INTERSECTION_INTERSECT) return sphereResult;
-    return TestAABBFrustum(collider.aabbMin, collider.aabbMax, camera.frustum);
+    return TestAABBFrustum(collider.aabbMin, collider.aabbMax, camera.eye.xyz, camera.frustum);
 }
 
 // Dirlight Wrapper Overloads 

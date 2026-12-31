@@ -11,6 +11,8 @@ import "core:log"
 import "core:math"
 import "core:os"
 import "core:simd"
+import "core:strconv"
+import "core:strings"
 import "core:time"
 import Core "../../Core"
 import mth "../../Core/BF_Math"
@@ -545,6 +547,8 @@ GPU_Scene :: struct {
 	// Camera entity culling resolves: active camera, or a synthetic frozen entity
 	// while the CullingBounds snapshot is pinned.
 	frame_cull_camera_entity:   u32,
+	// Live non-pending instances per pipeline (one per instance, not draw calls;
+	// use gpu_scene_draw_call_count for submitted draws).
 	frame_traditional_cmd_count: u32,
 	frame_meshlet_cmd_count:     u32,
 	frame_indirect_cmd_count:    u32,
@@ -554,12 +558,15 @@ GPU_Scene :: struct {
 	cpu_bridge_stats:            Cpu_Bridge_Stats,
 	cpu_bridge_cache:            Cpu_Bridge_Cache,
 	cpu_bridge_structure:        Cpu_Bridge_Structure,
-	// Indirect draws by (domain, pipeline); sum to frame_indirect_cmd_count.
+	// Host draw groups by (domain, pipeline), rebuilt from live instances; not
+	// visibility-culled, so they upper-bound the submitted draws.
 	frame_indirect_draw_traditional: u32,
 	frame_indirect_draw_meshlet:     u32,
 	// Non-empty bucket counts pushed into .Global_Draw_Count.
 	frame_traditional_draw_count: u32,
 	frame_meshlet_draw_count:     u32,
+	// Non-empty sparse indirect commands under CPU visibility.
+	frame_cpu_visible_draw_count: u32,
 	// Compaction inputs: draw group row count and instance range sum.
 	frame_draw_group_count:          u32,
 	frame_draw_group_instance_slots: u32,
@@ -1464,10 +1471,12 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		// Force rebuild when selected again (GPU path may have written other data).
 		gpu.cpu_bridge_cache.valid = false
 		gpu.cpu_bridge_stats = {}
+		gpu.frame_cpu_visible_draw_count = 0
 		return
 	}
 	if len(gpu.indirect_commands) == 0 {
 		gpu.cpu_bridge_stats = {}
+		gpu.frame_cpu_visible_draw_count = 0
 		return
 	}
 
@@ -1585,6 +1594,7 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 			// chunk.bounds covers any member crossing the cell, so the coarse test is
 			// authoritative for every chunk.
 			if use_frustum &&
+			   !sphere_contains_point(chunk_bounds.centre, chunk_bounds.radius, eye) &&
 			   sphere_outside_frustum_cpu(chunk_bounds.centre, chunk_bounds.radius, frustum) {
 				gpu.cpu_bridge_stats.chunks_culled += 1
 				continue
@@ -1613,7 +1623,9 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 			if model_alloc.mesh_alloc_count < ASSET_LOD_SLOTS do continue
 
 			instance_bounds := gpu.culling[slot].bounds
-			if use_frustum && sphere_outside_frustum_cpu(instance_bounds.centre, instance_bounds.radius, frustum) {
+			if use_frustum &&
+			   !sphere_contains_point(instance_bounds.centre, instance_bounds.radius, eye) &&
+			   sphere_outside_frustum_cpu(instance_bounds.centre, instance_bounds.radius, frustum) {
 				gpu.cpu_bridge_stats.instances_culled += 1
 				continue
 			}
@@ -1688,7 +1700,9 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 
 				// A fully-inside instance cannot have a mesh culled by the frustum,
 				// so skip per-mesh plane tests.
-				if use_frustum && !instance_inside && has_collider && sphere_outside_frustum_cpu(world_center, world_radius, frustum) {
+				if use_frustum && !instance_inside && has_collider &&
+				   !sphere_contains_point(world_center, world_radius, eye) &&
+				   sphere_outside_frustum_cpu(world_center, world_radius, frustum) {
 					gpu.cpu_bridge_stats.meshes_culled += 1
 					continue
 				}
@@ -1761,7 +1775,8 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 							}
 							inst_center := mat4_transform_point(transform, local_center)
 							inst_radius := mth.vec3_len(local_half) * instance_scale
-							if use_frustum && sphere_outside_frustum_cpu(inst_center, inst_radius, frustum) {
+							if use_frustum && !sphere_contains_point(inst_center, inst_radius, eye) &&
+							   sphere_outside_frustum_cpu(inst_center, inst_radius, frustum) {
 								gpu.cpu_bridge_stats.meshes_culled += 1
 								continue
 							}
@@ -1855,10 +1870,15 @@ gpu_scene_build_cpu_visibility :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 		}
 	}
 
+	visible_draws: u32 = 0
 	for count, i in counts {
-		if count > 0 do gpu.indirect_commands[i].instance_count = count
+		if count > 0 {
+			gpu.indirect_commands[i].instance_count = count
+			visible_draws += 1
+		}
 	}
 	gpu.frame_traditional_draw_count = draw_count
+	gpu.frame_cpu_visible_draw_count = visible_draws
 	gpu.cpu_bridge_cache = Cpu_Bridge_Cache{valid = true, key = key}
 }
 
@@ -2204,6 +2224,16 @@ gpu_scene_update_cameras :: proc(gpu: ^GPU_Scene, scene: ^Render_Scene) {
 	gpu.frame_active_camera = scene.active_camera
 	gpu.frame_main_camera_entity = u32(scene.main_camera_entity.ix)
 	gpu.frame_active_camera_entity = u32(scene.active_camera_entity.ix)
+	if offset, has_offset := test_camera_offset(); has_offset {
+		if scene.active_camera != INVALID_INDEX && int(scene.active_camera) < len(gpu.cameras.data) {
+			translate_gpu_camera(&gpu.cameras.data[scene.active_camera], offset)
+		}
+		if scene.main_camera != INVALID_INDEX &&
+		   scene.main_camera != scene.active_camera &&
+		   int(scene.main_camera) < len(gpu.cameras.data) {
+			translate_gpu_camera(&gpu.cameras.data[scene.main_camera], offset)
+		}
+	}
 
 	max_entity: u32 = 0
 	for camera in scene.cameras {
@@ -2256,6 +2286,55 @@ gpu_camera_from_render_camera :: proc(camera: Render_Camera) -> Gpu_Camera {
 	out.params = mth.Vec4{camera.near_plane, camera.far_plane, 0, 0}
 	out.frustum = frustum_planes_from_view_proj(camera.view_projection_matrix)
 	return out
+}
+
+// Test-only camera translation hook for scripted shadow-stability captures:
+// BF_GPU_TEST_CAMERA_OFFSET="x,y,z" translates the active camera (world units).
+@(private = "file")
+TEST_CAMERA_OFFSET_READ: bool
+@(private = "file")
+TEST_CAMERA_OFFSET_ENABLED: bool
+@(private = "file")
+TEST_CAMERA_OFFSET: mth.Vec3
+
+@(private = "file")
+test_camera_offset :: proc() -> (offset: mth.Vec3, enabled: bool) {
+	if !TEST_CAMERA_OFFSET_READ {
+		TEST_CAMERA_OFFSET_READ = true
+		env := os.get_env_alloc("BF_GPU_TEST_CAMERA_OFFSET", context.temp_allocator)
+		if len(env) > 0 {
+			parts := strings.split(env, ",", context.temp_allocator)
+			if len(parts) == 3 {
+				x, x_ok := strconv.parse_f32(parts[0])
+				y, y_ok := strconv.parse_f32(parts[1])
+				z, z_ok := strconv.parse_f32(parts[2])
+				if x_ok && y_ok && z_ok {
+					TEST_CAMERA_OFFSET = mth.Vec3{x, y, z}
+					TEST_CAMERA_OFFSET_ENABLED = true
+				}
+			}
+		}
+	}
+	return TEST_CAMERA_OFFSET, TEST_CAMERA_OFFSET_ENABLED
+}
+
+@(private = "file")
+translate_gpu_camera :: proc(cam: ^Gpu_Camera, delta: mth.Vec3) {
+	if cam == nil do return
+	// Moving the camera by +delta is the world transform T(-delta) applied in
+	// view space: view' = view * T(-delta).
+	t := mth.MAT4_IDENTITY
+	t[12] = -delta.x
+	t[13] = -delta.y
+	t[14] = -delta.z
+	cam.view = mat4_mul(cam.view, t)
+	cam.view_proj_vulkan = mat4_mul(cam.proj_vulkan, cam.view)
+	if inv, ok := mat4_inverse(cam.view); ok do cam.view_inv = inv
+	if inv, ok := mat4_inverse(cam.view_proj_vulkan); ok do cam.view_proj_vulkan_inv = inv
+	cam.eye = mth.Vec4{cam.eye.x + delta.x, cam.eye.y + delta.y, cam.eye.z + delta.z, 1}
+	for &plane in cam.frustum {
+		plane.w += plane.x * delta.x + plane.y * delta.y + plane.z * delta.z
+	}
 }
 
 // Frame state: whole-pool rebuild is cheaper than dirty tracking.
@@ -2452,6 +2531,29 @@ gpu_scene_update_counts :: proc(
 	gpu.frame_static_transforms = scene.static_count
 	gpu.frame_instance_slots = u32(len(scene.instances))
 	gpu.frame_pending_assets = scene.pending_asset_count
+}
+
+// gpu_scene_draw_call_count returns the geometry draw calls submitted for the
+// frame (indirect commands, not instances). GPU culling compacts visible
+// instances into the compact draw list and its count is read back one frame
+// late; until that first sample, and on the non-compaction paths (CPU bridge,
+// meshlet), it falls back to the host command / draw-group counts.
+gpu_scene_draw_call_count :: proc(gpu: ^GPU_Scene) -> u32 {
+	if gpu == nil do return 0
+	if gpu.cpu_visibility do return gpu.frame_cpu_visible_draw_count
+	if gpu.settings.mesh_shaders do return gpu.frame_indirect_draw_meshlet
+	if gpu.frame_draw_group_count == 0 do return 0
+	if draws, ok := vulkan_compact_count_latest(); ok do return draws
+	return gpu.frame_indirect_draw_traditional
+}
+
+// gpu_scene_visible_instance_count returns the instances that survived culling
+// this frame (GPU counters when available, CPU bridge / frustum mirror
+// otherwise).
+gpu_scene_visible_instance_count :: proc(gpu: ^GPU_Scene) -> u32 {
+	if gpu == nil do return 0
+	if gpu.cpu_visibility do return gpu.cpu_bridge_stats.instances_visible
+	return gpu.frame_culling.model_visible
 }
 
 // Host-side estimate for .Global_Draw_Count: buckets with a live, non-pending
@@ -3052,6 +3154,15 @@ cpu_frustum_sphere_distances :: #force_inline proc(centre: mth.Vec3, f: Cpu_Frus
 sphere_outside_frustum_cpu :: #force_inline proc(centre: mth.Vec3, radius: f32, f: Cpu_Frustum) -> bool {
 	d := cpu_frustum_sphere_distances(centre, f)
 	return simd.reduce_min(d) < -radius
+}
+
+// Mirrors the shader's camera-inside-AABB guard: a sphere enclosing the eye may
+// cross the near plane, so the plane-only test is not trustworthy for it.
+sphere_contains_point :: #force_inline proc(centre: mth.Vec3, radius: f32, p: mth.Vec3) -> bool {
+	dx := p.x - centre.x
+	dy := p.y - centre.y
+	dz := p.z - centre.z
+	return dx * dx + dy * dy + dz * dz <= radius * radius
 }
 
 sphere_inside_frustum_cpu :: #force_inline proc(centre: mth.Vec3, radius: f32, f: Cpu_Frustum) -> bool {

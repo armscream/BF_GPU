@@ -36,9 +36,9 @@ layout(push_constant) uniform PushConstants {
     CortaoMainPC pc;
 };
 
+layout(set = 0, binding = 1, r8) uniform image2D rawAO;
 layout(set = 0, binding = 8) uniform usampler2D packedFull;
-layout(set = 0, binding = 9) uniform sampler2DArray occluderLut;
-layout(set = 0, binding = 11, r8) uniform image2D outputAO;
+layout(set = 0, binding = 9) uniform usampler2DArray occluderLut;
 
 const ivec2 CORTAO_LUT_SIZE = ivec2(24, 24);
 
@@ -47,17 +47,23 @@ uint load_occluder_bits(vec2 sphereMap, float radius) {
     ivec2 xy = clamp(ivec2(floor(uv * vec2(CORTAO_LUT_SIZE))), ivec2(0), CORTAO_LUT_SIZE - 1);
     float z = clamp(radius * 0.70710678, 0.0, 0.9999);
     int layer = clamp(int(floor(z * 16.0)), 0, 15);
-    float v = texelFetch(occluderLut, ivec3(xy, layer), 0).r;
-    return uint(v * 65535.0 + 0.5);
+    return texelFetch(occluderLut, ivec3(xy, layer), 0).r;
 }
 
-float linear_to_hardware_depth(float linear, float nearZ, float farZ) {
-    float clamped = clamp(linear, nearZ, farZ);
-    return (farZ - (nearZ * farZ) / max(clamped, 1e-5)) / max(farZ - nearZ, 1e-5);
+// Spreads the 16x16 workgroup's local invocations over a cache-friendly texel
+// pattern so neighbouring lanes read the same packed mip lines.
+uvec2 deinterleave(uint index) {
+    uvec2 p = uvec2(index, index) >> uvec2(0, 1);
+    p &= 0x5555u;
+    p = (p ^ (p >> 1u)) & 0x3333u;
+    p = (p ^ (p >> 2u)) & 0x0f0fu;
+    p = (p ^ (p >> 4u)) & 0x00ffu;
+    return p;
 }
 
 void main() {
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    uvec2 pixelCoords = gl_WorkGroupID.xy * gl_WorkGroupSize.xy + deinterleave(gl_LocalInvocationIndex);
+    ivec2 pixel = ivec2(pixelCoords);
     if (pixel.x >= int(pc.width) || pixel.y >= int(pc.height)) return;
 
     vec2 resolution = vec2(float(pc.width), float(pc.height));
@@ -66,21 +72,27 @@ void main() {
     uint packedCenter = texelFetch(packedFull, pixel, 0).r;
     float linearDepth = uintBitsToFloat(packedCenter);
     if (linearDepth <= 0.0) {
-        imageStore(outputAO, pixel, vec4(1.0, 0.0, 0.0, 1.0));
+        imageStore(rawAO, pixel, vec4(1.0, 0.0, 0.0, 1.0));
         return;
     }
 
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
     uint dense = ctx.data.activeCameraDense;
     if (dense == INVALID_INDEX) {
-        imageStore(outputAO, pixel, vec4(1.0, 0.0, 0.0, 1.0));
+        imageStore(rawAO, pixel, vec4(1.0, 0.0, 0.0, 1.0));
         return;
     }
     CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
 
     vec3 normal = cortao_decode_normal(packedCenter);
-    float hwDepth = linear_to_hardware_depth(linearDepth, pc.nearZ, pc.farZ);
-    vec3 viewPosition = ReconstructViewPosition(texCoords, hwDepth, cam.projVulkanInv);
+    // Linear depth unprojects directly to view space; no hardware-depth round
+    // trip or mat4 multiply is needed for the centre or the samples.
+    float invProjX = cam.projVulkanInv[0][0];
+    float invProjY = cam.projVulkanInv[1][1];
+    vec2 unprojectMul = vec2(2.0 * invProjX, 2.0 * invProjY);
+    vec2 unprojectAdd = vec2(-invProjX, -invProjY);
+    vec2 centerDir = texCoords * unprojectMul + unprojectAdd;
+    vec3 viewPosition = vec3(centerDir * linearDepth, -linearDepth);
 
     float projX = cam.projVulkan[0][0];
     float projY = cam.projVulkan[1][1];
@@ -92,7 +104,7 @@ void main() {
     float mipBias = log2(abs(projY) * pc.height * 0.5) + pc.mipBias;
     float inverseMaxSlope = 1.0 / max(pc.maxSlopeCompensation, 0.001);
 
-    uvec2 random = cortao_unpack16(cortao_hash(cortao_seed(uvec2(pixel)) + pc.randomSeed));
+    uvec2 random = cortao_hash(uvec2(cortao_seed(uvec2(pixel))) + uvec2(cortao_unpack16(pc.randomSeed)));
     float randomSampleRotation = float(random.x) * (CORTAO_PI2 / 4294967295.0);
     float offsetDither = float(random.y) * (1.0 / 4294967295.0);
     float randomTangentRotation = float(random.x ^ random.y ^ pc.randomSeed) * (CORTAO_PI2 / 4294967295.0);
@@ -162,8 +174,8 @@ void main() {
         float sampleDepth = uintBitsToFloat(packedData);
         if (sampleDepth <= 0.0) continue;
 
-        float sampleHwDepth = linear_to_hardware_depth(sampleDepth, pc.nearZ, pc.farZ);
-        vec3 sampleViewPos = ReconstructViewPosition(sampleCoords, sampleHwDepth, cam.projVulkanInv);
+        vec2 sampleDir = sampleCoords * unprojectMul + unprojectAdd;
+        vec3 sampleViewPos = vec3(sampleDir * sampleDepth, -sampleDepth);
         vec3 dPos = sampleViewPos - viewPosition;
 
         float lengthSqrd = dot(dPos, dPos);
@@ -184,7 +196,7 @@ void main() {
             occluderRadius *= mix(1.0, slopeCompensation, pc.backfaceBoost);
         }
 
-        vec3 hemisphereDirection = tangentSpaceTransform * direction;
+        vec3 hemisphereDirection = transpose(tangentSpaceTransform) * direction;
         float mul = inversesqrt(hemisphereDirection.z * 8.0 + 8.0);
         vec2 sphereMap = hemisphereDirection.xy * mul + 0.5;
         uint bits = load_occluder_bits(sphereMap, occluderRadius);
@@ -197,5 +209,5 @@ void main() {
     // Artistic controls mirror GTAO's intensity/power knobs.
     occlusion = pow(occlusion, max(pc.power, 0.0001));
     occlusion = clamp(1.0 - (1.0 - occlusion) * max(pc.intensity, 0.0), 0.0, 1.0);
-    imageStore(outputAO, pixel, vec4(occlusion, 0.0, 0.0, 1.0));
+    imageStore(rawAO, pixel, vec4(occlusion, 0.0, 0.0, 1.0));
 }

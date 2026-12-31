@@ -123,7 +123,7 @@ smaa_create_lut_target :: proc(
 @(private)
 smaa_create_resolution_targets :: proc() -> bool {
 	st := &SMAA_STATE
-	extent := vulkan_traditional_render_extent()
+	extent := post_chain_ldr_extent()
 	if extent.width == 0 || extent.height == 0 do return false
 
 	edges, edges_ok := post_chain_create_target(
@@ -475,7 +475,10 @@ vulkan_smaa_record :: proc(cmd: vk.CommandBuffer, image_index: u32, frame_addr: 
 
 	use_depth_edges := depth_edges && st.depth_bound && st.pipeline_edge_depth != nil
 
-	extent := chain.render_extent
+	extent := chain.ldr.extent
+	if extent.width == 0 || extent.height == 0 {
+		extent = chain.render_extent
+	}
 	if extent.width == 0 || extent.height == 0 do return false
 	pc := PC_Post_Pass {
 		frame_global_context_buffer_addr = frame_addr,

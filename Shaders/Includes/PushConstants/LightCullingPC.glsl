@@ -15,6 +15,8 @@ struct LightCullingPC {
     ForwardPlusTileCountBuffer tileCounts;
     uint tileLightCap;
     uint mode;
+    uint fallback;
+    uint pad0;
 };
 
 #endif

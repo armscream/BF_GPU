@@ -71,14 +71,23 @@ layout(buffer_reference, std430) readonly restrict buffer ShadowCompactionPC {
     uint layerCount;
     uint shadowClassCapacity;
     uint shadowDescriptorBase;
+    float farError;
 };
 
 layout(push_constant) uniform PushConstants {
     ShadowCompactionPC pc;
 };
 
+// Shadow-LOD error budget (in shadow-map texels): near cascades keep close to
+// the camera LOD, while the far camera cascade and far layer trade a little
+// silhouette accuracy for fewer caster vertices. The far budget comes from the
+// push constant so it can be A/B-tuned without recompiling shaders.
+#define SHADOW_LOD_FAR_LAYER_START      2u
+#define SHADOW_LOD_NEAR_ERROR_PIXELS    2.0
+
 uint bf_shadow_select_lod(
-    LodDescriptorBuffer lods, uint meshIndex, float projected, float radius, uint lodCount
+    LodDescriptorBuffer lods, uint meshIndex, float projected, float radius, uint lodCount,
+    float maxErrorPixels
 ) {
     uint count = min(max(lodCount, 1u), 4u);
     if (radius <= 0.0 || projected <= 0.0 || projected >= 50000.0) return 0u;
@@ -89,7 +98,7 @@ uint bf_shadow_select_lod(
         if (desc.indexCount == 0u) continue;
         float error = desc.targetError;
         if (error > 0.0) hasError = true;
-        if (error * projected <= 2.0) best = l;
+        if (error * projected <= maxErrorPixels) best = l;
     }
     return hasError ? best : 0u;
 }
@@ -177,8 +186,11 @@ void main() {
         if (mAlloc.lodCount > 1u && md.lodIndex + 1u < mAlloc.lodCount) {
             float texel = layer < 4u ? scb.data.texelWorld[layer] : scb.data.farParams.x;
             float projected = 2.0 * mc.radius / max(texel, 1e-5);
+            float errorBudget = layer >= SHADOW_LOD_FAR_LAYER_START
+                ? pc.farError : SHADOW_LOD_NEAR_ERROR_PIXELS;
             uint lod = bf_shadow_select_lod(
-                addrs.lodDescriptors, md.meshIndex, projected, mc.radius, mAlloc.lodCount);
+                addrs.lodDescriptors, md.meshIndex, projected, mc.radius, mAlloc.lodCount,
+                errorBudget);
             if (lod < md.lodIndex) lod = md.lodIndex;
             MeshAllocationInfo camSlice =
                 GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, dg.lodBase + md.lodIndex);

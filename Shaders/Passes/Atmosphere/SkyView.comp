@@ -30,7 +30,7 @@ void main() {
 
     vec2 res = vec2(float(pc.width), float(pc.height));
     vec2 uv = (vec2(pixel) + 0.5) / res;
-    float viewRadius = BF_PLANET_RADIUS + max(pc.cameraAltitude, 0.0);
+    float viewRadius = BF_PLANET_RADIUS + max(pc.cameraAltitude, BF_ATMO_MIN_ALTITUDE);
 
     float viewZenithCos;
     float lightViewCos;

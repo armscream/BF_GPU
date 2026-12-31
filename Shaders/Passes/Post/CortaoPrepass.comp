@@ -4,14 +4,12 @@
 // CORTAO prepass: packs linear view depth and a compact 10-bit view-space
 // normal into R32_UINT at mip 0, then decimates the same payload into the mip
 // chain so the main pass's scatter reads stay cache friendly. No temporal
-// history. The packed grid runs at the AO resolution (half the render extent);
-// the normal is derived from the full-resolution scene depth so the pass needs
-// no G-buffer and no MRT.
+// history. The packed grid runs at the internal render extent; the normal is
+// derived from scene depth so the pass needs no G-buffer and no MRT.
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/FrameGlobalContext.glsl"
 #include "../../Includes/Common/Camera.glsl"
-#include "../../Includes/Utils/DepthMath.glsl"
 #include "../../Includes/Common/Cortao.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -51,26 +49,43 @@ void main() {
     uint dense = ctx.data.activeCameraDense;
     if (dense != INVALID_INDEX) {
         CameraComponent cam = GET_CAMERA(ctx.data.cameraBufferAddr, dense);
+        ivec2 depthSize = textureSize(sceneDepth, 0);
         vec2 resolution = vec2(float(pc.width), float(pc.height));
-        vec2 uv = (vec2(pixel) + 0.5) / resolution;
-        float depth = textureLod(sceneDepth, uv, 0.0).r;
+        ivec2 depthCoords = clamp(
+            ivec2(floor((vec2(pixel) + 0.5) * vec2(depthSize) / resolution)),
+            ivec2(0),
+            depthSize - 1
+        );
+        float depth = texelFetch(sceneDepth, depthCoords, 0).r;
 
         if (depth < 1.0) {
             float depthScale = (pc.nearZ - pc.farZ) / max(pc.nearZ * pc.farZ, 1e-8);
             float depthOffset = 1.0 / max(pc.nearZ, 1e-5);
             float linearDepth = 1.0 / max(depth * depthScale + depthOffset, 1e-8);
 
-            vec2 texel = 1.0 / resolution;
-            float depthR = textureLod(sceneDepth, uv + vec2(texel.x, 0.0), 0.0).r;
-            float depthU = textureLod(sceneDepth, uv + vec2(0.0, texel.y), 0.0).r;
-            vec3 p = ReconstructViewPosition(uv, depth, cam.projVulkanInv);
+            ivec2 depthRCoords = min(depthCoords + ivec2(1, 0), depthSize - 1);
+            ivec2 depthUCoords = min(depthCoords + ivec2(0, 1), depthSize - 1);
+            float depthR = texelFetch(sceneDepth, depthRCoords, 0).r;
+            float depthU = texelFetch(sceneDepth, depthUCoords, 0).r;
+
+            float invX = cam.projVulkanInv[0][0];
+            float invY = cam.projVulkanInv[1][1];
+            vec2 unprojectMul = vec2(2.0 * invX, 2.0 * invY);
+            vec2 unprojectAdd = vec2(-invX, -invY);
+            vec2 depthExtent = vec2(depthSize);
+            vec2 uv = (vec2(depthCoords) + 0.5) / depthExtent;
+            vec3 p = vec3((uv * unprojectMul + unprojectAdd) * linearDepth, -linearDepth);
 
             vec3 normal;
             if (depthR >= 1.0 || depthU >= 1.0) {
                 normal = normalize(-p);
             } else {
-                vec3 pr = ReconstructViewPosition(uv + vec2(texel.x, 0.0), depthR, cam.projVulkanInv);
-                vec3 pu = ReconstructViewPosition(uv + vec2(0.0, texel.y), depthU, cam.projVulkanInv);
+                float linearDepthR = 1.0 / max(depthR * depthScale + depthOffset, 1e-8);
+                float linearDepthU = 1.0 / max(depthU * depthScale + depthOffset, 1e-8);
+                vec2 uvR = (vec2(depthRCoords) + 0.5) / depthExtent;
+                vec2 uvU = (vec2(depthUCoords) + 0.5) / depthExtent;
+                vec3 pr = vec3((uvR * unprojectMul + unprojectAdd) * linearDepthR, -linearDepthR);
+                vec3 pu = vec3((uvU * unprojectMul + unprojectAdd) * linearDepthU, -linearDepthU);
                 vec3 n = cross(pr - p, pu - p);
                 float nLength = length(n);
                 normal = nLength > 1e-8 ? n / nLength : normalize(-p);

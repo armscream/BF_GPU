@@ -570,6 +570,9 @@ struct FrameGlobalContext {
 	    uint cullCameraDense;
 	    uint cameraDensePad0;
 	    uint cameraDensePad1;
+	    // 1 when any dynamic shadow caster class has draw-group rows; receivers
+	    // skip the dynamic shadow map fetch when 0.
+	    uint hasDynamicShadowCasters;
 	};
 
 #ifndef __cplusplus

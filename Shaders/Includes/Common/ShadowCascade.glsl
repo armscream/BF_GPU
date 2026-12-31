@@ -142,7 +142,8 @@ float NAME( \
     sampler2DArray shadowMap, sampler2DArray shadowMapDynamic, \
     vec2 uv, int cascade, float receiver, \
     float depthScale, float sunTan, float extent, \
-    float texelUV, float maxRadiusUV, float rc, float rs, ivec2 mapSize \
+    float texelUV, float maxRadiusUV, float rc, float rs, ivec2 mapSize, \
+    bool hasDynamic \
 ) { \
     float searchUV = maxRadiusUV; \
     float blockerSum = 0.0; \
@@ -150,14 +151,16 @@ float NAME( \
     { \
         ivec3 tc = ivec3(clamp(ivec2(uv * vec2(mapSize)), ivec2(0), mapSize - 1), cascade); \
         float sDepth = texelFetch(shadowMap, tc, 0).r; \
-        float dDepth = texelFetch(shadowMapDynamic, tc, 0).r; \
         if (sDepth < receiver) { \
             blockerSum += sDepth; \
             blockerCount += 1.0; \
         } \
-        if (dDepth < receiver) { \
-            blockerSum += dDepth; \
-            blockerCount += 1.0; \
+        if (hasDynamic) { \
+            float dDepth = texelFetch(shadowMapDynamic, tc, 0).r; \
+            if (dDepth < receiver) { \
+                blockerSum += dDepth; \
+                blockerCount += 1.0; \
+            } \
         } \
     } \
     for (int i = 0; i < BLOCKERS; ++i) { \
@@ -165,14 +168,16 @@ float NAME( \
         vec2 suv = clamp(uv + offset, 0.0, 1.0); \
         ivec3 tc = ivec3(clamp(ivec2(suv * vec2(mapSize)), ivec2(0), mapSize - 1), cascade); \
         float sDepth = texelFetch(shadowMap, tc, 0).r; \
-        float dDepth = texelFetch(shadowMapDynamic, tc, 0).r; \
         if (sDepth < receiver) { \
             blockerSum += sDepth; \
             blockerCount += 1.0; \
         } \
-        if (dDepth < receiver) { \
-            blockerSum += dDepth; \
-            blockerCount += 1.0; \
+        if (hasDynamic) { \
+            float dDepth = texelFetch(shadowMapDynamic, tc, 0).r; \
+            if (dDepth < receiver) { \
+                blockerSum += dDepth; \
+                blockerCount += 1.0; \
+            } \
         } \
     } \
     if (blockerCount < 1.0) return 1.0; \
@@ -185,8 +190,12 @@ float NAME( \
         vec2 suv = clamp(uv + offset, 0.0, 1.0); \
         ivec3 tc = ivec3(clamp(ivec2(suv * vec2(mapSize)), ivec2(0), mapSize - 1), cascade); \
         float sDepth = texelFetch(shadowMap, tc, 0).r; \
-        float dDepth = texelFetch(shadowMapDynamic, tc, 0).r; \
-        visible += (receiver <= sDepth && receiver <= dDepth) ? 1.0 : 0.0; \
+        bool lit = receiver <= sDepth; \
+        if (hasDynamic) { \
+            float dDepth = texelFetch(shadowMapDynamic, tc, 0).r; \
+            lit = lit && receiver <= dDepth; \
+        } \
+        visible += lit ? 1.0 : 0.0; \
     } \
     return visible / float(TAPS); \
 }
@@ -201,7 +210,7 @@ BF_PCSS_KERNEL(bf_pcss_kernel_32_16, 32, 16)
 float bf_sample_directional_shadow(
     sampler2DArray shadowMap, sampler2DArray shadowMapDynamic, ShadowCascadeBuffer scb,
     vec3 worldPos, vec3 n, float NoL, float viewDepth,
-    int pcfTaps, bool enabled
+    int pcfTaps, bool enabled, bool hasDynamic
 ) {
     if (pcfTaps == 0 || !enabled) return 1.0;
     if (NoL <= 0.0) return 1.0;
@@ -267,21 +276,21 @@ float bf_sample_directional_shadow(
     if (scb.data.params2.z > 0.5) {
         return bf_pcss_kernel_4_2(
             shadowMap, shadowMapDynamic, uv, cascade, receiver,
-            depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize);
+            depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize, hasDynamic);
     }
     if (pcfTaps >= 9) {
         return bf_pcss_kernel_32_16(
             shadowMap, shadowMapDynamic, uv, cascade, receiver,
-            depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize);
+            depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize, hasDynamic);
     }
     if (pcfTaps >= 4) {
         return bf_pcss_kernel_24_16(
             shadowMap, shadowMapDynamic, uv, cascade, receiver,
-            depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize);
+            depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize, hasDynamic);
     }
     return bf_pcss_kernel_8_8(
         shadowMap, shadowMapDynamic, uv, cascade, receiver,
-        depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize);
+        depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize, hasDynamic);
 }
 
 // Cheap single-tap shadow used by thin-surface transmission (subsurface):
@@ -292,7 +301,7 @@ float bf_sample_directional_shadow(
 float bf_sample_directional_shadow_simple(
     sampler2DArray shadowMap, sampler2DArray shadowMapDynamic, ShadowCascadeBuffer scb,
     vec3 worldPos, vec3 n, float NoL, float viewDepth,
-    bool enabled
+    bool enabled, bool hasDynamic
 ) {
     if (!enabled) return 1.0;
 
@@ -335,8 +344,12 @@ float bf_sample_directional_shadow_simple(
     ivec2 mapSize = ivec2(int(scb.data.params2.y + 0.5));
     ivec3 tc = ivec3(clamp(ivec2(uv * vec2(mapSize)), ivec2(0), mapSize - 1), cascade);
     float sDepth = texelFetch(shadowMap, tc, 0).r;
-    float dDepth = texelFetch(shadowMapDynamic, tc, 0).r;
-    return (receiver <= sDepth && receiver <= dDepth) ? 1.0 : 0.0;
+    bool lit = receiver <= sDepth;
+    if (hasDynamic) {
+        float dDepth = texelFetch(shadowMapDynamic, tc, 0).r;
+        lit = lit && receiver <= dDepth;
+    }
+    return lit ? 1.0 : 0.0;
 }
 
 #define GET_SHADOW_CASCADE(addr) (addr).data

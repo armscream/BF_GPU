@@ -9,6 +9,7 @@ package BF_GPU
 
 import "core:log"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 
 import vma "../../dependencies/odin-vma"
@@ -364,6 +365,27 @@ shadow_compaction_enabled :: proc() -> bool {
 		}
 	}
 	return SHADOW_COMPACT_ENABLED
+}
+
+@(private)
+SHADOW_LOD_FAR_ERROR_READ: bool
+@(private)
+SHADOW_LOD_FAR_ERROR: f32 = 3.0
+
+// Far-cascade shadow LOD error budget in shadow-map texels. Near cascades stay
+// at 2.0; this only affects the far camera cascade and far layer. A same-build
+// A/B can override it without recompiling.
+@(private)
+shadow_lod_far_error :: proc() -> f32 {
+	if !SHADOW_LOD_FAR_ERROR_READ {
+		SHADOW_LOD_FAR_ERROR_READ = true
+		if raw := os.get_env_alloc("BF_GPU_SHADOW_LOD_FAR_ERROR", context.temp_allocator); len(raw) > 0 {
+			if v, ok := strconv.parse_f32(strings.trim_space(string(raw))); ok && v > 0 {
+				SHADOW_LOD_FAR_ERROR = clamp(v, 0.5, 16.0)
+			}
+		}
+	}
+	return SHADOW_LOD_FAR_ERROR
 }
 
 // Host-visible compact draw-count readback: one slot per frame in flight, one u32
@@ -728,6 +750,7 @@ vulkan_record_compaction :: proc(
 				layer_count                  = u32(SHADOW_LAYER_COUNT),
 				shadow_class_capacity        = SHADOW_COMPACT_CLASS_CAPACITY,
 				shadow_descriptor_base       = SHADOW_COMPACT_DESCRIPTOR_BASE,
+				far_error                    = shadow_lod_far_error(),
 			}
 			if vulkan_push_scratch_params(cmd_buffer, slayout, {.COMPUTE}, &spc, size_of(PC_Shadow_Compaction)) {
 				vk.CmdDispatch(cmd_buffer, groups, u32(SHADOW_LAYER_COUNT), 1)

@@ -230,7 +230,20 @@ frustum_corners_from_planes :: proc(planes: [6]mth.Vec4) -> [8]mth.Vec3 {
 
 // aabb_frustum_state mirrors TestAABBFrustum: 0 outside, 1 intersect, 2 inside.
 @(private)
-aabb_frustum_state :: proc(min, max: mth.Vec3, planes: [6]mth.Vec4) -> u8 {
+aabb_frustum_state :: proc{ aabb_frustum_state_planes, aabb_frustum_state_eye }
+
+@(private)
+aabb_frustum_state_eye :: proc(min, max, eye: mth.Vec3, planes: [6]mth.Vec4) -> u8 {
+	// A box containing the camera is never frustum-culled, matching the shader.
+	if eye.x >= min.x && eye.y >= min.y && eye.z >= min.z &&
+	   eye.x <= max.x && eye.y <= max.y && eye.z <= max.z {
+		return 2
+	}
+	return aabb_frustum_state_planes(min, max, planes)
+}
+
+@(private)
+aabb_frustum_state_planes :: proc(min, max: mth.Vec3, planes: [6]mth.Vec4) -> u8 {
 	extents := mth.Vec3{(max[0] - min[0]) * 0.5, (max[1] - min[1]) * 0.5, (max[2] - min[2]) * 0.5}
 	center := mth.Vec3{(max[0] + min[0]) * 0.5, (max[1] + min[1]) * 0.5, (max[2] + min[2]) * 0.5}
 	intersecting := false
@@ -333,7 +346,7 @@ culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
 		snap.boxes[snap.count] = Culling_Debug_Box {
 			min   = b.min,
 			max   = b.max,
-			state = aabb_frustum_state(b.min, b.max, camera.frustum),
+			state = aabb_frustum_state(b.min, b.max, mth.Vec3{camera.eye.x, camera.eye.y, camera.eye.z}, camera.frustum),
 			kind  = 0,
 		}
 		snap.count += 1
@@ -382,7 +395,7 @@ culling_debug_capture :: proc(snap: ^Culling_Debug_Snapshot) {
 			for bi in 0 ..< n {
 				if snap.count >= CULLING_DEBUG_BOX_CAP do break
 				b := tmp[bi]
-				state := aabb_frustum_state(b.min, b.max, camera.frustum)
+				state := aabb_frustum_state(b.min, b.max, mth.Vec3{camera.eye.x, camera.eye.y, camera.eye.z}, camera.frustum)
 				if state == 0 do outside += 1
 				occluded := false
 				culled := false
@@ -559,11 +572,18 @@ Debug_Line_Vertex :: struct {
 TERRAIN_MESH_MAX_VERTICES :: 131072
 TERRAIN_MESH_VERTEX_BYTES :: vk.DeviceSize(size_of(Debug_Line_Vertex) * TERRAIN_MESH_MAX_VERTICES)
 
-// Preview overlay meshes use the generic vertex-colour solid pipeline instead of
-// the terrain material. All extra layers share one buffer per frame slot,
+// Preview overlay meshes use the textured preview pipeline instead of the
+// terrain material. All extra layers share one buffer per frame slot,
 // concatenated at record time.
 PREVIEW_MESH_MAX_VERTICES :: 131072
-PREVIEW_MESH_VERTEX_BYTES :: vk.DeviceSize(size_of(Debug_Line_Vertex) * PREVIEW_MESH_MAX_VERTICES)
+PREVIEW_MESH_VERTEX_BYTES :: vk.DeviceSize(size_of(Core.Overlay_Preview_Vertex) * PREVIEW_MESH_MAX_VERTICES)
+
+// Preview textures are resampled to a fixed square size in a single packed
+// RGBA8 texel buffer; vertex texture indexes are 1-based into the list.
+PREVIEW_TEXTURE_SIZE :: 256
+PREVIEW_TEXTURE_MAX_COUNT :: 8
+PREVIEW_TEXTURE_TEXELS :: PREVIEW_TEXTURE_MAX_COUNT * PREVIEW_TEXTURE_SIZE * PREVIEW_TEXTURE_SIZE
+PREVIEW_TEXTURE_BYTES :: vk.DeviceSize(size_of(u32) * PREVIEW_TEXTURE_TEXELS)
 
 // PC_Debug_Lines mirrors Shaders/Passes/Debug/Line.vert; the vec4 line
 // vertices make the std430 array stride 32 bytes on both sides.
@@ -577,6 +597,20 @@ PC_Debug_Lines :: struct {
 }
 
 #assert(size_of(PC_Debug_Lines) == 96)
+
+// PC_Preview_Mesh mirrors Shaders/Passes/Debug/PreviewMesh.{vert,frag}.
+PC_Preview_Mesh :: struct {
+	vertex_buffer_addr:  u64,
+	texture_buffer_addr: u64,
+	view_proj:           mth.Mat4,
+	vertex_count:        u32,
+	texture_count:       u32,
+	texture_size:        u32,
+	pad:                 u32,
+}
+
+#assert(size_of(PC_Preview_Mesh) == 96)
+#assert(size_of(Core.Overlay_Preview_Vertex) == 48)
 
 // Terrain_Draw_Params mirrors the TerrainParamsBuffer block read by
 // Terrain.vert / Terrain.frag (and the generated terrain fragments). It lives
@@ -1006,29 +1040,7 @@ terrain_build_generated_from_spirv :: proc(
 	}
 
 	formats := [1]vk.Format{BF_GPU_STATE.vulkan.post_chain.hdr.format}
-	desc := Graphics_Pipeline_Description {
-		name                   = "BF_GPU.Terrain.Generated",
-		vertex_shader          = st.terrain_vertex_shader,
-		fragment_shader        = frag,
-		push_constant_size     = u32(size_of(PC_Terrain)),
-		descriptor_set_layouts = vulkan_descriptor_pipeline_layouts(),
-		color_formats          = formats[:],
-		depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
-		depth_test             = true,
-		depth_write            = true,
-		// Match the prototype surface: equal depth passes vs the prepared depth.
-		depth_compare          = .LESS_OR_EQUAL,
-		depth_bias_constant    = 1.0,
-		depth_bias_slope       = 1.0,
-		cull_mode              = {},
-		front_face             = .CLOCKWISE,
-		samples                = vulkan_traditional_msaa_samples(),
-		blend_enable           = false,
-		line_list              = false,
-		// Use the renderer's active descriptor backend (sets or buffers). The draw
-		// binds through vulkan_descriptor_bind_sets, which handles both.
-		uses_classic_sets      = false,
-	}
+	desc := terrain_generated_pipeline_desc(st.terrain_vertex_shader, frag, formats[:])
 
 	pipeline := vulkan_create_graphics_pipeline(&desc)
 	if pipeline == nil {
@@ -1221,10 +1233,12 @@ Debug_GPU_State :: struct {
 	buffers:  [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	mapped:   [MAX_FRAMES_IN_FLIGHT]rawptr,
 
-	// Solid editor mesh (terrain): dedicated surface shaders, triangle topology
+	// Solid editor mesh (terrain legacy overlay): Line shaders, triangle topology
 	// and depth.
 	mesh_pipeline:           rawptr,
-	// Vertex-colour previews on the overlay mesh layer always shown on top.
+	// Textured preview meshes (depth tested) and the overlay layer drawn without
+	// depth testing so socket previews stay visible through geometry.
+	preview_depth_pipeline:  rawptr,
 	preview_pipeline:        rawptr,
 	mesh_buffers:            [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
 	mesh_mapped:             [MAX_FRAMES_IN_FLIGHT]rawptr,
@@ -1305,9 +1319,13 @@ Debug_GPU_State :: struct {
 	// The GPU cull runs once per frame (the first culling pass); later passes only
 	// compact.
 	terrain_slot_cull_built: [MAX_FRAMES_IN_FLIGHT][TERRAIN_MAX_INSTANCES]bool,
-	// Generic preview meshes for overlay mesh layers 1..7.
-	preview_buffers:         [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
-	preview_mapped:          [MAX_FRAMES_IN_FLIGHT]rawptr,
+	// Generic preview meshes for overlay mesh layers 1..7, plus the shared
+	// preview texture texel buffer per frame slot.
+	preview_buffers:           [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	preview_mapped:            [MAX_FRAMES_IN_FLIGHT]rawptr,
+	preview_texture_buffers:   [MAX_FRAMES_IN_FLIGHT]Vulkan_Buffer,
+	preview_texture_mapped:    [MAX_FRAMES_IN_FLIGHT]rawptr,
+	preview_texture_epoch:     [MAX_FRAMES_IN_FLIGHT]u64,
 	terrain_pipeline:        rawptr,
 	// Depth-write-off early-fragment-test sibling used when the Hi-Z prepass
 	// already wrote this frame's terrain depth.
@@ -1347,6 +1365,8 @@ Debug_GPU_State :: struct {
 	pipeline:        rawptr,
 	vertex_shader:   rawptr,
 	fragment_shader: rawptr,
+	preview_vertex_shader:   rawptr,
+	preview_fragment_shader: rawptr,
 
 	initialized: bool,
 }
@@ -1492,12 +1512,23 @@ OVERLAY_MESH_OVERLAY_LAYER :: u32(4)
 @(private)
 Preview_Mesh_State :: struct {
 	lock:  sync.Mutex,
-	verts: [PREVIEW_MESH_MAX_VERTICES]Debug_Line_Vertex,
+	verts: [PREVIEW_MESH_MAX_VERTICES]Core.Overlay_Preview_Vertex,
 	count: int,
 }
 
 @(private)
 OVERLAY_LAYER_MESH: [OVERLAY_MESH_EXTRA_COUNT]Preview_Mesh_State
+
+@(private)
+Preview_Texture_State :: struct {
+	lock:  sync.Mutex,
+	texels: [PREVIEW_TEXTURE_TEXELS]u32,
+	count: u32,
+	epoch: u64,
+}
+
+@(private)
+OVERLAY_PREVIEW_TEXTURES: Preview_Texture_State
 
 @(private)
 overlay_mesh_write :: proc(state: ^Overlay_Mesh_State, vertices: [^]Core.Overlay_Line_Vertex, count: u32) -> bool {
@@ -1533,7 +1564,8 @@ overlay_mesh_clear :: proc() {
 }
 
 // overlay_layer_mesh_set replaces one mesh layer. Layer 0 is the terrain
-// surface; 1..7 are previews. A zero count clears the layer.
+// surface; 1..7 are previews. A zero count clears the layer. Untextured
+// vertices use texture index 0 (the preview shader samples white).
 overlay_layer_mesh_set :: proc(
 	layer: u32,
 	vertices: [^]Core.Overlay_Line_Vertex,
@@ -1548,13 +1580,89 @@ overlay_layer_mesh_set :: proc(
 	state.count = n
 	for i in 0 ..< n {
 		v := vertices[i]
-		state.verts[i] = Debug_Line_Vertex {
-			position = {v.position[0], v.position[1], v.position[2], 1.0},
+		state.verts[i] = Core.Overlay_Preview_Vertex {
+			position = v.position,
 			color    = v.color,
 		}
 	}
 	sync.mutex_unlock(&state.lock)
 	return true
+}
+
+// overlay_layer_preview_mesh_set replaces one preview layer with the textured
+// preview vertex layout. Layer 0 is the terrain surface and is rejected.
+overlay_layer_preview_mesh_set :: proc(
+	layer: u32,
+	vertices: [^]Core.Overlay_Preview_Vertex,
+	count: u32,
+) -> bool {
+	state := overlay_layer_mesh_state(layer)
+	if state == nil do return false
+	if count > 0 && vertices == nil do return false
+	n := min(int(count), len(state.verts))
+	sync.mutex_lock(&state.lock)
+	state.count = n
+	for i in 0 ..< n do state.verts[i] = vertices[i]
+	sync.mutex_unlock(&state.lock)
+	return true
+}
+
+// overlay_preview_textures_set replaces the shared preview texture list. Each
+// texture is resampled into the fixed PREVIEW_TEXTURE_SIZE square slot.
+overlay_preview_textures_set :: proc(
+	textures: [^]Core.Overlay_Preview_Texture,
+	count: u32,
+) -> bool {
+	if count > 0 && textures == nil do return false
+	state := &OVERLAY_PREVIEW_TEXTURES
+	n := min(int(count), PREVIEW_TEXTURE_MAX_COUNT)
+	sync.mutex_lock(&state.lock)
+	state.count = u32(n)
+	for index in 0 ..< n {
+		tex := textures[index]
+		slot := index * PREVIEW_TEXTURE_SIZE * PREVIEW_TEXTURE_SIZE
+		if tex.pixels == nil || tex.width == 0 || tex.height == 0 {
+			for i in 0 ..< PREVIEW_TEXTURE_SIZE * PREVIEW_TEXTURE_SIZE {
+				state.texels[slot + i] = 0xFFFF_FFFF
+			}
+			continue
+		}
+		width := int(tex.width)
+		height := int(tex.height)
+		for y in 0 ..< PREVIEW_TEXTURE_SIZE {
+			fy := (f32(y) + 0.5) / f32(PREVIEW_TEXTURE_SIZE) * f32(height) - 0.5
+			y0 := int(math.floor_f32(fy))
+			t := fy - f32(y0)
+			y0 = clamp(y0, 0, height - 1)
+			y1 := clamp(y0 + 1, 0, height - 1)
+			for x in 0 ..< PREVIEW_TEXTURE_SIZE {
+				fx := (f32(x) + 0.5) / f32(PREVIEW_TEXTURE_SIZE) * f32(width) - 0.5
+				x0 := int(math.floor_f32(fx))
+				s := fx - f32(x0)
+				x0 = clamp(x0, 0, width - 1)
+				x1 := clamp(x0 + 1, 0, width - 1)
+				at00 := (y0 * width + x0) * 4
+				at10 := (y0 * width + x1) * 4
+				at01 := (y1 * width + x0) * 4
+				at11 := (y1 * width + x1) * 4
+				packed: u32
+				for channel in 0 ..< 4 {
+					a := f32(tex.pixels[at00 + channel]) * (1 - s) + f32(tex.pixels[at10 + channel]) * s
+					b := f32(tex.pixels[at01 + channel]) * (1 - s) + f32(tex.pixels[at11 + channel]) * s
+					value := u32(clamp(a * (1 - t) + b * t, 0, 255) + 0.5)
+					packed |= value << u32(channel * 8)
+				}
+				state.texels[slot + y * PREVIEW_TEXTURE_SIZE + x] = packed
+			}
+		}
+	}
+	state.epoch += 1
+	sync.mutex_unlock(&state.lock)
+	return true
+}
+
+overlay_layer_preview_mesh_clear :: proc(layer: u32) {
+	overlay_layer_mesh_clear(layer)
 }
 
 overlay_layer_mesh_clear :: proc(layer: u32) {
@@ -1583,7 +1691,7 @@ overlay_preview_mesh_count :: proc() -> int {
 // overlay_preview_mesh_copy_except concatenates every preview layer but
 // `exclude_layer` into `dst`. The caller owns dst and checks the count.
 @(private)
-overlay_preview_mesh_copy_except :: proc(dst: [^]Debug_Line_Vertex, exclude_layer: u32) -> int {
+overlay_preview_mesh_copy_except :: proc(dst: [^]Core.Overlay_Preview_Vertex, exclude_layer: u32) -> int {
 	count := 0
 	for &state, i in OVERLAY_LAYER_MESH {
 		if u32(i + 1) == exclude_layer do continue
@@ -1601,7 +1709,7 @@ overlay_preview_mesh_copy_except :: proc(dst: [^]Debug_Line_Vertex, exclude_laye
 
 @(private)
 overlay_preview_mesh_copy_layer_into :: proc(
-	dst: [^]Debug_Line_Vertex,
+	dst: [^]Core.Overlay_Preview_Vertex,
 	start: int,
 	layer: u32,
 ) -> int {
@@ -1706,6 +1814,229 @@ scene_clip_rect :: proc(extent: vk.Extent2D) -> vk.Rect2D {
 	}
 }
 
+// Graphics pipeline descriptions whose sample count follows the geometry
+// target. Shared by init and the in-place AA-switch rebuild.
+@(private)
+debug_line_pipeline_desc :: proc(
+	vert, frag: rawptr,
+	formats: []vk.Format,
+) -> Graphics_Pipeline_Description {
+	return {
+		name                   = "BF_GPU.Debug.Lines",
+		vertex_shader          = vert,
+		fragment_shader        = frag,
+		push_constant_size     = u32(size_of(u64)), // scratch param pointer
+		descriptor_set_layouts = nil,
+		color_formats          = formats,
+		depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
+		depth_test             = false,
+		depth_write            = false,
+		cull_mode              = {},
+		front_face             = .CLOCKWISE,
+		samples                = vulkan_traditional_msaa_samples(),
+		blend_enable           = false,
+		line_list              = true,
+		uses_classic_sets      = true,
+	}
+}
+
+@(private)
+terrain_surface_pipeline_desc :: proc(
+	tvert, tfrag: rawptr,
+	formats: []vk.Format,
+) -> Graphics_Pipeline_Description {
+	return {
+		name                   = "BF_GPU.Terrain",
+		vertex_shader          = tvert,
+		fragment_shader        = tfrag,
+		push_constant_size     = u32(size_of(PC_Terrain)),
+		descriptor_set_layouts = vulkan_descriptor_pipeline_layouts(),
+		color_formats          = formats,
+		depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
+		depth_test             = true,
+		depth_write            = true,
+		// Equal depth must pass: the depth prepass already wrote this surface's
+		// depth with the same bias, so strict LESS would reject the whole
+		// terrain and leave a black silhouette. Positive bias still pushes the
+		// surface behind scene geometry that rests on it.
+		depth_compare          = .LESS_OR_EQUAL,
+		depth_bias_constant    = 1.0,
+		depth_bias_slope       = 1.0,
+		cull_mode              = {},
+		front_face             = .CLOCKWISE,
+		samples                = vulkan_traditional_msaa_samples(),
+		blend_enable           = false,
+		line_list              = false,
+		// Use the shared bindless layout for textured decals.
+		uses_classic_sets      = false,
+	}
+}
+
+@(private)
+terrain_generated_pipeline_desc :: proc(
+	tvert, tfrag: rawptr,
+	formats: []vk.Format,
+) -> Graphics_Pipeline_Description {
+	return {
+		name                   = "BF_GPU.Terrain.Generated",
+		vertex_shader          = tvert,
+		fragment_shader        = tfrag,
+		push_constant_size     = u32(size_of(PC_Terrain)),
+		descriptor_set_layouts = vulkan_descriptor_pipeline_layouts(),
+		color_formats          = formats,
+		depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
+		depth_test             = true,
+		depth_write            = true,
+		// Match the prototype surface: equal depth passes vs the prepared depth.
+		depth_compare          = .LESS_OR_EQUAL,
+		depth_bias_constant    = 1.0,
+		depth_bias_slope       = 1.0,
+		cull_mode              = {},
+		front_face             = .CLOCKWISE,
+		samples                = vulkan_traditional_msaa_samples(),
+		blend_enable           = false,
+		line_list              = false,
+		// Use the renderer's active descriptor backend (sets or buffers). The draw
+		// binds through vulkan_descriptor_bind_sets, which handles both.
+		uses_classic_sets      = false,
+	}
+}
+
+// Rebuilds only the pipelines whose create info bakes the geometry sample
+// count. Terrain buffers, upload caches and the generated terrain shader stay
+// alive, so a live AA switch does not lose terrain data or material.
+vulkan_debug_rebuild_msaa_pipelines :: proc() {
+	st := &DEBUG_STATE
+	if !st.initialized || BF_GPU_STATE.vulkan.device == nil do return
+	formats := [1]vk.Format{BF_GPU_STATE.vulkan.post_chain.hdr.format}
+
+	if st.pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.pipeline)
+		st.pipeline = nil
+	}
+	if st.mesh_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.mesh_pipeline)
+		st.mesh_pipeline = nil
+	}
+	if st.vertex_shader != nil && st.fragment_shader != nil {
+		desc := debug_line_pipeline_desc(st.vertex_shader, st.fragment_shader, formats[:])
+		if p := vulkan_create_graphics_pipeline(&desc); p != nil {
+			st.pipeline = p
+		} else {
+			log.warn("[BF_GPU/Vulkan] debug: line pipeline rebuild failed; chunk bounds disabled")
+		}
+		mesh_desc := desc
+		mesh_desc.name          = "BF_GPU.Debug.Solid"
+		mesh_desc.depth_test    = true
+		mesh_desc.depth_write   = true
+		mesh_desc.depth_compare = .LESS
+		mesh_desc.line_list     = false
+		if mesh := vulkan_create_graphics_pipeline(&mesh_desc); mesh != nil {
+			st.mesh_pipeline = mesh
+		} else {
+			log.warn("[BF_GPU/Vulkan] debug: solid mesh pipeline rebuild failed")
+		}
+	}
+
+	if st.preview_depth_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.preview_depth_pipeline)
+		st.preview_depth_pipeline = nil
+	}
+	if st.preview_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.preview_pipeline)
+		st.preview_pipeline = nil
+	}
+	if st.preview_vertex_shader != nil && st.preview_fragment_shader != nil {
+		desc := debug_line_pipeline_desc(
+			st.preview_vertex_shader, st.preview_fragment_shader, formats[:],
+		)
+		desc.name          = "BF_GPU.Debug.Preview"
+		desc.depth_test    = true
+		desc.depth_write   = true
+		desc.depth_compare = .LESS
+		desc.line_list     = false
+		if depth_preview := vulkan_create_graphics_pipeline(&desc); depth_preview != nil {
+			st.preview_depth_pipeline = depth_preview
+			desc.name        = "BF_GPU.Debug.PreviewOverlay"
+			desc.depth_test  = false
+			desc.depth_write = false
+			if preview := vulkan_create_graphics_pipeline(&desc); preview != nil {
+				st.preview_pipeline = preview
+			}
+		} else {
+			log.warn("[BF_GPU/Vulkan] debug: preview pipeline rebuild failed")
+		}
+	}
+
+	if st.terrain_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_pipeline)
+		st.terrain_pipeline = nil
+	}
+	if st.terrain_early_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_early_pipeline)
+		st.terrain_early_pipeline = nil
+	}
+	if st.terrain_wireframe_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_wireframe_pipeline)
+		st.terrain_wireframe_pipeline = nil
+	}
+	if st.terrain_vertex_shader != nil && st.terrain_fragment_shader != nil {
+		tdesc := terrain_surface_pipeline_desc(
+			st.terrain_vertex_shader, st.terrain_fragment_shader, formats[:],
+		)
+		if tp := vulkan_create_graphics_pipeline(&tdesc); tp != nil {
+			st.terrain_pipeline = tp
+		} else {
+			log.warn("[BF_GPU/Vulkan] terrain: surface pipeline rebuild failed")
+		}
+		if st.terrain_early_fragment_shader != nil {
+			ed := tdesc
+			ed.name            = "BF_GPU.Terrain.NoDepth"
+			ed.fragment_shader = st.terrain_early_fragment_shader
+			ed.depth_write     = false
+			if ep := vulkan_create_graphics_pipeline(&ed); ep != nil {
+				st.terrain_early_pipeline = ep
+			}
+		}
+		if BF_GPU_STATE.vulkan.fill_mode_non_solid_available {
+			wire := tdesc
+			wire.name         = "BF_GPU.Terrain.Wireframe"
+			wire.polygon_mode = .LINE
+			if wp := vulkan_create_graphics_pipeline(&wire); wp != nil {
+				st.terrain_wireframe_pipeline = wp
+			}
+		}
+	}
+
+	if st.terrain_generated_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_pipeline)
+		st.terrain_generated_pipeline = nil
+	}
+	if st.terrain_generated_early_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.terrain_generated_early_pipeline)
+		st.terrain_generated_early_pipeline = nil
+	}
+	if st.terrain_generated && st.terrain_vertex_shader != nil && st.terrain_generated_fragment != nil {
+		desc := terrain_generated_pipeline_desc(
+			st.terrain_vertex_shader, st.terrain_generated_fragment, formats[:],
+		)
+		if p := vulkan_create_graphics_pipeline(&desc); p != nil {
+			st.terrain_generated_pipeline = p
+		} else {
+			log.warn("[BF_GPU/Vulkan] terrain: generated pipeline rebuild failed")
+		}
+		if st.terrain_generated_early_fragment != nil {
+			ed := desc
+			ed.name            = "BF_GPU.Terrain.Generated.NoDepth"
+			ed.fragment_shader = st.terrain_generated_early_fragment
+			ed.depth_write     = false
+			if ep := vulkan_create_graphics_pipeline(&ed); ep != nil {
+				st.terrain_generated_early_pipeline = ep
+			}
+		}
+	}
+}
+
 // vulkan_debug_init builds the chunk-bounds line pipeline and one mapped
 // vertex buffer per frame slot. Called after the traditional / post chain so
 // the HDR format is known. Failure disables only the chunk-bounds view.
@@ -1735,23 +2066,7 @@ vulkan_debug_init :: proc() -> bool {
 		}
 
 		formats := [1]vk.Format{BF_GPU_STATE.vulkan.post_chain.hdr.format}
-		desc := Graphics_Pipeline_Description {
-			name                   = "BF_GPU.Debug.Lines",
-			vertex_shader          = vert,
-			fragment_shader        = frag,
-			push_constant_size     = u32(size_of(u64)), // scratch param pointer
-			descriptor_set_layouts = nil,
-			color_formats          = formats[:],
-			depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
-			depth_test             = false,
-			depth_write            = false,
-			cull_mode              = {},
-			front_face             = .CLOCKWISE,
-			samples                = vulkan_traditional_msaa_samples(),
-			blend_enable           = false,
-			line_list              = true,
-			uses_classic_sets      = true,
-		}
+		desc := debug_line_pipeline_desc(vert, frag, formats[:])
 		pipeline := vulkan_create_graphics_pipeline(&desc)
 		if pipeline == nil {
 			log.warn("[BF_GPU/Vulkan] debug: line pipeline build failed; chunk bounds disabled")
@@ -1778,14 +2093,44 @@ vulkan_debug_init :: proc() -> bool {
 		} else {
 			log.warn("[BF_GPU/Vulkan] debug: solid mesh pipeline build failed; terrain surface disabled")
 		}
-		preview_desc := mesh_desc
-		preview_desc.name        = "BF_GPU.Debug.Preview"
-		preview_desc.depth_test  = false
-		preview_desc.depth_write = false
-		if preview := vulkan_create_graphics_pipeline(&preview_desc); preview != nil {
-			st.preview_pipeline = preview
+		// Textured preview meshes use their own shaders (UV sampling from a texel
+		// buffer) with depth-tested and no-depth variants.
+		pvert := vulkan_backend_compile_shader_impl(
+			strings.clone_to_cstring("Passes/Debug/PreviewMesh.vert", context.temp_allocator),
+			strings.clone_to_cstring("vertex", context.temp_allocator),
+		)
+		pfrag := vulkan_backend_compile_shader_impl(
+			strings.clone_to_cstring("Passes/Debug/PreviewMesh.frag", context.temp_allocator),
+			strings.clone_to_cstring("fragment", context.temp_allocator),
+		)
+		if pvert != nil && pfrag != nil {
+			preview_desc := debug_line_pipeline_desc(pvert, pfrag, formats[:])
+			preview_desc.name             = "BF_GPU.Debug.Preview"
+			preview_desc.depth_test       = true
+			preview_desc.depth_write      = true
+			preview_desc.depth_compare    = .LESS
+			preview_desc.line_list        = false
+			if depth_preview := vulkan_create_graphics_pipeline(&preview_desc); depth_preview != nil {
+				st.preview_depth_pipeline = depth_preview
+				st.preview_vertex_shader = pvert
+				st.preview_fragment_shader = pfrag
+				preview_desc.name        = "BF_GPU.Debug.PreviewOverlay"
+				preview_desc.depth_test  = false
+				preview_desc.depth_write = false
+				if preview := vulkan_create_graphics_pipeline(&preview_desc); preview != nil {
+					st.preview_pipeline = preview
+				} else {
+					log.warn("[BF_GPU/Vulkan] debug: overlay preview pipeline build failed")
+				}
+			} else {
+				vulkan_backend_destroy_shader_impl(pvert)
+				vulkan_backend_destroy_shader_impl(pfrag)
+				log.warn("[BF_GPU/Vulkan] debug: depth preview pipeline build failed")
+			}
 		} else {
-			log.warn("[BF_GPU/Vulkan] debug: overlay preview pipeline build failed")
+			if pvert != nil do vulkan_backend_destroy_shader_impl(pvert)
+			if pfrag != nil do vulkan_backend_destroy_shader_impl(pfrag)
+			log.warn("[BF_GPU/Vulkan] debug: preview mesh shaders failed; previews disabled")
 		}
 
 		// Dedicated terrain surface pipeline: a real material shader (prototype
@@ -1799,31 +2144,7 @@ vulkan_debug_init :: proc() -> bool {
 			strings.clone_to_cstring("fragment", context.temp_allocator),
 		)
 		if tvert != nil && tfrag != nil {
-			tdesc := Graphics_Pipeline_Description {
-				name                   = "BF_GPU.Terrain",
-				vertex_shader          = tvert,
-				fragment_shader        = tfrag,
-				push_constant_size     = u32(size_of(PC_Terrain)),
-				descriptor_set_layouts = vulkan_descriptor_pipeline_layouts(),
-				color_formats          = formats[:],
-				depth_format           = VULKAN_TRADITIONAL_STATE.depth_format,
-				depth_test             = true,
-				depth_write            = true,
-				// Equal depth must pass: the depth prepass already wrote this surface's
-				// depth with the same bias, so strict LESS would reject the whole
-				// terrain and leave a black silhouette. Positive bias still pushes the
-				// surface behind scene geometry that rests on it.
-				depth_compare          = .LESS_OR_EQUAL,
-				depth_bias_constant    = 1.0,
-				depth_bias_slope       = 1.0,
-				cull_mode              = {},
-				front_face             = .CLOCKWISE,
-				samples                = vulkan_traditional_msaa_samples(),
-				blend_enable           = false,
-				line_list              = false,
-				// Use the shared bindless layout for textured decals.
-				uses_classic_sets      = false,
-			}
+			tdesc := terrain_surface_pipeline_desc(tvert, tfrag, formats[:])
 			if tp := vulkan_create_graphics_pipeline(&tdesc); tp != nil {
 				st.terrain_pipeline = tp
 				st.terrain_vertex_shader = tvert
@@ -1853,8 +2174,8 @@ vulkan_debug_init :: proc() -> bool {
 
 				// Depth-only sibling for the Hi-Z prepass. Terrain.vert only needs
 				// the vertex stream and viewProj, so an empty fragment suffices. It
-				// always targets a single-sample depth attachment (the prepass is
-				// skipped under MSAA).
+				// always targets the single-sample Hi-Z depth attachment, including
+				// when the main geometry pass is multisampled.
 				if depth_frag := vulkan_backend_compile_shader_impl(
 					strings.clone_to_cstring("Passes/Terrain/TerrainDepth.frag", context.temp_allocator),
 					strings.clone_to_cstring("fragment", context.temp_allocator),
@@ -2269,6 +2590,20 @@ vulkan_debug_init :: proc() -> bool {
 					vulkan_destroy_buffer_now(&preview_buf)
 				}
 			}
+			preview_tex_buf, preview_tex_created := vulkan_create_buffer(
+				PREVIEW_TEXTURE_BYTES,
+				{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+				.CPU_TO_GPU,
+			)
+			if preview_tex_created {
+				preview_tex_mapped: rawptr
+				if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, preview_tex_buf.allocation, &preview_tex_mapped) == .SUCCESS {
+					st.preview_texture_buffers[slot] = preview_tex_buf
+					st.preview_texture_mapped[slot] = preview_tex_mapped
+				} else {
+					vulkan_destroy_buffer_now(&preview_tex_buf)
+				}
+			}
 		}
 
 		st.initialized = true
@@ -2337,6 +2672,12 @@ vulkan_debug_shutdown :: proc() {
 				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.preview_buffers[slot].allocation)
 			}
 			vulkan_destroy_buffer_now(&st.preview_buffers[slot])
+		}
+		if st.preview_texture_buffers[slot].allocation != nil {
+			if st.preview_texture_mapped[slot] != nil {
+				vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.preview_texture_buffers[slot].allocation)
+			}
+			vulkan_destroy_buffer_now(&st.preview_texture_buffers[slot])
 		}
 		if st.terrain_index_buffers[slot].allocation != nil {
 			if st.terrain_index_mapped[slot] != nil {
@@ -2457,14 +2798,20 @@ vulkan_debug_shutdown :: proc() {
 	if st.terrain_vertex_shader != nil {
 		vulkan_backend_destroy_shader_impl(st.terrain_vertex_shader)
 	}
-	if st.mesh_pipeline != nil {
-		vulkan_backend_destroy_pipeline_impl(st.mesh_pipeline)
-	}
 	if st.preview_pipeline != nil {
 		vulkan_backend_destroy_pipeline_impl(st.preview_pipeline)
 	}
-	if st.pipeline != nil {
-		vulkan_backend_destroy_pipeline_impl(st.pipeline)
+	if st.preview_depth_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.preview_depth_pipeline)
+	}
+	if st.preview_fragment_shader != nil {
+		vulkan_backend_destroy_shader_impl(st.preview_fragment_shader)
+	}
+	if st.preview_vertex_shader != nil {
+		vulkan_backend_destroy_shader_impl(st.preview_vertex_shader)
+	}
+	if st.mesh_pipeline != nil {
+		vulkan_backend_destroy_pipeline_impl(st.mesh_pipeline)
 	}
 	if st.fragment_shader != nil {
 		vulkan_backend_destroy_shader_impl(st.fragment_shader)
@@ -2708,10 +3055,36 @@ overlay_mesh_copy_terrain :: proc(mapped: rawptr) -> int {
 	return n
 }
 
+// overlay_preview_texture_prepare uploads the shared preview texture list into
+// the frame slot's mapped buffer when its epoch moved and returns the buffer
+// device address plus the texture count for the preview push constants.
+@(private)
+overlay_preview_texture_prepare :: proc(st: ^Debug_GPU_State, slot: int) -> (addr: u64, count: u32) {
+	if slot < 0 || slot >= MAX_FRAMES_IN_FLIGHT do return 0, 0
+	buf := st.preview_texture_buffers[slot]
+	if buf.allocation == nil || buf.device_address == 0 || st.preview_texture_mapped[slot] == nil {
+		return 0, 0
+	}
+	state := &OVERLAY_PREVIEW_TEXTURES
+	sync.mutex_lock(&state.lock)
+	defer sync.mutex_unlock(&state.lock)
+	count = state.count
+	if count > 0 && state.epoch != st.preview_texture_epoch[slot] {
+		dst := cast([^]u32)st.preview_texture_mapped[slot]
+		n := min(int(count), PREVIEW_TEXTURE_MAX_COUNT) * PREVIEW_TEXTURE_SIZE * PREVIEW_TEXTURE_SIZE
+		for i in 0 ..< n do dst[i] = state.texels[i]
+		_ = vma.FlushAllocation(
+			BF_GPU_STATE.vulkan.allocator, buf.allocation, 0, vk.DeviceSize(vk.WHOLE_SIZE),
+		)
+		st.preview_texture_epoch[slot] = state.epoch
+	}
+	return u64(buf.device_address), count
+}
+
 // terrain_mesh_record draws layer 0 (the terrain surface) with its material
-// pipeline, then every preview layer with the generic vertex-colour solid
-// pipeline. Both are depth-tested inside the HDR scope. It runs before the line
-// pass so the grid drawn by those lines sits on top of the surfaces.
+// pipeline, then every preview layer with the textured preview pipeline. Both
+// are depth-tested inside the HDR scope. It runs before the line pass so the
+// grid drawn by those lines sits on top of the surfaces.
 terrain_mesh_record :: proc(cmd: vk.CommandBuffer, use_prepared_depth: bool = false) {
 	if cmd == {} do return
 	st := &DEBUG_STATE
@@ -2769,13 +3142,13 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer, use_prepared_depth: bool = fa
 		}
 	}
 
-	// Layers 1..7: generic preview meshes. Layer 4 is the editor overlay layer
-	// drawn without depth testing so socket previews stay visible through the
-	// enclosing mesh; the other layers keep the depth-tested solid pipeline.
+	// Layers 1..7: preview meshes. Layer 4 is the editor overlay layer drawn
+	// without depth testing so socket previews stay visible through enclosing
+	// geometry; the other layers keep the depth-tested preview pipeline.
 	if st.preview_mapped[slot] != nil {
-		mapped := cast([^]Debug_Line_Vertex)st.preview_mapped[slot]
+		mapped := cast([^]Core.Overlay_Preview_Vertex)st.preview_mapped[slot]
 		pn_other := 0
-		if st.mesh_pipeline != nil {
+		if st.preview_depth_pipeline != nil {
 			pn_other = overlay_preview_mesh_copy_except(mapped, OVERLAY_MESH_OVERLAY_LAYER)
 		}
 		pn_overlay := 0
@@ -2791,16 +3164,20 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer, use_prepared_depth: bool = fa
 				0,
 				vk.DeviceSize(vk.WHOLE_SIZE),
 			)
+			tex_addr, tex_count := overlay_preview_texture_prepare(st, slot)
 			if pn_other >= 3 {
-				pipeline, layout := vulkan_pipeline_vk(st.mesh_pipeline)
+				pipeline, layout := vulkan_pipeline_vk(st.preview_depth_pipeline)
 				if pipeline != {} && layout != {} {
 					vulkan_cmd_bind_graphics(cmd, pipeline)
-					pc := PC_Debug_Lines {
-						vertex_buffer_addr = u64(st.preview_buffers[slot].device_address),
-						view_proj          = view_proj,
-						vertex_count       = u32(pn_other),
+					pc := PC_Preview_Mesh {
+						vertex_buffer_addr  = u64(st.preview_buffers[slot].device_address),
+						texture_buffer_addr = tex_addr,
+						view_proj           = view_proj,
+						vertex_count        = u32(pn_other),
+						texture_count       = tex_count,
+						texture_size        = PREVIEW_TEXTURE_SIZE,
 					}
-					if !vulkan_push_scratch_params(cmd, layout, {.VERTEX, .FRAGMENT}, &pc, size_of(PC_Debug_Lines)) {
+					if !vulkan_push_scratch_params(cmd, layout, {.VERTEX, .FRAGMENT}, &pc, size_of(PC_Preview_Mesh)) {
 						return
 					}
 					vk.CmdDraw(cmd, u32(pn_other), 1, 0, 0)
@@ -2810,12 +3187,15 @@ terrain_mesh_record :: proc(cmd: vk.CommandBuffer, use_prepared_depth: bool = fa
 				pipeline, layout := vulkan_pipeline_vk(st.preview_pipeline)
 				if pipeline != {} && layout != {} {
 					vulkan_cmd_bind_graphics(cmd, pipeline)
-					pc := PC_Debug_Lines {
-						vertex_buffer_addr = u64(st.preview_buffers[slot].device_address),
-						view_proj          = view_proj,
-						vertex_count       = u32(pn_overlay),
+					pc := PC_Preview_Mesh {
+						vertex_buffer_addr  = u64(st.preview_buffers[slot].device_address),
+						texture_buffer_addr = tex_addr,
+						view_proj           = view_proj,
+						vertex_count        = u32(pn_overlay),
+						texture_count       = tex_count,
+						texture_size        = PREVIEW_TEXTURE_SIZE,
 					}
-					if !vulkan_push_scratch_params(cmd, layout, {.VERTEX, .FRAGMENT}, &pc, size_of(PC_Debug_Lines)) {
+					if !vulkan_push_scratch_params(cmd, layout, {.VERTEX, .FRAGMENT}, &pc, size_of(PC_Preview_Mesh)) {
 						return
 					}
 					vk.CmdDraw(cmd, u32(pn_overlay), 1, u32(pn_other), 0)

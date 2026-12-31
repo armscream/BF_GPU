@@ -1,9 +1,12 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// CORTAO spatial filter: edge-aware bilateral blur over the raw full-res AO.
-// Depth and packed-normal weights preserve creases and silhouettes. This is a
-// pure spatial pass; no history buffer is read or written.
+// CORTAO spatial filter: sparse 13-tap edge-aware blur over the raw AO. Each
+// thread handles a 2x2 pixel block using textureGatherOffset, so the packed
+// depth/normal and raw AO are fetched four texels at a time. Depth weights
+// compare against the local planar depth slope and normal weights compare the
+// packed 5-bit normals, so creases and silhouettes survive. Pure spatial pass;
+// no history buffer is read or written.
 
 #include "../../Includes/Core.glsl"
 #include "../../Includes/Common/Cortao.glsl"
@@ -21,55 +24,107 @@ layout(set = 0, binding = 8) uniform usampler2D packedFull;
 layout(set = 0, binding = 10) uniform sampler2D rawAO;
 layout(set = 0, binding = 11, r8) uniform image2D outputAO;
 
-float filter_weight(
-    uint packedCenter, uint packedSample,
-    float centerDepth, float sampleDepth,
-    ivec2 centerNormal, ivec2 offset
-) {
-    if (packedSample == 0u) return 0.0;
-    float rel_depth = abs(sampleDepth - centerDepth) / max(centerDepth, 1e-4);
-    float depth_error = rel_depth * pc.depthSensitivity * 0.05;
-    ivec2 sampleNormal = cortao_unpack_normal5(packedSample);
-    vec2 normal_delta = vec2(sampleNormal - centerNormal) * (1.0 / 15.0);
-    float normal_error = dot(normal_delta, normal_delta) * pc.normalSensitivity * 0.1;
-    return exp2(-(depth_error + normal_error));
+const int CORTAO_NORMAL_BITS = 5;
+
+ivec4 unpack_normal_x(uvec4 packedData) {
+    return (ivec4(packedData) << (32 - CORTAO_NORMAL_BITS)) >> (32 - CORTAO_NORMAL_BITS);
+}
+
+ivec4 unpack_normal_y(uvec4 packedData) {
+    return (ivec4(packedData) << (32 - CORTAO_NORMAL_BITS * 2)) >> (32 - CORTAO_NORMAL_BITS);
+}
+
+struct WeightParams {
+    vec4 depthMul;
+    float depthOffset;
+    vec4 deltaX;
+    vec4 deltaY;
+    ivec4 centerNormalX;
+    ivec4 centerNormalY;
+    float normalErrorMul;
+};
+
+vec4 filter_weight(WeightParams params, uvec4 packedData, ivec2 offset) {
+    vec4 sampleDepth = uintBitsToFloat(packedData) * params.depthMul + params.depthOffset;
+    vec4 error = abs(
+        params.deltaX * float(offset.x) +
+        params.deltaY * float(offset.y) +
+        sampleDepth
+    );
+
+    ivec4 normalX = unpack_normal_x(packedData) - params.centerNormalX;
+    ivec4 normalY = unpack_normal_y(packedData) - params.centerNormalY;
+    vec4 normalError = vec4(normalX * normalX + normalY * normalY);
+    error += normalError * params.normalErrorMul;
+    return exp2(-error);
+}
+
+void store_ao(ivec2 coord, float ao, ivec2 maxCoord) {
+    if (coord.x < 0 || coord.y < 0 || coord.x > maxCoord.x || coord.y > maxCoord.y) return;
+    imageStore(outputAO, coord, vec4(clamp(ao, 0.0, 1.0), 0.0, 0.0, 1.0));
 }
 
 void main() {
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (pixel.x >= int(pc.width) || pixel.y >= int(pc.height)) return;
+    uvec2 threadCoords = gl_GlobalInvocationID.xy;
+    uvec2 pixelCoords = (threadCoords << 1u) | 1u;
+    if (pixelCoords.x > pc.width || pixelCoords.y > pc.height) return;
 
-    uint centerPacked = texelFetch(packedFull, pixel, 0).r;
-    if (centerPacked == 0u) {
-        imageStore(outputAO, pixel, vec4(1.0, 0.0, 0.0, 1.0));
+    ivec2 maxCoord = ivec2(int(pc.width), int(pc.height)) - 1;
+    vec2 texCoords = vec2(pixelCoords) / vec2(float(pc.width), float(pc.height));
+
+    uvec4 centerPacked = textureGatherOffset(packedFull, texCoords, ivec2(0, 0));
+
+    // GLSL gather order maps to the 2x2 block (px-1,py), (px,py), (px,py-1),
+    // (px-1,py-1).
+    uvec4 coords = uvec4(pixelCoords - 1u, pixelCoords);
+    ivec2 outputCoords[4];
+    outputCoords[0] = ivec2(coords.x, coords.w);
+    outputCoords[1] = ivec2(coords.z, coords.w);
+    outputCoords[2] = ivec2(coords.z, coords.y);
+    outputCoords[3] = ivec2(coords.x, coords.y);
+
+    if (all(equal(centerPacked, uvec4(0u)))) {
+        for (int i = 0; i < 4; ++i) store_ao(outputCoords[i], 1.0, maxCoord);
         return;
     }
 
-    float centerDepth = uintBitsToFloat(centerPacked);
-    ivec2 centerNormal = cortao_unpack_normal5(centerPacked);
-    float centerAO = texelFetch(rawAO, pixel, 0).r;
+    vec4 centerDepth = uintBitsToFloat(centerPacked);
+    vec4 inverseCenterDepth = 1.0 / max(centerDepth, vec4(1e-4));
+    vec4 deltaX = (centerDepth.xxww - centerDepth.yyzz) * inverseCenterDepth;
+    vec4 deltaY = (centerDepth.wzzw - centerDepth.xyyx) * inverseCenterDepth;
 
-    const ivec2 offsets[7] = ivec2[7](
-        ivec2(0, 0),
-        ivec2(3, 0), ivec2(-3, 0),
-        ivec2(0, 3),  ivec2(0, -3),
-        ivec2(3, 3),  ivec2(-3, -3)
-    );
+    WeightParams params;
+    params.depthMul = pc.depthSensitivity * inverseCenterDepth;
+    params.depthOffset = -pc.depthSensitivity;
+    params.deltaX = deltaX * pc.depthSensitivity;
+    params.deltaY = deltaY * pc.depthSensitivity;
+    params.centerNormalX = unpack_normal_x(centerPacked);
+    params.centerNormalY = unpack_normal_y(centerPacked);
+    params.normalErrorMul = pc.normalSensitivity / float(1 << CORTAO_NORMAL_BITS);
 
-    float sum = centerAO;
-    float weightSum = 1.0;
-    for (int i = 1; i < 7; ++i) {
-        ivec2 p = pixel + offsets[i];
-        if (p.x < 0 || p.y < 0 || p.x >= int(pc.width) || p.y >= int(pc.height)) continue;
-        uint samplePacked = texelFetch(packedFull, p, 0).r;
-        float sampleDepth = uintBitsToFloat(samplePacked);
-        float w = filter_weight(centerPacked, samplePacked, centerDepth, sampleDepth, centerNormal, offsets[i]);
-        if (w <= 0.0) continue;
-        float sampleAO = texelFetch(rawAO, p, 0).r;
-        sum += sampleAO * w;
-        weightSum += w;
+    vec4 ssaoSum = textureGatherOffset(rawAO, texCoords, ivec2(0, 0));
+    vec4 weightSum = vec4(1.0);
+
+#define CORTAO_FILTER_TAP(OX, OY) { \
+        const ivec2 off = ivec2(OX, OY); \
+        const ivec2 noff = ivec2(-(OX), -(OY)); \
+        vec4 weightA = filter_weight(params, textureGatherOffset(packedFull, texCoords, noff), noff); \
+        vec4 weightB = filter_weight(params, textureGatherOffset(packedFull, texCoords, off), off); \
+        weightSum += weightA + weightB; \
+        ssaoSum += textureGatherOffset(rawAO, texCoords, noff) * weightA; \
+        ssaoSum += textureGatherOffset(rawAO, texCoords, off) * weightB; \
     }
+    CORTAO_FILTER_TAP(3, 0)
+    CORTAO_FILTER_TAP(6, 0)
+    CORTAO_FILTER_TAP(3, 3)
+    CORTAO_FILTER_TAP(0, 3)
+    CORTAO_FILTER_TAP(0, 6)
+    CORTAO_FILTER_TAP(3, -3)
+#undef CORTAO_FILTER_TAP
 
-    float ao = sum / max(weightSum, 1e-4);
-    imageStore(outputAO, pixel, vec4(clamp(ao, 0.0, 1.0), 0.0, 0.0, 1.0));
+    vec4 ssao = ssaoSum / max(weightSum, vec4(1e-4));
+    for (int i = 0; i < 4; ++i) {
+        float ao = centerPacked[i] == 0u ? 1.0 : ssao[i];
+        store_ao(outputCoords[i], ao, maxCoord);
+    }
 }
