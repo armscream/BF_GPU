@@ -179,8 +179,17 @@ void record_tile(uint tileIndex, FrameContextBuffer ctx, CameraComponent camera)
     float nearZ, farZ;
     cluster_depth_bounds(ctx, camera, nearZ, farZ);
     if (!(farZ > nearZ)) return;
+    float tileFarZ = farZ;
+    if (pc.depthBounds != 0u && BF_BUFFER_PRESENT(pc.tileDepth)) {
+        // HizLinearizeDepth wrote the farthest opaque view depth in this tile
+        // (clear pixels map to far, so partially covered tiles stay full range).
+        // Visible transparent fragments are always in front of opaque depth.
+        // The small relative margin absorbs depth-vs-world-position rounding.
+        float tileMax = pc.tileDepth.data[tileIndex];
+        tileFarZ = clamp(tileMax + tileMax * 0.001 + 1e-3, nearZ, farZ);
+    }
     float ndc0 = view_depth_to_ndc_z(camera.projVulkan, nearZ);
-    float ndc1 = view_depth_to_ndc_z(camera.projVulkan, farZ);
+    float ndc1 = view_depth_to_ndc_z(camera.projVulkan, tileFarZ);
     if (ndc1 < ndc0) {
         float tmp = ndc0;
         ndc0 = ndc1;
@@ -235,30 +244,59 @@ void record_cluster(uint clusterIndex, FrameContextBuffer ctx, CameraComponent c
     // The range buffer is not cleared elsewhere; seed zero so any early-out
     // never leaves a stale range for the shading pass to read.
     GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex) =
-        ForwardPlusClusterRange(0u, 0u, 0u, 0u);
+        ForwardPlusClusterRange(0u, 0u, 0u, 0u, 0u);
 
     uint slice = clusterIndex / tilesPerSlice;
     uint tileIndex = clusterIndex - slice * tilesPerSlice;
     uint tileY = tileIndex / ctx.data.tileCountX;
     uint tileX = tileIndex - tileY * ctx.data.tileCountX;
 
-    bool fallback = pc.fallback != 0u;
-    uint tilePointCount = fallback ? TILE_LIGHT_OVERFLOW : GET_TILE_POINT_COUNT(pc.tileCounts, tileIndex);
-    uint tileSpotCount  = fallback ? TILE_LIGHT_OVERFLOW : GET_TILE_SPOT_COUNT(pc.tileCounts, tileIndex);
-    bool pointWork = ctx.data.pointLightCount > 0u && tilePointCount != 0u;
-    bool spotWork  = ctx.data.spotLightCount > 0u && tileSpotCount != 0u;
-
-    CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_TILE_COUNT);
-    if (!pointWork && !spotWork) return;
-
     // Exponential depth slice bounds in view space, decoupled from the camera
     // planes (see cluster_depth_bounds).
     float nearZ, farZ;
     cluster_depth_bounds(ctx, camera, nearZ, farZ);
-    if (!(farZ > nearZ)) return;
-    float ratio = farZ / nearZ;
-    float d0 = nearZ * pow(ratio, float(slice) / float(sliceCount));
-    float d1 = nearZ * pow(ratio, float(slice + 1u) / float(sliceCount));
+    bool hasRange = farZ > nearZ;
+    float d0 = 0.0;
+    float d1 = 0.0;
+    bool boundsCulled = false;
+    if (hasRange) {
+        float ratio = farZ / nearZ;
+        d0 = nearZ * pow(ratio, float(slice) / float(sliceCount));
+        d1 = nearZ * pow(ratio, float(slice + 1u) / float(sliceCount));
+        if (pc.depthBounds != 0u && BF_BUFFER_PRESENT(pc.tileDepth)) {
+            float tileMaxDepth = pc.tileDepth.data[tileIndex];
+            // Margin absorbs the depth-vs-slice rounding so a fragment sitting
+            // on the last surface can never land in a slice this test skipped.
+            float bound = tileMaxDepth + tileMaxDepth * 0.001 + 1e-3;
+            if (d0 > bound) {
+                // Slice starts past the tile's last visible surface: no fragment
+                // can sample this cluster. Mark it so the froxel pass, which
+                // evaluates depths beyond the opaque surface, uses the full pools.
+                GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex) =
+                    ForwardPlusClusterRange(0u, 0u, 0u, 0u, 1u);
+                return;
+            }
+            if (d1 > bound) {
+                d1 = bound;
+                boundsCulled = true;
+            }
+        }
+    }
+
+    bool fallback = pc.fallback != 0u;
+    uint tilePointCount = fallback ? TILE_LIGHT_OVERFLOW : GET_TILE_POINT_COUNT(pc.tileCounts, tileIndex);
+    uint tileSpotCount  = fallback ? TILE_LIGHT_OVERFLOW : GET_TILE_SPOT_COUNT(pc.tileCounts, tileIndex);
+    bool pointWork = hasRange && ctx.data.pointLightCount > 0u && tilePointCount != 0u;
+    bool spotWork  = hasRange && ctx.data.spotLightCount > 0u && tileSpotCount != 0u;
+
+    CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_TILE_COUNT);
+    if (!pointWork && !spotWork) {
+        if (boundsCulled) {
+            GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex) =
+                ForwardPlusClusterRange(0u, 0u, 0u, 0u, 1u);
+        }
+        return;
+    }
     float ndc0 = view_depth_to_ndc_z(camera.projVulkan, d0);
     float ndc1 = view_depth_to_ndc_z(camera.projVulkan, d1);
     if (ndc1 < ndc0) {
@@ -274,7 +312,13 @@ void record_cluster(uint clusterIndex, FrameContextBuffer ctx, CameraComponent c
         tileX, tileY, ctx.data.tileCountX, ctx.data.tileCountY,
         ndc0, ndc1, lo, hi, center, radius
     );
-    if (any(isnan(lo)) || any(isnan(hi))) return;
+    if (any(isnan(lo)) || any(isnan(hi))) {
+        if (boundsCulled) {
+            GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex) =
+                ForwardPlusClusterRange(0u, 0u, 0u, 0u, 1u);
+        }
+        return;
+    }
 
     uint cap = max(pc.tileLightCap, 1u);
     uint tileBase = tileIndex * cap;
@@ -342,7 +386,7 @@ void record_cluster(uint clusterIndex, FrameContextBuffer ctx, CameraComponent c
     uint spotClamped = spotCount - spotStored;
 
     GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex) =
-        ForwardPlusClusterRange(pointBase, pointStored, spotBase, spotStored);
+        ForwardPlusClusterRange(pointBase, pointStored, spotBase, spotStored, boundsCulled ? 1u : 0u);
 
     uint overflowed = pointClamped + spotClamped;
     if (overflowed > 0u && BF_BUFFER_PRESENT(ctx.data.forwardPlusOverflowCountBufferAddr)) {

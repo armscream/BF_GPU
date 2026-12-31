@@ -18,6 +18,8 @@ SHADOW_COMPACTION_SHADER   :: #load("Shaders/Passes/Compaction/ShadowCompaction.
 GEOMETRY_RESET_SHADER      :: #load("Shaders/Passes/Culling/Geometry/GeometryCullingCommandReset.comp", string)
 MODEL_GLSL                 :: #load("Shaders/Includes/Common/Model.glsl", string)
 SHADOW_CASCADE_GLSL        :: #load("Shaders/Includes/Common/ShadowCascade.glsl", string)
+LIGHT_CULLING_PC_GLSL      :: #load("Shaders/Includes/PushConstants/LightCullingPC.glsl", string)
+HIZ_LINEARIZE_PC_GLSL      :: #load("Shaders/Includes/PushConstants/HizLinearizeDepthPC.glsl", string)
 
 @(private = "file")
 Mirror_GLSL_Field :: struct {
@@ -293,6 +295,25 @@ mirror_parse_u32_after :: proc(src, marker: string) -> (value: int, ok: bool) {
 	v := 0
 	for i in 0 ..< digits do v = v * 10 + int(rest[i] - '0')
 	return v, true
+}
+
+@(test)
+light_cull_and_hiz_push_constants_match_host_layouts :: proc(t: ^testing.T) {
+	light_aliases := []Mirror_Alias{
+		{"tile_point_indices_addr", "tilePointIndices"},
+		{"tile_spot_indices_addr", "tileSpotIndices"},
+		{"tile_counts_addr", "tileCounts"},
+		{"tile_depth_addr", "tileDepth"},
+		{"tile_light_cap", "tileLightCap"},
+		{"depth_bounds", "depthBounds"},
+	}
+	mirror_check_host_struct(t, PC_Light_Culling, LIGHT_CULLING_PC_GLSL, "LightCullingPC", light_aliases)
+	hiz_aliases := []Mirror_Alias{
+		{"frame_global_context_buffer_addr", "frameGlobalContextBufferAddr"},
+		{"out_image_size", "outImageSize"},
+		{"tile_depth_addr", "tileDepthAddr"},
+	}
+	mirror_check_host_struct(t, PC_Hiz_Linearize_Depth, HIZ_LINEARIZE_PC_GLSL, "HizLinearizeDepthPC", hiz_aliases)
 }
 
 @(test)

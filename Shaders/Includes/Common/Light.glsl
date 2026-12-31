@@ -60,6 +60,10 @@ struct ForwardPlusClusterRange {
     uint pointCount;
     uint spotOffset;
     uint spotCount;
+    // Non-zero when depth-bounded culling truncated this cluster's light list
+    // (or skipped it). Shading ignores it; the froxel volume pass falls back to
+    // the full light pools so volumetric lighting matches the unbounded range.
+    uint boundsCulled;
 };
 
 layout(buffer_reference, std430) readonly restrict buffer DirectionalLightPool { GpuDirectionalLight data[]; };
@@ -75,6 +79,8 @@ layout(buffer_reference, std430) restrict buffer ForwardPlusOverflowBuffer     {
 // TILE_LIGHT_OVERFLOW makes the per-cluster pass fall back to the full pool.
 layout(buffer_reference, std430) restrict buffer ForwardPlusTileIndexBuffer   { uint data[]; };
 layout(buffer_reference, std430) restrict buffer ForwardPlusTileCountBuffer   { uint data[]; };
+// Per-tile max opaque view depth for depth-bounded cluster culling.
+layout(buffer_reference, std430) restrict buffer ForwardPlusTileDepthBuffer   { float data[]; };
 
 #define GET_DIRECTIONAL_LIGHT(addr, idx) (addr).data[idx]
 #define GET_POINT_LIGHT(addr, idx)       (addr).data[idx]

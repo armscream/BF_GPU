@@ -1546,6 +1546,22 @@ render_upload_scene_step :: proc(raw_ctx: rawptr) {
 
 // Mirrors GPU_Scene counters/addresses into Frame_Context; reads what
 // render_upload_scene_step wrote.
+// Scripted A/B control: BF_GPU_TEST_FIXED_DT pins the renderer's weather/sky
+// clock to a 60 Hz step so two runs at the same capture frame are comparable.
+@(private)
+TEST_FIXED_DT_READ: bool
+@(private)
+TEST_FIXED_DT: bool
+
+@(private)
+test_fixed_dt_enabled :: proc() -> bool {
+	if !TEST_FIXED_DT_READ {
+		TEST_FIXED_DT_READ = true
+		TEST_FIXED_DT = len(os.get_env_alloc("BF_GPU_TEST_FIXED_DT", context.temp_allocator)) > 0
+	}
+	return TEST_FIXED_DT
+}
+
 render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	s := &BF_GPU_STATE.module
 	if !s.initialized do return
@@ -1671,7 +1687,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	{
 		now := time.tick_now()
 		dt := f32(1.0 / 60.0)
-		if s.have_upload_tick {
+		if s.have_upload_tick && !test_fixed_dt_enabled() {
 			dt = f32(time.duration_seconds(time.tick_since(s.last_upload_tick)))
 			dt = clamp(dt, 1.0 / 1000.0, 0.25)
 		}

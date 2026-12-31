@@ -363,10 +363,15 @@ void main() {
             fragCoord, depth, clusterNear, clusterFar);
         ForwardPlusClusterRange cluster =
             GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIdx);
+        // Depth-bounded cluster culling truncates slices past the tile's opaque
+        // depth. Volumetric cells evaluate beyond that depth, so scan the full
+        // pools there (the per-light range/cone tests below still reject lights).
+        bool fullPool = cluster.boundsCulled != 0u;
 
         if (ctx.data.enableForwardPlusPointLights != 0u) {
-            for (uint i = 0u; i < cluster.pointCount; ++i) {
-                uint li = GET_CLUSTER_POINT_INDEX(ctx.data.forwardPlusClusterPointIndexListBufferAddr, cluster.pointOffset + i);
+            uint pointLoop = fullPool ? ctx.data.pointLightCount : cluster.pointCount;
+            for (uint i = 0u; i < pointLoop; ++i) {
+                uint li = fullPool ? i : GET_CLUSTER_POINT_INDEX(ctx.data.forwardPlusClusterPointIndexListBufferAddr, cluster.pointOffset + i);
                 GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, li);
                 vec3 toLight = light.positionRadius.xyz - worldPos;
                 float dist = length(toLight);
@@ -382,8 +387,9 @@ void main() {
             }
         }
         if (ctx.data.enableForwardPlusSpotLights != 0u) {
-            for (uint i = 0u; i < cluster.spotCount; ++i) {
-                uint li = GET_CLUSTER_SPOT_INDEX(ctx.data.forwardPlusClusterSpotIndexListBufferAddr, cluster.spotOffset + i);
+            uint spotLoop = fullPool ? ctx.data.spotLightCount : cluster.spotCount;
+            for (uint i = 0u; i < spotLoop; ++i) {
+                uint li = fullPool ? i : GET_CLUSTER_SPOT_INDEX(ctx.data.forwardPlusClusterSpotIndexListBufferAddr, cluster.spotOffset + i);
                 GpuSpotLight light = GET_SPOT_LIGHT(ctx.data.spotLightDataBufferAddr, li);
                 vec3 toLight = light.positionRadius.xyz - worldPos;
                 float dist = length(toLight);

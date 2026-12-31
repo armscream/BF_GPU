@@ -125,6 +125,7 @@ Ordering constraints:
 
 - Clustered Forward+ using 16×16 tiles × 16 exponential view slices.
 - Shipped two-level light cull: tile-column prefilter mode → per-cluster refine mode, tile cap 64 with overflow sentinel/full-pool fallback, deterministic per-cluster budget, gated by `BF_GPU_STATE.module.light_tiles`.
+- Depth-bounded clusters (same-frame Hi-Z prepass only): `HizLinearizeDepth.comp` reduces each 16×16 tile's farthest opaque view depth into a per-frame tile buffer; the tile pass shrinks its column AABB and the cluster pass skips or clamps slices past that depth (`BF_GPU_LIGHT_DEPTH_BOUNDS=0` disables for A/B). Truncated clusters are flagged so `Froxel.comp` scans the full point/spot pools for its beyond-opaque cells, keeping volumetric lighting identical to the unbounded range.
 - Directional light plus clustered point/spot lights; GGX/Smith/Schlick PBR.
 - Image-based lighting, sky SH irradiance probe, normal mapping, emissive, specular AA, alpha-test, per-material alpha-to-coverage, transparency.
 - Bindless material system with stable material/texture/sampler indices; materials select data and classes, not unique pipelines.

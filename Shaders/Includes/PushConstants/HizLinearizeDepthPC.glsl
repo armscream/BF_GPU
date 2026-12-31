@@ -8,6 +8,7 @@
 struct HizLinearizeDepthPC {
     FrameContextBuffer frameGlobalContextBufferAddr;
     vec2 outImageSize;
+    ForwardPlusTileDepthBuffer tileDepthAddr;
 };
 
 #endif

@@ -894,10 +894,13 @@ COMPACT_CLASS_SKINNED_OFFSET       :: u32(3)
 // Mirrors Light.glsl::ForwardPlusClusterRange; offsets index the global
 // point / spot light lists.
 Gpu_Cluster_Light_Range :: struct {
-	point_offset: u32,
-	point_count:  u32,
-	spot_offset:  u32,
-	spot_count:   u32,
+	point_offset:  u32,
+	point_count:   u32,
+	spot_offset:   u32,
+	spot_count:    u32,
+	// Non-zero when depth-bounded culling truncated the list; the froxel pass
+	// falls back to the full light pools for these clusters.
+	bounds_culled: u32,
 }
 
 forward_plus_cluster_count :: #force_inline proc(tile_x, tile_y, slices: u32) -> u32 {
@@ -1578,14 +1581,17 @@ PC_Light_Culling :: struct {
 	tile_point_indices_addr:          u64,
 	tile_spot_indices_addr:           u64,
 	tile_counts_addr:                 u64,
+	// Per-tile max opaque view depth written by HizLinearizeDepth.comp while it
+	// has current-frame depth. Zero disables depth-bounded cluster culling.
+	tile_depth_addr:                  u64,
 	tile_light_cap:                   u32,
 	mode:                             u32,
 	// 1 forces the full-pool fallback in the cluster pass (tile pass skipped).
 	fallback:                          u32,
-	pad0:                              u32,
+	depth_bounds:                      u32,
 }
 
-#assert(size_of(PC_Light_Culling) == 48)
+#assert(size_of(PC_Light_Culling) == 56)
 
 // Push constant for every geometry culling compute shader (static-chunk,
 // static-model, morton-model, dynamic-model, mesh, morton-chunk). Layout
@@ -1615,7 +1621,10 @@ PC_ModelMeshCulling :: struct {
 PC_Hiz_Linearize_Depth :: struct {
 	frame_global_context_buffer_addr: u64,
 	out_image_size:                   mth.Vec2,
+	tile_depth_addr:                  u64,
 }
+
+#assert(size_of(PC_Hiz_Linearize_Depth) == 24)
 
 // Matches ChunkBuilderPC.glsl: 0 u64 frame address, 8 u32 sort_count
 // (power-of-two Morton pad count), 12 u32 cluster_count, 16 u32 dynamic_only.

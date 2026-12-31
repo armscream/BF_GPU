@@ -120,7 +120,7 @@ clustered_light_grid_and_pools_size_consistently :: proc(t: ^testing.T) {
 	// pass reserves the pools with forward_plus_cluster_count, the culling
 	// dispatch divides the same value by the workgroup size, and the shader
 	// derives its logical list capacity from it.
-	testing.expect_value(t, size_of(Gpu_Cluster_Light_Range), 16) // mirrors Light.glsl
+	testing.expect_value(t, size_of(Gpu_Cluster_Light_Range), 20) // mirrors Light.glsl
 	testing.expect_value(t, forward_plus_cluster_count(120, 68, FORWARD_PLUS_CLUSTER_SLICES), u32(120*68*16))
 
 	// A zero slice count still produces a valid grid instead of a zero-sized

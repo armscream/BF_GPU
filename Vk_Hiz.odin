@@ -1020,6 +1020,24 @@ vulkan_hiz_record :: proc(
 	}
 	vk.CmdPipelineBarrier2(cmd_buffer, &hiz_read_dep)
 
+	// Per-tile max depth output for depth-bounded Forward+ clusters. The
+	// buffer is allocated lazily by the light-cull slot; the first frame just
+	// runs without the optimization. Only mark it written when this dispatch
+	// grid covers every tile the light culler will read.
+	tile_depth_addr: u64 = 0
+	if !frozen {
+		tile_x := frame_ctx.frame_ctx.tile_count_x
+		tile_y := frame_ctx.frame_ctx.tile_count_y
+		cover_x := (state.extent.width + HIZ_WORKGROUP_SIZE - 1) / HIZ_WORKGROUP_SIZE
+		cover_y := (state.extent.height + HIZ_WORKGROUP_SIZE - 1) / HIZ_WORKGROUP_SIZE
+		if cover_x >= tile_x && cover_y >= tile_y {
+			tile_depth_addr = vulkan_light_culling_tile_depth_addr(tile_x, tile_y)
+			if tile_depth_addr != 0 {
+				vulkan_light_culling_mark_tile_depth_written(frame_ctx.frame_idx, tile_depth_addr)
+			}
+		}
+	}
+
 	lin_pipeline, lin_layout := vulkan_pipeline_vk(state.lin_pipeline)
 	if lin_pipeline == {} || lin_layout == {} {
 		log.error("[BF_GPU/Vulkan] hiz: linearize pipeline handle is nil")
@@ -1060,6 +1078,7 @@ vulkan_hiz_record :: proc(
 		lin_pc := PC_Hiz_Linearize_Depth {
 			frame_global_context_buffer_addr = frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 			out_image_size                   = {f32(state.extent.width), f32(state.extent.height)},
+			tile_depth_addr                  = tile_depth_addr,
 		}
 		vulkan_hiz_push_constants(cmd_buffer, lin_layout, &lin_pc)
 		vulkan_hiz_dispatch_for_extent(cmd_buffer, state.extent)

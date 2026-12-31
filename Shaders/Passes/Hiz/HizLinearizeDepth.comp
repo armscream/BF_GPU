@@ -21,31 +21,59 @@ layout(push_constant) uniform PushConstants {
    HizLinearizeDepthPC pc;
 };
 
+// One workgroup covers one 16x16 Forward+ tile. Reduced max is the tile's
+// farthest opaque view depth; clear pixels map to far, so partially covered
+// tiles conservatively keep the full range.
+shared float s_tile_depth[256];
+
 void main() {
     ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
-    if (pos.x >= int(pc.outImageSize.x) || pos.y >= int(pc.outImageSize.y)) return;
+    ivec2 imageSize = ivec2(pc.outImageSize);
+    bool inRange = pos.x < imageSize.x && pos.y < imageSize.y;
 
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
 
     // Linearize with the camera that rendered the depth (active), matching the
     // camera the culling passes project with.
     uint cameraIdx = ctx.data.activeCameraDense;
+    float viewDepth = 0.0;
     if (cameraIdx == INVALID_INDEX) {
         // No resolvable active camera (early / invalid frame). Store far depth so
         // the occlusion test below stays conservative instead of reading a
         // garbage camera out of bounds.
-        imageStore(outImage, pos, vec4(1.0, 1.0, 0.0, 0.0));
-        return;
+        viewDepth = 1.0e30;
+        if (inRange) imageStore(outImage, pos, vec4(1.0, 1.0, 0.0, 0.0));
+    } else if (inRange) {
+        CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
+
+        float opaqueDepth = texelFetch(inOpaqueDepth, pos, 0).x;
+        float opaqueTransparentDepth = texelFetch(inOpaqueTransparentDepth, pos, 0).x;
+
+        float nearPlane = camera.params.x;
+        float farPlane = camera.params.y;
+        float linearOpaueDepth = ConvertDepthToLinearNormalized(opaqueDepth, nearPlane, farPlane);
+        float linearOpaueTransparentDepth = ConvertDepthToLinearNormalized(opaqueTransparentDepth, nearPlane, farPlane);
+
+        imageStore(outImage, pos, vec4(vec2(linearOpaueDepth, linearOpaueTransparentDepth), 0.0, 0.0));
+        viewDepth = ConvertDepthToLinearCamera(opaqueDepth, camera);
     }
-    CameraComponent camera = GET_CAMERA(ctx.data.cameraBufferAddr, cameraIdx);
 
-    float opaqueDepth = texelFetch(inOpaqueDepth, pos, 0).x;
-    float opaqueTransparentDepth = texelFetch(inOpaqueTransparentDepth, pos, 0).x;
-
-    float nearPlane = camera.params.x;
-    float farPlane = camera.params.y;
-    float linearOpaueDepth = ConvertDepthToLinearNormalized(opaqueDepth, nearPlane, farPlane);
-    float linearOpaueTransparentDepth = ConvertDepthToLinearNormalized(opaqueTransparentDepth, nearPlane, farPlane);
-
-    imageStore(outImage, pos, vec4(vec2(linearOpaueDepth, linearOpaueTransparentDepth), 0.0, 0.0));
+    if (BF_BUFFER_PRESENT(pc.tileDepthAddr)) {
+        uint lane = gl_LocalInvocationIndex;
+        s_tile_depth[lane] = viewDepth;
+        barrier();
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) {
+                s_tile_depth[lane] = max(s_tile_depth[lane], s_tile_depth[lane + stride]);
+            }
+            barrier();
+        }
+        if (lane == 0u) {
+            uint tileX = gl_WorkGroupID.x;
+            uint tileY = gl_WorkGroupID.y;
+            if (tileX < ctx.data.tileCountX && tileY < ctx.data.tileCountY) {
+                pc.tileDepthAddr.data[tileY * ctx.data.tileCountX + tileX] = s_tile_depth[0];
+            }
+        }
+    }
 }

@@ -13,10 +13,11 @@ struct LightCullingPC {
     ForwardPlusTileIndexBuffer tilePointIndices;
     ForwardPlusTileIndexBuffer tileSpotIndices;
     ForwardPlusTileCountBuffer tileCounts;
+    ForwardPlusTileDepthBuffer tileDepth;
     uint tileLightCap;
     uint mode;
     uint fallback;
-    uint pad0;
+    uint depthBounds;
 };
 
 #endif

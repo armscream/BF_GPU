@@ -999,6 +999,7 @@ Light_Culling_Tile_Slot :: struct {
 	point_indices:  Vulkan_Buffer,
 	spot_indices:   Vulkan_Buffer,
 	counts:         Vulkan_Buffer,
+	tile_depth:     Vulkan_Buffer,
 	tile_capacity:  u32,
 	light_capacity: u32,
 }
@@ -1094,6 +1095,7 @@ vulkan_light_culling_destroy_slot :: proc(slot: ^Light_Culling_Tile_Slot) {
 	if slot.point_indices.buffer != {} do vulkan_destroy_buffer_now(&slot.point_indices)
 	if slot.spot_indices.buffer != {} do vulkan_destroy_buffer_now(&slot.spot_indices)
 	if slot.counts.buffer != {} do vulkan_destroy_buffer_now(&slot.counts)
+	if slot.tile_depth.buffer != {} do vulkan_destroy_buffer_now(&slot.tile_depth)
 	slot^ = {}
 }
 
@@ -1117,6 +1119,7 @@ vulkan_light_culling_ensure_tile_buffers :: proc(
 	if slot_index < 0 || slot_index >= MAX_FRAMES_IN_FLIGHT do return false
 	slot := &st.slots[slot_index]
 	if slot.counts.buffer != {} &&
+	   slot.tile_depth.buffer != {} &&
 	   slot.tile_capacity >= tile_count &&
 	   slot.light_capacity >= light_cap {
 		return true
@@ -1128,6 +1131,7 @@ vulkan_light_culling_ensure_tile_buffers :: proc(
 
 	indices_bytes := u64(new_tile_capacity) * u64(new_light_capacity) * 4
 	counts_bytes := u64(new_tile_capacity) * 2 * 4
+	tile_depth_bytes := u64(new_tile_capacity) * 4
 
 	point, point_ok := vulkan_create_buffer(
 		vk.DeviceSize(indices_bytes),
@@ -1154,14 +1158,27 @@ vulkan_light_culling_ensure_tile_buffers :: proc(
 		vulkan_destroy_buffer_now(&spot)
 		return false
 	}
+	tile_depth, depth_ok := vulkan_create_buffer(
+		vk.DeviceSize(tile_depth_bytes),
+		{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+		.GPU_ONLY,
+	)
+	if !depth_ok {
+		vulkan_destroy_buffer_now(&point)
+		vulkan_destroy_buffer_now(&spot)
+		vulkan_destroy_buffer_now(&counts)
+		return false
+	}
 
 	vulkan_light_culling_retire_buffer(&slot.point_indices)
 	vulkan_light_culling_retire_buffer(&slot.spot_indices)
 	vulkan_light_culling_retire_buffer(&slot.counts)
+	vulkan_light_culling_retire_buffer(&slot.tile_depth)
 
 	slot.point_indices = point
 	slot.spot_indices = spot
 	slot.counts = counts
+	slot.tile_depth = tile_depth
 	slot.tile_capacity = new_tile_capacity
 	slot.light_capacity = new_light_capacity
 	return true
@@ -1169,6 +1186,60 @@ vulkan_light_culling_ensure_tile_buffers :: proc(
 
 vulkan_light_culling_initialized :: proc() -> bool {
 	return VULKAN_LIGHT_CULLING_STATE.initialized
+}
+
+@(private)
+LIGHT_CULLING_DEPTH_BOUNDS_READ: bool
+@(private)
+LIGHT_CULLING_DEPTH_BOUNDS: bool
+
+// BF_GPU_LIGHT_DEPTH_BOUNDS=0 disables depth-bounded clusters for same-build A/B.
+@(private)
+light_culling_depth_bounds_enabled :: proc() -> bool {
+	if !LIGHT_CULLING_DEPTH_BOUNDS_READ {
+		LIGHT_CULLING_DEPTH_BOUNDS_READ = true
+		LIGHT_CULLING_DEPTH_BOUNDS = true
+		if raw := os.get_env_alloc("BF_GPU_LIGHT_DEPTH_BOUNDS", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			LIGHT_CULLING_DEPTH_BOUNDS = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return LIGHT_CULLING_DEPTH_BOUNDS
+}
+
+// Per-frame slot tile-depth buffer address for the Hi-Z linearize pass, or 0
+// when depth bounds are disabled, the slot has no buffer yet, or that buffer
+// is smaller than the current tile grid (viewport grew since allocation).
+vulkan_light_culling_tile_depth_addr :: proc(tile_count_x, tile_count_y: u32) -> u64 {
+	st := &VULKAN_LIGHT_CULLING_STATE
+	if !st.initialized || !light_culling_depth_bounds_enabled() do return 0
+	slot_index := int(BF_GPU_STATE.vulkan.frame_index)
+	if slot_index < 0 || slot_index >= MAX_FRAMES_IN_FLIGHT do return 0
+	slot := &st.slots[slot_index]
+	if slot.tile_depth.buffer == {} do return 0
+	if u64(tile_count_x) * u64(tile_count_y) > u64(slot.tile_capacity) do return 0
+	return u64(slot.tile_depth.device_address)
+}
+
+@(private)
+LIGHT_TILE_DEPTH_WRITTEN_FRAME: u64 = ~u64(0)
+@(private)
+LIGHT_TILE_DEPTH_WRITTEN_ADDR: u64
+
+// Records that the Hi-Z linearize pass wrote frame_idx's tile depths into the
+// slot buffer backing device address addr. Light culling only consumes the
+// data when both the frame and the buffer address still match; a viewport
+// resize reallocates the slot after Hi-Z ran, so the fresh buffer is empty.
+vulkan_light_culling_mark_tile_depth_written :: proc(frame_idx: u64, addr: u64) {
+	LIGHT_TILE_DEPTH_WRITTEN_FRAME = frame_idx
+	LIGHT_TILE_DEPTH_WRITTEN_ADDR = addr
+}
+
+@(private)
+light_culling_tile_depth_written :: proc(frame_idx: u64, addr: u64) -> bool {
+	return LIGHT_TILE_DEPTH_WRITTEN_FRAME == frame_idx &&
+	       LIGHT_TILE_DEPTH_WRITTEN_ADDR != 0 &&
+	       LIGHT_TILE_DEPTH_WRITTEN_ADDR == addr
 }
 
 // Validation/A-B switch: skip the tile pass and force the cluster pass to scan
@@ -1258,14 +1329,19 @@ vulkan_record_light_culling :: proc(
 	vk.CmdBindPipeline(cmd_buffer, .COMPUTE, pipeline)
 	vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, layout, 2, 1, int(BF_GPU_STATE.vulkan.frame_index), true)
 
+	depth_bounds := light_culling_depth_bounds_enabled() &&
+		slot.tile_depth.buffer != {} &&
+		light_culling_tile_depth_written(frame.frame_idx, u64(slot.tile_depth.device_address))
 	pc := PC_Light_Culling {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		tile_point_indices_addr          = u64(slot.point_indices.device_address),
 		tile_spot_indices_addr           = u64(slot.spot_indices.device_address),
 		tile_counts_addr                 = u64(slot.counts.device_address),
+		tile_depth_addr                  = depth_bounds ? u64(slot.tile_depth.device_address) : 0,
 		tile_light_cap                   = light_cap,
 		mode                             = LIGHT_CULLING_MODE_TILE,
 		fallback                         = force_fallback ? 1 : 0,
+		depth_bounds                     = depth_bounds ? 1 : 0,
 	}
 
 	workgroup := vulkan_compute_workgroup(LIGHT_CULLING_WORKGROUP_SIZE)
