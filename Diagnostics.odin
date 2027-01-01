@@ -206,6 +206,7 @@ Renderer_Diagnostics :: struct {
 	},
 	gpu: struct {
 		culling_ns:       Stage_Timing,
+		cull_ns:          Stage_Timing,
 		prepass_ns:       Stage_Timing,
 		hiz_ns:           Stage_Timing,
 		shadow_ns:        Stage_Timing,
@@ -1406,8 +1407,8 @@ renderer_diagnostics_json_string :: proc(allocator := context.allocator) -> stri
 		val_at(sc.slot_update_ns), val_at(sc.counts_ns), val_at(sc.culling_ns),
 		val_at(sc.bridge_ns))
 	strings.write_string(&sb, "\"gpu\":")
-	wf(&sb, "{\"culling_ns\":%d,\"upload_ns\":%d,\"prepass_ns\":%d,\"hiz_ns\":%d,\"shadow_ns\":%d,\"traditional_ns\":%d,\"meshlet_ns\":%d,\"submit_ns\":%d,\"render_ns\":%d,\"present_ns\":%d,\"total_ns\":%d},",
-		val_at(d.gpu.culling_ns), val_at(d.gpu.upload_ns), val_at(d.gpu.prepass_ns),
+	wf(&sb, "{\"culling_ns\":%d,\"cull_ns\":%d,\"upload_ns\":%d,\"prepass_ns\":%d,\"hiz_ns\":%d,\"shadow_ns\":%d,\"traditional_ns\":%d,\"meshlet_ns\":%d,\"submit_ns\":%d,\"render_ns\":%d,\"present_ns\":%d,\"total_ns\":%d},",
+		val_at(d.gpu.culling_ns), val_at(d.gpu.cull_ns), val_at(d.gpu.upload_ns), val_at(d.gpu.prepass_ns),
 		val_at(d.gpu.hiz_ns), val_at(d.gpu.shadow_ns), val_at(d.gpu.traditional_ns),
 		val_at(d.gpu.meshlet_ns), val_at(d.gpu.submit_ns), val_at(d.gpu.render_ns),
 		val_at(d.gpu.present_ns), val_at(d.gpu.total_ns))
@@ -1944,6 +1945,7 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 		{"culling",     d.gpu.culling_ns},
 		{"prepass",     d.gpu.prepass_ns},
 		{"hiz",         d.gpu.hiz_ns},
+		{"cull",        d.gpu.cull_ns},
 		{"shadow",      d.gpu.shadow_ns},
 		{"upload",      d.gpu.upload_ns},
 		{"traditional", d.gpu.traditional_ns},
@@ -3247,14 +3249,22 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 	// absolute ticks from the frame anchors so adding phases never changes the
 	// cumulative culling/traditional numbers. In the no-prepass fallback the
 	// prepass/HiZ timestamps reset, so their phases report 0.
+	//   prepass = frame begin -> prepass end (DepthPrepass.HZB geometry pass)
+	//   hiz     = prepass end  -> Hi-Z end
+	//   cull    = Hi-Z end     -> shade culling end (the culling compute chain)
+	//   shadow  = shade cull end -> shadow end
 	prepass_ns: u64
 	hiz_ns: u64
+	cull_ns: u64
 	shadow_ns: u64
 	if has[int(DIAG_TIMER_BEGIN_IDX)] && has[int(Timer_Slot.Prepass_End)] {
 		prepass_ns = tick_ns(values[int(DIAG_TIMER_BEGIN_IDX)], values[int(Timer_Slot.Prepass_End)], period)
 	}
 	if has[int(Timer_Slot.Prepass_End)] && has[int(Timer_Slot.HiZ_End)] {
 		hiz_ns = tick_ns(values[int(Timer_Slot.Prepass_End)], values[int(Timer_Slot.HiZ_End)], period)
+	}
+	if has[int(Timer_Slot.HiZ_End)] && has[int(DIAG_TIMER_CULLING_END_IDX)] {
+		cull_ns = tick_ns(values[int(Timer_Slot.HiZ_End)], values[int(DIAG_TIMER_CULLING_END_IDX)], period)
 	}
 	if has[int(DIAG_TIMER_CULLING_END_IDX)] && has[int(Timer_Slot.Shadow_End)] {
 		shadow_ns = tick_ns(values[int(DIAG_TIMER_CULLING_END_IDX)], values[int(Timer_Slot.Shadow_End)], period)
@@ -3276,6 +3286,7 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 	ring_index := u32(frame_index % u64(DIAG_FRAME_HISTORY))
 
 	d.gpu.culling_ns.ns[ring_index]     = culling_ns
+	d.gpu.cull_ns.ns[ring_index]        = cull_ns
 	d.gpu.prepass_ns.ns[ring_index]     = prepass_ns
 	d.gpu.hiz_ns.ns[ring_index]         = hiz_ns
 	d.gpu.shadow_ns.ns[ring_index]      = shadow_ns
@@ -3294,6 +3305,7 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 		}
 	}
 	set_index(&d.gpu.culling_ns,     ring_index, frame_index)
+	set_index(&d.gpu.cull_ns,        ring_index, frame_index)
 	set_index(&d.gpu.prepass_ns,     ring_index, frame_index)
 	set_index(&d.gpu.hiz_ns,         ring_index, frame_index)
 	set_index(&d.gpu.shadow_ns,      ring_index, frame_index)
