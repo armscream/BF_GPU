@@ -45,6 +45,9 @@ layout(buffer_reference, std430) buffer FroxelGridBuffer {
 // Precipitation overlay target holds this frame's sprites (composited after AO).
 #define BF_POST_FLAG_PRECIP_TARGET_ACTIVE (1u << 8)
 #define BF_POST_FLAG_FXAA_SHARPEN (1u << 9)
+// Leaf-card mask holds this frame's foliage pixels; the composite drops the
+// screen-space AO term there so clump interior shadow is not applied twice.
+#define BF_POST_FLAG_AO_FOLIAGE_ROUTE (1u << 10)
 
 
 #endif

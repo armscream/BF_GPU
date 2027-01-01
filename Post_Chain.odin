@@ -7,6 +7,7 @@ package BF_GPU
 
 import "core:log"
 import "core:math"
+import "core:os"
 import "core:strings"
 import "../../Core"
 import vma "../../dependencies/odin-vma"
@@ -445,6 +446,9 @@ Post_Chain_State :: struct {
 	hdr_msaa: Post_Target,
 	// Debug overdraw target (R16_UNORM, additive); DEBUG only.
 	overdraw: Post_Target,
+	// Full-res R8 leaf-card mask written by the Hi-Z depth prepass (0/1) and
+	// sampled by the composite to route screen-space AO off foliage leaves.
+	foliage_mask: Post_Target,
 
 	// Internal render extent (swapchain extent scaled by render_scale).
 	render_extent: vk.Extent2D,
@@ -458,7 +462,8 @@ Post_Chain_State :: struct {
 	//   7 Hi-Z pyramid, 8 shadow map, 9 overdraw, 10 transmittance LUT,
 	//   11 multiscatter LUT, 12 sky-view LUT, 13 aerial-perspective volume,
 	//   14 dynamic shadow map, 15 god-ray colour, 16 god-ray mask,
-	//   17 analytic height fog, 18 unused, 19 precipitation overlay.
+	//   17 analytic height fog, 18 sun contact-shadow raw, 19 precipitation
+	//   overlay, 20 foliage leaf mask.
 	post_static_layout: vk.DescriptorSetLayout,
 	post_static_pool:   vk.DescriptorPool,
 	post_sets:          [MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet,
@@ -491,12 +496,12 @@ Post_Chain_State :: struct {
 }
 
 POST_STATIC_SET_COUNT :: MAX_FRAMES_IN_FLIGHT
-// Bindings 0..18: scene targets, environment, depth, AO, LDR, Hi-Z, static
+// Bindings 0..20: scene targets, environment, depth, AO, LDR, Hi-Z, static
 // shadow, overdraw, the four atmosphere LUTs, the dynamic shadow map, the two
-// half-res god-ray targets, the analytic height-fog target and the
-// precipitation overlay. Extension post effects sample their own targets
-// through bindless.
-POST_STATIC_BINDING_COUNT :: 20
+// half-res god-ray targets, the analytic height-fog target, the sun
+// contact-shadow raw target, the precipitation overlay and the foliage leaf
+// mask. Extension post effects sample their own targets through bindless.
+POST_STATIC_BINDING_COUNT :: 21
 
 // Froxel grid dimensions. The buffer is 128 * 72 * 64 * RGBA16F (~9 MiB).
 FROXEL_GRID_WIDTH  :: u32(128)
@@ -629,6 +634,27 @@ POST_FLAG_ANALYTIC_FOG_ACTIVE :: u32(1 << 7)
 POST_FLAG_PRECIP_TARGET_ACTIVE :: u32(1 << 8)
 // FXAA upscale sharpening pass (uses the fixed 0.35 RCAS-style strength).
 POST_FLAG_FXAA_SHARPEN :: u32(1 << 9)
+// Leaf mask holds this frame's foliage pixels; skip screen-space AO on leaves.
+POST_FLAG_AO_FOLIAGE_ROUTE :: u32(1 << 10)
+
+// BF_GPU_AO_FOLIAGE_ROUTE=0 keeps multiplying screen-space AO over leaf cards for
+// same-build A/B runs.
+@(private)
+AO_FOLIAGE_ROUTE_READ: bool
+@(private)
+AO_FOLIAGE_ROUTE_ENABLED: bool
+
+post_ao_foliage_route_enabled :: proc() -> bool {
+	if !AO_FOLIAGE_ROUTE_READ {
+		AO_FOLIAGE_ROUTE_READ = true
+		AO_FOLIAGE_ROUTE_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_AO_FOLIAGE_ROUTE", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			AO_FOLIAGE_ROUTE_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return AO_FOLIAGE_ROUTE_ENABLED
+}
 
 // Precip instanced billboard budgets (rain/sleet/snow share the budget; snow
 // uses fewer, larger flakes). Storm headroom lets heavy storms thicken rain.
@@ -1000,6 +1026,20 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 		}
 	}
 
+	// Leaf-card mask for AO routing; failure simply keeps screen-space AO on
+	// foliage (the composite flag stays clear).
+	foliage_mask := Post_Target{}
+	if target, ok := post_chain_create_target(
+		.R8_Unorm,
+		Image_Extent_2D{width = extent.width, height = extent.height},
+		{.Color_Attachment, .Sampled},
+		"Post.FoliageMask",
+	); ok {
+		foliage_mask = target
+	} else {
+		log.warn("[BF_GPU/Vulkan] post chain: foliage leaf mask target unavailable; AO routing disabled")
+	}
+
 	// Optional and DEBUG-only; failure disables the Overdraw view.
 	overdraw := Post_Target{}
 	when ODIN_DEBUG {
@@ -1068,6 +1108,7 @@ post_chain_create_targets :: proc(register_bindless: bool) -> bool {
 	st.ldr = ldr
 	st.hdr_msaa = hdr_msaa
 	st.overdraw = overdraw
+	st.foliage_mask = foliage_mask
 	st.godray_mask = godray_mask
 	st.godray = godray
 	st.render_extent = vk.Extent2D{width = extent.width, height = extent.height}
@@ -1174,7 +1215,7 @@ post_chain_init_target_layouts :: proc() {
 	targets := [?]^Post_Target{
 		&st.hdr, &st.bloom, &st.ao, &st.ao_raw, &st.ldr, &st.hdr_msaa,
 		&st.overdraw, &st.precip, &st.fog, &st.godray_mask, &st.godray,
-		&st.sun_contact_raw, &st.sun_contact,
+		&st.sun_contact_raw, &st.sun_contact, &st.foliage_mask,
 	}
 	need := false
 	for t in targets {
@@ -1273,6 +1314,7 @@ post_chain_destroy_targets :: proc(keep_bindless: bool) {
 		if st.hdr.handle != Gpu_Image_Handle(0) do vulkan_descriptor_unbind_texture(st.hdr.handle)
 		if st.bloom.handle != Gpu_Image_Handle(0) do vulkan_descriptor_unbind_texture(st.bloom.handle)
 	}
+	post_chain_destroy_target(&st.foliage_mask)
 	post_chain_destroy_target(&st.overdraw)
 	post_chain_destroy_target(&st.hdr_msaa)
 	post_chain_destroy_target(&st.ldr)
@@ -1482,6 +1524,8 @@ post_chain_write_sets :: proc(slot: int) {
 	if sun_contact_raw_view == {} do sun_contact_raw_view = st.hdr.view
 	precip_view := st.precip.view
 	if precip_view == {} do precip_view = st.hdr.view
+	foliage_mask_view := st.foliage_mask.view
+	if foliage_mask_view == {} do foliage_mask_view = st.hdr.view
 
 	infos := [POST_STATIC_BINDING_COUNT]vk.DescriptorImageInfo {
 		{sampler = sampler, imageView = st.hdr.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
@@ -1504,6 +1548,7 @@ post_chain_write_sets :: proc(slot: int) {
 		{sampler = sampler, imageView = fog_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = sun_contact_raw_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 		{sampler = sampler, imageView = precip_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{sampler = sampler, imageView = foliage_mask_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
 	}
 	writes: [POST_STATIC_BINDING_COUNT]vk.WriteDescriptorSet
 	if !st.set_cache_valid[slot] {
@@ -2425,6 +2470,10 @@ post_chain_record :: proc(
 	if godray_active do flags |= POST_FLAG_GODRAYS_ACTIVE
 	if analytic_fog_active do flags |= POST_FLAG_ANALYTIC_FOG_ACTIVE
 	if precip_target_active do flags |= POST_FLAG_PRECIP_TARGET_ACTIVE
+	if ao_active && post_ao_foliage_route_enabled() && st.foliage_mask.image != {} &&
+	   traditional_leaf_mask_frame_valid(frame_ctx.frame_idx) {
+		flags |= POST_FLAG_AO_FOLIAGE_ROUTE
+	}
 	diag_record_post_state(settings, settings.exposure_mode == .Auto ? 0.0 : exposure)
 
 	info := extension_frame_info_fill(cmd, exposure, exposure_state_addr, debug_view_ordinal())

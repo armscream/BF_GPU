@@ -1,0 +1,92 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+
+// Per-plant wind inputs, computed once per frame for every render slot.
+//
+// The macro wind cell, spatial hashes, gust and bend response are identical for
+// every vertex of a plant, so the main and shadow vertex paths read them from
+// FoliageWindPlantBuffer instead of repeating the work per vertex. Only the
+// per-vertex hierarchy, detail fade and position phase stay in the vertex shader.
+// Formulas mirror the inline fallback in FoliageWind.glsl::bf_apply_foliage_wind.
+
+#include "../../Includes/Common/FoliageWind.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConstants {
+    FrameContextBuffer frameGlobalContextBufferAddr;
+    FoliageWindPlantBuffer plants;
+    uint count;
+    uint _pad;
+} pc;
+
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    if (slot >= pc.count) return;
+
+    FoliageWindPlant plant;
+    plant.origin = vec4(0.0);
+    plant.bend = vec4(0.0);
+    plant.wind = vec4(0.0);
+    plant.limbSalt = 0u;
+    plant.pad0 = 0u;
+    plant.pad1 = 0u;
+    plant.pad2 = 0u;
+
+    FrameContextBuffer ctxRef = pc.frameGlobalContextBufferAddr;
+    ModelComponent model = ctxRef.data.modelBufferAddr.data[slot];
+    if (model.modelIndex == INVALID_INDEX) {
+        pc.plants.data[slot] = plant;
+        return;
+    }
+    GpuModelAddresses addrs = ctxRef.data.modelAddressBufferAddr.data[model.modelIndex];
+    // Only unskinned wind models use the static plant origin; skinned casters
+    // keep the inline per-vertex path so their per-bone origin stays exact.
+    if (addrs.isReady == 0u || (addrs.windFlags & 2u) == 0u || addrs.skinModelIndex != INVALID_INDEX) {
+        pc.plants.data[slot] = plant;
+        return;
+    }
+
+    TransformComponent tr = ctxRef.data.transformBufferAddr.data[slot];
+    vec3 originWorld = (tr.transform * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+
+    float strength = clamp(addrs.windParams0.x, 0.0, 2.0);
+    float amplitude = max(addrs.windParams0.w, 0.0);
+    float modelPhase = addrs.windParams1.y;
+    float time = ctxRef.data.weatherTime;
+
+    float cellGust;
+    vec3 cellWind = bf_wind_field_cell_sample(ctxRef, originWorld.xz, cellGust);
+    float windSpeed = length(cellWind.xy);
+    if (windSpeed < 0.02) {
+        pc.plants.data[slot] = plant;
+        return;
+    }
+    vec2 windDir = cellWind.xy / windSpeed;
+    float baseFlow = clamp(windSpeed / 10.0, 0.08, 2.6);
+    float energy = strength * baseFlow;
+    float coherence = smoothstep(0.5, 1.4, energy);
+    float windRate = pow(max(energy / 0.6, 1.0), 0.6);
+
+    vec2 cellCoord = floor(originWorld.xz / 128.0);
+    uint cellSeed = uint(int(cellCoord.x)) * 0x9E3779B1u ^
+        uint(int(cellCoord.y)) * 0x85EBCA77u;
+    vec3 plantHash = bf_foliage_spatial_hash(originWorld, 0x504C414Eu ^ cellSeed);
+    float plantPhase = plantHash.x * 6.28318530718;
+    float plantRate = windRate * mix(0.80, 1.25, plantHash.y);
+    float plantAmp = mix(0.85, 1.20, plantHash.z);
+    float gustTotal = bf_wind_gust(
+        cellGust, originWorld, time * plantRate, int(plantHash.x * 255.0), coherence);
+    float flow = baseFlow * gustTotal;
+    float softBend = tanh(amplitude * strength * flow * 2.5 * BF_FOLIAGE_BEND_SCALE * plantAmp);
+    float tPlant = time * plantRate;
+    float trunkPhase = modelPhase + plantPhase * mix(1.0, 0.55, coherence);
+    uint limbSalt = 0x4C494D42u ^ cellSeed ^ uint(plantHash.x * 4095.0);
+
+    plant.origin = vec4(originWorld, 1.0);
+    plant.bend = vec4(softBend, flow, coherence, tPlant);
+    plant.wind = vec4(windDir, trunkPhase, gustTotal);
+    plant.limbSalt = limbSalt;
+    pc.plants.data[slot] = plant;
+}

@@ -347,6 +347,10 @@ vulkan_init :: proc(frame: ^Frame_Context_State) -> bool {
 	if !vulkan_anim_init() {
 		log.warn("[BF_GPU/Vulkan] animation blend pass unavailable; blend nodes resolve on the host")
 	}
+	// Without it, foliage wind evaluates inline per vertex.
+	if !vulkan_foliage_wind_init() {
+		log.warn("[BF_GPU/Vulkan] foliage wind precompute pass unavailable; using inline per-vertex wind")
+	}
 	// Without it, state machines keep the direct fallback.
 	if !vulkan_anim_sm_init() {
 		log.warn("[BF_GPU/Vulkan] animation state pass unavailable; state machines keep the direct fallback")
@@ -434,6 +438,7 @@ vulkan_shutdown :: proc(frame: ^Frame_Context_State) {
 	vulkan_light_culling_shutdown()
 	vulkan_compaction_shutdown()
 	vulkan_skin_shutdown()
+	vulkan_foliage_wind_shutdown()
 	vulkan_anim_shutdown()
 	vulkan_anim_sm_shutdown()
 	vulkan_rig_shutdown()

@@ -121,6 +121,12 @@ render_record_skin :: proc(rec: ^Frame_Recorder) -> bool {
 }
 
 @(private)
+render_record_foliage_wind :: proc(rec: ^Frame_Recorder) -> bool {
+	if rec.ctx == nil || rec.gpu == nil do return true
+	return vulkan_foliage_wind_record(frame_recorder_command_buffer(rec), rec.ctx, rec.gpu)
+}
+
+@(private)
 render_record_particles :: proc(rec: ^Frame_Recorder) -> bool {
 	if rec.ctx == nil do return true
 	return vulkan_particles_record_sim(frame_recorder_command_buffer(rec), rec.ctx)
@@ -527,6 +533,26 @@ render_pass_skin :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
 	render_declare_buffer(&pass, ctx, .Rig_Instance, false, stage, {.SHADER_READ})
 	render_declare_buffer(&pass, ctx, .Rig_Bone_Pose, false, stage, {.SHADER_READ})
 	render_declare_buffer(&pass, ctx, .Rig_CPU_Pose, false, stage, {.SHADER_READ})
+	return pass
+}
+
+// Per-plant foliage wind inputs, computed once per frame before any pass that
+// runs the foliage vertex wind (prepass, shadow and main geometry).
+render_pass_foliage_wind :: proc(ctx: ^Frame_Context_State) -> Frame_Pass_Desc {
+	pass := Frame_Pass_Desc {
+		name       = "BF_GPU.FoliageWind",
+		phase      = .Frame,
+		queue      = .Compute,
+		sync_after = .Compute_To_Graphics,
+		record     = render_record_foliage_wind,
+	}
+
+	stage: vk.PipelineStageFlags2 = {.COMPUTE_SHADER}
+	render_declare_buffer(&pass, ctx, .Frame_Global_Context, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Transform_Pool, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Model_Pool, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Model_Address, false, stage, {.SHADER_READ})
+	render_declare_buffer(&pass, ctx, .Foliage_Wind_Plant, true, stage, {.SHADER_WRITE})
 	return pass
 }
 

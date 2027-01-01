@@ -56,6 +56,11 @@ Vulkan_Traditional_State :: struct {
 	pipeline_opaque_no_depth_cull_back_static: rawptr,
 	pipeline_depth_prepass_static:        rawptr,
 	pipeline_depth_prepass_single_static: rawptr,
+	// Single-sample depth prepass siblings that also write the R8 leaf-card
+	// mask target (Hi-Z prepass and single-sample main prepass).
+	pipeline_depth_prepass_mask:          rawptr,
+	pipeline_depth_prepass_mask_static:   rawptr,
+	depth_prepass_mask_shader:            rawptr,
 
 	// Debug pipelines (DEBUG only): wireframe (fillModeNonSolid) and overdraw.
 	pipeline_wireframe_opaque:      rawptr,
@@ -451,6 +456,8 @@ vulkan_traditional_destroy_pipelines :: proc() {
 		state.pipeline_opaque_no_depth_cull_back_static,
 		state.pipeline_depth_prepass_static,
 		state.pipeline_depth_prepass_single_static,
+		state.pipeline_depth_prepass_mask,
+		state.pipeline_depth_prepass_mask_static,
 		state.pipeline_wireframe_opaque,
 		state.pipeline_wireframe_transparent,
 		state.pipeline_overdraw,
@@ -470,6 +477,7 @@ vulkan_traditional_destroy_pipelines :: proc() {
 		state.fragment_shader,
 		state.fragment_early_shader,
 		state.depth_prepass_shader,
+		state.depth_prepass_mask_shader,
 		state.overdraw_shader,
 		state.wireframe_fragment_shader,
 		state.outline_mark_shader,
@@ -492,6 +500,8 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	state.pipeline_opaque_no_depth_cull_back_static = nil
 	state.pipeline_depth_prepass_static    = nil
 	state.pipeline_depth_prepass_single_static = nil
+	state.pipeline_depth_prepass_mask      = nil
+	state.pipeline_depth_prepass_mask_static = nil
 	state.pipeline_wireframe_opaque      = nil
 	state.pipeline_wireframe_transparent = nil
 	state.wireframe_fragment_shader      = nil
@@ -508,6 +518,7 @@ vulkan_traditional_destroy_pipelines :: proc() {
 	state.fragment_shader                = nil
 	state.fragment_early_shader          = nil
 	state.depth_prepass_shader           = nil
+	state.depth_prepass_mask_shader      = nil
 	state.overdraw_shader                = nil
 	state.outline_mark_shader            = nil
 	state.outline_composite_vertex       = nil
@@ -1640,7 +1651,9 @@ vulkan_traditional_build_overdraw_pipeline :: proc() -> bool {
 @(private) TR_BUILD_DEPTH_PREPASS_STATIC       :: 11
 @(private) TR_BUILD_DEPTH_PREPASS_SINGLE        :: 12
 @(private) TR_BUILD_DEPTH_PREPASS_SINGLE_STATIC :: 13
-@(private) TR_BUILD_JOB_COUNT                   :: 14
+@(private) TR_BUILD_DEPTH_PREPASS_MASK          :: 14
+@(private) TR_BUILD_DEPTH_PREPASS_MASK_STATIC   :: 15
+@(private) TR_BUILD_JOB_COUNT                   :: 16
 
 // Compiles vert + frag and builds base graphics pipelines in parallel.
 // Outline / wireframe / overdraw variants are built lazily on demand.
@@ -1704,6 +1717,25 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		depth_fresh = true
 	}
 
+	// Leaf-card mask sibling of the depth prepass fragment. Optional: without it
+	// the prepass runs depth-only and AO foliage routing stays off.
+	depth_mask_frag: rawptr
+	depth_mask_fresh := false
+	if depth_fresh {
+		depth_mask_frag = vulkan_backend_compile_shader_impl(
+			strings.clone_to_cstring(
+				"Passes/Shading/Traditional/TraditionalDepthMask.frag",
+				context.temp_allocator,
+			),
+			"fragment",
+		)
+		if depth_mask_frag == nil {
+			log.warn("[BF_GPU/Vulkan] traditional: leaf-mask prepass shader unavailable; AO foliage routing disabled")
+		} else {
+			depth_mask_fresh = true
+		}
+	}
+
 	// Depth prepass only needs position + UV/material for alpha test; the
 	// depth-only vertex body skips normal/tangent decode and transforms.
 	depth_vert := vert
@@ -1736,11 +1768,13 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	push_constant_size := TR_PC_BYTE_SIZE
 	depth_format := state.depth_format
 	hdr_formats := [1]vk.Format{BF_GPU_STATE.vulkan.post_chain.hdr.format}
+	leaf_mask_formats := [1]vk.Format{.R8_UNORM}
 	samples := vulkan_traditional_msaa_samples()
 
 	descs:   [TR_BUILD_JOB_COUNT]Graphics_Pipeline_Description
 	results: [TR_BUILD_JOB_COUNT]rawptr
 	job_count := TR_BUILD_JOB_COUNT
+	if !depth_mask_fresh do job_count = TR_BUILD_DEPTH_PREPASS_MASK
 
 	base := Graphics_Pipeline_Description {
 		name                   = "BF_GPU.Traditional.Opaque",
@@ -1825,6 +1859,36 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 	depth_single_desc.samples = 1
 	descs[TR_BUILD_DEPTH_PREPASS_SINGLE] = depth_single_desc
 
+	// Single-sample prepass that also writes the full-res R8 leaf-card mask, so
+	// the composite can route screen-space AO off foliage leaves.
+	depth_mask_desc := Graphics_Pipeline_Description {}
+	if depth_mask_fresh {
+		depth_mask_desc = Graphics_Pipeline_Description {
+			name                   = "BF_GPU.Traditional.DepthPrepass.Mask",
+			vertex_shader          = depth_vert,
+			fragment_shader        = depth_mask_frag,
+			push_constant_size     = push_constant_size,
+			descriptor_set_layouts = set_layouts,
+			color_formats          = leaf_mask_formats[:],
+			depth_format           = depth_format,
+			depth_test             = true,
+			depth_write            = true,
+			cull_mode              = {},
+			front_face             = .CLOCKWISE,
+			samples                = 1,
+			blend_enable           = false,
+		}
+	}
+	descs[TR_BUILD_DEPTH_PREPASS_MASK] = depth_mask_desc
+	depth_mask_static := depth_mask_desc
+	if depth_mask_fresh {
+		depth_mask_static.name = "BF_GPU.Traditional.DepthPrepass.Mask.Static"
+		if depth_vert_static != nil {
+			depth_mask_static.vertex_shader = depth_vert_static
+		}
+	}
+	descs[TR_BUILD_DEPTH_PREPASS_MASK_STATIC] = depth_mask_static
+
 	// Static-vertex siblings. If TraditionalStatic.vert failed, descriptors stay
 	// valid with nil stored handles so the recorder falls back to full vertex.
 	static_opaque := base
@@ -1888,6 +1952,16 @@ vulkan_traditional_build_pipeline :: proc() -> bool {
 		} else {
 			log.warn("[BF_GPU/Vulkan] traditional: depth prepass pipeline failed; prepass disabled")
 			vulkan_backend_destroy_shader_impl(depth_frag)
+		}
+	}
+	if depth_mask_fresh {
+		state.pipeline_depth_prepass_mask = results[TR_BUILD_DEPTH_PREPASS_MASK]
+		state.pipeline_depth_prepass_mask_static = results[TR_BUILD_DEPTH_PREPASS_MASK_STATIC]
+		if state.pipeline_depth_prepass_mask != nil {
+			state.depth_prepass_mask_shader = depth_mask_frag
+		} else {
+			log.warn("[BF_GPU/Vulkan] traditional: leaf-mask prepass pipeline failed; AO foliage routing disabled")
+			vulkan_backend_destroy_shader_impl(depth_mask_frag)
 		}
 	}
 
@@ -1965,6 +2039,7 @@ vulkan_traditional_base_pc :: proc(frame_ctx: ^Frame_Context_State) -> PC_Tradit
 		override_entity                  = INVALID_INDEX,
 		debug_view                       = debug_view_geometry_code(),
 		shading_flags                    = traditional_shading_flags(),
+		foliage_wind_plant_buffer_addr   = vulkan_foliage_wind_plant_addr(frame_ctx),
 	}
 }
 
@@ -2058,6 +2133,15 @@ traditional_index_buffer :: proc() -> vk.Buffer {
 	return VULKAN_TRADITIONAL_STATE.identity_index_buffer
 }
 
+// Frame id whose leaf-card mask was filled by a prepass this frame; ~= none.
+@(private)
+TRADITIONAL_LEAF_MASK_FRAME: u64 = ~u64(0)
+
+traditional_leaf_mask_frame_valid :: proc(frame_idx: u64) -> bool {
+	return TRADITIONAL_LEAF_MASK_FRAME == frame_idx &&
+		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_mask != nil
+}
+
 // Renders opaque bucket into scene depth before Hi-Z using the frustum-only
 // compact list (superset of shade list, so depth is never farther than shading
 // draws). Traditional pass clears and re-renders depth afterwards; only Hi-Z reads.
@@ -2085,6 +2169,18 @@ vulkan_traditional_record_hzb_prepass :: proc(
 	if hzb_msaa {
 		full_depth = VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_single
 		static_depth = VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_single_static
+	}
+	// Mark leaf-card pixels in the shared mask target while the single-sample
+	// prepass already visits every opaque fragment (MSAA too: the Hi-Z prepass
+	// is single-sample even when the main pass is multisampled).
+	mask_ready := post_ao_foliage_route_enabled() &&
+		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_mask != nil &&
+		st.foliage_mask.image != {} && st.foliage_mask.view != {}
+	if mask_ready {
+		mask_static := VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_mask_static
+		if mask_static == nil do mask_static = VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_mask
+		full_depth = VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_mask
+		static_depth = mask_static
 	}
 	pipeline, layout := vulkan_pipeline_vk(traditional_pick(full_depth, static_depth))
 	if pipeline == {} || layout == {} do return true
@@ -2139,6 +2235,21 @@ vulkan_traditional_record_hzb_prepass :: proc(
 		pDepthAttachment     = &depth_attachment,
 		pStencilAttachment   = &depth_attachment,
 	}
+	mask_attachment: vk.RenderingAttachmentInfo
+	if mask_ready {
+		post_chain_transition_color(cmd_buffer, st.foliage_mask.image, st.foliage_mask.layout, .COLOR_ATTACHMENT_OPTIMAL)
+		st.foliage_mask.layout = .COLOR_ATTACHMENT_OPTIMAL
+		mask_attachment = vk.RenderingAttachmentInfo {
+			sType       = .RENDERING_ATTACHMENT_INFO,
+			imageView   = st.foliage_mask.view,
+			imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
+			loadOp      = .CLEAR,
+			storeOp     = .STORE,
+			clearValue  = vk.ClearValue{color = vk.ClearColorValue{float32 = [4]f32{0.0, 0.0, 0.0, 0.0}}},
+		}
+		render_info.colorAttachmentCount = 1
+		render_info.pColorAttachments = &mask_attachment
+	}
 	vk.CmdBeginRendering(cmd_buffer, &render_info)
 	vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, layout, 0, 3, fid)
 
@@ -2160,14 +2271,45 @@ vulkan_traditional_record_hzb_prepass :: proc(
 		)
 	}
 	// Terrain is not in the compact map list; replay depth-only for the pyramid.
-	if ok {
+	// The mask scope carries a colour attachment the terrain depth pipeline does
+	// not declare, so terrain runs in its own depth-only scope after it.
+	if ok && !mask_ready {
 		_ = terrain_mesh_record_depth_prepass(cmd_buffer)
 	}
 	vk.CmdEndRendering(cmd_buffer)
+	if mask_ready {
+		post_chain_transition_color(cmd_buffer, st.foliage_mask.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+		st.foliage_mask.layout = .SHADER_READ_ONLY_OPTIMAL
+		if ok {
+			terrain_depth_attachment := vk.RenderingAttachmentInfo {
+				sType       = .RENDERING_ATTACHMENT_INFO,
+				imageView   = depth_view,
+				imageLayout = .DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+				loadOp      = .LOAD,
+				storeOp     = .STORE,
+			}
+			terrain_info := vk.RenderingInfo {
+				sType = .RENDERING_INFO,
+				renderArea = vk.Rect2D {
+					offset = vk.Offset2D{x = 0, y = 0},
+					extent = st.render_extent,
+				},
+				layerCount           = 1,
+				colorAttachmentCount = 0,
+				pColorAttachments    = nil,
+				pDepthAttachment     = &terrain_depth_attachment,
+				pStencilAttachment   = &terrain_depth_attachment,
+			}
+			vk.CmdBeginRendering(cmd_buffer, &terrain_info)
+			_ = terrain_mesh_record_depth_prepass(cmd_buffer)
+			vk.CmdEndRendering(cmd_buffer)
+		}
+	}
 	if !ok {
 		log.error("[BF_GPU/Vulkan] traditional: Hi-Z depth prepass draw failed")
 		return false
 	}
+	if mask_ready do TRADITIONAL_LEAF_MASK_FRAME = frame_ctx.frame_idx
 
 	// Attachment -> sampled, publishing depth writes to Hi-Z linearize next.
 	vulkan_traditional_transition_depth_image(
@@ -2269,6 +2411,27 @@ vulkan_record_traditional_passes :: proc(
 	// superset of the shade list (temporal overlap culling is disabled whenever
 	// a fresh prepass runs), so EQUAL + no depth write is always safe here and
 	// lets the early-fragment-test shader reject covered pixels before shading.
+	// Single-sample main prepass can also fill the leaf-card mask when the Hi-Z
+	// prepass did not run this frame.
+	prepass_writes_mask := prepass_active && !reuse_hzb_depth && !msaa &&
+		post_ao_foliage_route_enabled() &&
+		VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_mask != nil &&
+		st.foliage_mask.image != {} && st.foliage_mask.view != {}
+	if prepass_writes_mask {
+		mask_static := VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_mask_static
+		if mask_static == nil do mask_static = VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_mask
+		mp, ml := vulkan_pipeline_vk(traditional_pick(
+			VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_mask, mask_static,
+		))
+		if mp != {} && ml != {} {
+			full_depth = VULKAN_TRADITIONAL_STATE.pipeline_depth_prepass_mask
+			static_depth = mask_static
+			prepass_pipeline = mp
+			prepass_layout = ml
+		} else {
+			prepass_writes_mask = false
+		}
+	}
 	prepass_equal := prepass_active && !msaa
 	if prepass_equal && VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth != nil {
 		opaque_full_raw = VULKAN_TRADITIONAL_STATE.pipeline_opaque_no_depth
@@ -2358,6 +2521,21 @@ vulkan_record_traditional_passes :: proc(
 			pDepthAttachment     = &prepass_depth,
 			pStencilAttachment   = &prepass_depth,
 		}
+		prepass_mask_attachment: vk.RenderingAttachmentInfo
+		if prepass_writes_mask {
+			post_chain_transition_color(cmd_buffer, st.foliage_mask.image, st.foliage_mask.layout, .COLOR_ATTACHMENT_OPTIMAL)
+			st.foliage_mask.layout = .COLOR_ATTACHMENT_OPTIMAL
+			prepass_mask_attachment = vk.RenderingAttachmentInfo {
+				sType       = .RENDERING_ATTACHMENT_INFO,
+				imageView   = st.foliage_mask.view,
+				imageLayout = .COLOR_ATTACHMENT_OPTIMAL,
+				loadOp      = .CLEAR,
+				storeOp     = .STORE,
+				clearValue  = vk.ClearValue{color = vk.ClearColorValue{float32 = [4]f32{0.0, 0.0, 0.0, 0.0}}},
+			}
+			prepass_info.colorAttachmentCount = 1
+			prepass_info.pColorAttachments = &prepass_mask_attachment
+		}
 		vk.CmdBeginRendering(cmd_buffer, &prepass_info)
 		vulkan_descriptor_bind_sets(cmd_buffer, .GRAPHICS, prepass_layout, 0, 3, fid)
 		// Covers both opaque classes: no-cull depth is identical for closed meshes
@@ -2374,12 +2552,16 @@ vulkan_record_traditional_passes :: proc(
 				full_depth, static_depth, full_depth, static_depth,
 			)
 		}
+		vk.CmdEndRendering(cmd_buffer)
+		if prepass_writes_mask {
+			post_chain_transition_color(cmd_buffer, st.foliage_mask.image, .COLOR_ATTACHMENT_OPTIMAL, .SHADER_READ_ONLY_OPTIMAL)
+			st.foliage_mask.layout = .SHADER_READ_ONLY_OPTIMAL
+		}
 		if !prepass_ok {
-			vk.CmdEndRendering(cmd_buffer)
 			log.error("[BF_GPU/Vulkan] traditional: depth prepass failed")
 			return false
 		}
-		vk.CmdEndRendering(cmd_buffer)
+		if prepass_writes_mask do TRADITIONAL_LEAF_MASK_FRAME = frame_ctx.frame_idx
 		depth_load = .LOAD
 	}
 

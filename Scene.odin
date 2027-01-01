@@ -158,7 +158,7 @@ gpu_buffer_domain :: proc(kind: Gpu_Buffer_Kind) -> Scene_Domain {
 		return .Dynamic
 	case .Anim_Graph:
 		return .Static
-	case .Anim_Runtime_State:
+	case .Anim_Runtime_State, .Foliage_Wind_Plant:
 		return .Frame
 	case .Global_Indirect_Command_Descriptor, .Global_Model_Allocation,
 	     .Global_Mesh_Allocation, .Material_Pool, .Material_Lookup,
@@ -197,8 +197,8 @@ gpu_buffer_upload_policy :: proc(kind: Gpu_Buffer_Kind) -> Upload_Policy {
 	case .Anim_Runtime_State:
 		// Written by the state pass; host only sizes and seeds it.
 		return .Gpu_Written
-	case .Skin_Palette:
-		// Written by the skinning compute pass; host only sizes it.
+	case .Skin_Palette, .Foliage_Wind_Plant:
+		// Written by a compute pass; host only sizes it.
 		return .Gpu_Written
 	case .Global_Indirect_Command, .Global_Indirect_Command_Descriptor,
 	     .Global_Meshlet_Indirect_Command, .Global_Meshlet_Draw_Descriptor,

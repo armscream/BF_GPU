@@ -166,6 +166,7 @@ vulkan_buffer_layout_init :: proc() {
 		.Transform_Pool                        = {capacity = 16_384, stride = size_of(Gpu_Transform_Component)},
 		.Transform_Sparse_Map                   = {capacity = 65_536, stride = 4},
 		.Transform_Model_Link                   = {capacity = 16_384, stride = size_of(Gpu_Transform_Model_Link)},
+		.Foliage_Wind_Plant                     = {capacity = 16_384, stride = size_of(Gpu_Foliage_Wind_Plant)},
 
 		.Static_Chunk_Data                      = {capacity = 256,  stride = size_of(Gpu_Static_Chunk)},
 		.Static_Chunk_Visible_Index             = {capacity = 256,  stride = 4},

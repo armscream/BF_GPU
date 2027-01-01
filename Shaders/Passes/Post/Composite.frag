@@ -50,6 +50,7 @@ layout(set = 0, binding = 13) uniform sampler3D compositeAerial;
 layout(set = 0, binding = 15) uniform sampler2D compositeGodrays;
 layout(set = 0, binding = 17) uniform sampler2D compositeAnalyticFog;
 layout(set = 0, binding = 19) uniform sampler2D compositePrecip;
+layout(set = 0, binding = 20) uniform sampler2D compositeFoliageMask;
 
 layout(location = 0) in vec2 outUV;
 layout(location = 0) out vec4 outColor;
@@ -376,6 +377,12 @@ void main() {
         float value = outUV.x < 0.5 ? raw : ao;
         outColor = vec4(vec3(value), 1.0);
         return;
+    }
+    if ((pc.flags & BF_POST_FLAG_AO_FOLIAGE_ROUTE) != 0u) {
+        // Leaf cards already carry clump interior shadow in their diffuse; skip
+        // the screen-space AO term there instead of darkening them twice.
+        float leaf = texture(compositeFoliageMask, outUV).r;
+        ao = mix(ao, 1.0, leaf);
     }
 
     float exposure = pc.exposure;

@@ -11,6 +11,7 @@ import "core:fmt"
 import "core:log"
 import "core:math"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import Core "../../Core"
 import mth "../../Core/BF_Math"
@@ -381,6 +382,32 @@ shadow_alpha_fast_enabled :: proc() -> bool {
 		}
 	}
 	return SHADOW_ALPHA_FAST_ENABLED
+}
+
+@(private)
+SHADOW_ALPHA_LOD_READ: bool
+@(private)
+SHADOW_ALPHA_LOD_BIAS: f32
+
+// BF_GPU_SHADOW_ALPHA_LOD sets the shadow alpha-test mip bias (default off:
+// StressField A/B showed no shadow-pass delta at bias 1-2, so the coarser
+// silhouette stays opt-in).
+@(private)
+shadow_alpha_lod_bias :: proc() -> f32 {
+	if !SHADOW_ALPHA_LOD_READ {
+		SHADOW_ALPHA_LOD_READ = true
+		SHADOW_ALPHA_LOD_BIAS = 0.0
+		if raw := os.get_env_alloc("BF_GPU_SHADOW_ALPHA_LOD", context.temp_allocator); len(raw) > 0 {
+			v := strings.trim_space(raw)
+			if parsed, ok := strconv.parse_f32(v); ok {
+				SHADOW_ALPHA_LOD_BIAS = clamp(parsed, 0.0, 4.0)
+			} else {
+				lower := strings.to_lower(v, context.temp_allocator)
+				if lower == "off" || lower == "false" do SHADOW_ALPHA_LOD_BIAS = 0
+			}
+		}
+	}
+	return SHADOW_ALPHA_LOD_BIAS
 }
 
 @(private)
@@ -1659,6 +1686,8 @@ vulkan_shadow_record :: proc(
 				render_mode                      = TR_MODE_SHADOW,
 				shadow_cascade_index             = u32(layer),
 				override_entity                  = INVALID_INDEX,
+				shadow_alpha_lod                 = shadow_alpha_lod_bias(),
+				foliage_wind_plant_buffer_addr   = vulkan_foliage_wind_plant_addr(frame_ctx),
 			}
 			if shadow_compact {
 				layer_u := u32(layer)
@@ -1745,6 +1774,8 @@ vulkan_shadow_record :: proc(
 				render_mode                      = TR_MODE_SHADOW,
 				shadow_cascade_index             = u32(i),
 				override_entity                  = INVALID_INDEX,
+				shadow_alpha_lod                 = shadow_alpha_lod_bias(),
+				foliage_wind_plant_buffer_addr   = vulkan_foliage_wind_plant_addr(frame_ctx),
 			}
 			if shadow_compact {
 				i_u := u32(i)

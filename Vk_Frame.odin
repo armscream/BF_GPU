@@ -385,6 +385,12 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_upload(ctx)) do return false
 	}
 
+	// Per-plant foliage wind inputs: must land before the prepass, shadow and
+	// main geometry vertex stages read them.
+	if !SCENE_HIDDEN && gpu != nil && ctx != nil && vulkan_foliage_wind_initialized() {
+		if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_foliage_wind(ctx)) do return false
+	}
+
 	// GPU Morton clustering (optional). Gate on static config, not the current
 	// transform count: upload changes that count inside the pass bodies.
 	if !SCENE_HIDDEN && gpu != nil && ctx != nil && !gpu.cpu_visibility &&

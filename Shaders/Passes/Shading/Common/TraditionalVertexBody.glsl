@@ -425,7 +425,8 @@ void main() {
         ctxRef, addrs, transform.transform, finalModelMat,
         hasWindPayload, windPayload,
         hasMeshInstance, meshInstanceMat, instanceWindPivot, instanceWindPacked,
-        instanceWindExtra, windDetail, windWorldPos, windNormal
+        instanceWindExtra, windDetail, windWorldPos, windNormal,
+        pc.foliageWindPlantBufferAddr, transformDenseIndex
     );
     worldPos = vec4(windWorldPos, 1.0);
     // The shadow pass reuses this shader with the cascade's light view-projection.

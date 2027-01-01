@@ -1684,7 +1684,30 @@ PC_Traditional_Meshlet_Pass :: struct {
 	debug_view:                       u32,
 	// Traditional shading toggles (TR_SHADING_*).
 	shading_flags:                    u32,
+	// Shadow alpha-test LOD bias; <= 0 samples the base mip.
+	shadow_alpha_lod:                 f32,
+	// Per-plant wind input buffer device address (FoliageWindPrecompute.comp).
+	foliage_wind_plant_buffer_addr:   u64,
 }
+
+// Mirrors FoliageWindPlant.glsl::FoliageWindPlant. One record per render slot;
+// written by the per-plant wind compute pass and read by the main and shadow
+// vertex paths. Matrices/indices stay per-vertex.
+Gpu_Foliage_Wind_Plant :: struct {
+	// xyz = plant origin (root), w = 1 when this slot holds a wind plant.
+	origin:    mth.Vec4,
+	// x = softBend, y = flow, z = coherence, w = tPlant (time * plantRate).
+	bend:      mth.Vec4,
+	// xy = windDir, z = trunkPhase, w = gustTotal.
+	wind:      mth.Vec4,
+	// Base salt for the per-limb spatial hash.
+	limb_salt: u32,
+	pad0:      u32,
+	pad1:      u32,
+	pad2:      u32,
+}
+
+#assert(size_of(Gpu_Foliage_Wind_Plant) == 64)
 
 // SHADOW_CASCADE_MAX is the maximum number of camera-fitted cascades and the
 // size of the per-cascade vec4 tables in the shader-side shadow table.
@@ -1733,7 +1756,7 @@ TR_SHADING_ALPHA_TO_COVERAGE :: u32(1 << 2)
 // sun term (must match SunContact.glsl).
 TR_SHADING_SUN_CONTACT_SHADOWS :: u32(1 << 3)
 
-#assert(size_of(PC_Traditional_Meshlet_Pass) == 40)
+#assert(size_of(PC_Traditional_Meshlet_Pass) == 56)
 // Shadow cascade address/taps/enabled and compact descriptor routing live in
 // Gpu_Frame_Global_Context to keep this block inside the 3-set layout budget.
 

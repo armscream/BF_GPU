@@ -70,6 +70,9 @@ layout(buffer_reference, std430) readonly restrict buffer MaterialLookupBuffer {
 // time). If a draw ever mixes materials, this must be restructured rather than
 // silently qualified.
 #define SAMPLE_MATERIAL_TEXTURE(packedVal, uv) sample_material_texture((packedVal), (uv))
+// Explicit LOD variant for passes that have no screen-space derivatives (shadow
+// alpha test) or pick a coarser coverage mip on purpose.
+#define SAMPLE_MATERIAL_TEXTURE_LOD(packedVal, uv, lod) sample_material_texture_lod((packedVal), (uv), (lod))
 
 // A plain `?:` would let the compiler evaluate both texture fetches; an if
 // keeps the branch explicit. Every fragment in a draw resolves the same
@@ -88,6 +91,24 @@ vec4 sample_material_texture(uint packedVal, vec2 uv) {
             bfTextures[nonuniformEXT(packedVal & 0x00FFFFFFu)],
             bfSamplers[nonuniformEXT(samplerIndex)]),
         uv);
+}
+
+vec4 sample_material_texture_lod(uint packedVal, vec2 uv, float lod) {
+    uint samplerIndex = UNPACK_SAMPLER_ID(packedVal);
+    if (PACKED_IS_ATLAS(packedVal)) {
+        return textureLod(
+            sampler2DArray(
+                bfTextureArrays[nonuniformEXT(UNPACK_ATLAS_ID(packedVal))],
+                bfSamplers[nonuniformEXT(samplerIndex)]),
+            vec3(uv, float(UNPACK_LAYER_ID(packedVal))),
+            lod);
+    }
+    return textureLod(
+        sampler2D(
+            bfTextures[nonuniformEXT(packedVal & 0x00FFFFFFu)],
+            bfSamplers[nonuniformEXT(samplerIndex)]),
+        uv,
+        lod);
 }
 
 #define IS_DOUBLE_SIDED(mat)    HAS_FLAG((mat).packedFlags, 0)

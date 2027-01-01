@@ -1,5 +1,6 @@
 #ifndef BF_GPU_INCLUDES_PC_TRADITIONAL_MESHLET_PASS_GLSL
 #include "../Common/FrameGlobalContext.glsl"
+#include "../Common/FoliageWindPlant.glsl"
 #include "../Common/ShadowCascade.glsl"
 
 #define BF_GPU_INCLUDES_PC_TRADITIONAL_MESHLET_PASS_GLSL
@@ -25,6 +26,11 @@ struct TraditionalMeshletPassPC {
     uint debugView;
     // Traditional shading toggles (BF_SHADING_*).
     uint shadingFlags;
+    // Shadow alpha-test LOD bias; <= 0 samples the base mip.
+    float shadowAlphaLod;
+    // Per-plant wind input buffer (FoliageWindPrecompute.comp output); null
+    // device address falls back to the inline per-vertex evaluation.
+    FoliageWindPlantBuffer foliageWindPlantBufferAddr;
 };
 
 #endif

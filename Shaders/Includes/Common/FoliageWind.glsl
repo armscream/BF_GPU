@@ -8,6 +8,7 @@
 // main shading vertex path and the shadow pass so casters and receivers agree.
 
 #include "Wind.glsl"
+#include "FoliageWindPlant.glsl"
 
 // Runtime bend response scale for the authored 0..1 amplitude slider. The
 // default amplitude is deliberately low (0.08); without this scale the whole
@@ -78,7 +79,9 @@ void bf_apply_foliage_wind(
     // the coherent trunk/branch sway.
     float windDetail,
     inout vec3 worldPos,
-    inout vec3 worldNormal
+    inout vec3 worldNormal,
+    FoliageWindPlantBuffer plantBuffer,
+    uint plantIndex
 ) {
     // windFlags bit 1 = BMODEL_WIND_FLAG_MATERIAL. Non-foliage models skip here.
     if ((addrs.windFlags & 2u) == 0u) return;
@@ -118,7 +121,6 @@ void bf_apply_foliage_wind(
     if (branch + trunk + droopWeight <= 0.0005) return;
     float detail = clamp(windDetail, 0.0, 1.0);
 
-    vec3 originWorld = (transform * modelMat * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
     vec3 pivotWorld = (transform * modelMat * vec4(pivotModel, 1.0)).xyz;
 
     float strength = clamp(addrs.windParams0.x, 0.0, 2.0);
@@ -134,34 +136,68 @@ void bf_apply_foliage_wind(
     float time = ctxRef.data.weatherTime;
     float pixelsPerMetre = bf_foliage_pixels_per_metre(ctxRef, worldPos);
 
-    // One macro-wind cell lookup per vertex drives the whole plant: trunk and
-    // every limb share its direction/speed, while stateless spatial hashes add
-    // per-plant and per-limb phase, tempo and amplitude variation.
-    float cellGust;
-    vec3 cellWind = bf_wind_field_cell_sample(ctxRef, originWorld.xz, cellGust);
-    float windSpeed = length(cellWind.xy);
-    if (windSpeed < 0.02) return;
-    vec2 windDir = cellWind.xy / windSpeed;
-    float baseFlow = clamp(windSpeed / 10.0, 0.08, 2.6);
-    float energy = strength * baseFlow;
-    float coherence = smoothstep(0.5, 1.4, energy);
-    float windRate = pow(max(energy / 0.6, 1.0), 0.6);
-
-    // Per-plant variation: trees in one 128 m cell share the macro wind but not
-    // their phase, tempo or gust timing. The world cell (the same 128 m grid
-    // the wind field uses) seeds the stateless hashes, so every plant in a
-    // cell gets its own motion from that cell's macro wind.
-    vec2 cellCoord = floor(originWorld.xz / 128.0);
-    uint cellSeed = uint(int(cellCoord.x)) * 0x9E3779B1u ^
-        uint(int(cellCoord.y)) * 0x85EBCA77u;
-    vec3 plantHash = bf_foliage_spatial_hash(originWorld, 0x504C414Eu ^ cellSeed);
-    float plantPhase = plantHash.x * 6.28318530718;
-    float plantRate = windRate * mix(0.80, 1.25, plantHash.y);
-    float plantAmp = mix(0.85, 1.20, plantHash.z);
-    float gustTotal = bf_wind_gust(
-        cellGust, originWorld, time * plantRate, int(plantHash.x * 255.0), coherence);
-    float flow = baseFlow * gustTotal;
-    float softBend = tanh(amplitude * strength * flow * 2.5 * BF_FOLIAGE_BEND_SCALE * plantAmp);
+    // Per-plant wind inputs are constant across a plant, so the compute pass
+    // (FoliageWindPrecompute.comp) writes them once per frame; only the
+    // per-vertex hierarchy, detail fade and position phase stay here. When the
+    // buffer or the slot's record is absent, evaluate the same formulas inline.
+    FoliageWindPlant plant;
+    bool usePlant = BF_BUFFER_PRESENT(plantBuffer);
+    if (usePlant) {
+        plant = plantBuffer.data[plantIndex];
+        usePlant = plant.origin.w > 0.5;
+    }
+    vec3 originWorld;
+    vec2 windDir;
+    float coherence;
+    float gustTotal;
+    float softBend;
+    float flow;
+    float tPlant;
+    float trunkPhase;
+    uint limbSalt;
+    if (usePlant) {
+        originWorld = plant.origin.xyz;
+        windDir = plant.wind.xy;
+        coherence = plant.bend.z;
+        gustTotal = plant.wind.w;
+        softBend = plant.bend.x;
+        flow = plant.bend.y;
+        tPlant = plant.bend.w;
+        trunkPhase = plant.wind.z;
+        limbSalt = plant.limbSalt;
+    } else {
+        originWorld = (transform * modelMat * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        // One macro-wind cell lookup per vertex drives the whole plant: trunk and
+        // every limb share its direction/speed, while stateless spatial hashes add
+        // per-plant and per-limb phase, tempo and amplitude variation.
+        float cellGust;
+        vec3 cellWind = bf_wind_field_cell_sample(ctxRef, originWorld.xz, cellGust);
+        float windSpeed = length(cellWind.xy);
+        if (windSpeed < 0.02) return;
+        windDir = cellWind.xy / windSpeed;
+        float baseFlow = clamp(windSpeed / 10.0, 0.08, 2.6);
+        float energy = strength * baseFlow;
+        coherence = smoothstep(0.5, 1.4, energy);
+        float windRate = pow(max(energy / 0.6, 1.0), 0.6);
+        // Per-plant variation: trees in one 128 m cell share the macro wind but not
+        // their phase, tempo or gust timing. The world cell (the same 128 m grid
+        // the wind field uses) seeds the stateless hashes, so every plant in a
+        // cell gets its own motion from that cell's macro wind.
+        vec2 cellCoord = floor(originWorld.xz / 128.0);
+        uint cellSeed = uint(int(cellCoord.x)) * 0x9E3779B1u ^
+            uint(int(cellCoord.y)) * 0x85EBCA77u;
+        vec3 plantHash = bf_foliage_spatial_hash(originWorld, 0x504C414Eu ^ cellSeed);
+        float plantPhase = plantHash.x * 6.28318530718;
+        float plantRate = windRate * mix(0.80, 1.25, plantHash.y);
+        float plantAmp = mix(0.85, 1.20, plantHash.z);
+        gustTotal = bf_wind_gust(
+            cellGust, originWorld, time * plantRate, int(plantHash.x * 255.0), coherence);
+        flow = baseFlow * gustTotal;
+        softBend = tanh(amplitude * strength * flow * 2.5 * BF_FOLIAGE_BEND_SCALE * plantAmp);
+        tPlant = time * plantRate;
+        trunkPhase = modelPhase + plantPhase * mix(1.0, 0.55, coherence);
+        limbSalt = 0x4C494D42u ^ cellSeed ^ uint(plantHash.x * 4095.0);
+    }
     vec3 windDir3 = vec3(windDir.x, 0.0, windDir.y);
     // Position-driven phase travels along and across the macro wind so a gust
     // front sweeps through the crown instead of moving everything at once;
@@ -175,8 +211,6 @@ void bf_apply_foliage_wind(
     // wind so trees in the same cell never sway in lockstep.
     float trunkRamp = pow(max(trunk, 0.0), 1.0 + stiffness);
     float trunkLever = max(worldPos.y - originWorld.y, 0.0);
-    float tPlant = time * plantRate;
-    float trunkPhase = modelPhase + plantPhase * mix(1.0, 0.55, coherence);
     float trunkWave = sin(tPlant * speed * 1.7 + trunkPhase + spatialPhase * 0.65);
     float trunkEnvelope = mix(
         0.80 + 0.20 * trunkWave,
@@ -194,7 +228,6 @@ void bf_apply_foliage_wind(
     // limb, so parent and child attachments inherit the same clock, direction
     // and envelope and stay joined. Only the baked hierarchical coefficients
     // differ along the limb.
-    uint limbSalt = 0x4C494D42u ^ cellSeed ^ uint(plantHash.x * 4095.0);
     vec3 limbHash = bf_foliage_spatial_hash(pivotWorld, limbSalt);
     float limbPhase = limbHash.x * 6.28318530718;
     float limbRate = mix(0.45, 1.75, limbHash.y);
@@ -268,7 +301,7 @@ void bf_apply_foliage_wind(
         }
     }
 
-    float tLimb = time * plantRate * limbRate;
+    float tLimb = tPlant * limbRate;
     float leverOuter = smoothstep(0.15, 0.9, leverDist);
     float variation = leverOuter * branch * detail;
 

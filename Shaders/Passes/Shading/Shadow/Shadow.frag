@@ -44,7 +44,13 @@ void main() {
     vec2 uv = inUV * mat.uvScale;
     float alpha = mat.color.a;
     if (HAS_ALBEDO_TEX(mat)) {
-        alpha *= SAMPLE_MATERIAL_TEXTURE(mat.albedoTexture, uv).a;
+        // Coarser coverage mip cuts leaf shadow alpha bandwidth; the mip chain
+        // is coverage-preserving so the silhouette stays close to the main pass.
+        if (pc.shadowAlphaLod > 0.0) {
+            alpha *= SAMPLE_MATERIAL_TEXTURE_LOD(mat.albedoTexture, uv, pc.shadowAlphaLod).a;
+        } else {
+            alpha *= SAMPLE_MATERIAL_TEXTURE(mat.albedoTexture, uv).a;
+        }
     }
     if (alpha < 0.5) discard;
 }

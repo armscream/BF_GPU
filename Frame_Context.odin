@@ -294,6 +294,9 @@ Gpu_Buffer_Kind :: enum {
 	// Per-visible-instance Gpu_Instance_Meta read by the traditional vertex shader.
 	Global_Instance_Meta,
 
+	// Per-plant foliage wind inputs written by FoliageWindPrecompute.comp.
+	Foliage_Wind_Plant,
+
 	COUNT,
 }
 
