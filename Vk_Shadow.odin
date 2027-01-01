@@ -365,6 +365,32 @@ vulkan_shadow_init :: proc() -> bool {
 }
 
 @(private)
+SHADOW_PCF_SIMPLE_READ: bool
+@(private)
+SHADOW_PCF_SIMPLE: bool
+
+// BF_GPU_PCSS_SIMPLE=1 forces the single-tap shadow path while keeping the
+// cascade layout and shadow renders unchanged; same-build A/B reference for the
+// PCSS kernels (upper bound for tile-classification savings).
+@(private)
+shadow_pcf_simple_enabled :: proc() -> bool {
+	if !SHADOW_PCF_SIMPLE_READ {
+		SHADOW_PCF_SIMPLE_READ = true
+		if raw := os.get_env_alloc("BF_GPU_PCSS_SIMPLE", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			SHADOW_PCF_SIMPLE = v == "1" || v == "on" || v == "true"
+		}
+	}
+	return SHADOW_PCF_SIMPLE
+}
+
+// Taps value handed to the shading shaders; 1 selects the single-tap path.
+shadow_shader_pcf_taps :: proc() -> u32 {
+	if shadow_pcf_simple_enabled() do return 1
+	return BF_GPU_STATE.module.settings.shadow_pcf_taps
+}
+
+@(private)
 SHADOW_ALPHA_FAST_READ: bool
 @(private)
 SHADOW_ALPHA_FAST_ENABLED: bool

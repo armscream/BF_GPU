@@ -1977,16 +1977,17 @@ shadow_cascade_count_for_taps :: proc(taps: u32) -> u32 {
 	}
 }
 
-// Per-pixel PCSS tap count for the same preset; keep in sync with
-// bf_pcss_taps() in ShadowCascade.glsl. Low-tier devices swap the Low kernel
-// for 4 visible / 2 blocker taps.
+// Per-pixel shadow tap count for the same preset; keep in sync with the kernel
+// selection in bf_sample_directional_shadow (ShadowCascade.glsl). Taps 1 is the
+// single-tap tier. Low-tier devices swap that kernel for 4 visible / 2 blocker
+// taps.
 LOW_TIER_PCSS_TAPS         :: u32(4)
 LOW_TIER_PCSS_BLOCKER_TAPS :: u32(2)
 
 shadow_pcss_taps_for_quality :: proc(taps: u32, low_tier := false) -> u32 {
 	switch taps {
 	case 0: return 0
-	case 1: return low_tier ? LOW_TIER_PCSS_TAPS : 8
+	case 1: return low_tier ? LOW_TIER_PCSS_TAPS : 1
 	case 4: return 24
 	case:  return 32
 	}

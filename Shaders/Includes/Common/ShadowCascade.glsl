@@ -207,6 +207,12 @@ BF_PCSS_KERNEL(bf_pcss_kernel_32_16, 32, 16)
 
 #undef BF_PCSS_KERNEL
 
+float bf_sample_directional_shadow_simple(
+    sampler2DArray shadowMap, sampler2DArray shadowMapDynamic, ShadowCascadeBuffer scb,
+    vec3 worldPos, vec3 n, float NoL, float viewDepth,
+    bool enabled, bool hasDynamic
+);
+
 float bf_sample_directional_shadow(
     sampler2DArray shadowMap, sampler2DArray shadowMapDynamic, ShadowCascadeBuffer scb,
     vec3 worldPos, vec3 n, float NoL, float viewDepth,
@@ -277,6 +283,12 @@ float bf_sample_directional_shadow(
         return bf_pcss_kernel_4_2(
             shadowMap, shadowMapDynamic, uv, cascade, receiver,
             depthScale, sunTan, extent, texelUV, maxRadiusUV, rc, rs, mapSize, hasDynamic);
+    }
+    // Single-tap tier: one static + one dynamic fetch at the receiver's own
+    // texel with no blocker search or visibility disk.
+    if (pcfTaps <= 1) {
+        return bf_sample_directional_shadow_simple(
+            shadowMap, shadowMapDynamic, scb, worldPos, n, NoL, viewDepth, enabled, hasDynamic);
     }
     if (pcfTaps >= 9) {
         return bf_pcss_kernel_32_16(

@@ -4412,7 +4412,7 @@ terrain_mesh_update_frame_roots :: proc() {
 	}
 	frame_addr := mod.frame_ctx.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr
 	shadow_addr := vulkan_shadow_cascade_buffer_addr(slot)
-	shadow_taps := mod.settings.shadow_pcf_taps
+	shadow_taps := shadow_shader_pcf_taps()
 	shadow_enabled: u32 = 0
 	if shadow_taps > 0 && shadow_addr != 0 && vulkan_shadow_bindless() != INVALID_INDEX {
 		shadow_enabled = 1
