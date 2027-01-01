@@ -26,7 +26,7 @@ layout(local_size_x = 64, local_size_x_id = 0, local_size_y = 1, local_size_z = 
 // Gpu_Types.odin COMPACT_CLASS_SHADOW_*). Material classes 0..2 are static
 // opaque/transparent; 3..4 are the skinned opaque siblings. Static and
 // animated casters split into two-sided and cull-back regions.
-#define COMPACT_DRAW_CLASS_COUNT 11u
+#define COMPACT_DRAW_CLASS_COUNT 12u
 #define COMPACT_CLASS_SHADOW_STATIC        5u
 #define COMPACT_CLASS_SHADOW_FOLIAGE       6u
 #define COMPACT_CLASS_SHADOW_FROND         7u

@@ -16,9 +16,10 @@ struct FoliageWindPlant {
     vec4 wind;
     // Base salt for the per-limb spatial hash.
     uint limbSalt;
+    // View-distance wind LOD weight for the whole plant (1 near, 0 far).
+    float windDetail;
     uint pad0;
     uint pad1;
-    uint pad2;
 };
 
 layout(buffer_reference, std430) restrict buffer FoliageWindPlantBuffer {

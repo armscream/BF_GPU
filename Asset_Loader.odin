@@ -36,9 +36,10 @@ DEFAULT_ASSET_BUDGET_MS    :: f64(4.0)
 LOADER_MODEL_STEP_CAP :: 64
 
 // Frames an unreferenced model is kept before its GPU geometry is evicted. An
-// asset still referenced by any live chunk is never a candidate, so this only
-// delays the chunk-scoped drop; it does not keep shared assets around.
-MODEL_UNREFERENCED_GRACE_FRAMES :: u64(12)
+// asset still referenced by any visible instance is never a candidate; the
+// grace window covers brief visibility gaps while streaming (frustum boundary,
+// occlusion) that would otherwise thrash reloads every few seconds.
+MODEL_UNREFERENCED_GRACE_FRAMES :: u64(600)
 // Models evicted per loader step; eviction frees buffers and touches tables.
 MODEL_EVICT_PER_STEP :: 8
 // Frames to hold an evicted payload before destroying it (covers in-flight
@@ -1850,6 +1851,9 @@ loader_refresh_material_allocations :: proc(
 				alloc := &gpu.mesh_allocations.data[index]
 				skinned := (alloc.shadow_class & SHADOW_CASTER_CLASS_ANIMATED) != 0
 				new_class := material_compact_class(material.flags, skinned)
+				if (alloc.shadow_class & SHADOW_CASTER_CLASS_CLUSTER_PROXY) != 0 {
+					new_class = COMPACT_CLASS_SHADOW_PROXY
+				}
 				if alloc.material_class != new_class {
 					alloc.material_class = new_class
 					changed = true
@@ -2117,6 +2121,10 @@ decode_oct_normal :: #force_inline proc(v: Gpu_Vertex_Attributes) -> [3]f32 {
 	nx := f32(v.packed[0] & 0xFF) * (2.0 / 255.0) - 1.0
 	ny := f32((v.packed[0] >> 8) & 0xFF) * (2.0 / 255.0) - 1.0
 	n := [3]f32{nx, ny, 1.0 - abs(nx) - abs(ny)}
+	if n[2] < 0 {
+		n[0] = (1.0 - abs(ny)) * (1.0 if nx >= 0 else -1.0)
+		n[1] = (1.0 - abs(nx)) * (1.0 if ny >= 0 else -1.0)
+	}
 	l := mth.vec3_len(n)
 	if l > 1e-6 do return {n[0] / l, n[1] / l, n[2] / l}
 	return {0, 0, 1}
@@ -2426,9 +2434,22 @@ loader_expand_mesh_instances :: proc(
 		source_min[slot_i] = local_min
 		source_max[slot_i] = local_max
 	}
+	masks := make([]u32, len(explicit), allocator)
+	defer delete(masks, allocator)
 	counts := make([]u32, len(slots) * ASSET_LOD_SLOTS, allocator)
 	defer delete(counts, allocator)
-	for raw in explicit {
+	// A base mesh whose instances are all active on every available LOD (the
+	// procedural identity slot of a cooked foliage model) draws the same
+	// placements at every LOD. Those placements are stored once and shared by
+	// all LOD slices, so the shadow compaction can swap in a coarser LOD's index
+	// range while keeping the camera instance list. Per-LOD socket sets keep
+	// their own range per LOD.
+	slot_instances := make([]u32, len(slots), allocator)
+	defer delete(slot_instances, allocator)
+	slot_all_lods := make([]bool, len(slots), allocator)
+	defer delete(slot_all_lods, allocator)
+	for slot_i in 0 ..< len(slots) do slot_all_lods[slot_i] = true
+	for raw, raw_i in explicit {
 		if raw.mesh_index >= u32(len(slots)) {
 			return nil, false, "mesh instance references an invalid base mesh", false
 		}
@@ -2436,16 +2457,37 @@ loader_expand_mesh_instances :: proc(
 		avail := min(slot.lod_count, u32(ASSET_LOD_SLOTS))
 		avail_mask: u32 = avail >= u32(ASSET_LOD_SLOTS) ? (u32(1) << ASSET_LOD_SLOTS) - 1 : (u32(1) << avail) - 1
 		mask := formats.bmodel_instance_lod_mask(raw.flags) & avail_mask
+		masks[raw_i] = mask
+		if mask == 0 do continue
+		slot_i := int(raw.mesh_index)
+		slot_instances[slot_i] += 1
+		if mask != avail_mask do slot_all_lods[slot_i] = false
 		for lod in 0 ..< ASSET_LOD_SLOTS {
 			if (mask & (u32(1) << u32(lod))) != 0 {
-				counts[int(raw.mesh_index) * ASSET_LOD_SLOTS + lod] += 1
+				counts[slot_i * ASSET_LOD_SLOTS + lod] += 1
 			}
 		}
+	}
+	shared := make([]bool, len(slots), allocator)
+	defer delete(shared, allocator)
+	for slot_i in 0 ..< len(slots) {
+		shared[slot_i] = slot_instances[slot_i] > 0 && slot_all_lods[slot_i]
 	}
 	cursor := make([]u32, len(slots) * ASSET_LOD_SLOTS, allocator)
 	defer delete(cursor, allocator)
 	total: u32 = 0
 	for slot_i in 0 ..< len(slots) {
+		if shared[slot_i] {
+			avail := min(slots[slot_i].lod_count, u32(ASSET_LOD_SLOTS))
+			start := total
+			for lod in 0 ..< ASSET_LOD_SLOTS {
+				cursor[slot_i * ASSET_LOD_SLOTS + lod] = start
+				slots[slot_i].instance_starts[lod] = start
+				slots[slot_i].instance_counts[lod] = u32(lod) < avail ? slot_instances[slot_i] : 0
+			}
+			total += slot_instances[slot_i]
+			continue
+		}
 		for lod in 0 ..< ASSET_LOD_SLOTS {
 			idx := slot_i * ASSET_LOD_SLOTS + lod
 			cursor[idx] = total
@@ -2457,16 +2499,11 @@ loader_expand_mesh_instances :: proc(
 
 	converted := make([]Gpu_Mesh_Instance, len(explicit), allocator)
 	defer delete(converted, allocator)
-	masks := make([]u32, len(explicit), allocator)
-	defer delete(masks, allocator)
 	bounds_set := make([]bool, len(slots), allocator)
 	defer delete(bounds_set, allocator)
 	for raw, raw_i in explicit {
 		slot := &slots[int(raw.mesh_index)]
-		avail := min(slot.lod_count, u32(ASSET_LOD_SLOTS))
-		avail_mask: u32 = avail >= u32(ASSET_LOD_SLOTS) ? (u32(1) << ASSET_LOD_SLOTS) - 1 : (u32(1) << avail) - 1
-		mask := formats.bmodel_instance_lod_mask(raw.flags) & avail_mask
-		masks[raw_i] = mask
+		mask := masks[raw_i]
 		if mask == 0 do continue
 
 		position := mth.Vec3{raw.position[0], raw.position[1], raw.position[2]}
@@ -2528,6 +2565,12 @@ loader_expand_mesh_instances :: proc(
 		mask := masks[raw_i]
 		if mask == 0 do continue
 		slot_i := int(raw.mesh_index)
+		if shared[slot_i] {
+			idx := slot_i * ASSET_LOD_SLOTS
+			instances[cursor[idx]] = converted[raw_i]
+			cursor[idx] += 1
+			continue
+		}
 		for lod in 0 ..< ASSET_LOD_SLOTS {
 			if (mask & (u32(1) << u32(lod))) == 0 do continue
 			idx := slot_i * ASSET_LOD_SLOTS + lod
@@ -3599,6 +3642,13 @@ loader_commit_model :: proc(
 			slot.material_name, wind_flags, skin_model_index != Gpu_SKIN_MODEL_ROOT,
 		)
 	}
+	if len(slots) > 0 {
+		classes := make([]u32, len(slots), loader.allocator)
+		defer delete(classes, loader.allocator)
+		for slot, i in slots do classes[i] = slot.shadow_class
+		loader_apply_leaf_cluster_proxy_classes(classes, leaf_cluster_shadow_enabled())
+		for &slot, i in slots do slot.shadow_class = classes[i]
+	}
 
 	addresses^ = Gpu_Model_Addresses {
 		vertex_positions       = pos_address,
@@ -3701,19 +3751,59 @@ loader_commit_models :: proc(
 @(private)
 loader_shadow_class_for_slot :: proc(material_name: string, wind_flags: u32, skinned: bool) -> u32 {
 	if skinned do return SHADOW_CASTER_CLASS_ANIMATED
-	if (wind_flags & (formats.BMODEL_WIND_FLAG_ENABLED | formats.BMODEL_WIND_FLAG_MATERIAL)) == 0 {
+	// FoliageWind.glsl animates a model only with BMODEL_WIND_FLAG_MATERIAL, so
+	// that bit decides whether the caster can live in the cached static layers.
+	if (wind_flags & formats.BMODEL_WIND_FLAG_MATERIAL) == 0 {
 		return SHADOW_CASTER_CLASS_SOLID
 	}
 	lower := strings.to_lower(material_name, context.temp_allocator)
+	// Shadow-only leaf-cluster proxy slot ("leaves_shadow"): casts like a leaf
+	// caster, but the loader hides it from the camera passes and suppresses the
+	// model's full leaf slots so one card per cluster casts the leaf shadow.
+	if strings.contains(lower, "shadow") {
+		return SHADOW_CASTER_CLASS_LEAF | SHADOW_CASTER_CLASS_CLUSTER_PROXY
+	}
 	if strings.contains(lower, "frond") || strings.contains(lower, "palm") {
 		return SHADOW_CASTER_CLASS_FROND
 	}
-	if strings.contains(lower, "leaf") || strings.contains(lower, "needle") ||
-	   strings.contains(lower, "foliage") || strings.contains(lower, "branch") ||
-	   strings.contains(lower, "limb") {
+	// BF_Foliage names its leaf material "leaves", which does not contain "leaf".
+	if strings.contains(lower, "leaf") || strings.contains(lower, "leaves") ||
+	   strings.contains(lower, "needle") || strings.contains(lower, "foliage") {
 		return SHADOW_CASTER_CLASS_LEAF
 	}
-	return SHADOW_CASTER_CLASS_SOLID
+	// Branches, trunks, bark and roots of a wind model sway too (the trunk and
+	// branch weights), so they belong in the per-frame dynamic shadow layers: as
+	// a solid caster their shadow would sit in the cached static layer and stay
+	// behind the swaying mesh until the next static refresh.
+	return SHADOW_CASTER_CLASS_BRANCH
+}
+
+// loader_apply_leaf_cluster_proxy_classes resolves the model-wide leaf proxy
+// rules once every slot has its base shadow class. With a proxy present and the
+// feature enabled, the proxy casts and the full leaf slots are suppressed; with
+// the A/B switch off the proxy is suppressed and the full leaves keep casting.
+// Non-leaf casters (branches, trunks, roots, fronds) are never touched.
+@(private)
+loader_apply_leaf_cluster_proxy_classes :: proc(classes: []u32, proxy_enabled: bool) {
+	proxy_index := -1
+	for class, index in classes {
+		if (class & SHADOW_CASTER_CLASS_CLUSTER_PROXY) != 0 {
+			proxy_index = index
+			break
+		}
+	}
+	if proxy_index < 0 do return
+	if !proxy_enabled {
+		classes[proxy_index] = SHADOW_CASTER_CLASS_CLUSTER_PROXY | SHADOW_CASTER_CLASS_NO_CAST
+		return
+	}
+	for &class, index in classes {
+		if index == proxy_index do continue
+		if (class & SHADOW_CASTER_CLASS_CLUSTER_PROXY) != 0 do continue
+		if (class & SHADOW_CASTER_CLASS_LEAF) != 0 {
+			class = SHADOW_CASTER_CLASS_NO_CAST
+		}
+	}
 }
 
 // slot_is_ready checks the compact vertex layout marker and the submesh's
@@ -3937,6 +4027,10 @@ loader_build_allocations :: proc(
 		if material := gpu_material_get(store, material_id); material != nil {
 			material_class = material_compact_class(material.flags, skinned)
 			shadow_class = shadow_class_apply_material(shadow_class, material.flags)
+		}
+		if (slot.shadow_class & SHADOW_CASTER_CLASS_CLUSTER_PROXY) != 0 {
+			// Shadow-only leaf-cluster proxy: no camera pass draws this slot.
+			material_class = COMPACT_CLASS_SHADOW_PROXY
 		}
 
 		// Host-only mirror of the cook data the CPU bridge needs to repeat the GPU

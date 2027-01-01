@@ -26,9 +26,10 @@ Vt_Texture_Source :: struct {
 // Vt_Stream_Texture is one virtual texture's residency state plus its page
 // geometry and mip source.
 Vt_Stream_Texture :: struct {
-	source:    Vt_Texture_Source,
-	tile_size: u32,
-	residency: Vt_Tile_Residency,
+	source:      Vt_Texture_Source,
+	tile_width:  u32,
+	tile_height: u32,
+	residency:   Vt_Tile_Residency,
 	// True when every level above mip 0 is bound and uploaded up front, so the
 	// shader can clamp to mip 1 while mip-0 pages stream in.
 	levels_above_zero: bool,
@@ -76,12 +77,14 @@ vt_streamer_destroy :: proc(s: ^Vt_Streamer) {
 vt_streamer_register_geometry :: proc(
 	s: ^Vt_Streamer,
 	texture: GPU_Texture_ID,
-	tile_size: u32,
+	tile_width: u32,
+	tile_height: u32,
 	pool_capacity: u32,
 	tile_bytes: u64,
 ) {
 	state := Vt_Stream_Texture {
-		tile_size = tile_size,
+		tile_width  = tile_width,
+		tile_height = tile_height,
 	}
 	vt_residency_init(&state.residency, pool_capacity, tile_bytes, s.allocator)
 	s.textures[texture] = state
@@ -183,7 +186,8 @@ vt_streamer_plan :: proc(
 		delete(work)
 
 		size := vt_tile_storage_size(
-			state.source.mips[req.tile.mip], state.source.header.format, req.tile, state.tile_size,
+			state.source.mips[req.tile.mip], state.source.header.format, req.tile,
+			state.tile_width, state.tile_height,
 		)
 		if size == 0 do continue
 		data := make([]u8, size, s.allocator)
@@ -192,7 +196,7 @@ vt_streamer_plan :: proc(
 			mips   = state.source.mips,
 			mip_chain = state.source.mip_chain,
 		}
-		if vt_tile_copy_out(&view, req.tile, state.tile_size, data) == 0 {
+		if vt_tile_copy_out(&view, req.tile, state.tile_width, state.tile_height, data) == 0 {
 			delete(data, s.allocator)
 			continue
 		}
@@ -217,7 +221,7 @@ vt_streamer_mip_resident :: proc(s: ^Vt_Streamer, texture: GPU_Texture_ID, mip: 
 	if int(mip) >= int(h.mip_count) do return false
 	w := max(h.width >> u32(mip), 1)
 	hh := max(h.height >> u32(mip), 1)
-	tx, ty := vt_tile_grid(w, hh, state.tile_size)
+	tx, ty := vt_tile_grid(w, hh, state.tile_width, state.tile_height)
 	for y in 0 ..< ty {
 		for x in 0 ..< tx {
 			if !vt_residency_is_resident(&state.residency, Vt_Tile{mip = mip, x = u16(x), y = u16(y)}) {

@@ -449,6 +449,69 @@ shadow_instance_cull_enabled :: proc() -> bool {
 	return SHADOW_INSTANCE_CULL_ENABLED
 }
 
+@(private)
+SHADOW_BRANCH_SOLID_READ: bool
+@(private)
+SHADOW_BRANCH_SOLID_ENABLED: bool
+
+// Opaque wind-caster slots (bark/trunks/roots) render through the solid
+// depth-only shadow pipeline instead of the alpha-test foliage one.
+// BF_GPU_SHADOW_BRANCH_SOLID=0 keeps them in the foliage region for A/B runs.
+@(private)
+shadow_branch_solid_enabled :: proc() -> bool {
+	if !SHADOW_BRANCH_SOLID_READ {
+		SHADOW_BRANCH_SOLID_READ = true
+		SHADOW_BRANCH_SOLID_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_SHADOW_BRANCH_SOLID", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			SHADOW_BRANCH_SOLID_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return SHADOW_BRANCH_SOLID_ENABLED
+}
+
+@(private)
+SHADOW_DYNAMIC_LOD_READ: bool
+@(private)
+SHADOW_DYNAMIC_LOD_ENABLED: bool
+
+// Wind foliage/wood casters drop to a coarser baked LOD in far shadow layers
+// when the shadow texel budget allows (same error budget as solid casters).
+// BF_GPU_SHADOW_DYNAMIC_LOD=0 keeps every cascade at the camera LOD for A/B.
+@(private)
+shadow_dynamic_lod_enabled :: proc() -> bool {
+	if !SHADOW_DYNAMIC_LOD_READ {
+		SHADOW_DYNAMIC_LOD_READ = true
+		SHADOW_DYNAMIC_LOD_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_SHADOW_DYNAMIC_LOD", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			SHADOW_DYNAMIC_LOD_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return SHADOW_DYNAMIC_LOD_ENABLED
+}
+
+@(private)
+LEAF_CLUSTER_SHADOW_READ: bool
+@(private)
+LEAF_CLUSTER_SHADOW_ENABLED: bool
+
+// Leaf clusters cast shadows as one proxy card per cluster instead of every
+// leaf element ("leaves_shadow" slot). BF_GPU_LEAF_CLUSTER_SHADOW=0 replays the
+// per-leaf caster path on the same assets for A/B runs.
+@(private)
+leaf_cluster_shadow_enabled :: proc() -> bool {
+	if !LEAF_CLUSTER_SHADOW_READ {
+		LEAF_CLUSTER_SHADOW_READ = true
+		LEAF_CLUSTER_SHADOW_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_LEAF_CLUSTER_SHADOW", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			LEAF_CLUSTER_SHADOW_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return LEAF_CLUSTER_SHADOW_ENABLED
+}
+
 // Host-visible compact draw-count readback: one slot per frame in flight, one u32
 // per material class. The host samples a slot it is about to reuse (one frame old).
 Compact_Count_Slot :: struct {
@@ -828,9 +891,13 @@ vulkan_record_compaction :: proc(
 				shadow_descriptor_base       = SHADOW_COMPACT_DESCRIPTOR_BASE,
 				far_error                    = shadow_lod_far_error(),
 				// Bit 0: per-group cascade cull; bit 1: per-instance cascade cull
-				// (writes the descriptor's per-cascade instance range).
+				// (writes the descriptor's per-cascade instance range); bit 2: opaque
+				// wind casters render in the solid-pipeline branch region; bit 3:
+				// foliage/wood casters may drop to a coarser LOD per cascade.
 				dynamic_cull                 = (shadow_dynamic_cull_enabled() ? 1 : 0) |
 					(shadow_instance_cull_enabled() ? 2 : 0) |
+					(shadow_branch_solid_enabled() ? 4 : 0) |
+					(shadow_dynamic_lod_enabled() ? 8 : 0) |
 					((layer_mask & 0xFF) << 8),
 			}
 			if layer_mask != 0 &&

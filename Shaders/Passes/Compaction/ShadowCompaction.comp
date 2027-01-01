@@ -29,7 +29,8 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #define SHADOW_REGION_FROND              5u
 #define SHADOW_REGION_ANIMATED           6u
 #define SHADOW_REGION_ANIMATED_BACK      7u
-#define SHADOW_REGION_COUNT              8u
+#define SHADOW_REGION_BRANCH_OPAQUE      8u
+#define SHADOW_REGION_COUNT              9u
 #define SHADOW_COMPACT_CLASS_CAPACITY    8192u
 
 #define SHADOW_CASTER_SOLID    (1u << 0)
@@ -85,6 +86,11 @@ layout(push_constant) uniform PushConstants {
 // push constant so it can be A/B-tuned without recompiling shaders.
 #define SHADOW_LOD_FAR_LAYER_START      2u
 #define SHADOW_LOD_NEAR_ERROR_PIXELS    2.0
+// Wind foliage/wood casters tolerate a coarser far-cascade LOD than static
+// solids: their LODs keep the same silhouette budget at shadow-map texel size,
+// and the far cascade only reaches 45 m+. Far camera cascade only (near
+// cascades stay at SHADOW_LOD_NEAR_ERROR_PIXELS).
+#define SHADOW_LOD_DYNAMIC_FAR_ERROR    8.0
 // Conservative margin for non-solid casters: wind sway and skin deformation can
 // move vertices outside the baked mesh collider. Keep enough slack that a culled
 // group cannot reappear inside the cascade, while still rejecting far groups.
@@ -153,6 +159,12 @@ void main() {
         }
     } else if ((shadowClass & SHADOW_CASTER_FROND) != 0u) {
         region = SHADOW_REGION_FROND;
+    } else if ((shadowClass & SHADOW_CASTER_BRANCH) != 0u &&
+               (shadowClass & (SHADOW_CASTER_LEAF | SHADOW_CASTER_ALPHA)) == 0u &&
+               (pc.dynamicCull & 4u) != 0u) {
+        // Opaque bark/branch/trunk/root slots: drawn with the solid depth-only
+        // pipeline (bit 2 off routes them through the alpha foliage region).
+        region = SHADOW_REGION_BRANCH_OPAQUE;
     } else if ((shadowClass & (SHADOW_CASTER_LEAF | SHADOW_CASTER_BRANCH)) != 0u) {
         region = SHADOW_REGION_FOLIAGE;
     } else if ((shadowClass & SHADOW_CASTER_ANIMATED) != 0u) {
@@ -168,8 +180,14 @@ void main() {
     // far layer keeps its cached camera-visible list.
     bool instanceCull = !solid && (pc.dynamicCull & 2u) != 0u &&
         layer < BF_SHADOW_CASCADE_MAX;
+    // Wind foliage/wood casters also drop to a coarser baked LOD when the shadow
+    // texel budget allows (bit 3), same error budget as solid casters. Only
+    // slices whose placements match the camera slice qualify, so the camera
+    // instance list stays valid for the coarse index range.
+    bool dynamicLod = !solid && (pc.dynamicCull & 8u) != 0u &&
+        (region == SHADOW_REGION_FOLIAGE || region == SHADOW_REGION_BRANCH_OPAQUE);
 
-    if (solid || groupCull || instanceCull) {
+    if (solid || groupCull || instanceCull || dynamicLod) {
         FrameContextBuffer ctx = pc.frameContextAddr;
         MeshDrawDescriptor md = GET_DRAW_DESCRIPTOR(
             ctx.data.globalIndirectCommandDescriptorBufferAddr, dg.descriptorIndex);
@@ -208,7 +226,7 @@ void main() {
             if (kept == 0u) return;
             outCmd.firstInstance = shadowBase;
             outCmd.instanceCount = kept;
-        } else {
+        } else if (solid || groupCull) {
             bool visible = false;
             for (uint j = 0u; j < camCmd.instanceCount; ++j) {
                 GpuInstanceMeta meta =
@@ -223,42 +241,43 @@ void main() {
                 }
             }
             if (!visible) return;
+        }
 
-            if (solid) {
-                ModelAllocationInfo mAlloc =
-                    GET_MODEL_ALLOC_BY_ID(ctx.data.globalModelAllocationBufferAddr, md.modelIndex);
-                // Coarser shadow LOD only when the cascade texel budget allows and the
-                // coarser slice shares the camera slice's placement table.
-                if (mAlloc.lodCount > 1u && md.lodIndex + 1u < mAlloc.lodCount) {
-                    float texel = layer < 4u ? scb.data.texelWorld[layer] : scb.data.farParams.x;
-                    float projected = 2.0 * mc.radius / max(texel, 1e-5);
-                    float errorBudget = layer >= SHADOW_LOD_FAR_LAYER_START
-                        ? pc.farError : SHADOW_LOD_NEAR_ERROR_PIXELS;
-                    uint lod = bf_shadow_select_lod(
-                        addrs.lodDescriptors, md.meshIndex, projected, mc.radius, mAlloc.lodCount,
-                        errorBudget);
-                    if (lod < md.lodIndex) lod = md.lodIndex;
-                    MeshAllocationInfo camSlice =
-                        GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, dg.lodBase + md.lodIndex);
-                    MeshAllocBuffer meshAllocs = ctx.data.globalMeshAllocationBufferAddr;
-                    while (lod > md.lodIndex) {
-                        MeshAllocationInfo slice = meshAllocs.data[dg.lodBase + lod];
-                        bool samePlacements = slice.instanceStart == camSlice.instanceStart &&
-                            slice.instanceCount == camSlice.instanceCount;
-                        bool slice_active = slice.activeTypes[PIPELINE_TRADITIONAL][0] == 1u &&
-                            GET_LOD_DESCRIPTOR(addrs.lodDescriptors, md.meshIndex * 4u + lod).indexCount > 0u;
-                        if (slice_active && samePlacements) break;
-                        --lod;
-                    }
-                    if (lod > md.lodIndex) {
-                        MeshAllocationInfo coarse = meshAllocs.data[dg.lodBase + lod];
-                        uint coarseCmdIdx = coarse.indirectIndices[PIPELINE_TRADITIONAL][0];
-                        VkDrawIndexedIndirectCommand coarseCmd =
-                            GET_VK_DRAW_INDEXED_CMD(pc.cameraIndirectCommandAddr, coarseCmdIdx);
-                        outCmd.indexCount = coarseCmd.indexCount;
-                        outCmd.firstIndex = coarseCmd.firstIndex;
-                        outCmd.vertexOffset = coarseCmd.vertexOffset;
-                    }
+        if (solid || dynamicLod) {
+            ModelAllocationInfo mAlloc =
+                GET_MODEL_ALLOC_BY_ID(ctx.data.globalModelAllocationBufferAddr, md.modelIndex);
+            // Coarser shadow LOD only when the cascade texel budget allows and the
+            // coarser slice shares the camera slice's placement table.
+            if (mAlloc.lodCount > 1u && md.lodIndex + 1u < mAlloc.lodCount) {
+                float texel = layer < 4u ? scb.data.texelWorld[layer] : scb.data.farParams.x;
+                float projected = 2.0 * mc.radius / max(texel, 1e-5);
+                float errorBudget = layer >= SHADOW_LOD_FAR_LAYER_START
+                    ? (solid ? pc.farError : SHADOW_LOD_DYNAMIC_FAR_ERROR)
+                    : SHADOW_LOD_NEAR_ERROR_PIXELS;
+                uint lod = bf_shadow_select_lod(
+                    addrs.lodDescriptors, md.meshIndex, projected, mc.radius, mAlloc.lodCount,
+                    errorBudget);
+                if (lod < md.lodIndex) lod = md.lodIndex;
+                MeshAllocationInfo camSlice =
+                    GET_MESH_ALLOC(ctx.data.globalMeshAllocationBufferAddr, dg.lodBase + md.lodIndex);
+                MeshAllocBuffer meshAllocs = ctx.data.globalMeshAllocationBufferAddr;
+                while (lod > md.lodIndex) {
+                    MeshAllocationInfo slice = meshAllocs.data[dg.lodBase + lod];
+                    bool samePlacements = slice.instanceStart == camSlice.instanceStart &&
+                        slice.instanceCount == camSlice.instanceCount;
+                    bool slice_active = slice.activeTypes[PIPELINE_TRADITIONAL][0] == 1u &&
+                        GET_LOD_DESCRIPTOR(addrs.lodDescriptors, md.meshIndex * 4u + lod).indexCount > 0u;
+                    if (slice_active && samePlacements) break;
+                    --lod;
+                }
+                if (lod > md.lodIndex) {
+                    MeshAllocationInfo coarse = meshAllocs.data[dg.lodBase + lod];
+                    uint coarseCmdIdx = coarse.indirectIndices[PIPELINE_TRADITIONAL][0];
+                    VkDrawIndexedIndirectCommand coarseCmd =
+                        GET_VK_DRAW_INDEXED_CMD(pc.cameraIndirectCommandAddr, coarseCmdIdx);
+                    outCmd.indexCount = coarseCmd.indexCount;
+                    outCmd.firstIndex = coarseCmd.firstIndex;
+                    outCmd.vertexOffset = coarseCmd.vertexOffset;
                 }
             }
         }

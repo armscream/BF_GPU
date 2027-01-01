@@ -6,6 +6,9 @@
 // geodesic distance), the shared world wind field (Common/Wind.glsl) and time.
 // No simulation state is stored between frames; the same function runs in the
 // main shading vertex path and the shadow pass so casters and receivers agree.
+// The displacement depends only on the world position and the weather clock; the
+// one view-dependent term is a per-plant wind LOD weight sampled at the plant
+// root, so a moving camera never shears the plant vertex by vertex.
 
 #include "Wind.glsl"
 #include "FoliageWindPlant.glsl"
@@ -16,11 +19,6 @@
 const float BF_FOLIAGE_BEND_SCALE = 2.5;
 const float BF_FOLIAGE_FLUTTER_SCALE = 5.5;
 const float BF_FOLIAGE_FLUTTER_MAX = 0.35;
-// High-frequency leaf/limb motion whose screen-space amplitude is below the
-// pixel grid is indistinct under a spatial AA path and reads as boiling edges.
-// Fade it out between these bounds (pixels) so visible motion stays full.
-const float BF_FOLIAGE_MOTION_MIN_PX = 0.35;
-const float BF_FOLIAGE_MOTION_FULL_PX = 2.5;
 
 // Stateless 3-channel spatial hash for per-plant / per-limb variation. The
 // input position is constant for a plant or a top-level limb pivot, so every
@@ -42,24 +40,16 @@ vec3 bf_foliage_spatial_hash(vec3 p, uint salt) {
     ) / 1023.0;
 }
 
-// Pixels per metre at worldPos for the active camera. Returns 0 when the
-// camera is unavailable so callers keep full motion instead of freezing wind.
-float bf_foliage_pixels_per_metre(FrameContextBuffer ctx, vec3 worldPos) {
+// Wind-animation LOD for one plant: full per-branch motion near the camera,
+// whole-tree sway only far away. Sampled at the plant root so every vertex of
+// the plant shares one weight (no per-vertex shear when the camera moves) and
+// the shadow and main passes displace a caster identically.
+float bf_foliage_wind_detail(FrameContextBuffer ctx, vec3 originWorld) {
     uint camDense = ctx.data.activeCameraDense;
-    if (camDense == INVALID_INDEX || ctx.data.screenHeight <= 0.0) return 0.0;
-    // Read only the projection/view fields instead of copying the 432-byte
-    // CameraComponent into registers on every vertex.
+    if (camDense == INVALID_INDEX) return 1.0;
     CameraPool camBuf = ctx.data.cameraBufferAddr;
-    float focal = abs((camBuf).data[camDense].projVulkan[1][1]) * 0.5 * ctx.data.screenHeight;
-    if (abs((camBuf).data[camDense].projVulkan[3][3]) > 0.5) return focal;
-    float depth = max(-((camBuf).data[camDense].view * vec4(worldPos, 1.0)).z, 0.01);
-    return focal / depth;
-}
-
-float bf_foliage_motion_weight(float amplitude, float pixelsPerMetre) {
-    if (pixelsPerMetre <= 0.0) return 1.0;
-    float px = abs(amplitude) * pixelsPerMetre;
-    return smoothstep(BF_FOLIAGE_MOTION_MIN_PX, BF_FOLIAGE_MOTION_FULL_PX, px);
+    if (!BF_BUFFER_PRESENT(camBuf)) return 1.0;
+    return 1.0 - smoothstep(35.0, 90.0, distance(originWorld, camBuf.data[camDense].eye.xyz));
 }
 
 void bf_apply_foliage_wind(
@@ -74,10 +64,10 @@ void bf_apply_foliage_wind(
     vec3 instanceWindPivot,
     uint instanceWindPacked,
     uint instanceWindExtra,
-    // 0..1 wind-detail weight: 1 near the camera, 0 for distant/detail-free
-    // shadow LODs. Fades flutter, droop and per-branch variation while keeping
-    // the coherent trunk/branch sway.
-    float windDetail,
+    // Per-leaf flutter is the most expensive part of the wind vertex work and
+    // sits below a shadow texel at distance, so shadow casters past the near
+    // LODs keep the trunk/branch sway but drop it.
+    bool leafFlutter,
     inout vec3 worldPos,
     inout vec3 worldNormal,
     FoliageWindPlantBuffer plantBuffer,
@@ -119,7 +109,6 @@ void bf_apply_foliage_wind(
     float droopWeight = float((packed >> 16) & 0xFFu) / 255.0;
     float phaseBits = float((packed >> 24) & 0xFFu) / 255.0;
     if (branch + trunk + droopWeight <= 0.0005) return;
-    float detail = clamp(windDetail, 0.0, 1.0);
 
     vec3 pivotWorld = (transform * modelMat * vec4(pivotModel, 1.0)).xyz;
 
@@ -134,11 +123,10 @@ void bf_apply_foliage_wind(
     // and leaves keep their independent movement and rustle.
     float stiffness = clamp(addrs.windParams1.z, 0.0, 1.0);
     float time = ctxRef.data.weatherTime;
-    float pixelsPerMetre = bf_foliage_pixels_per_metre(ctxRef, worldPos);
 
     // Per-plant wind inputs are constant across a plant, so the compute pass
     // (FoliageWindPrecompute.comp) writes them once per frame; only the
-    // per-vertex hierarchy, detail fade and position phase stay here. When the
+    // per-vertex hierarchy and position phase stay here. When the
     // buffer or the slot's record is absent, evaluate the same formulas inline.
     FoliageWindPlant plant;
     bool usePlant = BF_BUFFER_PRESENT(plantBuffer);
@@ -155,6 +143,7 @@ void bf_apply_foliage_wind(
     float tPlant;
     float trunkPhase;
     uint limbSalt;
+    float detail;
     if (usePlant) {
         originWorld = plant.origin.xyz;
         windDir = plant.wind.xy;
@@ -165,8 +154,10 @@ void bf_apply_foliage_wind(
         tPlant = plant.bend.w;
         trunkPhase = plant.wind.z;
         limbSalt = plant.limbSalt;
+        detail = plant.windDetail;
     } else {
         originWorld = (transform * modelMat * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        detail = bf_foliage_wind_detail(ctxRef, originWorld);
         // One macro-wind cell lookup per vertex drives the whole plant: trunk and
         // every limb share its direction/speed, while stateless spatial hashes add
         // per-plant and per-limb phase, tempo and amplitude variation.
@@ -178,7 +169,6 @@ void bf_apply_foliage_wind(
         float baseFlow = clamp(windSpeed / 10.0, 0.08, 2.6);
         float energy = strength * baseFlow;
         coherence = smoothstep(0.5, 1.4, energy);
-        float windRate = pow(max(energy / 0.6, 1.0), 0.6);
         // Per-plant variation: trees in one 128 m cell share the macro wind but not
         // their phase, tempo or gust timing. The world cell (the same 128 m grid
         // the wind field uses) seeds the stateless hashes, so every plant in a
@@ -188,7 +178,10 @@ void bf_apply_foliage_wind(
             uint(int(cellCoord.y)) * 0x85EBCA77u;
         vec3 plantHash = bf_foliage_spatial_hash(originWorld, 0x504C414Eu ^ cellSeed);
         float plantPhase = plantHash.x * 6.28318530718;
-        float plantRate = windRate * mix(0.80, 1.25, plantHash.y);
+        // Constant per-plant clock rate, matching the precompute pass: a rate that
+        // follows the instantaneous wind speed multiplies the elapsed time by a
+        // drifting factor and snaps the phase whenever the wind changes.
+        float plantRate = mix(0.80, 1.25, plantHash.y);
         float plantAmp = mix(0.85, 1.20, plantHash.z);
         gustTotal = bf_wind_gust(
             cellGust, originWorld, time * plantRate, int(plantHash.x * 255.0), coherence);
@@ -222,6 +215,11 @@ void bf_apply_foliage_wind(
     // Roots/bark carry no branch, droop or leaf-card weights; skip the branch
     // hierarchy, flutter and droop work for those (large) vertex sets.
     if (branch + droopWeight <= 0.0005 && (extra & 256u) == 0u) return;
+    // Far plants (windDetail 0 beyond ~90 m) keep the trunk sway above and drop
+    // the per-limb hierarchy, whip, flutter and droop. Those terms are scaled by
+    // detail or sit below a pixel there, and one plant shares one detail weight,
+    // so every vertex of the plant takes the same path.
+    if (detail <= 0.0) return;
 
     // Per-limb variation from the top-level limb pivot plus the plant/cell
     // seed. The pivot is identical for every segment and leaf chain of that
@@ -275,41 +273,9 @@ void bf_apply_foliage_wind(
         localS2 = float(ls2) / 1024.0;
     }
 
-    // Leaf flutter inputs (phase, per-card weight and distal reach) only feed
-    // detail-scaled terms, so the hash and reach decode are skipped when
-    // detail is zero.
-    float leafPhase = 0.0;
-    float flutterWeight = 0.0;
-    if (detail > 0.0) {
-        // An independent flutter phase per leaf card / anchor. Baked vertex and
-        // instance payloads carry it in extra bits 9..16 with the leaf-card flag
-        // in bit 8; legacy payloads fall back to a stable spatial hash.
-        leafPhase = fract(sin(dot(worldPos, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
-        flutterWeight = branch + droopWeight * 0.5;
-        if (extra != 0u && extra != 255u) {
-            leafPhase = float((extra >> 9) & 0xFFu) / 255.0;
-            if (hasLocal) {
-                // Leaf reach is baked in metres from the pinned anchor (0) to the
-                // distal edge, so flutter scales with leaf/card size; branch tubes
-                // stay smooth (handled by the local oscillation).
-                flutterWeight = (extra & 256u) != 0u ? uintBitsToFloat(pad1) : 0.0;
-            } else if ((extra & 256u) == 0u) {
-                flutterWeight = 0.0;
-            } else {
-                flutterWeight = 0.35;
-            }
-        }
-    }
-
     float tLimb = tPlant * limbRate;
     float leverOuter = smoothstep(0.15, 0.9, leverDist);
     float variation = leverOuter * branch * detail;
-
-    // Calm air keeps each limb on its own phase; stronger wind converges the
-    // structure somewhat, but the per-limb hash keeps residual variation so the
-    // canopy never collapses back into one synchronized sway.
-    float branchCoherence = mix(1.0, coherence * (0.88 - 0.72 * variation), detail);
-    branchCoherence = min(branchCoherence, 0.55);
 
     // Stiffness raises the ramp power: the limb root barely moves (progress 0
     // keeps it pinned to the trunk/parent) and the bend grows smoothly toward
@@ -336,9 +302,6 @@ void bf_apply_foliage_wind(
         float localSway = localC * sin(localTheta) + localS * cos(localTheta);
         float localSway2 = localC2 * sin(localTheta2) + localS2 * cos(localTheta2);
         float limbGain = limbAmp * limbSwell;
-        float sway2Amp = softBend * limbGain * (abs(localC2) + abs(localS2)) *
-            max(sway2Mix, 0.45) * 1.1;
-        localSway2 *= bf_foliage_motion_weight(sway2Amp, pixelsPerMetre);
         branchWave = tanh(localSway + localSway2 * sway2Mix);
         worldPos += limbDir3 * (softBend * (localSway + localSway2 * sway2Mix) * limbGain);
         worldPos += limbSide * (softBend * localSway2 * 0.45 * limbGain);
@@ -350,9 +313,7 @@ void bf_apply_foliage_wind(
                 tLimb * speed * 2.9 + modelPhase * 1.3 + limbPhase * 2.1 + spatialPhase * 1.6);
             float whipFast = sin(
                 tLimb * speed * 7.4 + modelPhase * 0.7 + limbPhase * 3.1 + spatialPhase * 2.9);
-            float whipAmp = softBend * variation * limbAmp * 0.65 * 1.14;
-            float whipGain = softBend * variation * limbAmp * (0.45 * whipWave + 0.20 * whipFast) *
-                bf_foliage_motion_weight(whipAmp, pixelsPerMetre);
+            float whipGain = softBend * variation * limbAmp * (0.45 * whipWave + 0.20 * whipFast);
             worldPos += limbDir3 * whipGain;
             worldPos += limbSide * (whipGain * 0.55);
         }
@@ -363,50 +324,68 @@ void bf_apply_foliage_wind(
             spatialPhase * 0.85;
         float legacyWave = sin(tLimb * speed * 1.7 + legacyPhase);
         float legacyWave2 = sin(tLimb * speed * 3.1 + legacyPhase * 1.7) * rolling;
-        float legReach = branchRamp * min(leverDist, 4.5) * softBend * limbAmp;
-        legacyWave2 *= bf_foliage_motion_weight(legReach * 0.20 * rolling, pixelsPerMetre);
-        float legacyWhip = 0.0;
-        // detail == 0 leaves only the motion-weight fallback (no camera pixels
-        // per metre) non-zero, which needs the sine to stay identical.
-        if (detail > 0.0 || pixelsPerMetre <= 0.0) {
-            float whipWave = sin(tLimb * speed * 2.9 + legacyPhase * 2.1 + spatialPhase * 1.6);
-            legacyWhip = whipWave *
-                bf_foliage_motion_weight(legReach * variation * 0.35, pixelsPerMetre);
-        }
+        float whipWave = sin(tLimb * speed * 2.9 + legacyPhase * 2.1 + spatialPhase * 1.6);
         float stormWave = (0.11 + 0.08 * variation) * legacyWave + 0.04 * legacyWave2;
         float stormEnvelope = (1.0 + stormWave) * (0.92 + 0.08 * min(gustTotal, 1.8));
         float calmEnvelope = 0.72 + 0.28 * legacyWave + 0.16 * legacyWave2;
         float envelope = mix(calmEnvelope, stormEnvelope, coherence);
         float travel = 1.0 + 0.5 * variation;
-        float swayFactor = softBend * limbAmp * (travel * envelope + variation * legacyWhip * 0.35);
+        float swayFactor = softBend * limbAmp * (travel * envelope + variation * whipWave * 0.35);
         swayFactor = 1.5 * tanh(swayFactor / 1.5);
         float legSway = branchRamp * swayFactor * min(leverDist, 4.5);
         branchWave = legacyWave;
         worldPos += limbDir3 * legSway;
-        worldPos += limbSide * (legSway * 0.40 * legacyWhip);
+        worldPos += limbSide * (legSway * 0.40 * whipWave);
     }
 
     // Flutter and droop are both scaled by detail; at detail == 0 they are
-    // exactly zero, so skip their sines and weight math entirely.
+    // exactly zero, so skip their sines entirely.
     if (detail > 0.0) {
-        // High-frequency leaf flutter perpendicular to the limb direction; leaf
-        // cards keep an independent per-anchor phase and rate so the canopy rustles
-        // while staying structurally attached to its limb.
-        float flutterConverge = coherence * (0.30 - 0.22 * variation);
-        float flutterPhase = mix(leafPhase * 37.0 + spatialPhase * 1.4, modelPhase * 37.0, flutterConverge);
-        float flutterFreq = (0.80 + 0.40 * fract(leafPhase * 7.13)) * (1.0 + 0.35 * variation);
-        float flutterWave = sin(tLimb * speed * 6.3 * flutterFreq + flutterPhase) +
-            0.5 * variation * sin(tLimb * speed * 9.7 * flutterFreq + leafPhase * 61.0 + modelPhase * 1.3);
-        float flutterDrive = amplitude * strength * flow * BF_FOLIAGE_FLUTTER_SCALE *
-            (1.0 + 1.6 * variation) * detail;
-        float flutter = tanh(flutterWave * flutterDrive) *
-            BF_FOLIAGE_FLUTTER_MAX * flutterWeight * limbAmp;
-        float flutterAmp = min(1.0, flutterDrive * (1.0 + 0.5 * variation)) *
-            BF_FOLIAGE_FLUTTER_MAX * flutterWeight * limbAmp;
-        flutter *= bf_foliage_motion_weight(flutterAmp, pixelsPerMetre);
-        worldPos += limbSide * flutter;
-        worldPos.y += sin(tLimb * speed * 4.7 + spatialPhase * 1.1 +
-            mix(leafPhase * 2.3, modelPhase * 2.3, branchCoherence)) * flutter * 0.8;
+        if (leafFlutter) {
+            // An independent flutter phase per leaf card / anchor. Baked vertex and
+            // instance payloads carry it in extra bits 9..16 with the leaf-card
+            // flag in bit 8; legacy payloads fall back to a stable spatial hash.
+            // Resolve the weight first: branch tubes and other non-card payloads
+            // multiply the flutter by zero, so skipping the sines is exact.
+            float flutterWeight;
+            float leafPhase = 0.0;
+            if (extra != 0u && extra != 255u) {
+                leafPhase = float((extra >> 9) & 0xFFu) / 255.0;
+                if (hasLocal) {
+                    // Leaf reach is baked in metres from the pinned anchor (0) to
+                    // the distal edge, so flutter scales with leaf/card size;
+                    // branch tubes stay smooth (handled by the local oscillation).
+                    flutterWeight = (extra & 256u) != 0u ? uintBitsToFloat(pad1) : 0.0;
+                } else {
+                    flutterWeight = (extra & 256u) != 0u ? 0.35 : 0.0;
+                }
+            } else {
+                flutterWeight = branch + droopWeight * 0.5;
+                if (flutterWeight > 0.0) {
+                    leafPhase = fract(sin(dot(worldPos, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+                }
+            }
+            if (flutterWeight > 0.0) {
+                // High-frequency leaf flutter perpendicular to the limb direction; leaf
+                // cards keep an independent per-anchor phase and rate so the canopy
+                // rustles while staying structurally attached to its limb.
+                // Calm air keeps the flutter on its own phase; stronger wind pulls it
+                // toward the limb clock so the canopy never rustles as one sheet.
+                float branchCoherence = min(mix(1.0, coherence * (0.88 - 0.72 * variation), detail), 0.55);
+                float flutterConverge = coherence * (0.30 - 0.22 * variation);
+                float flutterPhase = mix(leafPhase * 37.0 + spatialPhase * 1.4, modelPhase * 37.0, flutterConverge);
+                float flutterFreq = (0.80 + 0.40 * fract(leafPhase * 7.13)) * (1.0 + 0.35 * variation);
+                float flutterWave = sin(tLimb * speed * 6.3 * flutterFreq + flutterPhase) +
+                    0.5 * variation * sin(tLimb * speed * 9.7 * flutterFreq + leafPhase * 61.0 + modelPhase * 1.3);
+                float flutterDrive = amplitude * strength * flow * BF_FOLIAGE_FLUTTER_SCALE *
+                    (1.0 + 1.6 * variation) * detail;
+                float flutter = tanh(flutterWave * flutterDrive) *
+                    BF_FOLIAGE_FLUTTER_MAX * flutterWeight * limbAmp;
+                worldPos += limbSide * flutter;
+                worldPos.y += sin(tLimb * speed * 4.7 + spatialPhase * 1.1 +
+                    mix(leafPhase * 2.3, modelPhase * 2.3, branchCoherence)) * flutter * 0.8;
+            }
+        }
 
         // Gravity sag: willow and heavy canopies bend their tips below the branch
         // line (the same droop weight the leaf cards and branches carry).

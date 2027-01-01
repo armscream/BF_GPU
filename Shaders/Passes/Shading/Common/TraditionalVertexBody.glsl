@@ -380,12 +380,6 @@ void main() {
 #endif
     // Shadow and main passes share this displacement so casters match receivers.
     vec3 windWorldPos = worldPos.xyz;
-    // Distance-driven wind detail: near foliage gets full per-branch motion and
-    // distant foliage only sways as a whole tree. The shadow pass applies the
-    // same camera-distance rule as the main pass; any per-cascade reduction
-    // makes a caster's displacement disagree with the receiver's at the same
-    // world position, so the shadow edge detaches and wobbles.
-    float windDetail = 1.0;
 #if !defined(BF_SHADOW_SOLID) && !defined(BF_SHADOW_ALPHA)
     float foliageFade = 1.0;
 #endif
@@ -406,28 +400,36 @@ void main() {
         outFoliageCard = (windPayload.extra >> 8u) & 1u;
 #endif
     }
+#if !defined(BF_SHADOW_SOLID) && !defined(BF_SHADOW_ALPHA)
     if (foliageModel && cameraDenseIndex != INVALID_INDEX) {
         vec4 windEye = (ctxRef.data.cameraBufferAddr).data[cameraDenseIndex].eye;
         float windDist = length(windWorldPos - windEye.xyz);
-        windDetail = 1.0 - smoothstep(35.0, 90.0, windDist);
-#if !defined(BF_SHADOW_SOLID) && !defined(BF_SHADOW_ALPHA)
         // Near-camera dither fade dissolves a leaf card before it clips the
         // near plane instead of filling the screen with a hard-edged slice.
         // Keep the band tight around the near plane: a wide band turns every
         // close-up plant into partially dotted-out leaves.
         foliageFade = smoothstep(0.12, 0.40, windDist);
-#endif
     }
+#endif
 #if !defined(BF_SHADOW_SOLID) && !defined(BF_SHADOW_ALPHA)
     outFoliageFade = foliageFade;
 #endif
-    bf_apply_foliage_wind(
-        ctxRef, addrs, transform.transform, finalModelMat,
-        hasWindPayload, windPayload,
-        hasMeshInstance, meshInstanceMat, instanceWindPivot, instanceWindPacked,
-        instanceWindExtra, windDetail, windWorldPos, windNormal,
-        pc.foliageWindPlantBufferAddr, transformDenseIndex
-    );
+    // Shadow casters trade wind detail for a stable, cheaper map: past the first
+    // two LODs the leaves stop fluttering (that motion is below a shadow texel
+    // there and is the most expensive part of the wind vertex work), and the
+    // cached far cascade keeps the whole caster at rest so its stored depth never
+    // trails the swaying tree.
+    bool windShadow = pc.renderMode == 1u;
+    bool leafFlutter = !windShadow || desc.lodIndex <= 1u;
+    if (!(windShadow && pc.shadowCascadeIndex == BF_SHADOW_FAR_LAYER)) {
+        bf_apply_foliage_wind(
+            ctxRef, addrs, transform.transform, finalModelMat,
+            hasWindPayload, windPayload,
+            hasMeshInstance, meshInstanceMat, instanceWindPivot, instanceWindPacked,
+            instanceWindExtra, leafFlutter, windWorldPos, windNormal,
+            pc.foliageWindPlantBufferAddr, transformDenseIndex
+        );
+    }
     worldPos = vec4(windWorldPos, 1.0);
     // The shadow pass reuses this shader with the cascade's light view-projection.
     mat4 viewProj = (ctxRef.data.cameraBufferAddr).data[SafeCameraIndex(cameraDenseIndex)].viewProjVulkan;

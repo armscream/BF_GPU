@@ -81,7 +81,7 @@ vulkan_sparse_upload_tile :: proc(
 ) -> bool {
 	if img == nil || img.sparse == nil || len(data) == 0 do return false
 	sparse := img.sparse
-	if !vulkan_sparse_bind_tile(sparse, tile, sparse.granularity.width, memory_offset) {
+	if !vulkan_sparse_bind_tile(sparse, tile, memory_offset) {
 		return false
 	}
 
@@ -157,19 +157,20 @@ vulkan_vt_stream_selftest :: proc(
 	img, found := VULKAN_IMAGE_MAP[handle]
 	if !found || img == nil || img.sparse == nil do return 0, false
 	sparse := img.sparse
-	gran := sparse.granularity.width
+	gran_w := sparse.granularity.width
+	gran_h := sparse.granularity.height
 	tile_bytes := vulkan_sparse_tile_bytes(sparse)
-	tx, ty := vt_tile_grid(sparse.width, sparse.height, gran)
+	tx, ty := vt_tile_grid(sparse.width, sparse.height, gran_w, gran_h)
 	total := tx * ty
 	count := min(sample, total)
 
 	ran := true
 	for k in 0 ..< count {
 		tile := Vt_Tile {mip = 0, x = u16(k % tx), y = u16(k / tx)}
-		size := vt_tile_storage_size(view.mips[0], view.header.format, tile, gran)
+		size := vt_tile_storage_size(view.mips[0], view.header.format, tile, gran_w, gran_h)
 		if size == 0 do continue
 		buf := make([]u8, size, context.temp_allocator)
-		if vt_tile_copy_out(view, tile, gran, buf) == 0 do continue
+		if vt_tile_copy_out(view, tile, gran_w, gran_h, buf) == 0 do continue
 		offset := tile_bytes * vk.DeviceSize(k)
 		if !vulkan_sparse_upload_tile(img, tile, offset, buf) {
 			ran = false

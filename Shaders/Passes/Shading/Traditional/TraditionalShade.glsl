@@ -96,7 +96,7 @@ vec4 sample_material_texture_ab(uint packedValue, vec2 uv, vec4 bypassValue) {
             if (lod < 1.0) {
                 vec2 grid = vec2(float(st.width), float(st.height));
                 vec2 p = clamp(uv, vec2(0.0), vec2(0.9999999)) * grid;
-                float ts = float(max(st.tileSize, 1u));
+                vec2 ts = vec2(float(max(st.tileWidth, 1u)), float(max(st.tileHeight, 1u)));
                 vec2 lo = max(p - 1.0, vec2(0.0));
                 vec2 hi = min(p + 1.0, grid - 1.0);
                 uvec2 tlo = uvec2(lo / ts);

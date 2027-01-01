@@ -356,3 +356,58 @@ bmodel_instance_lod_mask_and_slicing :: proc(t: ^testing.T) {
 	testing.expect_value(t, slots[0].submesh_collider.aabb_min.z, f32(-2))
 	testing.expect_value(t, slots[0].submesh_collider.aabb_max.z, f32(5))
 }
+
+@(test)
+bmodel_all_lod_instances_share_one_slice_range :: proc(t: ^testing.T) {
+	// Cooked foliage procedural slots carry one all-LOD placement each. Sharing
+	// the placement across LOD slices keeps them identical to the shadow LOD
+	// substitution's placement check, so a coarser shadow LOD can reuse the
+	// camera instance list.
+	slots := make([]Model_Slot, 2)
+	defer delete(slots)
+	for slot_i in 0 ..< len(slots) {
+		slots[slot_i].lod_count = 4
+		slots[slot_i].bounds_min = {-1, -1, -1}
+		slots[slot_i].bounds_max = {1, 1, 1}
+	}
+	explicit := [?]formats.BMODEL_Mesh_Instance {
+		{mesh_index = 0, flags = 0, rotation = {0, 0, 0, 1}, scale = {1, 1, 1}},
+		{mesh_index = 1, flags = 0, rotation = {0, 0, 0, 1}, scale = {1, 1, 1}},
+	}
+	instances, _, err, ok := loader_expand_mesh_instances(slots, explicit[:], context.allocator)
+	defer if instances != nil do delete(instances, context.allocator)
+	testing.expectf(t, ok, "expansion succeeds: %s", err)
+	if !ok do return
+	testing.expect_value(t, len(instances), 2)
+	for lod in 0 ..< ASSET_LOD_SLOTS {
+		testing.expect_value(t, slots[0].instance_starts[lod], u32(0))
+		testing.expect_value(t, slots[0].instance_counts[lod], u32(1))
+		testing.expect_value(t, slots[1].instance_starts[lod], u32(1))
+		testing.expect_value(t, slots[1].instance_counts[lod], u32(1))
+	}
+}
+
+@(test)
+bmodel_mixed_lod_mask_instances_keep_per_lod_ranges :: proc(t: ^testing.T) {
+	// A slot with any LOD-restricted placement keeps its per-LOD ranges so the
+	// shadow LOD substitution cannot swap geometry under a different socket set.
+	slots := make([]Model_Slot, 1)
+	defer delete(slots)
+	slots[0].lod_count = 4
+	slots[0].bounds_min = {-1, -1, -1}
+	slots[0].bounds_max = {1, 1, 1}
+	lod0_flag :: (u32(1) << formats.BMODEL_INSTANCE_LOD_SHIFT)
+	explicit := [?]formats.BMODEL_Mesh_Instance {
+		{mesh_index = 0, flags = 0, rotation = {0, 0, 0, 1}, scale = {1, 1, 1}},
+		{mesh_index = 0, flags = lod0_flag, rotation = {0, 0, 0, 1}, scale = {1, 1, 1}, position = {2, 0, 0}},
+	}
+	instances, _, err, ok := loader_expand_mesh_instances(slots, explicit[:], context.allocator)
+	defer if instances != nil do delete(instances, context.allocator)
+	testing.expectf(t, ok, "expansion succeeds: %s", err)
+	if !ok do return
+	testing.expect_value(t, slots[0].instance_starts[0], u32(0))
+	testing.expect_value(t, slots[0].instance_starts[1], u32(2))
+	testing.expect_value(t, slots[0].instance_starts[2], u32(3))
+	testing.expect_value(t, slots[0].instance_counts[0], u32(2))
+	testing.expect_value(t, slots[0].instance_counts[1], u32(1))
+}

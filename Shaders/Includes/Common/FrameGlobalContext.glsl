@@ -41,7 +41,8 @@ struct VtPageState {
     uint width;
     uint height;
     uint lodFloor;
-    uint tileSize;
+    uint tileWidth;
+    uint tileHeight;
     uint mipCount;
     uint residencyBase;
     uint tilesX;

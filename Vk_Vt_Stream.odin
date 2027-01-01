@@ -35,9 +35,9 @@ VT_PAGE_TABLE_CAPACITY :: DESCRIPTOR_BINDLESS_TEXTURES_MAX
 // granularity), so no texture runs out of room in practice.
 VT_RESIDENCY_WORD_CAPACITY :: 1 << 20
 
-// Per-slot staging buffer. Holds a full page table (256 KiB), a frame of tile
-// bytes (16 x 4 KiB) and the dirty residency ranges. Residency that does not fit
-// stays dirty and uploads on a later frame.
+// Per-slot staging buffer. Holds a full page table (288 KiB), a frame of tile
+// bytes (16 x 64 KiB pages) and the dirty residency ranges. Residency that does
+// not fit stays dirty and uploads on a later frame.
 VT_STAGE_BYTES :: 1 << 20
 
 // Vt_Sync_Copy is one host-pointer buffer copy, used only for the one-time
@@ -442,15 +442,16 @@ vulkan_vt_stream_register_texture :: proc(
 	sparse := img.sparse
 	if !sparse.streaming || sparse.mip0_tiles == 0 do return false
 
-	gran := sparse.granularity.width
+	gran_w := sparse.granularity.width
+	gran_h := sparse.granularity.height
 	tile_bytes := u64(vulkan_sparse_tile_bytes(sparse))
-	tiles_x, _ := vt_tile_grid(sparse.width, sparse.height, gran)
+	tiles_x, _ := vt_tile_grid(sparse.width, sparse.height, gran_w, gran_h)
 
 	sync.mutex_lock(&state.mutex)
 	defer sync.mutex_unlock(&state.mutex)
 
 	key := GPU_Texture_ID(tex_index)
-	vt_streamer_register_geometry(&state.streamer, key, gran, sparse.mip0_tiles, tile_bytes)
+	vt_streamer_register_geometry(&state.streamer, key, gran_w, gran_h, sparse.mip0_tiles, tile_bytes)
 	vt_streamer_set_levels_above_zero(&state.streamer, key, true)
 
 	// Reserve this texture's page bits. Running out falls back to the whole-mip
@@ -488,7 +489,8 @@ vulkan_vt_stream_register_texture :: proc(
 			width          = sparse.width,
 			height         = sparse.height,
 			lod_floor      = initial_floor,
-			tile_size      = gran,
+			tile_width     = gran_w,
+			tile_height    = gran_h,
 			mip_count      = sparse.mip_count,
 			residency_base = info.base,
 			tiles_x        = info.tiles_x,

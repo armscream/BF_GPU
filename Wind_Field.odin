@@ -24,12 +24,25 @@ WIND_FIELD_ECS_REFRESH_RADIUS :: f32(2048.0)
 WIND_FIELD_ECS_CHUNK_STEP :: f32(64.0)
 // Mirrors the calm early-out threshold in FoliageWind.glsl.
 WIND_FIELD_ACTIVE_MIN_SPEED :: f32(0.02)
+// The day clock shifts the weather wind every tick, so an exact key compare
+// rebakes the 4096-cell grid and the chunk wind table every frame. Rebuild only
+// once the macro wind has moved by an amount the foliage cannot show.
+WIND_FIELD_REBUILD_ANGLE :: f32(0.01)
+WIND_FIELD_REBUILD_SPEED_FRACTION :: f32(0.02)
+// Two grid parities so a rebake writes the buffer in-flight frames are not
+// sampling; the host never races the GPU on the mapped grid.
+WIND_FIELD_GRID_PARITIES :: 2
 
 @(private)
 Wind_Field_State :: struct {
-	buffer:     Vulkan_Buffer,
-	mapped:     [^]f32,
-	addr:       u64,
+	buffers:    [WIND_FIELD_GRID_PARITIES]Vulkan_Buffer,
+	mapped:     [WIND_FIELD_GRID_PARITIES][^]f32,
+	addr:       [WIND_FIELD_GRID_PARITIES]u64,
+	// Parity the frames reference; a rebake fills the other one.
+	live:       int,
+	// Graphics timeline value that carried each parity last, waited on before
+	// the parity is overwritten.
+	live_value: [WIND_FIELD_GRID_PARITIES]u64,
 	origin_x:   f32,
 	origin_z:   f32,
 	initialized: bool,
@@ -69,7 +82,17 @@ wind_field_rebuild_ecs :: proc(atmo: Core.Atmosphere_Settings, eye: [3]f32) {
 @(private)
 wind_field_rebuild_grid :: proc(atmo: Core.Atmosphere_Settings, eye: [3]f32) {
 	st := &WIND_FIELD_STATE
-	if !st.initialized || st.mapped == nil do return
+	if !st.initialized do return
+	next := 1 - st.live
+	if st.mapped[next] == nil do return
+	// Frames still in flight sample the live parity, so the rebake writes the
+	// other one and waits for the submission that last carried it before
+	// overwriting it. Clamping to the last submitted value keeps the wait valid
+	// when the predicted frame was never submitted.
+	if wait := min(st.live_value[next], BF_GPU_STATE.vulkan.graphics_timeline_value); wait > 0 {
+		_ = vulkan_wait_graphics_timeline(wait)
+	}
+	mapped := st.mapped[next]
 	half := WIND_FIELD_EXTENT * 0.5
 	st.origin_x = math.floor_f32((eye[0] - half) / WIND_FIELD_CELL_SIZE) * WIND_FIELD_CELL_SIZE
 	st.origin_z = math.floor_f32((eye[2] - half) / WIND_FIELD_CELL_SIZE) * WIND_FIELD_CELL_SIZE
@@ -85,19 +108,37 @@ wind_field_rebuild_grid :: proc(atmo: Core.Atmosphere_Settings, eye: [3]f32) {
 			if speed > max_speed do max_speed = speed
 			gust := clamp(speed / macro_speed, 0.4, 1.6)
 			o := (z * n + x) * 4
-			st.mapped[o + 0] = wind[0]
-			st.mapped[o + 1] = wind[2]
-			st.mapped[o + 2] = gust
-			st.mapped[o + 3] = 0
+			mapped[o + 0] = wind[0]
+			mapped[o + 1] = wind[2]
+			mapped[o + 2] = gust
+			mapped[o + 3] = 0
 		}
 	}
 	st.max_speed = max_speed
 	_ = vma.FlushAllocation(
 		BF_GPU_STATE.vulkan.allocator,
-		st.buffer.allocation,
+		st.buffers[next].allocation,
 		0,
 		vk.DeviceSize(WIND_FIELD_SIZE) * vk.DeviceSize(WIND_FIELD_SIZE) * vk.DeviceSize(4 * size_of(f32)),
 	)
+	st.live = next
+	// The frame being recorded publishes this parity and submits as the next
+	// graphics timeline value.
+	st.live_value[next] = BF_GPU_STATE.vulkan.graphics_timeline_value + 1
+}
+
+@(private)
+wind_field_release_buffers :: proc() {
+	st := &WIND_FIELD_STATE
+	for i in 0 ..< WIND_FIELD_GRID_PARITIES {
+		if st.buffers[i].allocation == nil do continue
+		if st.mapped[i] != nil && BF_GPU_STATE.vulkan.allocator != nil {
+			vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.buffers[i].allocation)
+		}
+		vulkan_destroy_buffer_now(&st.buffers[i])
+		st.mapped[i] = nil
+		st.addr[i] = 0
+	}
 }
 
 @(private)
@@ -106,30 +147,31 @@ wind_field_init :: proc() -> bool {
 	if st.initialized do return true
 	if BF_GPU_STATE.vulkan.device == nil || BF_GPU_STATE.vulkan.allocator == nil do return false
 	size := vk.DeviceSize(WIND_FIELD_SIZE) * vk.DeviceSize(WIND_FIELD_SIZE) * vk.DeviceSize(4 * size_of(f32))
-	buf, ok := vulkan_create_buffer(size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .CPU_TO_GPU)
-	if !ok do return false
-	mapped: rawptr
-	if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, buf.allocation, &mapped) != .SUCCESS || mapped == nil {
-		vulkan_destroy_buffer_now(&buf)
-		return false
+	for i in 0 ..< WIND_FIELD_GRID_PARITIES {
+		buf, ok := vulkan_create_buffer(size, {.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS}, .CPU_TO_GPU)
+		if !ok {
+			wind_field_release_buffers()
+			return false
+		}
+		mapped: rawptr
+		if vma.MapMemory(BF_GPU_STATE.vulkan.allocator, buf.allocation, &mapped) != .SUCCESS || mapped == nil {
+			vulkan_destroy_buffer_now(&buf)
+			wind_field_release_buffers()
+			return false
+		}
+		st.buffers[i] = buf
+		st.mapped[i] = cast([^]f32)mapped
+		st.addr[i] = u64(buf.device_address)
 	}
-	st.buffer = buf
-	st.mapped = cast([^]f32)mapped
-	st.addr = u64(buf.device_address)
+	st.live = 0
 	st.initialized = true
 	st.have_key = false
 	return true
 }
 
 vulkan_wind_field_shutdown :: proc() {
-	st := &WIND_FIELD_STATE
-	if st.initialized && st.buffer.allocation != nil {
-		if st.mapped != nil && BF_GPU_STATE.vulkan.allocator != nil {
-			vma.UnmapMemory(BF_GPU_STATE.vulkan.allocator, st.buffer.allocation)
-		}
-		vulkan_destroy_buffer_now(&st.buffer)
-	}
-	st^ = {}
+	wind_field_release_buffers()
+	WIND_FIELD_STATE = {}
 }
 
 // wind_field_sync updates the GPU wind grid and the 12-hour ECS chunk wind
@@ -151,11 +193,12 @@ wind_field_sync :: proc(
 
 	st := &WIND_FIELD_STATE
 	bucket := i64(math.floor(f64(atmo.time_of_day) / 12.0))
+	speed_ref := max(max(atmo.wind_speed, st.last_speed), 0.1)
 	key_changed := !st.have_key ||
 		st.last_seed != atmo.day_seed ||
 		st.last_bucket != bucket ||
-		st.last_dir != atmo.wind_direction ||
-		st.last_speed != atmo.wind_speed
+		math.abs(atmo.wind_direction - st.last_dir) > WIND_FIELD_REBUILD_ANGLE ||
+		math.abs(atmo.wind_speed - st.last_speed) > WIND_FIELD_REBUILD_SPEED_FRACTION * speed_ref
 	need_grid := key_changed
 	if have_eye && !need_grid {
 		half := WIND_FIELD_EXTENT * 0.5
@@ -186,12 +229,12 @@ wind_field_sync :: proc(
 		target_eye := have_eye ? eye : [3]f32{0, 0, 0}
 		wind_field_rebuild_grid(atmo, target_eye)
 	}
-	fc.wind_field_buffer_addr = st.addr
+	fc.wind_field_buffer_addr = st.addr[st.live]
 	fc.wind_field_origin_x = st.origin_x
 	fc.wind_field_origin_z = st.origin_z
 	fc.wind_field_cell_size = WIND_FIELD_CELL_SIZE
 	fc.wind_field_size = WIND_FIELD_SIZE
-	fc.wind_field_valid = st.addr != 0 ? 1 : 0
+	fc.wind_field_valid = fc.wind_field_buffer_addr != 0 ? 1 : 0
 }
 
 // Unused helper kept for tests and future wind tooling.
@@ -209,7 +252,7 @@ wind_field_sample_cpu :: proc(atmo: Core.Atmosphere_Settings, position: [3]f32) 
 wind_field_active :: proc() -> bool {
 	fc := &BF_GPU_STATE.module.frame_ctx.frame_ctx
 	st := &WIND_FIELD_STATE
-	if st.initialized && st.addr != 0 && fc.wind_field_valid != 0 && fc.wind_field_size > 0 {
+	if st.initialized && st.addr[st.live] != 0 && fc.wind_field_valid != 0 && fc.wind_field_size > 0 {
 		return st.max_speed >= WIND_FIELD_ACTIVE_MIN_SPEED
 	}
 	speed := math.sqrt(fc.sky_wind_x * fc.sky_wind_x + fc.sky_wind_z * fc.sky_wind_z)

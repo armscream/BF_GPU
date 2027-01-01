@@ -47,7 +47,7 @@ vt_tile_copy_out_rgba8 :: proc(t: ^testing.T) {
 
 	dst := make([]u8, 64)
 	defer delete(dst)
-	n := vt_tile_copy_out(&view, {mip = 0, x = 1, y = 0}, 4, dst)
+	n := vt_tile_copy_out(&view, {mip = 0, x = 1, y = 0}, 4, 4, dst)
 	testing.expect_value(t, n, u32(64))
 	// Tile x=1 covers texel columns 4..7; the row pitch is 32 bytes, so each
 	// tile row is bytes [16..32) of its source row.
@@ -63,12 +63,58 @@ vt_tile_storage_size_uses_format_blocks :: proc(t: ^testing.T) {
 	entry := formats.BTEX_Mip_Entry {width = 8, height = 8}
 	// An 8-texel page over an 8x8 mip is 2x2 BC7 blocks of 16 bytes each.
 	testing.expect_value(
-		t, vt_tile_storage_size(entry, formats.BTEX_FORMAT_BC7, {mip = 0, x = 0, y = 0}, 8), u32(64),
+		t, vt_tile_storage_size(entry, formats.BTEX_FORMAT_BC7, {mip = 0, x = 0, y = 0}, 8, 8), u32(64),
 	)
 	// A 4-texel page aligns to one block.
 	testing.expect_value(
-		t, vt_tile_storage_size(entry, formats.BTEX_FORMAT_BC7, {mip = 0, x = 1, y = 0}, 4), u32(16),
+		t, vt_tile_storage_size(entry, formats.BTEX_FORMAT_BC7, {mip = 0, x = 1, y = 0}, 4, 4), u32(16),
 	)
+}
+
+@(test)
+vt_tile_grid_handles_non_square_granularity :: proc(t: ^testing.T) {
+	// BC1 reports a 512x256 granularity on the test device; mip 0 of a 4096²
+	// texture is an 8x16 grid, not an 8x8 one.
+	tx, ty := vt_tile_grid(4096, 4096, 512, 256)
+	testing.expect_value(t, tx, u32(8))
+	testing.expect_value(t, ty, u32(16))
+	testing.expect_value(t, vt_tile_count(4096, 4096, 512, 256), u32(128))
+
+	// A 512x256 page over a 512x256 mip is one full BC7 page (128x64 blocks).
+	entry := formats.BTEX_Mip_Entry {width = 512, height = 256}
+	testing.expect_value(
+		t,
+		vt_tile_storage_size(entry, formats.BTEX_FORMAT_BC7, {mip = 0, x = 0, y = 0}, 512, 256),
+		u32(128 * 64 * 16),
+	)
+}
+
+@(test)
+vt_tile_copy_out_non_square_page :: proc(t: ^testing.T) {
+	// 16x8 BC1: 4x2 blocks of 8 bytes, row pitch 32. An 8x4 page at (1, 1)
+	// starts at block (2, 1), i.e. the last 16 bytes of the mip.
+	chain := make([]u8, 64)
+	defer delete(chain)
+	for i in 0 ..< len(chain) do chain[i] = u8(i)
+
+	view := formats.Btex_View {
+		header = formats.BTEX_Header_Info {
+			width = 16, height = 8, mip_count = 1, format = formats.BTEX_FORMAT_BC1,
+		},
+		mips = []formats.BTEX_Mip_Entry{{width = 16, height = 8, offset = 0, size = 64}},
+		mip_chain = chain,
+	}
+	entry := view.mips[0]
+	testing.expect_value(
+		t, vt_tile_storage_size(entry, view.header.format, {mip = 0, x = 1, y = 1}, 8, 4), u32(16),
+	)
+
+	dst := make([]u8, 16)
+	defer delete(dst)
+	testing.expect_value(t, vt_tile_copy_out(&view, {mip = 0, x = 1, y = 1}, 8, 4, dst), u32(16))
+	for v, i in dst {
+		testing.expect_value(t, v, u8(48 + i))
+	}
 }
 
 @(test)

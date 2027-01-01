@@ -41,7 +41,7 @@ vt_streamer_ingests_dedupes_and_plans :: proc(t: ^testing.T) {
 	s: Vt_Streamer
 	vt_streamer_init(&s, 16)
 	defer vt_streamer_destroy(&s)
-	vt_streamer_register_geometry(&s, GPU_Texture_ID(5), 4, 8, 64)
+	vt_streamer_register_geometry(&s, GPU_Texture_ID(5), 4, 4, 8, 64)
 	vt_streamer_set_source(&s, GPU_Texture_ID(5), src)
 
 	// Three entries, one duplicate: only two unique requests are queued.
@@ -123,7 +123,7 @@ vt_streamer_lod_floor_uses_mip1_fallback :: proc(t: ^testing.T) {
 	s: Vt_Streamer
 	vt_streamer_init(&s, 16)
 	defer vt_streamer_destroy(&s)
-	vt_streamer_register_geometry(&s, GPU_Texture_ID(3), 4, 4, 64)
+	vt_streamer_register_geometry(&s, GPU_Texture_ID(3), 4, 4, 4, 64)
 	vt_streamer_set_source(&s, GPU_Texture_ID(3), src)
 	vt_streamer_set_levels_above_zero(&s, GPU_Texture_ID(3), true)
 
@@ -162,7 +162,7 @@ vt_streamer_pool_exhaustion_keeps_requests_queued :: proc(t: ^testing.T) {
 	vt_streamer_init(&s, 16)
 	defer vt_streamer_destroy(&s)
 	// Capacity of one tile only.
-	vt_streamer_register_geometry(&s, GPU_Texture_ID(9), 4, 1, 64)
+	vt_streamer_register_geometry(&s, GPU_Texture_ID(9), 4, 4, 1, 64)
 	vt_streamer_set_source(&s, GPU_Texture_ID(9), src)
 
 	fb := make([]u8, VT_FEEDBACK_HEADER_BYTES + 2 * size_of(Vt_Feedback_Entry))

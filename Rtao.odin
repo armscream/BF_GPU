@@ -1158,7 +1158,9 @@ rtao_generate_tlas_instances :: proc(
 			if mesh_slot + int(ASSET_LOD_SLOTS) > len(gpu.mesh_allocations.data) do break
 			if skip_foliage {
 				sc := gpu.mesh_allocations.data[mesh_slot].shadow_class
-				if (sc & (SHADOW_CASTER_CLASS_LEAF | SHADOW_CASTER_CLASS_FROND)) != 0 do continue
+				skip_mask := SHADOW_CASTER_CLASS_LEAF | SHADOW_CASTER_CLASS_FROND |
+					SHADOW_CASTER_CLASS_CLUSTER_PROXY | SHADOW_CASTER_CLASS_NO_CAST
+				if (sc & skip_mask) != 0 do continue
 			}
 
 			world_center := instance_bounds.centre

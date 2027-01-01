@@ -44,16 +44,18 @@ vt_row_bytes :: proc(width, format: u32) -> u32 {
 	return (width + bw - 1) / bw * bpb
 }
 
-// vt_tile_grid returns the tile counts along each axis for a mip. `tile_size`
-// is the sparse granularity in texels (format-derived, not assumed).
-vt_tile_grid :: proc(width, height, tile_size: u32) -> (tx, ty: u32) {
-	t := max(tile_size, 1)
-	return (width + t - 1) / t, (height + t - 1) / t
+// vt_tile_grid returns the tile counts along each axis for a mip. `tile_width`
+// and `tile_height` are the sparse granularity in texels (format-derived, not
+// assumed); compressed formats can report non-square pages.
+vt_tile_grid :: proc(width, height, tile_width, tile_height: u32) -> (tx, ty: u32) {
+	tw := max(tile_width, 1)
+	th := max(tile_height, 1)
+	return (width + tw - 1) / tw, (height + th - 1) / th
 }
 
 // vt_tile_count returns the number of tiles in a mip.
-vt_tile_count :: proc(width, height, tile_size: u32) -> u32 {
-	tx, ty := vt_tile_grid(width, height, tile_size)
+vt_tile_count :: proc(width, height, tile_width, tile_height: u32) -> u32 {
+	tx, ty := vt_tile_grid(width, height, tile_width, tile_height)
 	return tx * ty
 }
 
@@ -63,15 +65,17 @@ vt_tile_storage_size :: proc(
 	entry: formats.BTEX_Mip_Entry,
 	format: u32,
 	tile: Vt_Tile,
-	tile_size: u32,
+	tile_width, tile_height: u32,
 ) -> u32 {
 	bw, bh := vt_block_extent(format)
 	bpb := formats.btex_bytes_per_block(format)
+	tw := max(tile_width, 1)
+	th := max(tile_height, 1)
 
-	x0 := min(u32(tile.x) * tile_size, entry.width)
-	y0 := min(u32(tile.y) * tile_size, entry.height)
-	x1 := min(x0 + tile_size, entry.width)
-	y1 := min(y0 + tile_size, entry.height)
+	x0 := min(u32(tile.x) * tw, entry.width)
+	y0 := min(u32(tile.y) * th, entry.height)
+	x1 := min(x0 + tw, entry.width)
+	y1 := min(y0 + th, entry.height)
 	if x1 <= x0 || y1 <= y0 do return 0
 
 	blocks_x := (x1 - x0 + bw - 1) / bw
@@ -85,7 +89,7 @@ vt_tile_storage_size :: proc(
 vt_tile_copy_out :: proc(
 	view: ^formats.Btex_View,
 	tile: Vt_Tile,
-	tile_size: u32,
+	tile_width, tile_height: u32,
 	dst: []u8,
 ) -> u32 {
 	mip := int(tile.mip)
@@ -94,11 +98,13 @@ vt_tile_copy_out :: proc(
 	format := view.header.format
 	bw, bh := vt_block_extent(format)
 	bpb := formats.btex_bytes_per_block(format)
+	tw := max(tile_width, 1)
+	th := max(tile_height, 1)
 
-	x0 := min(u32(tile.x) * tile_size, entry.width)
-	y0 := min(u32(tile.y) * tile_size, entry.height)
-	x1 := min(x0 + tile_size, entry.width)
-	y1 := min(y0 + tile_size, entry.height)
+	x0 := min(u32(tile.x) * tw, entry.width)
+	y0 := min(u32(tile.y) * th, entry.height)
+	x1 := min(x0 + tw, entry.width)
+	y1 := min(y0 + th, entry.height)
 	if x1 <= x0 || y1 <= y0 do return 0
 
 	blocks_x := (x1 - x0 + bw - 1) / bw
@@ -196,12 +202,13 @@ Vt_Page_State :: struct {
 	width:          u32,
 	height:         u32,
 	lod_floor:      u32,
-	tile_size:      u32,
+	tile_width:     u32,
+	tile_height:    u32,
 	mip_count:      u32,
 	residency_base: u32,
 	tiles_x:        u32,
 }
-#assert(size_of(Vt_Page_State) == 32)
+#assert(size_of(Vt_Page_State) == 36)
 
 VT_PAGE_STATE_INVALID :: u32(0xFFFFFFFF)
 

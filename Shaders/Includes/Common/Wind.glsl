@@ -146,8 +146,10 @@ vec3 bf_wind_sample_at(FrameContextBuffer ctx, vec3 worldPos, float time) {
     if (speed < 0.02) return vec3(0.0);
     float energy = clamp(speed / 10.0, 0.08, 2.6);
     float coherence = smoothstep(0.5, 1.4, 0.5 * energy);
-    float gustTime = time * pow(max(energy / 0.6, 1.0), 0.6);
-    float gust = bf_wind_gust(field_gust, worldPos, gustTime, 0, coherence);
+    // Constant-rate gust clock: the elapsed time must not be scaled by a rate
+    // that follows the wind energy, or the phase jumps whenever the weather
+    // wind changes.
+    float gust = bf_wind_gust(field_gust, worldPos, time, 0, coherence);
     float shear = bf_wind_ground_shear(max(worldPos.y - ctx.data.weatherDriftBase, 0.0));
     vec2 horizontal = base * gust * shear;
     float vertical = bf_wind_vertical_at(worldPos, time, length(horizontal));

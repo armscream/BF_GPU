@@ -858,7 +858,7 @@ compact_draw_regions_split_by_material_class :: proc(t: ^testing.T) {
 	// regions). The compaction push constant and the draw offsets both derive
 	// from compact_draw_class_capacity, so a mismatch would let a pass read
 	// another class's region (or run past the buffer).
-	testing.expect_value(t, COMPACT_DRAW_CLASS_COUNT, u32(11))
+	testing.expect_value(t, COMPACT_DRAW_CLASS_COUNT, u32(12))
 	// 8 x u32: command_index, instance_offset, instance_capacity, descriptor_index,
 	// material_class, pipeline, shadow_class, lod_base. DrawCompaction.comp and
 	// GeometryCullingCommandReset.comp index these rows as raw u32 offsets.
@@ -871,12 +871,14 @@ compact_draw_regions_split_by_material_class :: proc(t: ^testing.T) {
 
 	total := u64(2048)
 	class_capacity := compact_draw_class_capacity(total)
-	testing.expect_value(t, class_capacity, u64(186))
+	testing.expect_value(t, class_capacity, u64(170))
 	testing.expect_value(t, compact_draw_class_region(total, 0), u64(0))
-	testing.expect_value(t, compact_draw_class_region(total, 1), u64(186))
+	testing.expect_value(t, compact_draw_class_region(total, 1), u64(170))
 	// An out-of-range class clamps to the last region instead of indexing past
 	// the buffer.
-	testing.expect_value(t, compact_draw_class_region(total, 11), u64(1860))
+	testing.expect_value(t, compact_draw_class_region(total, 11), u64(1870))
+	testing.expect_value(t, compact_draw_class_region(total, 12), u64(1870))
+	testing.expect_value(t, compact_draw_class_region(total, 15), u64(1870))
 
 	// gl_DrawID restarts at zero for each class's indirect draw, so the shader
 	// adds the class region base to it. The host-side base must match the
@@ -885,7 +887,7 @@ compact_draw_regions_split_by_material_class :: proc(t: ^testing.T) {
 		testing.expect_value(t, compact_descriptor_class_base(total, class), u32(compact_draw_class_region(total, class)))
 	}
 	testing.expect_value(t, compact_descriptor_class_base(total, 0), u32(0))
-	testing.expect_value(t, compact_descriptor_class_base(total, 1), u32(186))
+	testing.expect_value(t, compact_descriptor_class_base(total, 1), u32(170))
 
 	for class in u32(0) ..< COMPACT_DRAW_CLASS_COUNT {
 		offset := compact_draw_class_region(total, class)

@@ -7,7 +7,7 @@
 // The macro wind cell, spatial hashes, gust and bend response are identical for
 // every vertex of a plant, so the main and shadow vertex paths read them from
 // FoliageWindPlantBuffer instead of repeating the work per vertex. Only the
-// per-vertex hierarchy, detail fade and position phase stay in the vertex shader.
+// per-vertex hierarchy and position phase stay in the vertex shader.
 // Formulas mirror the inline fallback in FoliageWind.glsl::bf_apply_foliage_wind.
 
 #include "../../Includes/Common/FoliageWind.glsl"
@@ -30,9 +30,9 @@ void main() {
     plant.bend = vec4(0.0);
     plant.wind = vec4(0.0);
     plant.limbSalt = 0u;
+    plant.windDetail = 0.0;
     plant.pad0 = 0u;
     plant.pad1 = 0u;
-    plant.pad2 = 0u;
 
     FrameContextBuffer ctxRef = pc.frameGlobalContextBufferAddr;
     ModelComponent model = ctxRef.data.modelBufferAddr.data[slot];
@@ -67,14 +67,17 @@ void main() {
     float baseFlow = clamp(windSpeed / 10.0, 0.08, 2.6);
     float energy = strength * baseFlow;
     float coherence = smoothstep(0.5, 1.4, energy);
-    float windRate = pow(max(energy / 0.6, 1.0), 0.6);
 
     vec2 cellCoord = floor(originWorld.xz / 128.0);
     uint cellSeed = uint(int(cellCoord.x)) * 0x9E3779B1u ^
         uint(int(cellCoord.y)) * 0x85EBCA77u;
     vec3 plantHash = bf_foliage_spatial_hash(originWorld, 0x504C414Eu ^ cellSeed);
     float plantPhase = plantHash.x * 6.28318530718;
-    float plantRate = windRate * mix(0.80, 1.25, plantHash.y);
+    // The clock rate is a pure per-plant constant. Scaling it by the wind energy
+    // multiplied the elapsed weather time by a rate that drifts with the
+    // weather, so every wind-speed change snapped the sway phase and the gust
+    // train. Wind speed now only drives amplitude.
+    float plantRate = mix(0.80, 1.25, plantHash.y);
     float plantAmp = mix(0.85, 1.20, plantHash.z);
     float gustTotal = bf_wind_gust(
         cellGust, originWorld, time * plantRate, int(plantHash.x * 255.0), coherence);
@@ -88,5 +91,6 @@ void main() {
     plant.bend = vec4(softBend, flow, coherence, tPlant);
     plant.wind = vec4(windDir, trunkPhase, gustTotal);
     plant.limbSalt = limbSalt;
+    plant.windDetail = bf_foliage_wind_detail(ctxRef, originWorld);
     pc.plants.data[slot] = plant;
 }

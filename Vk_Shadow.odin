@@ -1403,7 +1403,8 @@ vulkan_shadow_prepare :: proc(worker_id: int = -1) {
 	dynamic_wanted := true
 	if shadow_calm_gate_enabled() {
 		rows := shadow_region_rows_present()
-		foliage_rows := rows[SHADOW_REGION_FOLIAGE] || rows[SHADOW_REGION_FROND]
+		foliage_rows := rows[SHADOW_REGION_FOLIAGE] || rows[SHADOW_REGION_FROND] ||
+			rows[SHADOW_REGION_BRANCH_OPAQUE]
 		animated_rows := rows[SHADOW_REGION_ANIMATED] || rows[SHADOW_REGION_ANIMATED_BACK]
 		dynamic_wanted = wind_changed || scene_changed ||
 			(wind_active && foliage_rows) || animated_rows
@@ -1483,6 +1484,15 @@ shadow_region_rows_present :: proc() -> [SHADOW_REGION_COUNT]bool {
 			}
 		} else if (sc & SHADOW_CASTER_CLASS_FROND) != 0 {
 			rows[SHADOW_REGION_FROND] = true
+		} else if (sc & SHADOW_CASTER_CLASS_BRANCH) != 0 &&
+		          (sc & (SHADOW_CASTER_CLASS_LEAF | SHADOW_CASTER_CLASS_ALPHA)) == 0 {
+			// Opaque bark/branch/trunk/root slots: solid-pipeline dynamic region;
+			// mirrors ShadowCompaction.comp's dynamicCull bit 2.
+			if shadow_branch_solid_enabled() {
+				rows[SHADOW_REGION_BRANCH_OPAQUE] = true
+			} else {
+				rows[SHADOW_REGION_FOLIAGE] = true
+			}
 		} else if (sc & (SHADOW_CASTER_CLASS_LEAF | SHADOW_CASTER_CLASS_BRANCH)) != 0 {
 			rows[SHADOW_REGION_FOLIAGE] = true
 		} else if (sc & SHADOW_CASTER_CLASS_ANIMATED) != 0 {
@@ -1522,6 +1532,7 @@ shadow_has_dynamic_map_samples :: proc() -> bool {
 	}
 	rows := shadow_region_rows_present()
 	return rows[SHADOW_REGION_FOLIAGE] || rows[SHADOW_REGION_FROND] ||
+		rows[SHADOW_REGION_BRANCH_OPAQUE] ||
 		rows[SHADOW_REGION_ANIMATED] || rows[SHADOW_REGION_ANIMATED_BACK]
 }
 
@@ -1739,6 +1750,9 @@ vulkan_shadow_record :: proc(
 					if present[SHADOW_REGION_FROND] {
 						if shadow_layer_region_draw(cmd_buffer, frame_ctx, static_alpha_pipe, layer_u, SHADOW_REGION_FROND, layout, &pc, "Static", "Frond") do recorded = true
 					}
+					if present[SHADOW_REGION_BRANCH_OPAQUE] {
+						if shadow_layer_region_draw(cmd_buffer, frame_ctx, solid_pipe, layer_u, SHADOW_REGION_BRANCH_OPAQUE, layout, &pc, "Static", "BranchOpaque") do recorded = true
+					}
 				}
 			} else if compaction_active {
 				vulkan_cmd_bind_graphics(cmd_buffer, static_alpha_pipe)
@@ -1808,39 +1822,38 @@ vulkan_shadow_record :: proc(
 				if present[SHADOW_REGION_FOLIAGE] {
 					if shadow_layer_region_draw(cmd_buffer, frame_ctx, static_alpha_pipe, i_u, SHADOW_REGION_FOLIAGE, layout, &pc, "Dynamic", "Foliage") do recorded = true
 				}
-				if i == 0 && present[SHADOW_REGION_FROND] {
+				if present[SHADOW_REGION_BRANCH_OPAQUE] {
+					if shadow_layer_region_draw(cmd_buffer, frame_ctx, solid_pipe, i_u, SHADOW_REGION_BRANCH_OPAQUE, layout, &pc, "Dynamic", "BranchOpaque") do recorded = true
+				}
+				if present[SHADOW_REGION_FROND] {
 					if shadow_layer_region_draw(cmd_buffer, frame_ctx, static_alpha_pipe, i_u, SHADOW_REGION_FROND, layout, &pc, "Dynamic", "Frond") do recorded = true
 				}
-				if i < 2 {
-					if present[SHADOW_REGION_ANIMATED] {
-						if shadow_layer_region_draw(cmd_buffer, frame_ctx, pipeline, i_u, SHADOW_REGION_ANIMATED, layout, &pc, "Dynamic", "Animated") do recorded = true
-					}
-					if present[SHADOW_REGION_ANIMATED_BACK] {
-						if shadow_layer_region_draw(cmd_buffer, frame_ctx, back_pipe, i_u, SHADOW_REGION_ANIMATED_BACK, layout, &pc, "Dynamic", "AnimatedBack") do recorded = true
-					}
+				if present[SHADOW_REGION_ANIMATED] {
+					if shadow_layer_region_draw(cmd_buffer, frame_ctx, pipeline, i_u, SHADOW_REGION_ANIMATED, layout, &pc, "Dynamic", "Animated") do recorded = true
+				}
+				if present[SHADOW_REGION_ANIMATED_BACK] {
+					if shadow_layer_region_draw(cmd_buffer, frame_ctx, back_pipe, i_u, SHADOW_REGION_ANIMATED_BACK, layout, &pc, "Dynamic", "AnimatedBack") do recorded = true
 				}
 			} else if compaction_active {
-				// Cascade 0 refreshes every frame with every dynamic class; cascade 1
-				// skips fronds (every 2 frames); cascade 2 draws only foliage (every 4
-				// frames). Farther cascades have no dynamic layer. Wind foliage is
+				// Every camera cascade draws every dynamic class so a caster crossing a
+				// cascade split never loses its shadow; each layer keeps its own cached
+				// map and refreshes per the frame's dynamic plan. Wind foliage is
 				// unskinned, so its classes use the static-vertex pipeline.
 				vulkan_cmd_bind_graphics(cmd_buffer, static_alpha_pipe)
 				if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FOLIAGE, layout, &pc, "Dynamic", u32(i), "Foliage") {
 					recorded = true
 				}
-				if i == 0 && shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FROND, layout, &pc, "Dynamic", u32(i), "Frond") {
+				if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_FROND, layout, &pc, "Dynamic", u32(i), "Frond") {
 					recorded = true
 				}
-				if i < 2 {
-					vulkan_cmd_bind_graphics(cmd_buffer, pipeline)
-					if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_ANIMATED, layout, &pc, "Dynamic", u32(i), "Animated") {
+				vulkan_cmd_bind_graphics(cmd_buffer, pipeline)
+				if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_ANIMATED, layout, &pc, "Dynamic", u32(i), "Animated") {
+					recorded = true
+				}
+				if has_animated_back {
+					vulkan_cmd_bind_graphics(cmd_buffer, back_pipe)
+					if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_ANIMATED_BACK, layout, &pc, "Dynamic", u32(i), "AnimatedBack") {
 						recorded = true
-					}
-					if has_animated_back {
-						vulkan_cmd_bind_graphics(cmd_buffer, back_pipe)
-						if shadow_region_draw(cmd_buffer, frame_ctx, COMPACT_CLASS_SHADOW_ANIMATED_BACK, layout, &pc, "Dynamic", u32(i), "AnimatedBack") {
-							recorded = true
-						}
 					}
 				}
 			} else if indirect_count_record_traditional(cmd_buffer, frame_ctx, TR_DRAW_CLASS_ALL, layout, &pc) {

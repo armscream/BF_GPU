@@ -239,11 +239,21 @@ uint decodeGpuMeshIndex(GpuVertexPosition v) {
     return v.packed.y & 0xFFFFu;
 }
 
+// Reverses the octahedral projection written by encode_octahedral, including
+// the lower-hemisphere fold (the CPU side does the same in oct_byte_decode).
+vec3 decodeGpuOctahedral(vec2 e) {
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) {
+        n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return n;
+}
+
 // Octahedral decode for a byte-encoded normal (full 8-bit precision).
 vec3 decodeGpuNormal(GpuVertexAttributes a) {
     float nx = (float(a.packed.x & 0xFFu) / 255.0) * 2.0 - 1.0;
     float ny = (float((a.packed.x >> 8) & 0xFFu) / 255.0) * 2.0 - 1.0;
-    vec3 n = vec3(nx, ny, 1.0 - abs(nx) - abs(ny));
+    vec3 n = decodeGpuOctahedral(vec2(nx, ny));
     float len = length(n);
     return len > 1e-6 ? n / len : vec3(0.0, 0.0, 1.0);
 }
@@ -253,7 +263,7 @@ vec3 decodeGpuNormal(GpuVertexAttributes a) {
 vec3 decodeGpuTangent(GpuVertexAttributes a) {
     float tx = (float((a.packed.x >> 16) & 0xFFu) / 255.0) * 2.0 - 1.0;
     float ty = (float((a.packed.x >> 24) & 0xFEu) / 254.0) * 2.0 - 1.0;
-    vec3 t = vec3(tx, ty, 1.0 - abs(tx) - abs(ty));
+    vec3 t = decodeGpuOctahedral(vec2(tx, ty));
     float len = length(t);
     return len > 1e-6 ? t / len : vec3(1.0, 0.0, 0.0);
 }

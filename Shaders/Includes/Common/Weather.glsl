@@ -460,11 +460,11 @@ float bf_weather_gust_activity(
     float vane = bf_weather_value_noise(
         vec2(lac.x / 8.0 - time * 0.90, (lac.y + yv * 1.80) / 4.5) + vec2(seedOffset + 5.7, 2.9), 431);
     float sheetEnv = smoothstep(0.26, 0.78, 0.46 * sheet + 0.34 * lace + 0.20 * vane);
-    // Shared temporal gust pulse, matching bf_wind_sample_at's timing.
+    // Shared temporal gust pulse on the same constant gust clock as
+    // bf_wind_sample_at. Wind energy scales the coherence and amplitude only.
     float energy = clamp(speed / 10.0, 0.08, 2.6);
     float coherence = smoothstep(0.5, 1.4, 0.5 * energy);
-    float gustTime = time * pow(max(energy / 0.6, 1.0), 0.6);
-    float pulse = bf_wind_gust(1.0, worldPos, gustTime, int(seedOffset * 13.0), coherence);
+    float pulse = bf_wind_gust(1.0, worldPos, time, int(seedOffset * 13.0), coherence);
     float burst = clamp(pulse / 0.90, 0.0, 1.8);
     float amp = 3.2 + 2.4 * lift;
     return clamp(sheetEnv * eventEnv * burst * amp, 0.0, amp + 0.2);

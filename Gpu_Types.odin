@@ -477,6 +477,15 @@ SHADOW_CASTER_CLASS_ANIMATED :: u32(1 << 4)
 // Material needs the alpha-test shadow fragment (opaque casters use the
 // depth-only solid shadow variant).
 SHADOW_CASTER_CLASS_ALPHA     :: u32(1 << 5)
+// Slot is the shadow-only leaf-cluster proxy card ("leaves_shadow"). It carries
+// the leaf wind payload but no per-leaf geometry and renders only in the shadow
+// layers.
+SHADOW_CASTER_CLASS_CLUSTER_PROXY :: u32(1 << 6)
+// Slot must never be drawn into a shadow layer: full leaf geometry whose shadow
+// is cast by the cluster proxy, or the proxy slot itself when the A/B switch
+// replays the per-leaf caster path. No shader reads this bit; it carries no
+// caster class on its own.
+SHADOW_CASTER_CLASS_NO_CAST       :: u32(1 << 7)
 
 // Shadow cull bucket lives in bits 8..9 of the shadow_class word so the
 // draw-group row layout stays unchanged. 0 = two-sided, 1 = cull back faces.
@@ -727,7 +736,11 @@ SHADOW_REGION_FOLIAGE            :: u32(4)
 SHADOW_REGION_FROND              :: u32(5)
 SHADOW_REGION_ANIMATED           :: u32(6)
 SHADOW_REGION_ANIMATED_BACK      :: u32(7)
-SHADOW_REGION_COUNT              :: u32(8)
+// Opaque wind-caster slots (bark, trunks, roots) that sway every frame but need
+// no alpha test: dynamic layers draw this region with the solid depth-only
+// pipeline instead of the alpha-test foliage pipeline.
+SHADOW_REGION_BRANCH_OPAQUE      :: u32(8)
+SHADOW_REGION_COUNT              :: u32(9)
 SHADOW_COMPACT_CLASS_CAPACITY    :: u32(8192)
 SHADOW_COMPACT_CLASS_COUNT       :: SHADOW_REGION_COUNT * u32(SHADOW_LAYER_COUNT)
 // Shadow compact descriptors live after the main compact command capacity in
@@ -876,7 +889,7 @@ forward_plus_cluster_light_budget :: #force_inline proc(
 // Shadow caster regions let the shadow pass draw static and dynamic casters
 // into separate maps without re-filtering. Mirrors COMPACT_DRAW_CLASS_COUNT in
 // DrawCompaction.comp.
-COMPACT_DRAW_CLASS_COUNT :: u32(11)
+COMPACT_DRAW_CLASS_COUNT :: u32(12)
 COMPACT_CLASS_OPAQUE_BACK          :: u32(0) // opaque, single-sided (hardware cull back)
 COMPACT_CLASS_OPAQUE_NONE          :: u32(1) // opaque, double-sided (no cull)
 COMPACT_CLASS_TRANSPARENT          :: u32(2) // transparent (no cull)
@@ -888,6 +901,9 @@ COMPACT_CLASS_SHADOW_FROND         :: u32(7) // wind fronds (FROND, skipped in c
 COMPACT_CLASS_SHADOW_ANIMATED      :: u32(8) // skinned/animated actors (ANIMATED)
 COMPACT_CLASS_SHADOW_STATIC_BACK    :: u32(9) // single-sided static casters (cull back)
 COMPACT_CLASS_SHADOW_ANIMATED_BACK  :: u32(10) // single-sided skinned casters (cull back)
+// Shadow-only foliage proxy cards: never drawn by any camera pass, the shadow
+// compaction routes them by shadow_class into the foliage region.
+COMPACT_CLASS_SHADOW_PROXY          :: u32(11)
 // Offset from the static opaque class (back/none) to its skinned sibling.
 COMPACT_CLASS_SKINNED_OFFSET       :: u32(3)
 
@@ -1702,9 +1718,11 @@ Gpu_Foliage_Wind_Plant :: struct {
 	wind:      mth.Vec4,
 	// Base salt for the per-limb spatial hash.
 	limb_salt: u32,
-	pad0:      u32,
-	pad1:      u32,
-	pad2:      u32,
+	// View-distance wind LOD weight for the whole plant (1 near, 0 far), so every
+	// vertex of the plant shares it and the shadow and main passes agree.
+	wind_detail: f32,
+	pad0:        u32,
+	pad1:        u32,
 }
 
 #assert(size_of(Gpu_Foliage_Wind_Plant) == 64)
