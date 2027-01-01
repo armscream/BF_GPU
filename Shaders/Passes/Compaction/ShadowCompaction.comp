@@ -124,6 +124,11 @@ void main() {
     uint group = gl_GlobalInvocationID.x;
     uint layer = gl_GlobalInvocationID.y;
     if (group >= pc.groupCount || layer >= pc.layerCount) return;
+    // Upper bits of dynamicCull carry the per-frame layer mask of shadow layers
+    // that will actually redraw; cached layers are skipped by the shadow pass
+    // and must not pay for compaction. A zero mask keeps all layers enabled.
+    uint layerMask = (pc.dynamicCull >> 8u) & 0xFFu;
+    if (layerMask != 0u && (layerMask & (1u << layer)) == 0u) return;
 
     ShadowDrawGroup dg = (pc.drawGroupAddr).data[group];
     if (dg.pipeline != 0u) return;

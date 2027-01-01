@@ -392,6 +392,25 @@ shadow_lod_far_error :: proc() -> f32 {
 SHADOW_DYNAMIC_CULL_READ: bool
 @(private)
 SHADOW_DYNAMIC_CULL_ENABLED: bool
+@(private)
+SHADOW_LAYER_MASK_READ: bool
+@(private)
+SHADOW_LAYER_MASK_ENABLED: bool
+
+// BF_GPU_SHADOW_LAYER_MASK=0 compacts every shadow layer like before the
+// cached-layer mask, for same-build A/B runs.
+@(private)
+shadow_layer_mask_enabled :: proc() -> bool {
+	if !SHADOW_LAYER_MASK_READ {
+		SHADOW_LAYER_MASK_READ = true
+		SHADOW_LAYER_MASK_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_SHADOW_LAYER_MASK", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			SHADOW_LAYER_MASK_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return SHADOW_LAYER_MASK_ENABLED
+}
 
 // Non-solid (foliage/frond/animated) per-cascade culling; BF_GPU_SHADOW_DYNAMIC_CULL=0
 // keeps the legacy camera-visible draw for parity checks.
@@ -759,6 +778,21 @@ vulkan_record_compaction :: proc(
 			if fid >= 0 && fid < MAX_FRAMES_IN_FLIGHT {
 				vulkan_descriptor_bind_sets(cmd_buffer, .COMPUTE, slayout, 0, 3, fid, true)
 			}
+			// Layers the shadow pass will actually redraw this frame; cached layers
+			// skip compaction too. Multi-pane views refit per pane after this pass,
+			// so they keep all layers enabled.
+			layer_mask: u32 = 0xFF
+			if view_panes_frame_count() == 0 && VULKAN_SHADOW_STATE.prepared_valid && shadow_layer_mask_enabled() {
+				layer_mask = 0
+				if !VULKAN_SHADOW_STATE.prepared_skip {
+					for i in 0 ..< SHADOW_LAYER_COUNT {
+						if VULKAN_SHADOW_STATE.prepared_static_needs[i] ||
+						   VULKAN_SHADOW_STATE.prepared_dynamic_needs[i] {
+							layer_mask |= u32(1) << u32(i)
+						}
+					}
+				}
+			}
 			spc := PC_Shadow_Compaction {
 				camera_indirect_command_addr = u64(indirect_entry.device_address),
 				shadow_command_addr          = u64(shadow_cmd_entry.device_address),
@@ -771,9 +805,11 @@ vulkan_record_compaction :: proc(
 				shadow_class_capacity        = SHADOW_COMPACT_CLASS_CAPACITY,
 				shadow_descriptor_base       = SHADOW_COMPACT_DESCRIPTOR_BASE,
 				far_error                    = shadow_lod_far_error(),
-				dynamic_cull                 = shadow_dynamic_cull_enabled() ? 1 : 0,
+				dynamic_cull                 = (shadow_dynamic_cull_enabled() ? 1 : 0) |
+					((layer_mask & 0xFF) << 8),
 			}
-			if vulkan_push_scratch_params(cmd_buffer, slayout, {.COMPUTE}, &spc, size_of(PC_Shadow_Compaction)) {
+			if layer_mask != 0 &&
+			   vulkan_push_scratch_params(cmd_buffer, slayout, {.COMPUTE}, &spc, size_of(PC_Shadow_Compaction)) {
 				vk.CmdDispatch(cmd_buffer, groups, u32(SHADOW_LAYER_COUNT), 1)
 			}
 		}
