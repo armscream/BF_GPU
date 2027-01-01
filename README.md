@@ -71,7 +71,7 @@ Conditional passes are elided when their counts are zero:
 5. Animation blend/state and skin palette, if skinned entities exist.
 6. Particle simulation (compute; leading segment where available).
 7. Shadow cascades: fit, static cache lookup, caster draws.
-8. Forward+ light culling: tile prefilter pass → cluster refine pass.
+8. Forward+ light culling: tile prefilter pass → cluster refine pass (skipped for tiny point+spot counts, which shade from the pools directly).
 9. Opaque/alpha-test geometry: traditional indexed path, optional depth prepass, meshlets only with cooked payloads/extension support.
 10. Transparent geometry: sorted per class/instance region.
 11. End-of-frame Hi-Z rebuild when no HZB prepass is used.
@@ -127,6 +127,7 @@ Ordering constraints:
 - Shipped two-level light cull: tile-column prefilter mode → per-cluster refine mode, tile cap 64 with overflow sentinel/full-pool fallback, deterministic per-cluster budget, gated by `BF_GPU_STATE.module.light_tiles`.
 - Depth-bounded clusters (same-frame Hi-Z prepass only): `HizLinearizeDepth.comp` reduces each 16×16 tile's farthest opaque view depth into a per-frame tile buffer; the tile pass shrinks its column AABB and the cluster pass skips or clamps slices past that depth (`BF_GPU_LIGHT_DEPTH_BOUNDS=0` disables for A/B). Truncated clusters are flagged so `Froxel.comp` scans the full point/spot pools for its beyond-opaque cells, keeping volumetric lighting identical to the unbounded range.
 - Compact active-cluster queue: the tile pass writes final ranges for inactive/depth-culled clusters and appends active `(tile, slice)` cluster indices to a GPU queue; a one-invocation finalize dispatch builds a `VkDispatchIndirectCommand` and resets the queue, and the cluster pass runs via `vkCmdDispatchIndirect` (`BF_GPU_LIGHT_CLUSTER_COMPACT=0` restores the full-grid dispatch for A/B; the full-pool fallback keeps its full-grid path).
+- Tiny-light threshold: with at most 4 point+spot lights (`LIGHT_CULLING_TINY_LIGHT_THRESHOLD`, `BF_GPU_LIGHT_MIN_LIGHTS` overrides, 0 disables for A/B) the light-culling pass is skipped, `forward_plus_full_pool` is set, and geometry, terrain and froxel shading scan the small pools directly. `Lights - ... path=clusters|full_pool|off` reports the chosen path; Bistro (4 lights, 800x600) measured 0.42–0.44 → 0.32–0.35 ms `BF_GPU.Traditional` with the pass removed and parity within run-to-run noise.
 - Directional light plus clustered point/spot lights; GGX/Smith/Schlick PBR.
 - Image-based lighting, sky SH irradiance probe, normal mapping, emissive, specular AA, alpha-test, per-material alpha-to-coverage, transparency.
 - Bindless material system with stable material/texture/sampler indices; materials select data and classes, not unique pipelines.
@@ -192,7 +193,7 @@ Ordering constraints:
 
 - Graphics/transfer/compute timelines, timeline-based slot reuse via `vkWaitSemaphores`, deferred destruction on completed values.
 - `Frame_Recorder`: ordered pass list with narrow synchronization2 barriers, debug labels, timestamps, and leading async-compute segment.
-- `Diagnostics.odin`: per-pass timers, culling/visibility counters, draw/command counters, memory/upload reporting, baselines, capture, and readback parity tooling.
+- `Diagnostics.odin`: per-pass timers, culling/visibility counters, draw/command counters, memory/upload reporting, baselines, capture, and readback parity tooling. Ring readers (`val_at`, `ms_at`) return the most recently written slot (`Stage_Timing.index`), not the saturating `filled` count, so values stay current past the 64-frame history.
 
 ## Configuration and build
 
@@ -222,7 +223,7 @@ Capability checks happen at startup. Required foundation: Vulkan 1.3, swapchain,
 
 **Now**
 
-- Forward+ hardening: empty-cluster skip, depth-bounded clusters, compact cull proxies, PCSS dual-map skip, GPU work queues/indirect dispatch, depth prepass/overdraw measurement, and per-pass diagnostics.
+- Forward+ hardening remaining: a light-centric tile pass only if a light-dense scene shows the O(tiles × lights) tile scan dominating (no current map has more than 4 point/spot lights); depth prepass/overdraw measurement; per-pass diagnostics for the tile vs cluster dispatches.
 - Single-source GPU layouts and reflection via Slang or schema codegen, with layout tests.
 - Shared hardware RT foundation follow-through (RTAO shipped): extract reusable BLAS/TLAS/ray-query helpers, add world-stable sampling, opacity-micromap feature check, terrain/skinned/deformed trace coverage, and RT diagnostics. No software BVH.
 - Capability reporting, stable timing names, size-tagged SDK structs, and deterministic frame snapshot direction.

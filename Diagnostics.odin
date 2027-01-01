@@ -303,6 +303,8 @@ Renderer_Diagnostics :: struct {
 		point_overflow:   Stage_Timing,
 		spot_overflow:    Stage_Timing,
 		tile_light_overflow: Stage_Timing,
+		// Which point/spot path the frame used: 0 clusters, 1 full pool, 2 off.
+		path:             Stage_Timing,
 	},
 	// Post-processing chain: CPU-side snapshot of the active settings.
 	post: struct {
@@ -797,6 +799,7 @@ diag_record_gpu_scene :: proc(frame_index: u64, gpu: ^GPU_Scene) {
 	diag_record_scalar(&d.lights.point_overflow,     frame_index, u64(light_stats.point_overflow))
 	diag_record_scalar(&d.lights.spot_overflow,      frame_index, u64(light_stats.spot_overflow))
 	diag_record_scalar(&d.lights.tile_light_overflow, frame_index, u64(light_stats.tile_light_overflow))
+	diag_record_scalar(&d.lights.path, frame_index, u64(light_stats.path))
 	// Hierarchical culling counters: one candidate / culled pair per level.
 	stats := &gpu.frame_culling
 	diag_record_scalar(&d.culling.chunk_candidates,    frame_index, u64(stats.chunk_candidates))
@@ -1457,12 +1460,12 @@ strings.write_string(&sb, "\"cpu_bridge\":")
 	strings.write_string(&sb, "\"lights\":")
 	wf(&sb, "{\"directional\":%d,\"point\":%d,\"spot\":%d,\"tiles\":%d," +
 		"\"point_refs\":%d,\"spot_refs\":%d,\"point_max_per_tile\":%d,\"spot_max_per_tile\":%d," +
-		"\"point_overflow\":%d,\"spot_overflow\":%d,\"tile_light_overflow\":%d},",
+		"\"point_overflow\":%d,\"spot_overflow\":%d,\"tile_light_overflow\":%d,\"path\":%d},",
 		val_at(d.lights.directional), val_at(d.lights.point), val_at(d.lights.spot),
 		val_at(d.lights.tile_count), val_at(d.lights.point_refs), val_at(d.lights.spot_refs),
 		val_at(d.lights.point_max_per_tile), val_at(d.lights.spot_max_per_tile),
 		val_at(d.lights.point_overflow), val_at(d.lights.spot_overflow),
-		val_at(d.lights.tile_light_overflow))
+		val_at(d.lights.tile_light_overflow), val_at(d.lights.path))
 	strings.write_string(&sb, "\"post\":")
 	wf(&sb, "{\"exposure_mode\":%d,\"exposure\":%.4f,\"tonemap\":%d,\"bloom\":%d,\"ao_mode\":%d,\"aa\":%d},",
 		d.post.exposure_mode, f64(d.post.exposure), d.post.tonemap,
@@ -2040,7 +2043,7 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 	)
 	appendf(&sb,
 		"Lights - dir=%d point=%d spot=%d tiles=%d tile_refs=point:%d spot:%d" +
-			" max/tile=point:%d spot:%d overflow=point:%d spot:%d tile_overflow=%d\n",
+			" max/tile=point:%d spot:%d overflow=point:%d spot:%d tile_overflow=%d path=%s\n",
 		val_at(d.lights.directional),
 		val_at(d.lights.point),
 		val_at(d.lights.spot),
@@ -2052,6 +2055,7 @@ renderer_diagnostics_string :: proc(allocator := context.allocator) -> string {
 		val_at(d.lights.point_overflow),
 		val_at(d.lights.spot_overflow),
 		val_at(d.lights.tile_light_overflow),
+		light_culling_path_name(cast(Light_Culling_Path)val_at(d.lights.path)),
 	)
 	appendf(&sb,
 		"Post - exposure_mode=%d exposure=%.4f tonemap=%d bloom=%v ao=%d aa=%d\n",
@@ -2413,16 +2417,24 @@ latest_frame_index :: proc(d: ^Renderer_Diagnostics) -> u64 {
 @(private)
 ms_at :: proc(t: Stage_Timing) -> f64 {
 	if t.filled == 0 do return 0
-	idx := (t.filled - 1) % u32(DIAG_FRAME_HISTORY)
-	return f64(t.ns[idx]) / 1_000_000.0
+	return f64(t.ns[t.index]) / 1_000_000.0
 }
 
 // val_at is the scalar counterpart of ms_at (non-time ring values).
 @(private)
 val_at :: proc(t: Stage_Timing) -> u64 {
 	if t.filled == 0 do return 0
-	idx := (t.filled - 1) % u32(DIAG_FRAME_HISTORY)
-	return t.ns[idx]
+	return t.ns[t.index]
+}
+
+@(private)
+light_culling_path_name :: proc(p: Light_Culling_Path) -> string {
+	switch p {
+	case .Clusters:  return "clusters"
+	case .Full_Pool: return "full_pool"
+	case .Off:       return "off"
+	}
+	return "clusters"
 }
 
 // ring_stats computes min/avg/p50/p95/max over the filled portion of the
@@ -2503,8 +2515,7 @@ compute_lag :: proc(d: ^Renderer_Diagnostics) -> u64 {
 @(private)
 latest_cpu_fps :: proc(t: Stage_Timing) -> f64 {
 	if t.filled == 0 do return 0
-	idx := (t.filled - 1) % u32(DIAG_FRAME_HISTORY)
-	ns := f64(t.ns[idx])
+	ns := f64(t.ns[t.index])
 	if ns <= 0 do return 0
 	return 1e9 / ns
 }
@@ -2515,8 +2526,7 @@ latest_cpu_fps :: proc(t: Stage_Timing) -> f64 {
 latest_bandwidth_mbps :: proc(bytes: Stage_Timing, frame: Stage_Timing) -> f64 {
 	fps := latest_cpu_fps(frame)
 	if fps == 0 do return 0
-	idx := (bytes.filled - 1) % u32(DIAG_FRAME_HISTORY)
-	b := f64(bytes.ns[idx])
+	b := f64(bytes.ns[bytes.index])
 	return b * fps / (1024.0 * 1024.0)
 }
 

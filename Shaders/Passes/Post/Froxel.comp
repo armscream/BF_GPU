@@ -351,22 +351,29 @@ void main() {
                   aerosolScatter * sunTint * sunWeatherScale;
 
     // Local point and spot lights reuse the Forward+ cluster ranges instead of
-    // running a second light-culling pass.
-    if (BF_BUFFER_PRESENT(ctx.data.forwardPlusClusterRangeBufferAddr) &&
-        (ctx.data.enableForwardPlusPointLights != 0u || ctx.data.enableForwardPlusSpotLights != 0u) &&
-        ctx.data.tileSize > 0u && ctx.data.clusterSliceCount > 0u) {
-        vec2 fragCoord = uv * vec2(ctx.data.screenWidth, ctx.data.screenHeight);
-        float clusterNear = pc.nearZ > 0.0 ? pc.nearZ : sliceNear;
-        float clusterFar = pc.farZ > clusterNear ? pc.farZ : sliceFar;
-        uint clusterIdx = ForwardPlusClusterIndex(
-            ctx.data.tileSize, ctx.data.tileCountX, ctx.data.tileCountY, ctx.data.clusterSliceCount,
-            fragCoord, depth, clusterNear, clusterFar);
-        ForwardPlusClusterRange cluster =
-            GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIdx);
+    // running a second light-culling pass. Tiny light counts skip the cluster
+    // pass entirely and scan the small pools directly.
+    bool fplusLights = ctx.data.enableForwardPlusPointLights != 0u || ctx.data.enableForwardPlusSpotLights != 0u;
+    bool fplusFullPool = ctx.data.forwardPlusFullPool != 0u;
+    bool fplusClusters = !fplusFullPool && fplusLights &&
+        BF_BUFFER_PRESENT(ctx.data.forwardPlusClusterRangeBufferAddr) &&
+        ctx.data.tileSize > 0u && ctx.data.clusterSliceCount > 0u;
+    if (fplusClusters || (fplusFullPool && fplusLights)) {
         // Depth-bounded cluster culling truncates slices past the tile's opaque
         // depth. Volumetric cells evaluate beyond that depth, so scan the full
         // pools there (the per-light range/cone tests below still reject lights).
-        bool fullPool = cluster.boundsCulled != 0u;
+        ForwardPlusClusterRange cluster = ForwardPlusClusterRange(0u, 0u, 0u, 0u, 0u);
+        bool fullPool = true;
+        if (fplusClusters) {
+            vec2 fragCoord = uv * vec2(ctx.data.screenWidth, ctx.data.screenHeight);
+            float clusterNear = pc.nearZ > 0.0 ? pc.nearZ : sliceNear;
+            float clusterFar = pc.farZ > clusterNear ? pc.farZ : sliceFar;
+            uint clusterIdx = ForwardPlusClusterIndex(
+                ctx.data.tileSize, ctx.data.tileCountX, ctx.data.tileCountY, ctx.data.clusterSliceCount,
+                fragCoord, depth, clusterNear, clusterFar);
+            cluster = GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIdx);
+            fullPool = cluster.boundsCulled != 0u;
+        }
 
         if (ctx.data.enableForwardPlusPointLights != 0u) {
             uint pointLoop = fullPool ? ctx.data.pointLightCount : cluster.pointCount;

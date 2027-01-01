@@ -1727,9 +1727,25 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 	terrain_mesh_prepare_frame()
 
 	// Without tile lists, point / spot lighting is disabled; directional still shades.
+	// Below the tiny-light threshold the cluster pass is skipped instead and the
+	// shaders scan the handful of lights directly (same lit result).
+	light_fc := &s.frame_ctx.frame_ctx
+	light_path := Light_Culling_Path.Clusters
 	if !s.light_tiles || !vulkan_light_culling_initialized() {
-		s.frame_ctx.frame_ctx.enable_forward_plus_point_lights = 0
-		s.frame_ctx.frame_ctx.enable_forward_plus_spot_lights  = 0
+		light_fc.enable_forward_plus_point_lights = 0
+		light_fc.enable_forward_plus_spot_lights  = 0
+		light_fc.forward_plus_full_pool = 0
+		light_path = .Off
+	} else if s.gpu.frame_point_light_count + s.gpu.frame_spot_light_count == 0 {
+		light_fc.forward_plus_full_pool = 0
+		light_path = .Off
+	} else if vulkan_light_culling_full_pool(
+		s.gpu.frame_point_light_count, s.gpu.frame_spot_light_count,
+	) {
+		light_fc.forward_plus_full_pool = 1
+		light_path = .Full_Pool
+	} else {
+		light_fc.forward_plus_full_pool = 0
 	}
 
 	// Light culling counters come from the same array; one frame old.
@@ -1741,6 +1757,7 @@ render_upload_frame_step :: proc(raw_ctx: rawptr) {
 			s.gpu.frame_spot_light_count,
 		)
 	}
+	s.gpu.frame_light_culling.path = light_path
 
 	refresh_frame_addresses(&s.frame_ctx)
 	ambient := s.settings.ambient_light

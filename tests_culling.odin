@@ -967,3 +967,18 @@ chunk_hierarchy_rejects_fully_outside_subtree :: proc(t: ^testing.T) {
 	count := chunk_hierarchy_compact(&h, cpu_frustum_from_planes(planes), &out)
 	testing.expect_value(t, count, u32(0))
 }
+
+@(test)
+tiny_light_counts_skip_the_cluster_pass :: proc(t: ^testing.T) {
+	// Point+spot counts at or below the threshold shade from the pools directly
+	// and skip the cluster pass; above it the clusters are built as usual.
+	testing.expect_value(t, LIGHT_CULLING_TINY_LIGHT_THRESHOLD, u32(4))
+	threshold := LIGHT_CULLING_TINY_LIGHT_THRESHOLD
+	testing.expect(t, light_culling_full_pool_for(4, 0, threshold))
+	testing.expect(t, light_culling_full_pool_for(2, 2, threshold))
+	testing.expect(t, light_culling_full_pool_for(0, 1, threshold))
+	testing.expect(t, !light_culling_full_pool_for(5, 0, threshold))
+	testing.expect(t, !light_culling_full_pool_for(0, 0, threshold))
+	// 0 thresholds the full-pool path off for same-build A/B.
+	testing.expect(t, !light_culling_full_pool_for(1, 0, 0))
+}

@@ -232,7 +232,8 @@ vec3 bf_terrain_direct(
         }
     }
 
-    if ((ctx.data.enableForwardPlusPointLights != 0u || ctx.data.enableForwardPlusSpotLights != 0u) &&
+    if (ctx.data.forwardPlusFullPool == 0u &&
+        (ctx.data.enableForwardPlusPointLights != 0u || ctx.data.enableForwardPlusSpotLights != 0u) &&
         hasCamera && BF_BUFFER_PRESENT(ctx.data.forwardPlusClusterRangeBufferAddr)) {
         uint clusterIndex = ForwardPlusClusterIndex(
             ctx.data.tileSize, ctx.data.tileCountX, ctx.data.tileCountY, ctx.data.clusterSliceCount,
@@ -264,8 +265,9 @@ vec3 bf_terrain_direct(
             }
         }
     } else if (ctx.data.forwardPlusFullPool != 0u) {
-        // Alternate-camera extension passes cannot reuse the main camera's
-        // clusters; scan the full pools instead.
+        // Full-pool fallback: tiny light counts skip the cluster pass, and
+        // alternate-camera extension passes cannot reuse the main camera's
+        // clusters; scan the pools instead.
         if (BF_BUFFER_PRESENT(ctx.data.pointLightDataBufferAddr)) {
             for (uint i = 0u; i < ctx.data.pointLightCount; ++i) {
                 GpuPointLight light = GET_POINT_LIGHT(ctx.data.pointLightDataBufferAddr, i);

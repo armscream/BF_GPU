@@ -195,6 +195,11 @@ vec4 bf_froxel_sample(FrameContextBuffer ctx, vec2 uv, float viewDepth, float ne
 
 vec3 bf_light_complexity() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+    if (ctx.data.forwardPlusFullPool != 0u) {
+        // Full-pool path skips the cluster pass; report the pool sizes instead.
+        float n = float(ctx.data.pointLightCount + ctx.data.spotLightCount + ctx.data.directionLightCount);
+        return n <= 0.0 ? vec3(0.0) : bf_complexity_colour(n / BF_LIGHT_COMPLEXITY_SCALE);
+    }
     if (!BF_BUFFER_PRESENT(ctx.data.forwardPlusClusterRangeBufferAddr) || ctx.data.tileSize == 0u ||
         ctx.data.clusterSliceCount == 0u) {
         return vec3(0.0);

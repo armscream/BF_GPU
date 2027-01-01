@@ -1345,6 +1345,44 @@ light_culling_tile_cap_override :: proc() -> u32 {
 	return LIGHT_CULLING_TILE_CAP_OVERRIDE
 }
 
+// Point+spot count at or below which the cluster pass is skipped and shading
+// scans the small light pools directly. BF_GPU_LIGHT_MIN_LIGHTS overrides the
+// default for same-build A/B; 0 disables the full-pool path.
+@(private)
+LIGHT_CULLING_MIN_LIGHTS_READ: bool
+@(private)
+LIGHT_CULLING_MIN_LIGHTS: u32
+
+// Default cut-off. Measured on Bistro (4 point lights, 800x600, fixed dt):
+// BF_GPU.Traditional avg 0.42-0.44 ms with clusters vs 0.32-0.35 ms scanning the
+// pools directly, and the LightCulling pass disappears.
+LIGHT_CULLING_TINY_LIGHT_THRESHOLD :: u32(4)
+
+@(private)
+light_culling_min_lights :: proc() -> u32 {
+	if !LIGHT_CULLING_MIN_LIGHTS_READ {
+		LIGHT_CULLING_MIN_LIGHTS_READ = true
+		LIGHT_CULLING_MIN_LIGHTS = LIGHT_CULLING_TINY_LIGHT_THRESHOLD
+		if raw := os.get_env_alloc("BF_GPU_LIGHT_MIN_LIGHTS", context.temp_allocator); len(raw) > 0 {
+			if v, ok := strconv.parse_uint(raw, 10); ok {
+				LIGHT_CULLING_MIN_LIGHTS = u32(v)
+			}
+		}
+	}
+	return LIGHT_CULLING_MIN_LIGHTS
+}
+
+// True when the point+spot pool is small enough that scanning it in the shader
+// beats building cluster ranges; the light culling pass is skipped then.
+light_culling_full_pool_for :: proc(point_lights, spot_lights, min_lights: u32) -> bool {
+	total := point_lights + spot_lights
+	return total > 0 && total <= min_lights
+}
+
+vulkan_light_culling_full_pool :: proc(point_lights, spot_lights: u32) -> bool {
+	return light_culling_full_pool_for(point_lights, spot_lights, light_culling_min_lights())
+}
+
 // Records the column prefilter and per-cluster refine as two dispatches of one
 // pipeline, with a compute->compute barrier between them.
 vulkan_record_light_culling :: proc(
@@ -1359,6 +1397,8 @@ vulkan_record_light_culling :: proc(
 	tile_x := frame.frame_ctx.tile_count_x
 	tile_y := frame.frame_ctx.tile_count_y
 	if tile_x == 0 || tile_y == 0 do return true
+	// Tiny light counts take the full-pool shading path and skip this pass.
+	if frame.frame_ctx.forward_plus_full_pool != 0 do return true
 	if frame.frame_ctx.point_light_count == 0 && frame.frame_ctx.spot_light_count == 0 {
 		return true
 	}

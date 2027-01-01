@@ -437,7 +437,8 @@ vec4 bf_shade_geometry(vec3 worldPos, Geometry_Surface s) {
     // Clustered Forward+ point / spot lights. The cluster culling pass wrote
     // one range per (16x16 tile, exponential depth slice); the lookup matches
     // the tile grid origin and slice partition the compute pass used.
-    if ((ctxRef.data.enableForwardPlusPointLights != 0u || ctxRef.data.enableForwardPlusSpotLights != 0u) &&
+    if (ctxRef.data.forwardPlusFullPool == 0u &&
+        (ctxRef.data.enableForwardPlusPointLights != 0u || ctxRef.data.enableForwardPlusSpotLights != 0u) &&
         hasCamera && BF_BUFFER_PRESENT(ctxRef.data.forwardPlusClusterRangeBufferAddr)) {
         uint clusterIndex = ForwardPlusClusterIndex(
             ctxRef.data.tileSize, ctxRef.data.tileCountX, ctxRef.data.tileCountY, ctxRef.data.clusterSliceCount,
@@ -467,8 +468,9 @@ vec4 bf_shade_geometry(vec3 worldPos, Geometry_Surface s) {
             }
         }
     } else if (ctxRef.data.forwardPlusFullPool != 0u) {
-        // Alternate-camera extension passes cannot reuse the main camera's
-        // clusters; scan the full pools instead.
+        // Full-pool fallback: tiny light counts skip the cluster pass, and
+        // alternate-camera extension passes cannot reuse the main camera's
+        // clusters; scan the pools instead.
         if (BF_BUFFER_PRESENT(ctxRef.data.pointLightDataBufferAddr)) {
             for (uint i = 0u; i < ctxRef.data.pointLightCount; ++i) {
                 GpuPointLight light = GET_POINT_LIGHT(ctxRef.data.pointLightDataBufferAddr, i);

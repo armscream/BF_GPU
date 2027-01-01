@@ -2990,6 +2990,17 @@ Culling_Gpu_Stats :: struct {
 
 #assert(size_of(Culling_Gpu_Stats) == 128)
 
+// Which Forward+ point/spot path the frame used. Clusters come from the GPU
+// tile + cluster passes; Full_Pool skips them for tiny light counts and scans
+// the pools directly in the shaders; Off means no point/spot light contributes
+// (no lights this frame, BF_GPU_LIGHT_TILES=0, or the light-cull pipeline is
+// unavailable).
+Light_Culling_Path :: enum u32 {
+	Clusters,
+	Full_Pool,
+	Off,
+}
+
 // Host summary from GPU light counters; candidates are scene light counts.
 Light_Culling_Stats :: struct {
 	point_candidates:    u32,
@@ -3002,6 +3013,7 @@ Light_Culling_Stats :: struct {
 	max_spot_per_tile:   u32,
 	tile_count:          u32,
 	tile_light_overflow: u32,
+	path:                Light_Culling_Path,
 }
 
 light_culling_stats_from_gpu :: proc(

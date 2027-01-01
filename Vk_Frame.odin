@@ -453,7 +453,8 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 			if vulkan_traditional_geometry_ready() && !render_probe_skip_shadow() {
 				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_shadow(ctx)) do return false
 			}
-			if BF_GPU_STATE.module.light_tiles && vulkan_light_culling_initialized() {
+			if BF_GPU_STATE.module.light_tiles && vulkan_light_culling_initialized() &&
+			   ctx.frame_ctx.forward_plus_full_pool == 0 {
 				if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_light_culling(ctx)) do return false
 			}
 			if vulkan_traditional_initialized() {
@@ -497,8 +498,10 @@ vulkan_frame :: proc(gpu: ^GPU_Scene, ctx: ^Frame_Context_State) -> bool {
 		}
 
 		// Forward+ light culling: one workgroup per 16x16 tile; must run before
-		// shading. BF_GPU_LIGHT_TILES=0 skips it for A/B testing.
-		if !SCENE_HIDDEN && gpu != nil && ctx != nil && BF_GPU_STATE.module.light_tiles && vulkan_light_culling_initialized() {
+		// shading. BF_GPU_LIGHT_TILES=0 skips it for A/B testing, and the tiny-light
+		// full-pool path skips it in favour of scanning the small pools in shaders.
+		if !SCENE_HIDDEN && gpu != nil && ctx != nil && BF_GPU_STATE.module.light_tiles &&
+		   vulkan_light_culling_initialized() && ctx.frame_ctx.forward_plus_full_pool == 0 {
 			if !frame_recorder_add_pass(&FRAME_RECORDER, render_pass_light_culling(ctx)) do return false
 		}
 
