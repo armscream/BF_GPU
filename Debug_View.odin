@@ -736,6 +736,9 @@ Terrain_Generated :: struct {
 	result_depth_spirv: []u32,
 	result_depth_path:  string,
 	result_depth_ok:    bool,
+	// The depth fragment reads v_normal/v_macro_normal, so the shadow pipeline
+	// must use Terrain.vert instead of TerrainShadow.vert (which skips them).
+	result_depth_normals: bool,
 	result_early_spirv: []u32,
 	result_early_path:  string,
 	result_early_ok:    bool,
@@ -800,6 +803,7 @@ terrain_generated_result_free_locked :: proc(g: ^Terrain_Generated) {
 	g.result_frag_ok = false
 	g.result_depth_ok = false
 	g.result_early_ok = false
+	g.result_depth_normals = false
 	g.result_generation = 0
 }
 
@@ -903,6 +907,9 @@ terrain_generated_worker :: proc(g: ^Terrain_Generated) {
 		source := strings.clone(string(g.buffer[:g.length]), runtime.heap_allocator())
 		depth := ""
 		if g.depth_length > 0 do depth = strings.clone(string(g.depth_buffer[:g.depth_length]), runtime.heap_allocator())
+		// Generated depth fragments from older maps declare the full Terrain.vert
+		// interface; only a fragment that actually reads normals needs it.
+		depth_normals := strings.contains(depth, "v_normal") || strings.contains(depth, "v_macro_normal")
 		sync.mutex_unlock(&g.lock)
 
 		frag_spirv, frag_path, frag_ok := terrain_compile_generated_spirv(source, .Fragment, "terrain")
@@ -937,6 +944,7 @@ terrain_generated_worker :: proc(g: ^Terrain_Generated) {
 			g.result_depth_spirv = depth_spirv
 			g.result_depth_path = depth_path
 			g.result_depth_ok = depth_ok
+			g.result_depth_normals = depth_normals
 			g.result_generation = gen
 			g.result_ready = true
 		} else {
@@ -1036,6 +1044,7 @@ terrain_build_generated_from_spirv :: proc(
 	frag_spirv: []u32, frag_path: string,
 	early_spirv: []u32, early_path: string,
 	depth_spirv: []u32, depth_path: string,
+	depth_normals: bool,
 ) -> bool {
 	st := &DEBUG_STATE
 	if st.terrain_vertex_shader == nil do return false
@@ -1106,7 +1115,7 @@ terrain_build_generated_from_spirv :: proc(
 		}
 		sdesc := ddesc
 		sdesc.name         = "BF_GPU.Terrain.GeneratedShadow"
-		if st.terrain_shadow_vertex_shader != nil {
+		if st.terrain_shadow_vertex_shader != nil && !depth_normals {
 			sdesc.vertex_shader = st.terrain_shadow_vertex_shader
 		}
 		sdesc.depth_format = .D24_UNORM_S8_UINT
@@ -1215,6 +1224,7 @@ terrain_consume_generated :: proc() {
 	depth_spirv := TERRAIN_GENERATED.result_depth_spirv
 	depth_path := TERRAIN_GENERATED.result_depth_path
 	depth_ok := TERRAIN_GENERATED.result_depth_ok
+	depth_normals := TERRAIN_GENERATED.result_depth_normals
 	TERRAIN_GENERATED.result_frag_spirv = nil
 	TERRAIN_GENERATED.result_early_spirv = nil
 	TERRAIN_GENERATED.result_depth_spirv = nil
@@ -1225,6 +1235,7 @@ terrain_consume_generated :: proc() {
 	TERRAIN_GENERATED.result_frag_ok = false
 	TERRAIN_GENERATED.result_early_ok = false
 	TERRAIN_GENERATED.result_depth_ok = false
+	TERRAIN_GENERATED.result_depth_normals = false
 	TERRAIN_GENERATED.pending = false
 
 	if frag_ok {
@@ -1232,6 +1243,7 @@ terrain_consume_generated :: proc() {
 			frag_spirv, frag_path,
 			early_ok ? early_spirv : nil, early_ok ? early_path : "",
 			depth_ok ? depth_spirv : nil, depth_ok ? depth_path : "",
+			depth_normals,
 		)
 	} else {
 		log.warn("[BF_GPU/Vulkan] terrain: generated material compile failed; keeping the current surface")

@@ -597,7 +597,7 @@ vulkan_compaction_init :: proc() -> bool {
 		sdesc := Compute_Pipeline_Description {
 			name                   = SHADOW_COMPACTION_SHADER_PATH,
 			compute_shader         = shadow_shader,
-			push_constant_size     = u32(size_of(PC_Shadow_Compaction)),
+			push_constant_size     = u32(size_of(u64)), // scratch param pointer
 			descriptor_set_layouts = layouts,
 		}
 		if sp := vulkan_create_compute_pipeline(&sdesc); sp != nil {

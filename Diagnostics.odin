@@ -3048,6 +3048,8 @@ diag_gpu_timers_enabled :: proc() -> bool {
 @(private)
 DIAG_TIMER_UNAVAILABLE_FRAMES: u32
 @(private)
+SLOW_FRAME_LOG: int = -1
+@(private)
 DIAG_TIMER_UNAVAILABLE_REPORTED: bool
 
 // vulkan_diag_write_timestamp records one GPU timestamp into the query pool at
@@ -3115,7 +3117,7 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 	if render_probe_enabled() || vkprof_diag_on() {
 		vk.DeviceWaitIdle(BF_GPU_STATE.vulkan.device)
 		pslot := BF_GPU_STATE.vulkan.frame_index * u32(Timer_Slot.COUNT)
-		kinds := [7][2]u64{}
+		kinds := [int(Timer_Slot.COUNT)][2]u64{}
 		// DeviceWaitIdle above already completed every submission, so nothing here
 		// needs WAIT; asking for it would block forever on a reset-only slot.
 		for i in 0 ..< int(Timer_Slot.COUNT) {
@@ -3214,6 +3216,26 @@ vulkan_diag_collect_timestamps :: proc(frame_index: u64) {
 	tick_ns :: #force_inline proc(start, end: u64, period: f32) -> u64 {
 		if end < start do return 0
 		return u64(f32(end - start) * period)
+	}
+	// BF_GPU_SLOW_FRAME_LOG=1: dump per-boundary GPU timestamps whenever the read
+	// back frame took longer than 50 ms, to find the pass that stalled.
+	if diag_env_flag("BF_GPU_SLOW_FRAME_LOG", &SLOW_FRAME_LOG) && has[int(Timer_Slot.Begin)] {
+		span := u64(0)
+		if has[int(Timer_Slot.Submit_End)] {
+			span = tick_ns(values[int(Timer_Slot.Begin)], values[int(Timer_Slot.Submit_End)], period)
+		}
+		if span > 50_000_000 {
+			sb := strings.builder_make(context.temp_allocator)
+			for i in 1 ..< int(Timer_Slot.COUNT) {
+				if !has[i] do continue
+				fmt.sbprintf(
+					&sb, " %s=%.1f",
+					DIAG_TIMER_LABELS[i],
+					f64(tick_ns(values[int(Timer_Slot.Begin)], values[i], period)) / 1.0e6,
+				)
+			}
+			fmt.eprintfln("[SLOWFRAME] slotf=%d span=%.1f%s", frame_index, f64(span) / 1.0e6, strings.to_string(sb))
+		}
 	}
 	// Duration since the previous recorded boundary. A skipped pass leaves no
 	// click, so the interval simply spans from the last boundary that ran.
