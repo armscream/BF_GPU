@@ -427,6 +427,28 @@ shadow_dynamic_cull_enabled :: proc() -> bool {
 	return SHADOW_DYNAMIC_CULL_ENABLED
 }
 
+@(private)
+SHADOW_INSTANCE_CULL_READ: bool
+@(private)
+SHADOW_INSTANCE_CULL_ENABLED: bool
+
+// Per-instance cascade culling for non-solid shadow casters: the cascade's
+// shadow draw only renders the instances whose bounds intersect the cascade,
+// copied into the descriptor's per-cascade shadow range. BF_GPU_SHADOW_INSTANCE_CULL=0
+// restores drawing the whole camera-visible group in every cascade for A/B runs.
+@(private)
+shadow_instance_cull_enabled :: proc() -> bool {
+	if !SHADOW_INSTANCE_CULL_READ {
+		SHADOW_INSTANCE_CULL_READ = true
+		SHADOW_INSTANCE_CULL_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_SHADOW_INSTANCE_CULL", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			SHADOW_INSTANCE_CULL_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return SHADOW_INSTANCE_CULL_ENABLED
+}
+
 // Host-visible compact draw-count readback: one slot per frame in flight, one u32
 // per material class. The host samples a slot it is about to reuse (one frame old).
 Compact_Count_Slot :: struct {
@@ -805,7 +827,10 @@ vulkan_record_compaction :: proc(
 				shadow_class_capacity        = SHADOW_COMPACT_CLASS_CAPACITY,
 				shadow_descriptor_base       = SHADOW_COMPACT_DESCRIPTOR_BASE,
 				far_error                    = shadow_lod_far_error(),
+				// Bit 0: per-group cascade cull; bit 1: per-instance cascade cull
+				// (writes the descriptor's per-cascade instance range).
 				dynamic_cull                 = (shadow_dynamic_cull_enabled() ? 1 : 0) |
+					(shadow_instance_cull_enabled() ? 2 : 0) |
 					((layer_mask & 0xFF) << 8),
 			}
 			if layer_mask != 0 &&

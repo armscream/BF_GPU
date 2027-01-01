@@ -1129,6 +1129,13 @@ vulkan_upload_scene :: proc(
 				raw_data(gpu.instance_meta), u32(meta_count), u32(size_of(Gpu_Instance_Meta)),
 			)
 		}
+	} else {
+		// GPU culling and shadow compaction write the meta table; only its
+		// capacity follows the instance range cursor.
+		ok = ok && vulkan_pool_reserve(
+			cmd_buffer, frame, gpu, .Global_Instance_Meta,
+			gpu.instance_cursor, size_of(Gpu_Instance_Meta),
+		)
 	}
 
 	ok &= vulkan_record_scalar_upload(

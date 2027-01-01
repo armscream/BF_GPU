@@ -1076,6 +1076,14 @@ alloc_has_command :: proc(alloc: Gpu_Mesh_Allocation) -> bool {
 // Contiguous non-overlapping ranges the GPU culling path relies on. Appending
 // callers pass start_model + cursor to avoid rescanning; full resize uses
 // defaults. Grows instance_indices to the high-water mark and returns cursor.
+//
+// Each descriptor range is INSTANCE_RANGE_SHADOW_STRIDE times its capacity: the
+// camera-visible compact list lives in [0, capacity) and ShadowCompaction.comp
+// writes per-cascade culled dynamic-caster lists at capacity * (1 + cascade),
+// which the shadow draw addresses through firstInstance (the vertex shader adds
+// desc.instanceOffset, so the copy needs no shader-side indirection).
+INSTANCE_RANGE_SHADOW_STRIDE :: 1 + SHADOW_CASCADE_MAX
+
 gpu_scene_assign_instance_ranges :: proc(
 	gpu: ^GPU_Scene,
 	capacities: []u32,
@@ -1126,7 +1134,7 @@ gpu_scene_assign_instance_ranges :: proc(
 				desc.max_instances = capacity
 				gpu_scene_mark_asset_dirty(gpu, .Global_Meshlet_Draw_Descriptor)
 			}
-			cursor += capacity
+			cursor += capacity * INSTANCE_RANGE_SHADOW_STRIDE
 		}
 	}
 

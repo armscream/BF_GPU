@@ -675,6 +675,38 @@ shadow_cascade_splits_are_monotonic_and_end_at_far :: proc(t: ^testing.T) {
 }
 
 @(test)
+shadow_instance_ranges_reserve_one_slot_per_camera_cascade :: proc(t: ^testing.T) {
+	gpu: GPU_Scene
+	gpu_scene_init(&gpu, GPU_Runtime_Settings{lod_count = 4})
+	defer gpu_scene_destroy(&gpu)
+
+	CAPACITY :: u32(64)
+	for d in 0 ..< 2 {
+		append(&gpu.draw_descriptors.data, Gpu_Mesh_Draw_Descriptor{max_instances = CAPACITY})
+		alloc := Gpu_Mesh_Allocation {
+			descriptor_index = u32(d),
+		}
+		alloc.active_types[PIPELINE_TRADITIONAL][0] = 1
+		append(&gpu.mesh_allocations.data, alloc)
+	}
+	append(&gpu.model_allocations.data, Gpu_Model_Allocation{
+		mesh_alloc_offset = 0,
+		mesh_alloc_count  = 2,
+		lod_count         = 1,
+	})
+
+	cursor := gpu_scene_assign_instance_ranges(&gpu, []u32{CAPACITY})
+	testing.expect_value(t, INSTANCE_RANGE_SHADOW_STRIDE, u32(1 + SHADOW_CASCADE_MAX))
+	testing.expect_value(t, cursor, 2 * CAPACITY * INSTANCE_RANGE_SHADOW_STRIDE)
+	// Camera list keeps [0, capacity); each camera cascade's shadow copy owns the
+	// following capacity slots, matching ShadowCompaction.comp's firstInstance.
+	testing.expect_value(t, gpu.draw_descriptors.data[0].instance_offset, u32(0))
+	testing.expect_value(t, gpu.mesh_allocations.data[1].instance_offsets[PIPELINE_TRADITIONAL][0],
+		CAPACITY * INSTANCE_RANGE_SHADOW_STRIDE)
+	testing.expect_value(t, gpu.draw_descriptors.data[1].max_instances, CAPACITY)
+}
+
+@(test)
 shadow_view_depth_to_ndc_maps_near_to_zero_and_far_to_one :: proc(t: ^testing.T) {
 	proj := mat4_perspective(1.0, 1.0, 0.1, 200.0)
 	z_near := shadow_view_depth_to_ndc(proj, 0.1)
