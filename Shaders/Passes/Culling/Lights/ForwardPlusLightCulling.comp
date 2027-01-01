@@ -39,9 +39,11 @@ layout(push_constant) uniform PushConstants {
     LightCullingPC pc;
 };
 
-#define LIGHT_CULL_MODE_TILE    0u
-#define LIGHT_CULL_MODE_CLUSTER 1u
-#define TILE_LIGHT_OVERFLOW     0xFFFFFFFFu
+#define LIGHT_CULL_MODE_TILE     0u
+#define LIGHT_CULL_MODE_CLUSTER  1u
+#define LIGHT_CULL_MODE_FINALIZE 2u
+#define TILE_LIGHT_OVERFLOW      0xFFFFFFFFu
+#define LIGHT_CULL_COMPACT_MAX_SLICES 32u
 
 vec3 unproject_point(mat4 invViewProj, vec3 ndc) {
     vec4 p = invViewProj * vec4(ndc, 1.0);
@@ -160,6 +162,60 @@ void tile_bounds(
             max(distance(center, c6), distance(center, c7))));
 }
 
+bool cluster_queue_active() {
+    return BF_BUFFER_PRESENT(pc.clusterQueue) && BF_BUFFER_PRESENT(pc.clusterState);
+}
+
+// Compact queue emission. Every cluster either gets its final range here
+// (inactive or depth-culled) or is appended to the queue for the compacted
+// cluster pass. depthLimit is the same secondary-surface bound the cluster
+// pass applies; inactive ranges keep the froxel boundsCulled flag.
+void emit_compact_clusters(
+    uint tileIndex, uint tileX, uint tileY, FrameContextBuffer ctx,
+    float nearZ, float farZ, float depthLimit, bool hasRange, bool hasWork
+) {
+    uint sliceCount = max(ctx.data.clusterSliceCount, 1u);
+    uint tilesPerSlice = ctx.data.tileCountX * ctx.data.tileCountY;
+    if (!hasRange) {
+        for (uint s = 0u; s < sliceCount; ++s) {
+            uint ci = s * tilesPerSlice + tileIndex;
+            GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, ci) =
+                ForwardPlusClusterRange(0u, 0u, 0u, 0u, 0u);
+            CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_TILE_COUNT);
+        }
+        return;
+    }
+    float ratio = farZ / nearZ;
+    uint activeMask = 0u;
+    for (uint s = 0u; s < sliceCount; ++s) {
+        uint ci = s * tilesPerSlice + tileIndex;
+        CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_TILE_COUNT);
+        float d0 = nearZ * pow(ratio, float(s) / float(sliceCount));
+        float d1 = nearZ * pow(ratio, float(s + 1u) / float(sliceCount));
+        if (d0 > depthLimit) {
+            GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, ci) =
+                ForwardPlusClusterRange(0u, 0u, 0u, 0u, 1u);
+            continue;
+        }
+        if (hasWork) {
+            activeMask |= (1u << s);
+        } else {
+            GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, ci) =
+                ForwardPlusClusterRange(0u, 0u, 0u, 0u, (d1 > depthLimit) ? 1u : 0u);
+        }
+    }
+    if (activeMask != 0u) {
+        uint count = uint(bitCount(activeMask));
+        uint base = atomicAdd(pc.clusterState.data.buildCount, count);
+        for (uint s = 0u; s < sliceCount; ++s) {
+            if ((activeMask & (1u << s)) != 0u) {
+                pc.clusterQueue.data[base] = s * tilesPerSlice + tileIndex;
+                base += 1u;
+            }
+        }
+    }
+}
+
 // Tile prefilter. Admit point/spot lights whose influence sphere touches the
 // whole column. The spot cone test stays in the cluster pass: the column
 // bounding sphere is not guaranteed to contain every slice sphere, so a
@@ -178,15 +234,24 @@ void record_tile(uint tileIndex, FrameContextBuffer ctx, CameraComponent camera)
 
     float nearZ, farZ;
     cluster_depth_bounds(ctx, camera, nearZ, farZ);
-    if (!(farZ > nearZ)) return;
+    bool hasRange = farZ > nearZ;
+    bool compact = cluster_queue_active();
+    float depthLimit = farZ;
     float tileFarZ = farZ;
-    if (pc.depthBounds != 0u && BF_BUFFER_PRESENT(pc.tileDepth)) {
+    if (hasRange && pc.depthBounds != 0u && BF_BUFFER_PRESENT(pc.tileDepth)) {
         // HizLinearizeDepth wrote the farthest opaque view depth in this tile
         // (clear pixels map to far, so partially covered tiles stay full range).
         // Visible transparent fragments are always in front of opaque depth.
         // The small relative margin absorbs depth-vs-world-position rounding.
         float tileMax = pc.tileDepth.data[tileIndex];
-        tileFarZ = clamp(tileMax + tileMax * 0.001 + 1e-3, nearZ, farZ);
+        depthLimit = tileMax + tileMax * 0.001 + 1e-3;
+        tileFarZ = clamp(depthLimit, nearZ, farZ);
+    }
+    if (!hasRange) {
+        if (compact) {
+            emit_compact_clusters(tileIndex, tileX, tileY, ctx, nearZ, farZ, depthLimit, false, false);
+        }
+        return;
     }
     float ndc0 = view_depth_to_ndc_z(camera.projVulkan, nearZ);
     float ndc1 = view_depth_to_ndc_z(camera.projVulkan, tileFarZ);
@@ -203,7 +268,12 @@ void record_tile(uint tileIndex, FrameContextBuffer ctx, CameraComponent camera)
         tileX, tileY, ctx.data.tileCountX, ctx.data.tileCountY,
         ndc0, ndc1, lo, hi, sphereCenter, sphereRadius
     );
-    if (any(isnan(lo)) || any(isnan(hi))) return;
+    if (any(isnan(lo)) || any(isnan(hi))) {
+        if (compact) {
+            emit_compact_clusters(tileIndex, tileX, tileY, ctx, nearZ, farZ, depthLimit, true, false);
+        }
+        return;
+    }
 
     uint cap = max(pc.tileLightCap, 1u);
     uint base = tileIndex * cap;
@@ -232,6 +302,12 @@ void record_tile(uint tileIndex, FrameContextBuffer ctx, CameraComponent camera)
 
     if (pointCount > cap || spotCount > cap) {
         CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_FORWARD_PLUS_TILE_OVERFLOW);
+    }
+
+    if (compact) {
+        emit_compact_clusters(
+            tileIndex, tileX, tileY, ctx, nearZ, farZ, depthLimit, true,
+            pointCount > 0u || spotCount > 0u);
     }
 }
 
@@ -289,7 +365,9 @@ void record_cluster(uint clusterIndex, FrameContextBuffer ctx, CameraComponent c
     bool pointWork = hasRange && ctx.data.pointLightCount > 0u && tilePointCount != 0u;
     bool spotWork  = hasRange && ctx.data.spotLightCount > 0u && tileSpotCount != 0u;
 
-    CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_TILE_COUNT);
+    if (!cluster_queue_active()) {
+        CULLING_STAT_ADD(ctx.data.cullingStatsBufferAddr, CULLING_STAT_TILE_COUNT);
+    }
     if (!pointWork && !spotWork) {
         if (boundsCulled) {
             GET_CLUSTER_RANGE(ctx.data.forwardPlusClusterRangeBufferAddr, clusterIndex) =
@@ -403,8 +481,27 @@ void record_cluster(uint clusterIndex, FrameContextBuffer ctx, CameraComponent c
     CULLING_STAT_MAX(ctx.data.cullingStatsBufferAddr, CULLING_STAT_SPOT_LIGHT_MAX_PER_TILE, spotStored);
 }
 
+// Writes the indirect dispatch command from the tile pass's queue total and
+// resets the build counter for the next frame.
+void finalize_cluster_queue() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    ForwardPlusClusterQueueState state = pc.clusterState.data;
+    uint groups = (state.buildCount + CULL_WORKGROUP - 1u) / CULL_WORKGROUP;
+    state.groupCountX = max(groups, 1u);
+    state.groupCountY = 1u;
+    state.groupCountZ = 1u;
+    state.activeCount = state.buildCount;
+    state.buildCount = 0u;
+    pc.clusterState.data = state;
+}
+
 void main() {
     FrameContextBuffer ctx = pc.frameGlobalContextBufferAddr;
+
+    if (pc.mode == LIGHT_CULL_MODE_FINALIZE) {
+        finalize_cluster_queue();
+        return;
+    }
 
     uint tilesPerSlice = ctx.data.tileCountX * ctx.data.tileCountY;
     if (tilesPerSlice == 0u) return;
@@ -422,6 +519,11 @@ void main() {
     if (pc.mode == LIGHT_CULL_MODE_TILE) {
         record_tile(gl_GlobalInvocationID.x, ctx, camera);
     } else {
-        record_cluster(gl_GlobalInvocationID.x, ctx, camera);
+        uint clusterIndex = gl_GlobalInvocationID.x;
+        if (cluster_queue_active()) {
+            if (clusterIndex >= pc.clusterState.data.activeCount) return;
+            clusterIndex = pc.clusterQueue.data[clusterIndex];
+        }
+        record_cluster(clusterIndex, ctx, camera);
     }
 }

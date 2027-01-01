@@ -304,6 +304,8 @@ light_cull_and_hiz_push_constants_match_host_layouts :: proc(t: ^testing.T) {
 		{"tile_spot_indices_addr", "tileSpotIndices"},
 		{"tile_counts_addr", "tileCounts"},
 		{"tile_depth_addr", "tileDepth"},
+		{"cluster_queue_addr", "clusterQueue"},
+		{"cluster_state_addr", "clusterState"},
 		{"tile_light_cap", "tileLightCap"},
 		{"depth_bounds", "depthBounds"},
 	}

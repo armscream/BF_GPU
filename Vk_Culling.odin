@@ -1000,8 +1000,13 @@ Light_Culling_Tile_Slot :: struct {
 	spot_indices:   Vulkan_Buffer,
 	counts:         Vulkan_Buffer,
 	tile_depth:     Vulkan_Buffer,
+	// Compact active-cluster queue + state buffer (indirect dispatch command).
+	cluster_queue:  Vulkan_Buffer,
+	queue_state:    Vulkan_Buffer,
 	tile_capacity:  u32,
 	light_capacity: u32,
+	queue_capacity: u32,
+	queue_state_initialized: bool,
 }
 
 @(private)
@@ -1029,6 +1034,7 @@ LIGHT_CULLING_CACHE_SPEC_ID :: u32(1)
 LIGHT_CULLING_TILE_LIGHT_CAP_MAX :: u32(64)
 LIGHT_CULLING_MODE_TILE          :: u32(0)
 LIGHT_CULLING_MODE_CLUSTER       :: u32(1)
+LIGHT_CULLING_MODE_FINALIZE      :: u32(2)
 
 vulkan_light_culling_init :: proc() -> bool {
 	st := &VULKAN_LIGHT_CULLING_STATE
@@ -1096,6 +1102,8 @@ vulkan_light_culling_destroy_slot :: proc(slot: ^Light_Culling_Tile_Slot) {
 	if slot.spot_indices.buffer != {} do vulkan_destroy_buffer_now(&slot.spot_indices)
 	if slot.counts.buffer != {} do vulkan_destroy_buffer_now(&slot.counts)
 	if slot.tile_depth.buffer != {} do vulkan_destroy_buffer_now(&slot.tile_depth)
+	if slot.cluster_queue.buffer != {} do vulkan_destroy_buffer_now(&slot.cluster_queue)
+	if slot.queue_state.buffer != {} do vulkan_destroy_buffer_now(&slot.queue_state)
 	slot^ = {}
 }
 
@@ -1114,24 +1122,30 @@ vulkan_light_culling_retire_buffer :: proc(buf: ^Vulkan_Buffer) {
 vulkan_light_culling_ensure_tile_buffers :: proc(
 	st: ^Vulkan_Light_Culling_State,
 	slot_index: int,
-	tile_count, light_cap: u32,
+	tile_count, light_cap, slices: u32,
 ) -> bool {
 	if slot_index < 0 || slot_index >= MAX_FRAMES_IN_FLIGHT do return false
 	slot := &st.slots[slot_index]
+	queue_needed := u64(tile_count) * u64(max(slices, 1))
 	if slot.counts.buffer != {} &&
 	   slot.tile_depth.buffer != {} &&
+	   slot.cluster_queue.buffer != {} &&
+	   slot.queue_state.buffer != {} &&
 	   slot.tile_capacity >= tile_count &&
-	   slot.light_capacity >= light_cap {
+	   slot.light_capacity >= light_cap &&
+	   u64(slot.queue_capacity) >= queue_needed {
 		return true
 	}
 
 	new_tile_capacity := max(tile_count, slot.tile_capacity)
 	new_light_capacity := max(light_cap, slot.light_capacity)
-	if new_tile_capacity == 0 || new_light_capacity == 0 do return false
+	new_queue_capacity := u32(max(queue_needed, u64(slot.queue_capacity)))
+	if new_tile_capacity == 0 || new_light_capacity == 0 || new_queue_capacity == 0 do return false
 
 	indices_bytes := u64(new_tile_capacity) * u64(new_light_capacity) * 4
 	counts_bytes := u64(new_tile_capacity) * 2 * 4
 	tile_depth_bytes := u64(new_tile_capacity) * 4
+	cluster_queue_bytes := u64(new_queue_capacity) * 4
 
 	point, point_ok := vulkan_create_buffer(
 		vk.DeviceSize(indices_bytes),
@@ -1169,18 +1183,49 @@ vulkan_light_culling_ensure_tile_buffers :: proc(
 		vulkan_destroy_buffer_now(&counts)
 		return false
 	}
+	cluster_queue, queue_ok := vulkan_create_buffer(
+		vk.DeviceSize(cluster_queue_bytes),
+		{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS},
+		.GPU_ONLY,
+	)
+	if !queue_ok {
+		vulkan_destroy_buffer_now(&point)
+		vulkan_destroy_buffer_now(&spot)
+		vulkan_destroy_buffer_now(&counts)
+		vulkan_destroy_buffer_now(&tile_depth)
+		return false
+	}
+	queue_state, state_ok := vulkan_create_buffer(
+		vk.DeviceSize(size_of(Light_Culling_Queue_State)),
+		{.STORAGE_BUFFER, .SHADER_DEVICE_ADDRESS, .INDIRECT_BUFFER},
+		.GPU_ONLY,
+	)
+	if !state_ok {
+		vulkan_destroy_buffer_now(&point)
+		vulkan_destroy_buffer_now(&spot)
+		vulkan_destroy_buffer_now(&counts)
+		vulkan_destroy_buffer_now(&tile_depth)
+		vulkan_destroy_buffer_now(&cluster_queue)
+		return false
+	}
 
 	vulkan_light_culling_retire_buffer(&slot.point_indices)
 	vulkan_light_culling_retire_buffer(&slot.spot_indices)
 	vulkan_light_culling_retire_buffer(&slot.counts)
 	vulkan_light_culling_retire_buffer(&slot.tile_depth)
+	vulkan_light_culling_retire_buffer(&slot.cluster_queue)
+	vulkan_light_culling_retire_buffer(&slot.queue_state)
 
 	slot.point_indices = point
 	slot.spot_indices = spot
 	slot.counts = counts
 	slot.tile_depth = tile_depth
+	slot.cluster_queue = cluster_queue
+	slot.queue_state = queue_state
 	slot.tile_capacity = new_tile_capacity
 	slot.light_capacity = new_light_capacity
+	slot.queue_capacity = new_queue_capacity
+	slot.queue_state_initialized = false
 	return true
 }
 
@@ -1205,6 +1250,26 @@ light_culling_depth_bounds_enabled :: proc() -> bool {
 		}
 	}
 	return LIGHT_CULLING_DEPTH_BOUNDS
+}
+
+@(private)
+LIGHT_CULLING_COMPACT_READ: bool
+@(private)
+LIGHT_CULLING_COMPACT: bool
+
+// BF_GPU_LIGHT_CLUSTER_COMPACT=0 disables the active-cluster queue/indirect
+// dispatch path for same-build A/B.
+@(private)
+light_culling_cluster_compact_enabled :: proc() -> bool {
+	if !LIGHT_CULLING_COMPACT_READ {
+		LIGHT_CULLING_COMPACT_READ = true
+		LIGHT_CULLING_COMPACT = true
+		if raw := os.get_env_alloc("BF_GPU_LIGHT_CLUSTER_COMPACT", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			LIGHT_CULLING_COMPACT = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return LIGHT_CULLING_COMPACT
 }
 
 // Per-frame slot tile-depth buffer address for the Hi-Z linearize pass, or 0
@@ -1312,7 +1377,7 @@ vulkan_record_light_culling :: proc(
 		light_cap = override
 	}
 	light_cap = min(max(light_cap, 1), LIGHT_CULLING_TILE_LIGHT_CAP_MAX)
-	if !vulkan_light_culling_ensure_tile_buffers(st, slot_index, tile_count, light_cap) {
+	if !vulkan_light_culling_ensure_tile_buffers(st, slot_index, tile_count, light_cap, slices) {
 		log.error("[BF_GPU/Vulkan] light culling: tile buffer creation failed")
 		return false
 	}
@@ -1322,6 +1387,9 @@ vulkan_record_light_culling :: proc(
 	// or flush is needed. Fallback skips the tile pass and flags the cluster
 	// pass to scan the full pools.
 	force_fallback := light_culling_tile_fallback()
+	compact := light_culling_cluster_compact_enabled() && !force_fallback &&
+		slices <= LIGHT_CULLING_COMPACT_MAX_SLICES &&
+		slot.cluster_queue.buffer != {} && slot.queue_state.buffer != {}
 
 	pipeline, layout := vulkan_pipeline_vk(st.pipeline)
 	if pipeline == {} || layout == {} do return true
@@ -1332,12 +1400,39 @@ vulkan_record_light_culling :: proc(
 	depth_bounds := light_culling_depth_bounds_enabled() &&
 		slot.tile_depth.buffer != {} &&
 		light_culling_tile_depth_written(frame.frame_idx, u64(slot.tile_depth.device_address))
+	if compact && !slot.queue_state_initialized {
+		// GPU_ONLY memory arrives uninitialised; zero the build counter once.
+		// The finalize dispatch resets it for every subsequent frame.
+		vulkan_cmd_fill_buffer(
+			cmd_buffer,
+			slot.queue_state.buffer,
+			0,
+			vk.DeviceSize(size_of(Light_Culling_Queue_State)),
+			0,
+		)
+		fill_barrier := vk.MemoryBarrier2 {
+			sType         = .MEMORY_BARRIER_2,
+			srcStageMask  = {.TRANSFER},
+			srcAccessMask = {.TRANSFER_WRITE},
+			dstStageMask  = {.COMPUTE_SHADER},
+			dstAccessMask = {.SHADER_READ, .SHADER_WRITE},
+		}
+		fill_dep := vk.DependencyInfo {
+			sType              = .DEPENDENCY_INFO,
+			memoryBarrierCount = 1,
+			pMemoryBarriers    = &fill_barrier,
+		}
+		vk.CmdPipelineBarrier2(cmd_buffer, &fill_dep)
+		slot.queue_state_initialized = true
+	}
 	pc := PC_Light_Culling {
 		frame_global_context_buffer_addr = frame.buffers[Gpu_Buffer_Kind.Frame_Global_Context].device_addr,
 		tile_point_indices_addr          = u64(slot.point_indices.device_address),
 		tile_spot_indices_addr           = u64(slot.spot_indices.device_address),
 		tile_counts_addr                 = u64(slot.counts.device_address),
 		tile_depth_addr                  = depth_bounds ? u64(slot.tile_depth.device_address) : 0,
+		cluster_queue_addr               = compact ? u64(slot.cluster_queue.device_address) : 0,
+		cluster_state_addr               = compact ? u64(slot.queue_state.device_address) : 0,
 		tile_light_cap                   = light_cap,
 		mode                             = LIGHT_CULLING_MODE_TILE,
 		fallback                         = force_fallback ? 1 : 0,
@@ -1361,6 +1456,46 @@ vulkan_record_light_culling :: proc(
 		vk.CmdDispatch(cmd_buffer, tile_groups, 1, 1)
 
 		vulkan_culling_barrier_compute_to_compute(cmd_buffer)
+	}
+
+	if compact {
+		pc.mode = LIGHT_CULLING_MODE_FINALIZE
+		vk.CmdPushConstants(
+			cmd_buffer,
+			layout,
+			{.COMPUTE},
+			0,
+			u32(size_of(PC_Light_Culling)),
+			transmute([^]u8)&pc,
+		)
+		vk.CmdDispatch(cmd_buffer, 1, 1, 1)
+
+		// The indirect command and the queue/state reads follow the finalize write.
+		indirect_barrier := vk.MemoryBarrier2 {
+			sType         = .MEMORY_BARRIER_2,
+			srcStageMask  = {.COMPUTE_SHADER},
+			srcAccessMask = {.SHADER_WRITE},
+			dstStageMask  = {.COMPUTE_SHADER, .DRAW_INDIRECT},
+			dstAccessMask = {.SHADER_READ, .INDIRECT_COMMAND_READ},
+		}
+		indirect_dep := vk.DependencyInfo {
+			sType              = .DEPENDENCY_INFO,
+			memoryBarrierCount = 1,
+			pMemoryBarriers    = &indirect_barrier,
+		}
+		vk.CmdPipelineBarrier2(cmd_buffer, &indirect_dep)
+
+		pc.mode = LIGHT_CULLING_MODE_CLUSTER
+		vk.CmdPushConstants(
+			cmd_buffer,
+			layout,
+			{.COMPUTE},
+			0,
+			u32(size_of(PC_Light_Culling)),
+			transmute([^]u8)&pc,
+		)
+		vk.CmdDispatchIndirect(cmd_buffer, slot.queue_state.buffer, 0)
+		return true
 	}
 
 	pc.mode = LIGHT_CULLING_MODE_CLUSTER

@@ -1584,6 +1584,10 @@ PC_Light_Culling :: struct {
 	// Per-tile max opaque view depth written by HizLinearizeDepth.comp while it
 	// has current-frame depth. Zero disables depth-bounded cluster culling.
 	tile_depth_addr:                  u64,
+	// Compact active-cluster queue + its state/dispatch-command buffer. Zero
+	// dispatches the cluster pass over the full grid instead.
+	cluster_queue_addr:               u64,
+	cluster_state_addr:               u64,
 	tile_light_cap:                   u32,
 	mode:                             u32,
 	// 1 forces the full-pool fallback in the cluster pass (tile pass skipped).
@@ -1591,7 +1595,22 @@ PC_Light_Culling :: struct {
 	depth_bounds:                      u32,
 }
 
-#assert(size_of(PC_Light_Culling) == 56)
+#assert(size_of(PC_Light_Culling) == 72)
+
+// Mirrors Light.glsl::ForwardPlusClusterQueueState. The first 12 bytes are a
+// VkDispatchIndirectCommand read by vkCmdDispatchIndirect.
+Light_Culling_Queue_State :: struct {
+	group_count_x: u32,
+	group_count_y: u32,
+	group_count_z: u32,
+	build_count:   u32,
+	active_count:  u32,
+}
+
+#assert(size_of(Light_Culling_Queue_State) == 20)
+
+// Bitmask of active depth slices per tile; the compact queue supports up to 32.
+LIGHT_CULLING_COMPACT_MAX_SLICES :: u32(32)
 
 // Push constant for every geometry culling compute shader (static-chunk,
 // static-model, morton-model, dynamic-model, mesh, morton-chunk). Layout

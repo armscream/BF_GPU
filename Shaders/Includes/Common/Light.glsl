@@ -81,6 +81,20 @@ layout(buffer_reference, std430) restrict buffer ForwardPlusTileIndexBuffer   { 
 layout(buffer_reference, std430) restrict buffer ForwardPlusTileCountBuffer   { uint data[]; };
 // Per-tile max opaque view depth for depth-bounded cluster culling.
 layout(buffer_reference, std430) restrict buffer ForwardPlusTileDepthBuffer   { float data[]; };
+// Compact active-cluster queue. The state buffer starts with a
+// VkDispatchIndirectCommand for vkCmdDispatchIndirect, followed by the build
+// counter (atomic during the tile pass) and the active count consumed by the
+// compacted cluster pass. The tile pass resets buildCount indirectly through
+// the finalize dispatch, which also writes the indirect group count.
+struct ForwardPlusClusterQueueState {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+    uint buildCount;
+    uint activeCount;
+};
+layout(buffer_reference, std430) restrict buffer ForwardPlusClusterQueueBuffer      { uint data[]; };
+layout(buffer_reference, std430) restrict buffer ForwardPlusClusterQueueStateBuffer { ForwardPlusClusterQueueState data; };
 
 #define GET_DIRECTIONAL_LIGHT(addr, idx) (addr).data[idx]
 #define GET_POINT_LIGHT(addr, idx)       (addr).data[idx]
