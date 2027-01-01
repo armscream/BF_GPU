@@ -227,7 +227,6 @@ void bf_apply_foliage_wind(
     float localS = 0.0;
     float localC2 = 0.0;
     float localS2 = 0.0;
-    float leafLocal = 1.0;
     if (hasLocal) {
         int lc = int(pad0 & 0xFFFFu);
         int ls = int((pad0 >> 16) & 0xFFFFu);
@@ -241,25 +240,31 @@ void bf_apply_foliage_wind(
         localS = float(ls) / 1024.0;
         localC2 = float(lc2) / 1024.0;
         localS2 = float(ls2) / 1024.0;
-        leafLocal = uintBitsToFloat(pad1);
     }
 
-    // An independent flutter phase per leaf card / anchor. Baked vertex and
-    // instance payloads carry it in extra bits 9..16 with the leaf-card flag
-    // in bit 8; legacy payloads fall back to a stable spatial hash.
-    float leafPhase = fract(sin(dot(worldPos, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
-    float flutterWeight = branch + droopWeight * 0.5;
-    if (extra != 0u && extra != 255u) {
-        leafPhase = float((extra >> 9) & 0xFFu) / 255.0;
-        if (hasLocal) {
-            // Leaf reach is baked in metres from the pinned anchor (0) to the
-            // distal edge, so flutter scales with leaf/card size; branch tubes
-            // stay smooth (handled by the local oscillation).
-            flutterWeight = (extra & 256u) != 0u ? leafLocal : 0.0;
-        } else if ((extra & 256u) == 0u) {
-            flutterWeight = 0.0;
-        } else {
-            flutterWeight = 0.35;
+    // Leaf flutter inputs (phase, per-card weight and distal reach) only feed
+    // detail-scaled terms, so the hash and reach decode are skipped when
+    // detail is zero.
+    float leafPhase = 0.0;
+    float flutterWeight = 0.0;
+    if (detail > 0.0) {
+        // An independent flutter phase per leaf card / anchor. Baked vertex and
+        // instance payloads carry it in extra bits 9..16 with the leaf-card flag
+        // in bit 8; legacy payloads fall back to a stable spatial hash.
+        leafPhase = fract(sin(dot(worldPos, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        flutterWeight = branch + droopWeight * 0.5;
+        if (extra != 0u && extra != 255u) {
+            leafPhase = float((extra >> 9) & 0xFFu) / 255.0;
+            if (hasLocal) {
+                // Leaf reach is baked in metres from the pinned anchor (0) to the
+                // distal edge, so flutter scales with leaf/card size; branch tubes
+                // stay smooth (handled by the local oscillation).
+                flutterWeight = (extra & 256u) != 0u ? uintBitsToFloat(pad1) : 0.0;
+            } else if ((extra & 256u) == 0u) {
+                flutterWeight = 0.0;
+            } else {
+                flutterWeight = 0.35;
+            }
         }
     }
 
@@ -305,16 +310,19 @@ void bf_apply_foliage_wind(
         worldPos += limbDir3 * (softBend * (localSway + localSway2 * sway2Mix) * limbGain);
         worldPos += limbSide * (softBend * localSway2 * 0.45 * limbGain);
         // Fast traveling whip layered on the hierarchy; amplitude vanishes at
-        // the limb root so attached sockets stay pinned.
-        float whipWave = sin(
-            tLimb * speed * 2.9 + modelPhase * 1.3 + limbPhase * 2.1 + spatialPhase * 1.6);
-        float whipFast = sin(
-            tLimb * speed * 7.4 + modelPhase * 0.7 + limbPhase * 3.1 + spatialPhase * 2.9);
-        float whipAmp = softBend * variation * limbAmp * 0.65 * 1.14;
-        float whipGain = softBend * variation * limbAmp * (0.45 * whipWave + 0.20 * whipFast) *
-            bf_foliage_motion_weight(whipAmp, pixelsPerMetre);
-        worldPos += limbDir3 * whipGain;
-        worldPos += limbSide * (whipGain * 0.55);
+        // the limb root so attached sockets stay pinned. "variation" already
+        // carries detail, so the sines are dead work at detail == 0.
+        if (detail > 0.0) {
+            float whipWave = sin(
+                tLimb * speed * 2.9 + modelPhase * 1.3 + limbPhase * 2.1 + spatialPhase * 1.6);
+            float whipFast = sin(
+                tLimb * speed * 7.4 + modelPhase * 0.7 + limbPhase * 3.1 + spatialPhase * 2.9);
+            float whipAmp = softBend * variation * limbAmp * 0.65 * 1.14;
+            float whipGain = softBend * variation * limbAmp * (0.45 * whipWave + 0.20 * whipFast) *
+                bf_foliage_motion_weight(whipAmp, pixelsPerMetre);
+            worldPos += limbDir3 * whipGain;
+            worldPos += limbSide * (whipGain * 0.55);
+        }
     } else {
         // Legacy/module payloads keep the per-vertex wobble on the shared macro
         // cell wind and stateless limb clock.
@@ -322,11 +330,16 @@ void bf_apply_foliage_wind(
             spatialPhase * 0.85;
         float legacyWave = sin(tLimb * speed * 1.7 + legacyPhase);
         float legacyWave2 = sin(tLimb * speed * 3.1 + legacyPhase * 1.7) * rolling;
-        float whipWave = sin(tLimb * speed * 2.9 + legacyPhase * 2.1 + spatialPhase * 1.6);
         float legReach = branchRamp * min(leverDist, 4.5) * softBend * limbAmp;
         legacyWave2 *= bf_foliage_motion_weight(legReach * 0.20 * rolling, pixelsPerMetre);
-        float legacyWhip = whipWave *
-            bf_foliage_motion_weight(legReach * variation * 0.35, pixelsPerMetre);
+        float legacyWhip = 0.0;
+        // detail == 0 leaves only the motion-weight fallback (no camera pixels
+        // per metre) non-zero, which needs the sine to stay identical.
+        if (detail > 0.0 || pixelsPerMetre <= 0.0) {
+            float whipWave = sin(tLimb * speed * 2.9 + legacyPhase * 2.1 + spatialPhase * 1.6);
+            legacyWhip = whipWave *
+                bf_foliage_motion_weight(legReach * variation * 0.35, pixelsPerMetre);
+        }
         float stormWave = (0.11 + 0.08 * variation) * legacyWave + 0.04 * legacyWave2;
         float stormEnvelope = (1.0 + stormWave) * (0.92 + 0.08 * min(gustTotal, 1.8));
         float calmEnvelope = 0.72 + 0.28 * legacyWave + 0.16 * legacyWave2;
@@ -340,38 +353,45 @@ void bf_apply_foliage_wind(
         worldPos += limbSide * (legSway * 0.40 * legacyWhip);
     }
 
-    // High-frequency leaf flutter perpendicular to the limb direction; leaf
-    // cards keep an independent per-anchor phase and rate so the canopy rustles
-    // while staying structurally attached to its limb.
-    float flutterConverge = coherence * (0.30 - 0.22 * variation);
-    float flutterPhase = mix(leafPhase * 37.0 + spatialPhase * 1.4, modelPhase * 37.0, flutterConverge);
-    float flutterFreq = (0.80 + 0.40 * fract(leafPhase * 7.13)) * (1.0 + 0.35 * variation);
-    float flutterWave = sin(tLimb * speed * 6.3 * flutterFreq + flutterPhase) +
-        0.5 * variation * sin(tLimb * speed * 9.7 * flutterFreq + leafPhase * 61.0 + modelPhase * 1.3);
-    float flutterDrive = amplitude * strength * flow * BF_FOLIAGE_FLUTTER_SCALE *
-        (1.0 + 1.6 * variation) * detail;
-    float flutter = tanh(flutterWave * flutterDrive) *
-        BF_FOLIAGE_FLUTTER_MAX * flutterWeight * limbAmp;
-    float flutterAmp = min(1.0, flutterDrive * (1.0 + 0.5 * variation)) *
-        BF_FOLIAGE_FLUTTER_MAX * flutterWeight * limbAmp;
-    flutter *= bf_foliage_motion_weight(flutterAmp, pixelsPerMetre);
-    worldPos += limbSide * flutter;
-    worldPos.y += sin(tLimb * speed * 4.7 + spatialPhase * 1.1 +
-        mix(leafPhase * 2.3, modelPhase * 2.3, branchCoherence)) * flutter * 0.8;
+    // Flutter and droop are both scaled by detail; at detail == 0 they are
+    // exactly zero, so skip their sines and weight math entirely.
+    if (detail > 0.0) {
+        // High-frequency leaf flutter perpendicular to the limb direction; leaf
+        // cards keep an independent per-anchor phase and rate so the canopy rustles
+        // while staying structurally attached to its limb.
+        float flutterConverge = coherence * (0.30 - 0.22 * variation);
+        float flutterPhase = mix(leafPhase * 37.0 + spatialPhase * 1.4, modelPhase * 37.0, flutterConverge);
+        float flutterFreq = (0.80 + 0.40 * fract(leafPhase * 7.13)) * (1.0 + 0.35 * variation);
+        float flutterWave = sin(tLimb * speed * 6.3 * flutterFreq + flutterPhase) +
+            0.5 * variation * sin(tLimb * speed * 9.7 * flutterFreq + leafPhase * 61.0 + modelPhase * 1.3);
+        float flutterDrive = amplitude * strength * flow * BF_FOLIAGE_FLUTTER_SCALE *
+            (1.0 + 1.6 * variation) * detail;
+        float flutter = tanh(flutterWave * flutterDrive) *
+            BF_FOLIAGE_FLUTTER_MAX * flutterWeight * limbAmp;
+        float flutterAmp = min(1.0, flutterDrive * (1.0 + 0.5 * variation)) *
+            BF_FOLIAGE_FLUTTER_MAX * flutterWeight * limbAmp;
+        flutter *= bf_foliage_motion_weight(flutterAmp, pixelsPerMetre);
+        worldPos += limbSide * flutter;
+        worldPos.y += sin(tLimb * speed * 4.7 + spatialPhase * 1.1 +
+            mix(leafPhase * 2.3, modelPhase * 2.3, branchCoherence)) * flutter * 0.8;
 
-    // Gravity sag: willow and heavy canopies bend their tips below the branch
-    // line (the same droop weight the leaf cards and branches carry).
-    float droopPhase = modelPhase + limbPhase;
-    float droopAmount = droopWeight * droopParam * amplitude * (0.8 + 0.6 * strength) *
-        min(leverDist, 4.0) * 0.45 * (0.75 + 0.25 * sin(tLimb * speed * 0.9 + droopPhase)) * detail;
-    worldPos.y -= droopAmount;
+        // Gravity sag: willow and heavy canopies bend their tips below the branch
+        // line (the same droop weight the leaf cards and branches carry).
+        float droopPhase = modelPhase + limbPhase;
+        float droopAmount = droopWeight * droopParam * amplitude * (0.8 + 0.6 * strength) *
+            min(leverDist, 4.0) * 0.45 * (0.75 + 0.25 * sin(tLimb * speed * 0.9 + droopPhase)) * detail;
+        worldPos.y -= droopAmount;
+    }
 
     // Branches and leaves never animate below the trunk root / ground plane.
     worldPos.y = max(worldPos.y, originWorld.y);
 
-    // Small normal tilt approximates the branch rotation for shading.
+#ifndef BF_DEPTH_VERTEX
+    // Small normal tilt approximates the branch rotation for shading. Depth-only
+    // variants never write the normal, so skip the normalize there.
     float tilt = clamp(softBend * branchRamp * limbAmp * 0.6, 0.0, 0.35);
     worldNormal = normalize(worldNormal + limbDir3 * (tilt * (0.5 + 0.5 * branchWave)));
+#endif
 }
 
 #endif

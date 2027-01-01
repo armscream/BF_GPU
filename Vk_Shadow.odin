@@ -110,6 +110,10 @@ Vulkan_Shadow_State :: struct {
 	prepared_static_needs:  [SHADOW_LAYER_COUNT]bool,
 	prepared_dynamic_needs: [SHADOW_LAYER_COUNT]bool,
 	clear_pending:          bool,
+	// Calm-wind gate state: previous frame's wind activity, so the transition
+	// to calm forces one last dynamic-layer refresh.
+	have_wind_state:  bool,
+	last_wind_active: bool,
 	// Last-frame work counters surfaced through Diagnostics.
 	diag_static_updates:   u32,
 	diag_dynamic_updates:  u32,
@@ -377,6 +381,43 @@ shadow_alpha_fast_enabled :: proc() -> bool {
 		}
 	}
 	return SHADOW_ALPHA_FAST_ENABLED
+}
+
+@(private)
+SHADOW_CALM_GATE_READ: bool
+@(private)
+SHADOW_CALM_GATE_ENABLED: bool
+@(private)
+SHADOW_WIND_FORCE_CALM_READ: bool
+@(private)
+SHADOW_WIND_FORCE_CALM: bool
+
+// BF_GPU_SHADOW_CALM_GATE=0 keeps refreshing the dynamic layers every frame for
+// same-build A/B runs. BF_GPU_SHADOW_CALM_FORCE=1 forces the wind probe calm so
+// the gate's skip path can be measured on a windy scene.
+@(private)
+shadow_calm_gate_enabled :: proc() -> bool {
+	if !SHADOW_CALM_GATE_READ {
+		SHADOW_CALM_GATE_READ = true
+		SHADOW_CALM_GATE_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_SHADOW_CALM_GATE", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			SHADOW_CALM_GATE_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return SHADOW_CALM_GATE_ENABLED
+}
+
+@(private)
+shadow_wind_calmed :: proc() -> bool {
+	if !SHADOW_WIND_FORCE_CALM_READ {
+		SHADOW_WIND_FORCE_CALM_READ = true
+		if raw := os.get_env_alloc("BF_GPU_SHADOW_CALM_FORCE", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			SHADOW_WIND_FORCE_CALM = v == "1" || v == "on" || v == "true"
+		}
+	}
+	return SHADOW_WIND_FORCE_CALM
 }
 
 // Shares descriptor set layouts and push-constant block with the traditional pass.
@@ -1298,11 +1339,28 @@ vulkan_shadow_prepare :: proc(worker_id: int = -1) {
 	count := st.cascade_count
 	any_static := false
 	any_dynamic := false
+	// Calm wind parks the dynamic layers: FoliageWind.glsl returns identity below
+	// the wind field threshold, so after one transition refresh the cached maps
+	// match the visible pose. Animated casters and scene changes still want the
+	// per-frame dynamic refresh.
+	wind_active := wind_field_active() && !shadow_wind_calmed()
+	wind_changed := !st.have_wind_state || st.last_wind_active != wind_active
+	st.have_wind_state = true
+	st.last_wind_active = wind_active
+	dynamic_wanted := true
+	if shadow_calm_gate_enabled() {
+		rows := shadow_region_rows_present()
+		foliage_rows := rows[SHADOW_REGION_FOLIAGE] || rows[SHADOW_REGION_FROND]
+		animated_rows := rows[SHADOW_REGION_ANIMATED] || rows[SHADOW_REGION_ANIMATED_BACK]
+		dynamic_wanted = wind_changed || scene_changed ||
+			(wind_active && foliage_rows) || animated_rows
+	}
 	for i in 0 ..< int(count) {
 		static_needs[i] = matrix_changed[i] || !st.static_layer_valid[i] || scene_changed
 		dyn_period := SHADOW_DYNAMIC_PERIOD[i]
 		dyn_due := dyn_period > 0 && (frame_idx % dyn_period) == 0
-		dynamic_needs[i] = dyn_period > 0 && (matrix_changed[i] || !st.dynamic_layer_valid[i] || dyn_due)
+		dynamic_needs[i] = dyn_period > 0 &&
+			(matrix_changed[i] || !st.dynamic_layer_valid[i] || (dyn_due && dynamic_wanted))
 		if static_needs[i] do any_static = true
 		if dynamic_needs[i] do any_dynamic = true
 		if !static_needs[i] && !dynamic_needs[i] do st.diag_skipped_cascades += 1

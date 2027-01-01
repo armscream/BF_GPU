@@ -22,6 +22,8 @@ WIND_FIELD_CELL_SIZE :: f32(128.0)
 WIND_FIELD_EXTENT :: WIND_FIELD_CELL_SIZE * f32(WIND_FIELD_SIZE)
 WIND_FIELD_ECS_REFRESH_RADIUS :: f32(2048.0)
 WIND_FIELD_ECS_CHUNK_STEP :: f32(64.0)
+// Mirrors the calm early-out threshold in FoliageWind.glsl.
+WIND_FIELD_ACTIVE_MIN_SPEED :: f32(0.02)
 
 @(private)
 Wind_Field_State :: struct {
@@ -36,6 +38,8 @@ Wind_Field_State :: struct {
 	last_bucket: i64,
 	last_dir:   f32,
 	last_speed: f32,
+	// Largest horizontal speed over the baked grid cells (m/s).
+	max_speed:  f32,
 	ecs_pending: bool,
 	ecs_valid:   bool,
 	ecs_eye_x:   f32,
@@ -70,6 +74,7 @@ wind_field_rebuild_grid :: proc(atmo: Core.Atmosphere_Settings, eye: [3]f32) {
 	st.origin_x = math.floor_f32((eye[0] - half) / WIND_FIELD_CELL_SIZE) * WIND_FIELD_CELL_SIZE
 	st.origin_z = math.floor_f32((eye[2] - half) / WIND_FIELD_CELL_SIZE) * WIND_FIELD_CELL_SIZE
 	macro_speed := max(atmo.wind_speed, 0.1)
+	max_speed: f32 = 0
 	n := int(WIND_FIELD_SIZE)
 	for z in 0 ..< n {
 		cz := st.origin_z + (f32(z) + 0.5) * WIND_FIELD_CELL_SIZE
@@ -77,6 +82,7 @@ wind_field_rebuild_grid :: proc(atmo: Core.Atmosphere_Settings, eye: [3]f32) {
 			cx := st.origin_x + (f32(x) + 0.5) * WIND_FIELD_CELL_SIZE
 			wind := Core.atmosphere_wind_at(atmo, {cx, 0, cz})
 			speed := math.sqrt(wind[0] * wind[0] + wind[2] * wind[2])
+			if speed > max_speed do max_speed = speed
 			gust := clamp(speed / macro_speed, 0.4, 1.6)
 			o := (z * n + x) * 4
 			st.mapped[o + 0] = wind[0]
@@ -85,6 +91,7 @@ wind_field_rebuild_grid :: proc(atmo: Core.Atmosphere_Settings, eye: [3]f32) {
 			st.mapped[o + 3] = 0
 		}
 	}
+	st.max_speed = max_speed
 	_ = vma.FlushAllocation(
 		BF_GPU_STATE.vulkan.allocator,
 		st.buffer.allocation,
@@ -193,4 +200,18 @@ wind_field_sample_cpu :: proc(atmo: Core.Atmosphere_Settings, position: [3]f32) 
 	speed := math.sqrt(wind[0] * wind[0] + wind[2] * wind[2])
 	macro := max(atmo.wind_speed, 0.1)
 	return {wind[0], wind[2], clamp(speed / macro, 0.4, 1.6), 0}
+}
+
+// wind_field_active reports whether the frame's wind input (the baked grid, or
+// the macro sky wind when the grid is unavailable) has any cell at or above the
+// shader's calm threshold. Below it FoliageWind.glsl returns identity, so wind
+// foliage casters do not move and cached dynamic shadow layers stay exact.
+wind_field_active :: proc() -> bool {
+	fc := &BF_GPU_STATE.module.frame_ctx.frame_ctx
+	st := &WIND_FIELD_STATE
+	if st.initialized && st.addr != 0 && fc.wind_field_valid != 0 && fc.wind_field_size > 0 {
+		return st.max_speed >= WIND_FIELD_ACTIVE_MIN_SPEED
+	}
+	speed := math.sqrt(fc.sky_wind_x * fc.sky_wind_x + fc.sky_wind_z * fc.sky_wind_z)
+	return speed >= WIND_FIELD_ACTIVE_MIN_SPEED
 }

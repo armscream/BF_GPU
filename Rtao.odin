@@ -18,6 +18,8 @@ package BF_GPU
 import "core:fmt"
 import "core:log"
 import "core:math"
+import "core:os"
+import "core:strings"
 import mth "../../Core/BF_Math"
 import vk "vendor:vulkan"
 
@@ -25,6 +27,28 @@ RTAO_MAX_INSTANCES :: u32(65536)
 RTAO_AS_OFFSET_ALIGNMENT :: u64(256)
 RTAO_FILTER_DEPTH_SENSITIVITY :: f32(64.0)
 RTAO_FILTER_NORMAL_SENSITIVITY :: f32(32.0)
+
+@(private)
+RTAO_SKIP_FOLIAGE_READ: bool
+@(private)
+RTAO_SKIP_FOLIAGE_ENABLED: bool
+
+// Leaf/frond cards trace their rest pose in the BLAS while wind deforms the
+// visible geometry, and the baked clump interior shadow already supplies their
+// self-occlusion; keep them out of the RTAO TLAS. BF_GPU_RTAO_FOLIAGE=0 restores
+// tracing them for same-build A/B runs.
+@(private)
+rtao_skip_foliage_enabled :: proc() -> bool {
+	if !RTAO_SKIP_FOLIAGE_READ {
+		RTAO_SKIP_FOLIAGE_READ = true
+		RTAO_SKIP_FOLIAGE_ENABLED = true
+		if raw := os.get_env_alloc("BF_GPU_RTAO_FOLIAGE", context.temp_allocator); len(raw) > 0 {
+			v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
+			RTAO_SKIP_FOLIAGE_ENABLED = !(v == "0" || v == "off" || v == "false")
+		}
+	}
+	return RTAO_SKIP_FOLIAGE_ENABLED
+}
 
 // Mirrors Shaders/Passes/Post/RtaoPrepass.comp push constants.
 PC_Rtao_Prepass :: struct {
@@ -1086,6 +1110,7 @@ rtao_generate_tlas_instances :: proc(
 	}
 	force_lod0 := force_lod0_enabled()
 	lod_count_setting := lod_select_threshold_count(gpu.settings.lod_count)
+	skip_foliage := rtao_skip_foliage_enabled()
 
 	hash: u64 = 14695981039346656037
 	for slot_i in 0 ..< len(scene.instances) {
@@ -1131,6 +1156,10 @@ rtao_generate_tlas_instances :: proc(
 		for mesh_i in 0 ..< mesh_count {
 			mesh_slot := int(model_alloc.mesh_alloc_offset) + mesh_i * int(ASSET_LOD_SLOTS)
 			if mesh_slot + int(ASSET_LOD_SLOTS) > len(gpu.mesh_allocations.data) do break
+			if skip_foliage {
+				sc := gpu.mesh_allocations.data[mesh_slot].shadow_class
+				if (sc & (SHADOW_CASTER_CLASS_LEAF | SHADOW_CASTER_CLASS_FROND)) != 0 do continue
+			}
 
 			world_center := instance_bounds.centre
 			world_radius := instance_bounds.radius
